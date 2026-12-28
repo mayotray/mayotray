@@ -1,0 +1,172 @@
+namespace mayotray.policy
+
+priv fn unsigned(text: str) -> u64 fails { Refusal } {
+    let n = std.num.parse_u64(text) catch { _ => fail .InvalidRequest }
+    if "$n" != text { fail .InvalidRequest }
+    n
+}
+
+priv fn identifier(name: str) -> bool {
+    if name.is_empty() || name.len() > 96 { return false }
+    for c in name.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+            c is '.' | '_' | '-') { return false }
+    }
+    true
+}
+
+priv fn enumeration(v: Vocabulary, name: str) -> Option<view Enumeration> {
+    for item in v.enums {
+        if item.name == name { return .Some(item) }
+    }
+    .None
+}
+
+priv fn member(v: Vocabulary, name: str, reference: str) fails { Code } {
+    let .Some(item) = enumeration(v, name) else { fail .UnknownEnum }
+    let prefix = "${name}::"
+    if !reference.starts_with(prefix) { fail .UnknownEnumMember }
+    let value = reference[prefix.len()..]
+    if !item.members.contains(value) { fail .UnknownEnumMember }
+    if item.deprecated.contains(value) { fail .DeprecatedEnumMember }
+}
+
+priv fn attribute(v: Vocabulary, name: str) -> Option<view Attribute> {
+    for attr in v.attributes {
+        if attr.name == name { return .Some(attr) }
+    }
+    .None
+}
+
+priv fn resource(v: Vocabulary, value: Value) fails { Code } {
+    match value {
+        .EnumRef(reference) => member(v, v.resource, reference)?
+        .SecretRef { key, scope } => {
+            if !identifier(key) || !identifier(scope) { fail .TypeMismatch }
+        }
+        _ => fail .TypeMismatch
+    }
+}
+
+priv fn typed(v: Vocabulary, name: str, value: Value, op: Comparison = .Eq) fails { Code } {
+    let .Some(attr) = attribute(v, name) else { fail .UnknownAttribute }
+    if attr.kind != .I64 && !(op is .Eq | .Ne) { fail .TypeMismatch }
+    match value {
+        .EnumRef(reference) => {
+            if attr.kind != .EnumRef { fail .TypeMismatch }
+            member(v, attr.enum_name, reference)?
+        }
+        .SecretRef { .. } => {
+            if attr.kind != .SecretRef || op != .Eq { fail .TypeMismatch }
+            resource(v, value)?
+        }
+        .Scalar(scalar) => {
+            mayotray.link.validate_scalar(scalar) catch { _ => fail .TypeMismatch }
+            match scalar {
+                .I64Decimal { .. } if attr.kind == .I64 => {}
+                .Text { value: text } if attr.kind == .Text && text.len() <= 1024 => {}
+                .Bool { .. } if attr.kind == .Bool => {}
+                _ => fail .TypeMismatch
+            }
+        }
+    }
+}
+
+priv fn record(mut findings: Vec<Finding>, code: Code, location: str, detail: str) {
+    findings.push(Finding { code, location: location.clone(), detail: detail.clone() })
+}
+
+priv fn check_enum(item: Enumeration) fails { Code } {
+    if !identifier(item.name) || item.members.is_empty() { fail .InvalidVocabulary }
+    for values in [item.members.clone(), item.deprecated.clone()] {
+        let previous = ""
+        for value in values {
+            if !identifier(value) || value == previous { fail .InvalidVocabulary }
+            if std.text.cmp(previous, value) is .Greater { fail .NonCanonical }
+            previous = value.clone()
+        }
+    }
+    for value in item.deprecated {
+        if !item.members.contains(value) { fail .UnknownEnumMember }
+    }
+}
+
+priv fn check_vocabulary(v: Vocabulary, mut findings: Vec<Finding>) fails { Refusal } {
+    if v.enums.len() > 32 || v.attributes.len() > 64 { fail .LimitExceeded }
+    if v == init().vocabulary { return }
+    let previous = ""
+    for item in v.enums {
+        if item.members.len() > 128 || item.deprecated.len() > 128 { fail .LimitExceeded }
+        if item.name == previous { record(mut findings, .InvalidVocabulary, item.name, "duplicate enum") }
+        if std.text.cmp(previous, item.name) is .Greater { record(mut findings, .NonCanonical, item.name, "enum order") }
+        if (try check_enum(item)) is .Err(code) { record(mut findings, code, item.name, "enum declaration") }
+        previous = item.name.clone()
+    }
+    for name in [v.principal.clone(), v.action.clone(), v.resource.clone()] {
+        if enumeration(v, name).is_none() { record(mut findings, .UnknownEnum, "vocabulary", name) }
+    }
+    previous = ""
+    for attr in v.attributes {
+        if !identifier(attr.name) || attr.name == previous {
+            record(mut findings, .InvalidVocabulary, attr.name, "invalid or duplicate attribute")
+        }
+        if std.text.cmp(previous, attr.name) is .Greater { record(mut findings, .NonCanonical, attr.name, "attribute order") }
+        if attr.kind == .EnumRef {
+            if enumeration(v, attr.enum_name).is_none() { record(mut findings, .UnknownEnum, attr.name, attr.enum_name) }
+        } else if !attr.enum_name.is_empty() { record(mut findings, .TypeMismatch, attr.name, "unexpected enum binding") }
+        previous = attr.name.clone()
+    }
+}
+
+priv fn check_rule(v: Vocabulary, rule: Rule, mut findings: Vec<Finding>) fails { Refusal } {
+    if rule.when.len() > 16 || rule.obligations.len() > 8 { fail .LimitExceeded }
+    if !identifier(rule.id) || v.enums.is_empty() { record(mut findings, .InvalidRule, rule.id, "id or vocabulary") }
+    if rule.principal_match != "*" && (try member(v, v.principal, rule.principal_match)) is .Err(code) {
+        record(mut findings, code, rule.id, "principalMatch")
+    }
+    if rule.action_match != "*" && (try member(v, v.action, rule.action_match)) is .Err(code) {
+        record(mut findings, code, rule.id, "actionMatch")
+    }
+    if !(rule.resource_match is .Scalar(.Blank)) && (try resource(v, rule.resource_match)) is .Err(code) {
+        record(mut findings, code, rule.id, "resourceMatch")
+    }
+    for predicate in rule.when {
+        if (try typed(v, predicate.attribute, predicate.value, predicate.op)) is .Err(code) {
+            record(mut findings, code, rule.id, predicate.attribute)
+        }
+    }
+    if rule.effect == .RequireApproval && rule.obligations.is_empty() {
+        record(mut findings, .MissingObligations, rule.id, "require_approval needs an approval")
+    }
+    for obligation in rule.obligations {
+        if rule.effect != .RequireApproval || obligation.quorum == 0 || obligation.quorum > 65535 {
+            record(mut findings, .InvalidObligation, rule.id, "effect or quorum")
+        }
+        if (try member(v, v.principal, obligation.role)) is .Err(code) {
+            record(mut findings, code, rule.id, "approval role")
+        }
+    }
+}
+
+priv fn violations(state: Snapshot) -> Vec<Finding> fails { Refusal } {
+    if state.engine != ENGINE || state.schema != SCHEMA { fail .EngineMismatch }
+    let _ = unsigned(state.tx)?
+    if state.rules.len() > MAX_RULES { fail .LimitExceeded }
+    let findings: Vec<Finding> = []
+    check_vocabulary(state.vocabulary, mut findings)?
+    let ids: Set<str> = Set.new()
+    let previous = ""
+    for rule in state.rules {
+        if !ids.insert(rule.id.clone()) { record(mut findings, .DuplicateRuleId, rule.id, "duplicate id") }
+        if std.text.cmp(previous, rule.id) is .Greater { record(mut findings, .NonCanonical, rule.id, "rule order") }
+        check_rule(state.vocabulary, rule, mut findings)?
+        previous = rule.id.clone()
+    }
+    findings
+}
+
+pub fn validate(state: Snapshot) -> u64 fails { Refusal } {
+    let findings = violations(state)?
+    if !findings.is_empty() { fail .InvalidPolicy(findings[0].code) }
+    unsigned(state.tx)?
+}

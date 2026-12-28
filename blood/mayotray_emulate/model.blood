@@ -1,0 +1,411 @@
+namespace mayotray.emulate
+
+pub const ENGINE: str = "mayotray.emulate/1"
+pub const SCHEMA: u32 = 1
+priv const SAFE: i64 = 9007199254740991
+priv const MAX_SNAPSHOT: u64 = 1048576
+
+pub enum Refusal {
+    InvalidRequest
+    InvalidContext
+    InvalidSnapshot
+    InvalidBlueprint
+    InvalidSeed
+    InvalidEdit
+    UnknownTarget
+    UnsupportedVersion
+    EngineMismatch
+    LimitExceeded
+    Conflict { head_tx: str }
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Context {
+    pub clock_ms: str
+    pub seed: str
+    pub time_zone: str
+    pub tz_version: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Field {
+    pub key: str
+    pub value: mayotray.link.Scalar
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Pair {
+    pub key: str
+    pub value: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Rule {
+    pub key: str
+    pub optional: bool = false
+    pub r#type: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Term {
+    pub key: str
+    pub prefix: str = ""
+    pub source: str = ""
+    pub value: Option<mayotray.link.Scalar> = .None
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Collection {
+    pub fields: Vec<Rule>
+    pub id: str
+    pub primary_key: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SecretRef {
+    pub key: str
+    pub kind: str
+    pub scope: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Signing {
+    pub header_name: str
+    pub scheme: str
+    pub secret_ref: SecretRef
+    pub signing_input_template: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Subscription {
+    pub events: Vec<str>
+    pub id: str
+    pub signing: Option<Signing> = .None
+    pub target: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Auth {
+    pub id: str
+    pub kind: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Edge {
+    pub from: str
+    pub to: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Machine {
+    pub edges: Vec<Edge>
+    pub id: str
+    pub initial: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Step {
+    pub collection: str = ""
+    pub compare: str = "eq"
+    pub error: str = ""
+    pub event: str = ""
+    pub fields: Vec<Term> = []
+    pub filter: str = ""
+    pub headers: Vec<Term> = []
+    pub key: str = ""
+    pub left: str = ""
+    pub machine: str = ""
+    pub op: str
+    pub right: str = ""
+    pub sequence: str = ""
+    pub sort: str = ""
+    pub status: u32 = 0
+    pub to: str = ""
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Route {
+    pub auth: str = ""
+    pub body: Vec<Rule> = []
+    pub headers: Vec<Rule> = []
+    pub id: str
+    pub idempotent: bool = false
+    pub method: str
+    pub path: str
+    pub query: Vec<Rule> = []
+    pub scopes: Vec<str> = []
+    pub steps: Vec<Step>
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Service {
+    pub auth_schemes: Vec<Auth> = []
+    pub collections: Vec<Collection>
+    pub id: str
+    pub inputs: Vec<str> = []
+    pub max_events: u32 = 128
+    pub max_rows: u32 = 256
+    pub routes: Vec<Route>
+    pub sequences: Vec<str> = []
+    pub singletons: Vec<str> = []
+    pub state_machines: Vec<Machine> = []
+    pub subscriptions: Vec<Subscription> = []
+    pub ttl_ms: u32 = 86400000
+    pub version: u32
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Blueprint {
+    pub services: Vec<Service> = []
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Row {
+    pub collection: str
+    pub fields: Vec<Field>
+    pub key: str
+    pub service: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Binding {
+    pub name: str
+    pub service: str
+    pub value: mayotray.link.Scalar
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Counter {
+    pub name: str
+    pub service: str
+    pub value: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Grant {
+    pub expires_at_utc: str = ""
+    pub id: str
+    pub scopes: Vec<str>
+    pub service: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Token {
+    pub expires_at_utc: str = ""
+    pub grant_id: str = ""
+    pub id: str
+    pub opaque_value: str
+    pub scopes: Vec<str>
+    pub service: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Seed {
+    pub collections: Vec<Row> = []
+    pub grants: Vec<Grant> = []
+    pub inputs: Vec<Binding> = []
+    pub sequences: Vec<Counter> = []
+    pub singletons: Vec<Binding> = []
+    pub tokens: Vec<Token> = []
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Attestation {
+    pub scheme: str
+    pub verified: bool
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct HttpRequest {
+    pub attestation: Option<Attestation> = .None
+    pub body: Vec<Field> = []
+    pub headers: Vec<Pair> = []
+    pub method: str
+    pub path: str
+    pub query: Vec<Pair> = []
+    pub service: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Response {
+    pub body: Vec<Field> = []
+    pub cursor: str = ""
+    pub error: str = ""
+    pub headers: Vec<Pair> = []
+    pub rows: Vec<Vec<Field>> = []
+    pub status: u32 = 200
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Event {
+    pub created_at_utc: str
+    pub deliveries: Vec<str> = []
+    pub id: str
+    pub payload: Vec<Field>
+    pub service: str
+    pub r#type: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Delivery {
+    pub attempts: u32 = 0
+    pub event_id: str
+    pub id: str
+    pub last_attempt_at_utc: str = ""
+    pub last_status: u32 = 0
+    pub service: str
+    pub signing: Option<Signing>
+    pub state: str = "pending"
+    pub subscription_id: str
+    pub target: str
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Outcome {
+    pub status: u32
+    pub success: bool
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Instance {
+    pub id: str
+    pub machine: str
+    pub service: str
+    pub state: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Cache {
+    pub created_at_utc: str
+    pub expires_at_utc: str
+    pub fingerprint: str
+    pub key: str
+    pub response: Response
+    pub service: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct World {
+    pub collections: Vec<Row> = []
+    pub deliveries: Vec<Delivery> = []
+    pub grants: Vec<Grant> = []
+    pub idempotency: Vec<Cache> = []
+    pub inputs: Vec<Binding> = []
+    pub outbox: Vec<Event> = []
+    pub sequences: Vec<Counter> = []
+    pub singletons: Vec<Binding> = []
+    pub state_machines: Vec<Instance> = []
+    pub tokens: Vec<Token> = []
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Snapshot {
+    pub blueprint: Blueprint
+    pub ctx: Context
+    pub engine: str
+    pub schema: u32
+    pub tx: str
+    pub world: World
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct MutationDiff {
+    pub base_tx: str
+    pub changed_inputs: Vec<mayotray.link.ChangedElement> = []
+    pub recomputed_dependents: Vec<mayotray.link.ChangedElement> = []
+    pub tx: str
+    pub v: u32 = 1
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Mutation {
+    pub diff: MutationDiff
+    pub events: Vec<Event>
+    pub response: Response
+    pub state: Snapshot
+    pub trace: Vec<str>
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Preview {
+    pub audit: Vec<Finding>
+    pub diff: MutationDiff
+    pub events: Vec<Event>
+    pub response: Response
+    pub state: Snapshot
+    pub trace: Vec<str>
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Finding {
+    pub code: str
+    pub service: str
+    pub target: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Summary {
+    pub active_tokens: u64 = 0
+    pub bound_inputs: u64
+    pub collections: u64 = 0
+    pub pending_deliveries: u64 = 0
+    pub rows: u64
+    pub services: u64
+    pub tx: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Impact {
+    pub collections: Vec<str> = []
+    pub routes: Vec<str> = []
+    pub selectors: Vec<str> = []
+    pub subscriptions: Vec<str> = []
+}
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
+pub enum Edit {
+    Request { request: HttpRequest }
+    IngestWebhook { service: str, event: str, headers: Vec<Pair>, body: Vec<Field>, attestation: Attestation }
+    RecordDelivery { service: str, delivery_id: str, result: Outcome }
+    BindInput { service: str, name: str, value: mayotray.link.Scalar }
+    Reset { seed: Option<Seed> }
+}

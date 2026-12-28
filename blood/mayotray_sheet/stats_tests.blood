@@ -1,0 +1,220 @@
+namespace mayotray.sheet
+
+priv fn stats_test_range(move values: Vec<Value>) -> Arg {
+    let height = values.len()
+    let rect = Mention { first: sample_addr(1, 1), last: sample_addr(height.to_u32(), 1) }
+    Arg { height, values, reference: .Some(rect), ranged: true }
+}
+
+priv fn stats_test_array(move values: Vec<Value>) -> Arg {
+    Arg { width: values.len(), values, ranged: true }
+}
+
+priv fn stats_test_result(name: str, args: Vec<Arg>) -> Arg fails { Refusal } {
+    let work: u64 = 0
+    let elements: u64 = 0
+    full_stats(name, args, mut work, mut elements)?
+}
+
+priv fn stats_expect(name: str, args: Vec<Arg>, expected: Value) needs { std.r#test.Asserts } fails { Refusal } {
+    assert is_stats(name)
+    let actual = stats_test_result(name, args)?
+    assert !actual.ranged && actual.values.len() == 1
+    check_scalar(name, actual.values[0], expected)
+}
+
+priv fn stats_expect_array(name: str, args: Vec<Arg>, height: u64, width: u64, expected: Vec<Value>) needs { std.r#test.Asserts } fails { Refusal } {
+    let actual = stats_test_result(name, args)?
+    assert actual.ranged && actual.height == height && actual.width == width
+    assert actual.values.len() == expected.len()
+    for i in 0..expected.len() { check_scalar(name, actual.values[i], expected[i]) }
+}
+
+test "Statistical registration calls on a single negative cell" {
+    let a = stats_test_range([.Number(-90.0)])
+    a.ranged = false
+    for name in ["MINA", "MAXA", "AVERAGEA", "MEDIAN"] {
+        stats_expect(name, [a.clone()], .Number(-90.0))?
+    }
+    for name in ["AVEDEV", "DEVSQ", "STDEV.P", "STDEVPA", "STDEVP", "VAR.P", "VARPA", "VARP", "COUNTBLANK"] {
+        stats_expect(name, [a.clone()], .Number(0.0))?
+    }
+    for name in ["STDEV.S", "STDEVA", "STDEV", "VAR.S", "VARA", "VAR", "SKEW", "SKEW.P", "KURT"] {
+        stats_expect(name, [a.clone()], .Error("#DIV/0!"))?
+    }
+    for name in ["GEOMEAN", "HARMEAN", "FISHER"] { stats_expect(name, [a.clone()], .Error("#NUM!"))? }
+    for name in ["MODE", "MODE.MULT", "MODE.SNGL"] { stats_expect(name, [a.clone()], .Error("#N/A"))? }
+    stats_expect("FISHERINV", [a.clone()], .Number(-1.0))?
+    for name in [
+        "COVAR", "COVARIANCE.S", "COVARIANCE.P", "PEARSON", "MINIFS", "MAXIFS", "STANDARDIZE",
+        "CORREL", "RSQ", "INTERCEPT", "SLOPE", "STEYX",
+        "PERMUT", "PERMUTATIONA", "LARGE", "SMALL", "PROB", "FREQUENCY", "TRIMMEAN",
+        "QUARTILE", "QUARTILE.INC", "QUARTILE.EXC", "PERCENTILE", "PERCENTILE.INC", "PERCENTILE.EXC",
+        "PERCENTRANK", "PERCENTRANK.INC", "PERCENTRANK.EXC", "RANK", "RANK.AVG", "RANK.EQ"
+    ] {
+        stats_expect(name, [a.clone()], .Error("#ERROR!"))?
+    }
+    for name in ["FISHER", "FISHERINV", "STANDARDIZE", "PERMUT", "PERMUTATIONA"] { assert map_stats(name) }
+    assert !map_stats("FREQUENCY") && !is_stats("AVERAGE") && !is_stats("NORM.DIST")
+}
+
+test "Statistical aggregates separate references, arrays, blanks and direct arguments" {
+    let mixed = stats_test_range([.Number(5.0), .Text("20"), .Bool(true), .Blank])
+    stats_expect("AVERAGEA", [mixed.clone()], .Number(2.0))?
+    stats_expect("MAXA", [mixed.clone()], .Number(5.0))?
+    stats_expect("MINA", [mixed.clone()], .Number(0.0))?
+    stats_expect("AVERAGEA", [scalar_arg(.Text("20")), scalar_arg(.Bool(false))], .Number(10.0))?
+    stats_expect("AVERAGEA", [scalar_arg(.Text("40%"))], .Error("#VALUE!"))?
+    stats_expect("COUNTBLANK", [stats_test_range([.Text(""), .Blank, .Text(" "), .Error("#REF!")])], .Number(2.0))?
+    stats_expect("MEDIAN", [mixed.clone(), scalar_arg(.Text("1"))], .Number(3.0))?
+    stats_expect("MEDIAN", [scalar_arg(.Text("bad"))], .Error("#VALUE!"))?
+    stats_expect("MEDIAN", [stats_test_range([.Blank])], .Error("#NUM!"))?
+    stats_expect("AVERAGEA", [stats_test_array([.Number(3.0)])], .Error("#N/IMPL!"))?
+    stats_expect("DEVSQ", [stats_test_array([.Error("#REF!")])], .Error("#REF!"))?
+    stats_expect("AVEDEV", [mixed.clone()], .Number(0.0))?
+    stats_expect("HARMEAN", [scalar_arg(.Number(0.0))], .Error("#NUM!"))?
+    stats_expect("HARMEAN", [scalar_arg(.Number(1.0)), scalar_arg(.Number(3.0))], .Number(1.5))?
+    stats_expect("GEOMEAN", [scalar_arg(.Number(1.0)), scalar_arg(.Number(4.0))], .Number(2.0))?
+    stats_expect("VAR", [], .Error("#ERROR!"))?
+}
+
+test "Statistical centered moments, sample divisors and population aliases" {
+    let xs = stats_test_range([.Number(1.0), .Number(2.0), .Number(3.0)])
+    stats_expect("AVEDEV", [xs.clone()], .Number(2.0 / 3.0))?
+    stats_expect("DEVSQ", [xs.clone()], .Number(2.0))?
+    for name in ["VAR", "VAR.S", "STDEV", "STDEV.S", "VARA", "STDEVA"] {
+        stats_expect(name, [xs.clone()], .Number(1.0))?
+    }
+    for name in ["VAR.P", "VARP", "VARPA"] { stats_expect(name, [xs.clone()], .Number(2.0 / 3.0))? }
+    for name in ["STDEV.P", "STDEVP", "STDEVPA"] {
+        stats_expect(name, [xs.clone()], .Number(std.f64.from_bits(0x3fea20bd700c2c3e)))?
+    }
+    let logical = stats_test_range([.Number(2.0), .Bool(true), .Text("8")])
+    stats_expect("VARA", [logical.clone()], .Number(1.0))?
+    stats_expect("VAR", [logical.clone()], .Error("#DIV/0!"))?
+    stats_expect("SKEW", [xs.clone()], .Number(0.0))?
+    stats_expect("SKEW.P", [xs.clone()], .Number(0.0))?
+    let sample = stats_test_range([.Number(-90.0), .Number(35.0), .Number(150.0)])
+    stats_expect("SKEW", [sample.clone()], .Number(std.f64.from_bits(0xbfbff750ade2c914)))?
+    stats_expect("SKEW.P", [sample.clone()], .Number(std.f64.from_bits(0xbfaa19a61a986c75)))?
+    stats_expect("KURT", [xs.clone(), scalar_arg(.Number(4.0))], .Number(std.f64.from_bits(0xbff3333333333328)))?
+    stats_expect("KURT", [stats_test_range([.Number(2.0), .Number(2.0), .Number(2.0), .Number(2.0)])], .Error("#DIV/0!"))?
+}
+
+test "Statistical scalar transforms and permutation limits" {
+    stats_expect("PERMUT", [scalar_arg(.Number(5.5)), scalar_arg(.Number(3.2))], .Number(60.0))?
+    stats_expect("PERMUT", [scalar_arg(.Number(5.0)), scalar_arg(.Number(0.0))], .Number(1.0))?
+    stats_expect("PERMUT", [scalar_arg(.Number(3.0)), scalar_arg(.Number(4.0))], .Error("#NUM!"))?
+    stats_expect("PERMUT", [scalar_arg(.Number(1e100)), scalar_arg(.Number(1e80))], .Error("#NUM!"))?
+    stats_expect("PERMUTATIONA", [scalar_arg(.Number(3.0)), scalar_arg(.Number(4.0))], .Number(81.0))?
+    stats_expect("FISHER", [scalar_arg(.Number(0.5))], .Number(std.f64.from_bits(0x3fe193ea7aad030a)))?
+    assert (0.5 * stats_log(3.0)).to_bits() == 0x3fe193ea7aad030a
+    assert stats_log(44360.0).to_bits() == 0x40256672a5c67770
+    stats_expect("FISHERINV", [scalar_arg(.Number(0.0))], .Number(0.0))?
+    stats_expect("STANDARDIZE", [scalar_arg(.Number(7.0)), scalar_arg(.Number(1.0)), scalar_arg(.Number(3.0))], .Number(2.0))?
+    stats_expect("STANDARDIZE", [scalar_arg(.Bool(true)), scalar_arg(.Number(1.0)), scalar_arg(.Number(3.0))], .Error("#VALUE!"))?
+    stats_expect("STANDARDIZE", [scalar_arg(.Number(1.0)), scalar_arg(.Number(1.0)), scalar_arg(.Number(0.0))], .Error("#NUM!"))?
+}
+
+test "Statistical pair alignment preserves gaps for covariance and Pearson" {
+    let x = stats_test_range([.Number(1.0), .Text("bad"), .Number(3.0)])
+    let y = stats_test_array([.Number(7.0), .Blank, .Number(3.0)])
+    stats_expect("PEARSON", [x.clone(), y.clone()], .Number(-1.0))?
+    for name in ["COVAR", "COVARIANCE.P"] { stats_expect(name, [x.clone(), y.clone()], .Number(-2.0))? }
+    stats_expect("COVARIANCE.S", [x.clone(), y.clone()], .Number(-4.0))?
+    stats_expect("COVARIANCE.S", [x.clone(), stats_test_array([.Number(5.0)])], .Error("#N/A"))?
+    stats_expect("PEARSON", [x.clone(), stats_test_array([.Number(5.0)])], .Error("#VALUE!"))?
+    stats_expect("PEARSON", [x.clone(), stats_test_array([.Number(5.0), .Blank, .Number(5.0)])], .Error("#DIV/0!"))?
+}
+
+test "Statistical linear fits use paired observations and the residual degrees of freedom" {
+    let x = stats_test_array([.Number(1.0), .Number(2.0), .Number(3.0), .Number(4.0)])
+    let y = stats_test_range([.Number(1.0), .Number(4.0), .Number(7.0), .Number(12.0)])
+    stats_expect("SLOPE", [y.clone(), x.clone()], .Number(3.6))?
+    stats_expect("INTERCEPT", [y.clone(), x.clone()], .Number(-3.0))?
+    stats_expect("STEYX", [y.clone(), x.clone()], .Number(std.f64.from_bits(0x3fe8c97ef43f7248)))?
+    stats_expect("CORREL", [y.clone(), x.clone()], .Number(std.f64.from_bits(0x3fefb52f86989a95)))?
+    stats_expect("RSQ", [y.clone(), x.clone()], .Number(std.f64.from_bits(0x3fef6b0df6b0df6c)))?
+    let sparse = stats_test_range([.Number(7.0), .Blank, .Text("ignored"), .Number(1.0)])
+    stats_expect("SLOPE", [sparse.clone(), x.clone()], .Number(-2.0))?
+    stats_expect("INTERCEPT", [sparse.clone(), x.clone()], .Number(9.0))?
+    stats_expect("STEYX", [sparse.clone(), x.clone()], .Error("#DIV/0!"))?
+    let constant = stats_test_array([.Number(5.0), .Number(5.0), .Number(5.0), .Number(5.0)])
+    for name in ["INTERCEPT", "SLOPE", "CORREL", "RSQ", "STEYX"] {
+        stats_expect(name, [y.clone(), constant.clone()], .Error("#DIV/0!"))?
+    }
+}
+
+test "Statistical conditional extrema combine aligned predicates before errors" {
+    let data = stats_test_range([.Number(-8.0), .Number(-2.0), .Error("#REF!"), .Number(4.0)])
+    let tags = stats_test_range([.Text("abc"), .Text("AX"), .Text("X"), .Text("AX")])
+    let flags = stats_test_range([.Number(1.0), .Number(1.0), .Number(1.0), .Number(2.0)])
+    stats_expect("MINIFS", [data.clone(), tags.clone(), scalar_arg(.Text("a*"))], .Number(-8.0))?
+    stats_expect("MAXIFS", [data.clone(), tags.clone(), scalar_arg(.Text("a*")), flags.clone(), scalar_arg(.Text("<2"))], .Number(-2.0))?
+    stats_expect("MAXIFS", [data.clone(), tags.clone(), scalar_arg(.Text("X"))], .Error("#REF!"))?
+    stats_expect("MINIFS", [data.clone(), tags.clone(), scalar_arg(.Text("missing"))], .Number(0.0))?
+    stats_expect("MAXIFS", [data.clone(), flags.clone(), scalar_arg(.Number(2.0)), flags.clone()], .Error("#ERROR!"))?
+    let dates = stats_test_range([.Number(45291.0), .Number(45292.0)])
+    stats_expect("MINIFS", [dates.clone(), dates.clone(), scalar_arg(.Text(">=1/1/2024"))], .Number(45292.0))?
+    stats_expect("MAXIFS", [dates.clone(), stats_test_range([.Error("#N/A"), .Number(4.0)]), scalar_arg(.Error("#N/A"))], .Number(45291.0))?
+}
+
+test "Statistical order statistics interpolate, trim and check unrounded bounds" {
+    let xs = stats_test_range([.Number(4.0), .Number(1.0), .Number(3.0), .Number(2.0), .Number(50.0)])
+    stats_expect("LARGE", [xs.clone(), scalar_arg(.Number(1.2))], .Number(4.0))?
+    stats_expect("SMALL", [xs.clone(), scalar_arg(.Number(1.2))], .Number(1.0))?
+    stats_expect("SMALL", [xs.clone(), scalar_arg(.Number(5.2))], .Error("#NUM!"))?
+    stats_expect("TRIMMEAN", [xs.clone(), scalar_arg(.Number(0.4))], .Number(3.0))?
+    stats_expect("TRIMMEAN", [xs.clone(), scalar_arg(.Number(1.0))], .Error("#NUM!"))?
+    for name in ["PERCENTILE", "PERCENTILE.INC"] {
+        stats_expect(name, [xs.clone(), scalar_arg(.Number(0.375))], .Number(2.5))?
+    }
+    stats_expect("PERCENTILE.EXC", [xs.clone(), scalar_arg(.Number(0.25))], .Number(1.5))?
+    stats_expect("PERCENTILE.EXC", [xs.clone(), scalar_arg(.Number(0.0))], .Error("#NUM!"))?
+    for name in ["QUARTILE", "QUARTILE.INC"] {
+        stats_expect(name, [xs.clone(), scalar_arg(.Number(1.9))], .Number(2.0))?
+    }
+    stats_expect("QUARTILE.EXC", [xs.clone(), scalar_arg(.Number(3.0))], .Number(27.0))?
+    stats_expect_array("LARGE", [xs.clone(), stats_test_array([.Number(1.0), .Number(2.0), .Number(9.0)])],
+        1, 3, [.Number(50.0), .Number(4.0), .Error("#NUM!")])?
+}
+
+test "Statistical ranks and modes use first ties, ascending order and significance" {
+    let xs = stats_test_range([.Number(4.0), .Number(2.0), .Number(1.0), .Number(2.0), .Number(4.0)])
+    for name in ["RANK", "RANK.EQ"] { stats_expect(name, [scalar_arg(.Number(2.0)), xs.clone()], .Number(3.0))? }
+    stats_expect("RANK.AVG", [scalar_arg(.Number(2.0)), xs.clone(), scalar_arg(.Number(1.0))], .Number(2.5))?
+    stats_expect("RANK", [scalar_arg(.Number(3.0)), xs.clone()], .Error("#N/A"))?
+    stats_expect("RANK", [scalar_arg(.Bool(true)), scalar_arg(.Number(4.0))], .Error("#VALUE!"))?
+    for name in ["PERCENTRANK", "PERCENTRANK.INC"] {
+        stats_expect(name, [xs.clone(), scalar_arg(.Number(2.0))], .Number(0.25))?
+        stats_expect(name, [xs.clone(), scalar_arg(.Number(3.0)), scalar_arg(.Number(2.0))], .Number(0.62))?
+    }
+    stats_expect("PERCENTRANK.EXC", [xs.clone(), scalar_arg(.Number(2.0))], .Number(0.333))?
+    stats_expect("PERCENTRANK", [xs.clone(), scalar_arg(.Number(9.0))], .Error("#N/A"))?
+    stats_expect("PERCENTRANK", [xs.clone(), scalar_arg(.Number(2.0)), scalar_arg(.Number(0.0))], .Error("#NUM!"))?
+    for name in ["MODE", "MODE.SNGL"] { stats_expect(name, [xs.clone()], .Number(4.0))? }
+    stats_expect_array("MODE.MULT", [xs.clone()], 2, 1, [.Number(4.0), .Number(2.0)])?
+}
+
+test "Statistical histogram bins preserve caller order and include overflow" {
+    let xs = stats_test_array([.Number(1.0), .Number(4.0), .Number(7.0), .Number(6.0), .Number(8.0)])
+    let bins = stats_test_array([.Number(7.0), .Number(2.0), .Number(7.0)])
+    stats_expect_array("FREQUENCY", [xs.clone(), bins.clone()], 4, 1, [.Number(3.0), .Number(1.0), .Number(0.0), .Number(1.0)])?
+    stats_expect_array("FREQUENCY", [xs.clone(), scalar_arg(.Blank)], 1, 1, [.Number(5.0)])?
+    let work: u64 = 0
+    let elements = ARRAY_ELEMENT_LIMIT - 3
+    assert (try full_stats("FREQUENCY", [xs.clone(), bins.clone()], mut work, mut elements)) is .Err(.LimitExceeded(_))
+    work = SCALAR_OP_LIMIT - 2
+    assert (try full_stats("MEDIAN", [xs.clone()], mut work, mut elements)) is .Err(.LimitExceeded(_))
+}
+
+test "Statistical probability validates masses and broadcasts the bounds" {
+    let xs = stats_test_array([.Number(1.0), .Number(2.0), .Number(5.0)])
+    let ps = stats_test_array([.Number(0.25), .Number(0.25), .Number(0.5)])
+    stats_expect("PROB", [xs.clone(), ps.clone(), scalar_arg(.Number(2.0))], .Number(0.25))?
+    stats_expect("PROB", [xs.clone(), ps.clone(), scalar_arg(.Number(2.0)), scalar_arg(.Number(5.0))], .Number(0.75))?
+    stats_expect("PROB", [xs.clone(), xs.clone(), scalar_arg(.Number(2.0))], .Error("#NUM!"))?
+    stats_expect("PROB", [xs.clone(), scalar_arg(.Number(1.0)), scalar_arg(.Number(2.0))], .Error("#N/A"))?
+    stats_expect_array("PROB", [xs.clone(), ps.clone(), stats_test_range([.Number(1.0), .Number(5.0)]),
+        stats_test_array([.Number(2.0), .Number(5.0)])], 2, 2, [.Number(0.5), .Number(1.0), .Number(0.0), .Number(0.5)])?
+}

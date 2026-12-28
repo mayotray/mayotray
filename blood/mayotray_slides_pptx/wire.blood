@@ -1,0 +1,56 @@
+namespace mayotray.slides.pptx
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
+priv enum Request {
+    Info { v: u32 }
+    Export { v: u32, snapshot: mayotray.slides.Snapshot, partial: Option<bool> }
+    Import { v: u32, pptx_base64: str, partial: Option<bool> }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Exported { losses: Vec<mayotray.slides.Finding>, pptx_base64: str }
+
+priv fn codec_error(error: PptxError) -> str {
+    let code = match error {
+        .InvalidZip => "InvalidZip"
+        .InvalidPath => "InvalidPath"
+        .LimitExceeded => "LimitExceeded"
+        .MissingPart => "MissingPart"
+        .InvalidXml => "InvalidXml"
+        .InvalidPresentation => "InvalidPresentation"
+        .Unsupported => "Unsupported"
+    }
+    "{\"code\":\"$code\",\"details\":{},\"ok\":false,\"v\":1}"
+}
+
+priv fn route(input: [u8]) -> str fails { mayotray.slides.Refusal } {
+    mayotray.slides.check_frame(input, true, "pptxBase64") catch { std.json.Bad { .. } => fail .InvalidRequest, _ => ? }
+    let request = std.json.decode_bytes<Request>(input) catch { _ => fail .InvalidRequest }
+    match move request {
+        .Info { .. } => mayotray.slides.success_frame(mayotray.abi.Info {
+            kit: "mayotray.slides.pptx", schema: mayotray.slides.SCHEMA, capabilities: ["export", "import"]
+        })
+        .Export { snapshot, partial, .. } => {
+            mayotray.slides.publication(snapshot)?
+            let result = write_parts(snapshot, partial ?? false) catch { e => return codec_error(e) }
+            if std.enc.base64_encoded_len(result.bytes.len(), .Standard) >= mayotray.abi.FRAME_LIMIT { fail .LimitExceeded }
+            mayotray.slides.success_frame(Exported {
+                losses: result.losses, pptx_base64: std.enc.base64_str(result.bytes, .Standard)
+            })
+        }
+        .Import { pptx_base64, partial, .. } => {
+            let bytes = std.enc.base64_decode_vec_with(pptx_base64, .Standard, .Strict) catch { _ => fail .InvalidRequest }
+            let result = import_pptx(bytes, partial ?? false) catch { e => return codec_error(e) }
+            mayotray.slides.success_frame(move result)
+        }
+    }
+}
+
+pub fn dispatch(input: [u8]) -> str {
+    match try route(input) {
+        .Ok(frame) => frame
+        .Err(reason) => mayotray.slides.error_frame(move reason)
+    }
+}

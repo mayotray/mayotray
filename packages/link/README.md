@@ -1,0 +1,103 @@
+# @mayotray/link
+
+Use Link when the hard question is **which revision should cross this boundary?** Keep units, error policy and the authority to write in the host. Start with a dry run against local snapshots: a Link plan is a recommendation, not permission to deliver it.
+
+**Role:** Link is a coordination primitive (`kind: "primitive"` in the MIT npm package manifest), not a composed domain application or a storage adapter.
+
+## Install
+
+```sh
+pnpm add @mayotray/link
+# or
+npm install @mayotray/link
+```
+
+## First checkable answer
+
+```ts
+import { createLink } from "@mayotray/link";
+import { loadLinkWasm } from "@mayotray/link/node";
+
+const link = createLink(loadLinkWasm());
+const scalar = link.validateScalar({ kind: "i64Decimal", value: "9223372036854775807" });
+console.log(scalar.value); // 9223372036854775807, not rounded to a JS number
+```
+
+The browser-clean root accepts bytes or a compiled `WebAssembly.Module` without filesystem or network calls. Serve `@mayotray/link/wasm/link.wasm` as an asset; `linkWasmUrl` is its package-relative URL. Only `/node` reads it from disk. Host discovers this release's existing `mayotray_link_run` entrypoint.
+
+## Worked Edge-Case Examples
+
+**Reject a diamond's back edge before installing it.** In a single Sheet, links feed A1→B1 and A1→C1, a formula makes D1 depend on B1, and a link feeds C1→D1. This is legal. Adding D1→A1 closes a cycle:
+
+```ts
+import type { LinkSpec } from "@mayotray/link";
+
+const cell = (col: number) => ({ sheetCell: { sheetId: 1, row: 1, col } });
+const edge = (id: string, from: number, to: number): LinkSpec => ({
+  id, source: { doc: "quote", element: cell(from) },
+  target: { doc: "quote", element: cell(to) },
+  mode: "push", enabled: true, transform: "",
+});
+const dependencies = [{ doc: "quote", input: cell(2), output: cell(4) }];
+const diamond = link.add(link.init(), [edge("ab", 1, 2), edge("ac", 1, 3), edge("cd", 3, 4)], dependencies);
+link.add(diamond, edge("da", 4, 1), dependencies); // LinkRefusal: CycleDetected
+```
+
+Use a batch for initial setup. A refusal leaves the supplied registry untouched. Pass current formula dependencies again for each preflight (`add`, `validate`, `setEnabled`); Link does not parse formulas or store those edges. A witness entry such as `~0` identifies the first supplied dependency.
+
+**Do not turn `#DIV/0!` into zero.** Sheet's `["error", "#DIV/0!"]` maps to `{ kind: "errorCode", value: "#DIV/0!" }`, distinct from literal text. If policy expects an integer, record a `deadLetter` for that source revision and leave the target untouched. For a lost reply, persist the exact pending command and retry it under the same `plan` request ID before recording `applied`. A feed gap is different: `plan({ ...input, gap: true })` produces `fullResync` actions for eligible subscriptions. To undo a bad price, commit a compensating **new** source revision rather than rewinding a Link cursor.
+
+**On Friday, keep more than a watermark.** Supply `targetRev`, `requestId` and `mappingVersion` when calling `recordDelivery`. Copy the resulting source/target revision pair into a durable journal, then follow exact revisions and each target's committed diff to find cells and facts affected by a bad revision. The current cursor alone cannot answer that question after it advances.
+
+**Acknowledge a non-overlapping change without writing the target.** Call `link.ackObserved({ state, linkId, sourceRev, changes })` with the complete, next source diff for that link. Persist the returned registry: `observedThrough` advances, but `lastApplied` still names the most recent delivery. An overlapping change, a gap or a pending delivery cannot be acknowledged as a no-op.
+
+`link.checkCut({ state, members })` takes `{ doc, tx, digest }` pins and returns `consistent`, `settled` and a typed list of blockers. Settlement covers all enabled links in the supplied registry. The host still verifies the pins, persists the registry, and serializes deliveries and observations.
+
+## Durable coordination and replay
+
+Link transforms a caller-owned registry and supplied revisions; it does not expose a Brain journal kit or a `createDurableLink` wrapper. Persist the registry, outstanding commands and observation cursors separately from revertible domain rows. Cloudflare users can use `@mayotray/cloudflare/outbox` for the SQLite delivery path.
+
+Use the participating domain's durable wrapper (or `createDurableHost` from `@mayotray/host`) with its own `compileBuild(bytes)`, `requireBuild: true`, `archive`, and `resolveKit` as needed. Re-execute a participant's slice with `reexecute(slice, { start, end })` and trusted pins, then pass verified revisions to Link planning or `checkCut`. Detached replay does not send deliveries or acknowledge registry cursors.
+
+## Tool descriptors
+
+`@mayotray/link/tools.json` is a data-only catalog with no imports or runtime
+dependencies. It does not load Link, run a guest, or register handlers.
+Pass `source.snapshot` as the registry for a snapshot input. For a history
+input, the host must resolve the reference to a verified saved Link registry
+at the selected revision, Cut, or Tag; Link itself has no history resolver.
+
+Call the identically named `LinkClient` method once the registry is resolved.
+For `plan`, page the returned `deliveries` and retain the native source
+revision and document. For `checkCut`, page the blockers only, not the supplied
+members, and retain the native consistency and settlement verdicts for the full
+Cut. Page the returned rows of `linksFrom`, `linksTo`, and `staleTargets` in SDK
+order. The defaults are `limit: 256` and `skip: 0`; `total` is the row count
+before paging, and `omitted` includes skipped rows. Never page `ackObserved`:
+it proposes one complete native registry the host may persist atomically.
+Preserve `LinkRefusal.code` on a typed refusal; never turn a refusal into a
+settled Cut, empty plan or successful observation.
+
+## Install the Blood library
+
+Run from a Blood 0.0.25 consumer once `v0.1.0` is published. With repository access, you can substitute an accessible tag or full commit.
+
+```sh
+blood pkg add --path blood/mayotray_link --name mayotray.link github:mayotray/mayotray@v0.1.0
+blood pkg fetch && blood check
+```
+
+## Trust Boundary
+
+Link checks plans, scalar tags and settlement against the supplied graph, registry and revisions. It cannot authenticate a pin, prove the caller supplied every dependency or authorize delivery. The host owns trusted build and commit pins, authenticated authorization, durable cursor and command storage, and delivery transport.
+
+## Verified to Do What?
+
+| Verified in this release | Not claimed |
+| --- | --- |
+| Batch preflight rejects a supplied cycle and preserves the input registry; overlapping Sheet ranges are checked. | Dependency discovery, hidden formulas, unregistered links or runtime write authorization. |
+| Tagged i64, float bits and formula errors round-trip without coercion. | Correct units, write-side type conversion or a particular dead-letter policy. |
+| Packaged five-kit billing fixture uses real Brain receipts, replays an identical command after a lost reply, reverses without cursor regression, and traces the historical impact. | Cross-store atomicity, guaranteed scheduling, or exactly-once effects in external systems. The host supplies storage, mappings, permissions and retries. |
+| The shipped guest has zero imports and is tested offline on Node 24 and Bun 1.4. | An audit of the whole host process, a signed build attestation or permission to expose customer data. |
+
+Re-check your mapping and permissions when the build, use, or accessible data changes. From the workspace, run `pnpm build` followed by `pnpm --filter @mayotray/link test:packed` to install the tarballs outside the checkout and replay the fixture on both runtimes.

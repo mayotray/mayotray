@@ -1,0 +1,157 @@
+namespace mayotray.slides.pptx
+
+priv const WRITE_PART_LIMIT: u64 = 8388608
+priv const WRITE_REL: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+priv const WRITE_DML: str = "http://schemas.openxmlformats.org/drawingml/2006"
+priv const WRITE_MIME: str = "application/vnd.openxmlformats-officedocument"
+priv const WRITE_PML: str = "application/vnd.openxmlformats-officedocument.presentationml"
+priv const WRITE_NAMESPACES: str = """
+xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+"""
+priv const WRITE_RELS: str = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+priv const WRITE_TYPES: str = """
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="xml" ContentType="application/xml"/>
+"""
+priv const WRITE_TREE: str = """
+<p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>
+"""
+
+priv struct PptxWriter {
+    archive: zip.Archive
+    total: u64 = 0
+    types: str = WRITE_TYPES
+    partial: bool
+    losses: Vec<mayotray.slides.Finding> = []
+    charts: u64 = 0
+}
+
+priv fn write_part(mut writer: PptxWriter, path: str, data: [u8], mime: str) fails { PptxError } {
+    if writer.archive.entries().len() >= 1024 || data.len() > WRITE_PART_LIMIT || data.len() > 33554432 - writer.total {
+        fail .LimitExceeded
+    }
+    writer.total += data.len()
+    writer.archive.put(path, data, .Deflated) catch { _ => fail .InvalidZip }
+    if !mime.is_empty() {
+        writer.types.push("<Override PartName=\"/$path\" ContentType=\"$mime\"/>")
+    }
+}
+
+priv fn report_export_loss(mut writer: PptxWriter, code: str, location: str, detail: str) fails { PptxError } {
+    loss(mut writer.losses, writer.partial, code, location, detail)?
+}
+
+priv fn export_style(mut writer: PptxWriter, state: mayotray.slides.Snapshot, raw: str,
+    kind: mayotray.slides.TokenKind, location: str) -> str fails { PptxError } {
+    if raw.starts_with("@") {
+        for token in state.deck.theme {
+            if token.key == raw[1..raw.len()] && token.kind == kind { return token.value.clone() }
+        }
+        report_export_loss(mut writer, "MissingToken", location, "Used a fallback for unresolved theme reference $raw")?
+    }
+    mayotray.slides.resolve(state, raw, kind)
+}
+
+priv fn export_bounds(mut writer: PptxWriter, bounds: mayotray.slides.Bounds, location: str) -> mayotray.slides.Bounds fails { PptxError } {
+    let box = bounds
+    if box.width < 0 || box.height < 0 {
+        report_export_loss(mut writer, "NegativeExtent", location, "Clamped negative PowerPoint dimensions to zero")?
+        box.width = std.num.max(0, box.width)
+        box.height = std.num.max(0, box.height)
+    }
+    box
+}
+
+priv fn write_relationship(mut rels: str, id: u64, kind: str, target: str) {
+    rels.push("<Relationship Id=\"rId$id\" Type=\"$WRITE_REL/$kind\" Target=\"$target\"/>")
+}
+
+priv fn write_xml_value(mut out: std.bytes.Bytes, value: str, attribute: bool) fails { PptxError } {
+    for c in value.chars() {
+        if (c < 32 && c != 9 && c != 10 && c != 13) || c == 0xfffe || c == 0xffff { fail .InvalidXml }
+    }
+    if attribute { xml.escape_attr(mut out, value) } else { xml.escape_text(mut out, value) }
+    if out.len() > WRITE_PART_LIMIT { fail .LimitExceeded }
+}
+
+priv fn write_metadata(mut writer: PptxWriter, title: str) fails { PptxError } {
+    let root = WRITE_RELS
+    write_relationship(mut root, 1, "officeDocument", "ppt/presentation.xml")
+    root.push("<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/></Relationships>")
+    write_part(mut writer, "_rels/.rels", root, "")?
+    let out = std.bytes.Bytes.new()
+    out.push_str("<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>")
+    write_xml_value(mut out, title, false)?
+    out.push_str("</dc:title></cp:coreProperties>")
+    write_part(mut writer, "docProps/core.xml", out, "application/vnd.openxmlformats-package.core-properties+xml")?
+}
+
+priv fn write_parts(state: mayotray.slides.Snapshot, partial: bool) -> ExportResult fails { PptxError } {
+    let writer = PptxWriter { archive: zip.Archive.new(), partial }
+    let deck = state.deck.clone()
+    let blank = deck.masters.is_empty()
+    let notes = false
+    let masters: Set<str> = Set.new()
+    let layouts: Set<str> = Set.new()
+    for master in deck.masters { let _ = masters.insert(master.id.clone()) }
+    for layout in mut deck.layouts {
+        if !masters.contains(layout.master_id) {
+            report_export_loss(mut writer, "MissingMaster", layout.id, "Used the default slide master")?
+            layout.master_id = ""
+            blank = true
+        }
+        let _ = layouts.insert(layout.id.clone())
+    }
+    for slide in state.slides {
+        if !layouts.contains(slide.layout_id) {
+            if !slide.layout_id.is_empty() { report_export_loss(mut writer, "MissingLayout", slide.id, "Used the blank layout")? }
+            blank = true
+        }
+        if !slide.notes.is_empty() { notes = true }
+    }
+    if blank {
+        deck.masters.push(mayotray.slides.Master { id: "", name: "Default" })
+        deck.layouts.push(mayotray.slides.Layout { id: "", master_id: "", name: "Blank" })
+    }
+    let width = std.num.clamp(deck.width, 914400, 51206400)
+    let height = std.num.clamp(deck.height, 914400, 51206400)
+    if width != deck.width || height != deck.height {
+        report_export_loss(mut writer, "SlideSize", "deck", "Clamped slide dimensions to PowerPoint's 1–56 inch range")?
+    }
+    write_metadata(mut writer, deck.title)?
+    write_part(mut writer, "ppt/mayotray.json", std.json.encode(state), "application/json")?
+    write_part(mut writer, "ppt/theme/theme1.xml", write_theme(deck.theme)?, "$WRITE_MIME.theme+xml")?
+    let rels = WRITE_RELS
+    rels.push("<Relationship Id=\"rId1\" Type=\"https://mayotray.dev/slides/snapshot\" Target=\"mayotray.json\"/>")
+    let main = "<p:presentation $WRITE_NAMESPACES><p:sldMasterIdLst>"
+    for i in 0..deck.masters.len() {
+        write_master(mut writer, state, deck, i)?
+        write_relationship(mut rels, i + 2, "slideMaster", "slideMasters/slideMaster${i + 1}.xml")
+        main.push("<p:sldMasterId id=\"${2147483648 + i}\" r:id=\"rId${i + 2}\"/>")
+    }
+    main.push("</p:sldMasterIdLst>")
+    let next = deck.masters.len() + 2
+    if notes {
+        write_notes_master(mut writer)?
+        write_relationship(mut rels, next, "notesMaster", "notesMasters/notesMaster1.xml")
+        main.push("<p:notesMasterIdLst><p:notesMasterId r:id=\"rId$next\"/></p:notesMasterIdLst>")
+        next += 1
+    }
+    main.push("<p:sldIdLst>")
+    for i in 0..state.slides.len() {
+        write_slide(mut writer, state, deck, i)?
+        write_relationship(mut rels, next + i, "slide", "slides/slide${i + 1}.xml")
+        main.push("<p:sldId id=\"${256 + i}\" r:id=\"rId${next + i}\"/>")
+    }
+    main.push("</p:sldIdLst><p:sldSz cx=\"$width\" cy=\"$height\" type=\"custom\"/><p:notesSz cx=\"6858000\" cy=\"9144000\"/></p:presentation>")
+    write_part(mut writer, "ppt/presentation.xml", main, "$WRITE_PML.presentation.main+xml")?
+    write_part(mut writer, "ppt/_rels/presentation.xml.rels", "$rels</Relationships>", "")?
+    let types = "${writer.types}</Types>"
+    write_part(mut writer, "[Content_Types].xml", types, "")?
+    let bytes = writer.archive.to_bytes()
+    if bytes.len() > 6291456 { fail .LimitExceeded }
+    ExportResult { bytes, losses: writer.losses }
+}

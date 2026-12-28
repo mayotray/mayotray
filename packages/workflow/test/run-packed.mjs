@@ -1,0 +1,23 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { canonical } from "@mayotray/host";
+import { workflowWasmUrl } from "@mayotray/workflow";
+import { loadWorkflowWasm } from "@mayotray/workflow/node";
+import { purchase } from "./purchase.ts";
+import { purchase as bundled } from "./browser.mjs";
+
+assert.equal(import.meta.resolve("@mayotray/workflow/wasm/workflow.wasm"), workflowWasmUrl.href);
+const bytes = loadWorkflowWasm();
+assert.deepEqual(bytes, readFileSync(workflowWasmUrl));
+const brain = new WebAssembly.Module(readFileSync(new URL(import.meta.resolve("@mayotray/brain/wasm/mayotray_brain.wasm"))));
+const result = await purchase(bytes, brain);
+assert.equal(result.denied.details.actor, "buyer");
+assert.equal(result.warning[0].status, "warning");
+assert.equal(result.breach[0].status, "breached");
+assert.equal(result.status.value, "approved");
+assert.equal(result.paid.state.instances[0].state, "paid");
+assert.equal(result.replay.grade, "re-execute");
+assert.equal(result.replay.state.instances[0].state, "review");
+assert.equal(result.window.changes.length, 5);
+assert.deepEqual(await bundled(bytes, brain), result);
+process.stdout.write(canonical(result));

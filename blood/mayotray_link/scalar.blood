@@ -1,0 +1,32 @@
+namespace mayotray.link
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "kind", rename_all: "camelCase", deny_unknown_fields)
+pub enum Scalar {
+    Blank
+    Text { value: str }
+    Bool { value: bool }
+    FloatBits { value: str }
+    I64Decimal { value: str }
+    ErrorCode { value: str }
+}
+
+pub fn validate_scalar(scalar: Scalar) fails { LinkRefusal } {
+    match scalar {
+        .Blank | .Text { .. } | .Bool { .. } => {}
+        .FloatBits { value } => {
+            if value.len() != 16 { fail .InvalidRequest }
+            for i in 0..16 {
+                let c = value.byte(i)
+                if !(ascii_digit(c) || c >= 'a' && c <= 'f') { fail .InvalidRequest }
+            }
+        }
+        .I64Decimal { value } => {
+            let n = std.num.parse_i64(value) catch { _ => fail .InvalidRequest }
+            if "$n" != value { fail .InvalidRequest }
+        }
+        .ErrorCode { value } => {
+            if !valid_text(value, 128) { fail .InvalidRequest }
+        }
+    }
+}

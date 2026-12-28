@@ -1,0 +1,99 @@
+namespace mayotray.link
+
+priv fn pin(doc: str, tx: u64) -> CutMember {
+    CutMember { doc: doc.clone(), tx, digest: rev(tx).digest }
+}
+
+priv fn cut(state: LinkRegistry, a: u64, b: u64) -> CutCheck fails { LinkRefusal } {
+    check_cut(state, [pin("B", b), pin("A", a)])?
+}
+
+priv fn blocked(reason: CutReason, consistent: bool) -> CutCheck {
+    CutCheck { blockers: [CutBlocker { link_id: "ab", reason }], consistent, settled: false }
+}
+
+test "cut distinguishes lag, inversion, missing evidence and unexamined edits from settlement" {
+    let state = add_links(empty_registry(), [edge("ab", "A", "B"), edge("off", "A", "C", false)])?
+    assert cut(state, 0, 0)? == blocked(.Unobserved, true)
+    let state = record_delivery(state, "ab", rev(4), .Applied { target_tx: 8 }, .Some(rev(8)))?
+    assert cut(state, 4, 8)? == CutCheck { blockers: [], consistent: true, settled: true }
+    assert cut(state, 4, 9)?.settled
+    assert cut(state, 4, 7)? == blocked(.TargetBehind, true)
+    assert cut(state, 3, 8)? == blocked(.SourceBehind, false)
+    assert cut(state, 3, 7)? == blocked(.UnknownHistory, false)
+    assert cut(state, 5, 8)? == blocked(.Unobserved, true)
+    assert check_cut(state, [pin("A", 4)])? == blocked(.MissingTarget, false)
+    assert check_cut(state, [pin("B", 8)])? == blocked(.MissingSource, false)
+    let mismatch = pin("B", 8)
+    mismatch.digest = std.text.repeat("b", 64)
+    assert check_cut(state, [pin("A", 4), mismatch.clone()])? == blocked(.DigestMismatch, false)
+    mismatch.doc = "A"
+    mismatch.tx = 4
+    assert check_cut(state, [mismatch, pin("B", 8)])? == blocked(.DigestMismatch, false)
+}
+
+test "no-op coverage preserves receipts, prevents regressions and checks source identity" {
+    let state = add_link(empty_registry(), edge("ab", "A", "B"))?
+    let applied = record_delivery(state, "ab", rev(4), .Applied { target_tx: 8 })?
+    let changes: Vec<ChangedElement> = [change(cell(1, 1, 2))]
+    assert plan_propagation(applied, "A", rev(5), changes, false)?.deliveries.is_empty()
+    let next = ack_observed(applied, "ab", rev(5), changes, false)?
+    assert next.cursors[0].last_applied == applied.cursors[0].last_applied
+    assert next.cursors[0].observed_through == .Some(rev(5))
+    assert ack_observed(next, "ab", rev(5), changes, false)? == next
+    assert record_delivery(next, "ab", rev(4), .Applied { target_tx: 8 })? == next
+    assert stale_targets(next, [DocHead { doc: "A", revision: rev(5) }])?.is_empty()
+    assert stale_targets(next, [DocHead { doc: "A", revision: rev(6) }])?[0].lag == 1
+    assert cut(next, 5, 8)?.settled && cut(next, 4, 8)?.settled
+    assert cut(next, 5, 7)? == blocked(.TargetBehind, true)
+    assert plan_propagation(next, "A", rev(5), [], true)?.deliveries.is_empty()
+    assert (try record_delivery(next, "ab", rev(5), .Applied { target_tx: 9 })) is .Err(.RegressiveDelivery { .. })
+    let other = rev(5, std.text.repeat("b", 64))
+    assert (try ack_observed(next, "ab", other, changes, false)) is .Err(.RevisionMismatch { .. })
+    assert (try plan_propagation(next, "A", other, [], true)) is .Err(.RevisionMismatch { .. })
+    assert (try stale_targets(next, [DocHead { doc: "A", revision: other.clone() }])) is .Err(.RevisionMismatch { .. })
+    let bad = CutMember { doc: "A", tx: 5, digest: other.digest }
+    assert check_cut(next, [bad, pin("B", 8)])? == blocked(.DigestMismatch, false)
+    let newer = record_delivery(next, "ab", rev(6), .Applied { target_tx: 9 })?
+    assert newer.cursors[0].observed_through.is_none() && cut(newer, 6, 9)?.settled
+}
+
+test "an observation cannot skip a delivery, ignore a gap, mask a dead letter or clear a pending retry" {
+    let state = add_link(empty_registry(), edge("ab", "A", "B"))?
+    assert (try ack_observed(state, "ab", rev(1), [], false)) is .Err(.InvalidRequest)
+    let start = ack_observed(state, "ab", rev(0), [], false)?
+    assert cut(start, 0, 0)?.settled
+    assert (try ack_observed(start, "ab", rev(1), [], true)) is .Err(.InvalidRequest)
+    assert (try ack_observed(start, "ab", rev(1), [change(area(1, 1, 1, 2, 2))], false)) is .Err(.InvalidRequest)
+    assert (try ack_observed(start, "ab", rev(2), [], false)) is .Err(.InvalidRequest)
+    let pending = record_delivery(start, "ab", rev(1), .Deferred { reason: "lost receipt" })?
+    assert cut(pending, 1, 0)? == blocked(.Pending, true)
+    assert cut(pending, 0, 0)?.settled
+    assert (try ack_observed(pending, "ab", rev(1), [], false)) is .Err(.InvalidRequest)
+    assert (try ack_observed(pending, "ab", rev(2), [], false)) is .Err(.InvalidRequest)
+    let dead = record_delivery(pending, "ab", rev(1), .DeadLetter { reason: "offline" })?
+    assert cut(dead, 2, 0)? == blocked(.DeadLetter, true)
+    assert (try ack_observed(dead, "ab", rev(2), [], false)) is .Err(.InvalidRequest)
+    let broken = dead.clone()
+    broken.cursors[0].observed_through = .Some(rev(1))
+    assert (try check_cut(broken, [])) is .Err(.InvalidRegistry)
+}
+
+test "cut validates all pins and reports blockers in link order, independent of member order" {
+    let state = add_links(empty_registry(), [edge("bc", "B", "C"), edge("ab", "A", "B")])?
+    let state = record_delivery(state, "ab", rev(4), .Applied { target_tx: 8 })?
+    let state = record_delivery(state, "bc", rev(8), .Applied { target_tx: 12 })?
+    let pins: Vec<CutMember> = [pin("C", 12), pin("A", 4), pin("B", 7)]
+    let result = check_cut(state, pins)?
+    assert !result.consistent && !result.settled
+    assert result.blockers == [CutBlocker { link_id: "ab", reason: .TargetBehind },
+        CutBlocker { link_id: "bc", reason: .SourceBehind }]
+    pins.reverse()
+    assert check_cut(state, pins)? == result
+    pins[0].tx = 8
+    assert check_cut(state, pins)?.settled
+    assert (try check_cut(state, [pin("A", 4), pin("A", 5)])) is .Err(.InvalidRequest)
+    assert (try check_cut(state, [pin("", 4)])) is .Err(.InvalidRequest)
+    assert (try check_cut(state, [CutMember { doc: "unused", tx: 0, digest: "bad" }])) is .Err(.InvalidRequest)
+    assert (try check_cut(state, std.Vec.filled(HEAD_LIMIT + 1, pin("A", 0)))) is .Err(.LimitExceeded)
+}

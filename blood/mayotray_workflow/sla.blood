@@ -1,0 +1,104 @@
+namespace mayotray.workflow
+
+priv const DAY: i64 = 86400000
+priv const MINUTE: i64 = 60000
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Health { OnTrack, Warning, Breached }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SlaCheck {
+    pub deadline_utc: i64
+    pub elapsed_ms: i64
+    pub escalation_targets: Vec<str>
+    pub id: str
+    pub state: str
+    pub status: Health
+}
+
+priv fn check_policy(sla: Sla) fails { WorkflowError } {
+    if sla.escalation_targets.len() > 64 { fail .LimitExceeded }
+    if sla.duration_ms <= 0 || sla.duration_ms > 366 * DAY || !unique_ids(sla.escalation_targets) {
+        fail .InvalidBlueprint
+    }
+    if sla.warning_ms is .Some(warning) {
+        if warning < 0 || warning >= sla.duration_ms { fail .InvalidBlueprint }
+    }
+    if sla.window is .Some(w) {
+        if w.start_minute >= w.end_minute || w.end_minute > 1440 ||
+            w.weekdays.is_empty() || w.weekdays.len() > 7 { fail .InvalidBlueprint }
+        let seen: Vec<mayotray.calendar.Weekday> = []
+        for day in w.weekdays {
+            if seen.contains(day) { fail .InvalidBlueprint }
+            seen.push(day)
+        }
+    }
+}
+
+priv fn weekly(w: Window) -> i64 {
+    w.weekdays.len().to_i64() * (w.end_minute - w.start_minute).to_i64() * MINUTE
+}
+
+priv fn elapsed(w: Window, start: i64, end: i64) -> i64 {
+    let weeks = (end - start) / (DAY * 7)
+    let total = weeks * weekly(w)
+    let tail = start + weeks * DAY * 7
+    let day = tail / DAY
+    while day * DAY < end {
+        if w.weekdays.contains(mayotray.calendar.weekday_from_days(day)) {
+            let open = day * DAY + w.start_minute.to_i64() * MINUTE
+            let close = day * DAY + w.end_minute.to_i64() * MINUTE
+            total += std.num.max(0, std.num.min(close, end) - std.num.max(open, tail))
+        }
+        day += 1
+    }
+    total
+}
+
+priv fn deadline(w: Window, start: i64, duration: i64) -> i64 {
+    let weeks = (duration - 1) / weekly(w)
+    let tail = start + weeks * DAY * 7
+    let remaining = duration - weeks * weekly(w)
+    let day = tail / DAY
+    while remaining > 0 {
+        if w.weekdays.contains(mayotray.calendar.weekday_from_days(day)) {
+            let open = std.num.max(tail, day * DAY + w.start_minute.to_i64() * MINUTE)
+            let close = day * DAY + w.end_minute.to_i64() * MINUTE
+            if open + remaining <= close { return open + remaining }
+            remaining -= std.num.max(0, close - open)
+        }
+        day += 1
+    }
+    start
+}
+
+pub fn check_slas(state: Snapshot, at_utc: i64) -> Vec<SlaCheck> fails { WorkflowError } {
+    validate(state)?
+    if at_utc < 0 || at_utc > MAX_UTC { fail .InvalidTimestamp }
+    let checks: Vec<SlaCheck> = []
+    for item in state.instances {
+        let start = item.entered_utc
+        if at_utc < start { fail .InvalidTimestamp }
+        for node in state.blueprint.states {
+            if node.id != item.state { continue }
+            let .Some(sla) = node.sla else { break }
+            let elapsed_ms = at_utc - start
+            let deadline_utc = start + sla.duration_ms
+            if sla.window is .Some(w) {
+                elapsed_ms = elapsed(w, start, at_utc)
+                deadline_utc = deadline(w, start, sla.duration_ms)
+            }
+            let status: Health = if elapsed_ms >= sla.duration_ms { .Breached }
+                else if elapsed_ms >= (sla.warning_ms ?? sla.duration_ms) { .Warning }
+                else { .OnTrack }
+            checks.push(SlaCheck {
+                deadline_utc, elapsed_ms, escalation_targets: sla.escalation_targets.clone(),
+                id: item.id.clone(), state: item.state.clone(), status
+            })
+            break
+        }
+    }
+    checks
+}

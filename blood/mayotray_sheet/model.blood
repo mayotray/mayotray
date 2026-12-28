@@ -1,0 +1,115 @@
+namespace mayotray.sheet
+
+pub const SCHEMA: u32 = 1
+pub const ENGINE: str = "mayotray.sheet/1"
+pub const TZ_VERSION: str = "2026e"
+pub const SNAPSHOT_LIMIT: u64 = 2097152
+pub const EDIT_LIMIT: u64 = 4096
+pub const READ_LIMIT: u64 = 10000
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Addr {
+    pub sheet_id: u32
+    pub row: u32
+    pub col: u32
+}
+
+@derive(Show)
+pub enum Value { Blank, Bool(bool), Text(str), Number(f64), Error(str) }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Name {
+    pub name: str
+    pub formula: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Sheet {
+    pub sheet_id: u32
+    pub name: str
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Kind { Literal, Formula, Spill }
+
+pub struct Cell {
+    pub sheet_id: u32
+    pub row: u32
+    pub col: u32
+    pub input: Option<str>
+    pub kind: Kind
+    pub value: Value
+    pub anchor: Option<Addr>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Spill {
+    pub sheet_id: u32
+    pub row: u32
+    pub col: u32
+    pub height: u32
+    pub width: u32
+}
+
+pub struct Snapshot {
+    pub schema: u32
+    pub engine: str
+    pub tx: u64
+    pub calc_tx: u64
+    pub ctx: Ctx
+    pub locale: str
+    pub date_system: str
+    pub sheets: Vec<Sheet>
+    pub names: Vec<Name>
+    pub cells: Vec<Cell>
+    pub spills: Vec<Spill>
+}
+
+pub struct Change {
+    pub sheet_id: u32
+    pub row: u32
+    pub col: u32
+    pub before: Value
+    pub after: Value
+    pub formula_hash: Option<u64>
+}
+
+pub struct MutationDiff {
+    pub v: u32
+    pub base_tx: u64
+    pub tx: u64
+    pub changed_inputs: Vec<Change>
+    pub recomputed_dependents: Vec<Change>
+    pub sheets_before: Vec<Sheet>
+    pub sheets_after: Vec<Sheet>
+    pub names_before: Vec<Name>
+    pub names_after: Vec<Name>
+}
+
+pub struct Mutation { pub state: Snapshot, pub diff: MutationDiff }
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "op", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
+pub enum Edit {
+    AddSheet { sheet_id: u32, name: str }
+    Set { sheet_id: u32, row: u32, col: u32, input: str }
+}
+
+@derive(Eq, Show)
+pub enum Refusal {
+    InvalidRequest
+    UnsupportedVersion
+    InvalidContext
+    EngineMismatch
+    InvalidEdit { edit_index: u64 }
+    Conflict { head_tx: u64 }
+    FormulaNestingExceeded { edit_index: Option<u64> }
+    CapabilityNotInstalled { required_tier: str, edit_index: Option<u64> }
+    LimitExceeded { edit_index: Option<u64> }
+    NotImplemented
+}

@@ -1,0 +1,219 @@
+namespace mayotray.sheet
+
+priv const DATETIME_FIRST_SERIAL: i64 = -96_439_723
+
+priv fn datetime_arity(name: str) -> (u64, u64) {
+    match name {
+        "TIME" | "DATEDIF" => (3, 3)
+        "TIMEVALUE" | "DATEVALUE" | "HOUR" | "MINUTE" | "SECOND" | "ISOWEEKNUM" => (1, 1)
+        "WEEKNUM" => (1, 2)
+        "DAYS" => (2, 2)
+        "DAYS360" | "YEARFRAC" | "WORKDAY" | "NETWORKDAYS" => (2, 3)
+        "WORKDAY.INTL" | "NETWORKDAYS.INTL" => (2, 4)
+        _ => (0, 0)
+    }
+}
+
+priv fn is_datetime(name: str) -> bool {
+    let (minimum, _) = datetime_arity(name)
+    minimum != 0
+}
+
+priv fn map_datetime(name: str) -> bool { name == "ISOWEEKNUM" }
+
+priv fn datetime_omitted(arg: Arg) -> bool {
+    !arg.ranged && arg.reference.is_none() && arg.values.len() == 1 && arg.values[0] is .Blank
+}
+
+priv fn datetime_number(arg: Arg, strict: bool, datedif: bool) -> Value {
+    let v = finance_scalar(arg)
+    if strict && v is .Bool(_) { return .Error("#VALUE!") }
+    if v is .Text(s) {
+        if (s.contains(":") || s.contains("M") || s.contains("m")) &&
+            datetime_clock(s.trim_view(), false, false) is .Some(f) {
+            return .Number(f)
+        }
+        if s.contains("/") || s.contains("-") || s.contains(".") {
+            if datetime_datevalue(s, false) is .Some(day) { return .Number(day) }
+            if datedif && s == s.trim_view() && datetime_datevalue(s, true) is .Some(day) {
+                return .Number(day)
+            }
+            if s.contains("/") || parse_calendar_date(s.trim_view()).is_some() { return .Error("#VALUE!") }
+        }
+        return text_value(s)
+    }
+    to_number(v)
+}
+
+priv fn datetime_valid(serial: i64) -> bool {
+    serial >= DATETIME_FIRST_SERIAL && serial <= LAST_DATE_SERIAL
+}
+
+priv fn datetime_weekday(serial: i64) -> i64 {
+    mayotray.calendar.weekday_index(mayotray.calendar.weekday_from_days(serial - UNIX_EPOCH_SERIAL))
+}
+
+priv fn datetime_week(name: str, serial: i64, args: Vec<Arg>) -> Value {
+    if !datetime_valid(serial) { return .Error("#NUM!") }
+    let date = mayotray.calendar.civil_from_days(serial - UNIX_EPOCH_SERIAL) ?? return .Error("#NUM!")
+    let mode: i64 = if name == "ISOWEEKNUM" { 21 } else { 1 }
+    if args.len() == 2 {
+        let v = datetime_number(args[1], true, false)
+        let .Number(n) = v else { return v }
+        mode = n.to_i64()
+    }
+    if mode == 21 {
+        let (_, week) = mayotray.calendar.iso_week(date) ?? return .Error("#NUM!")
+        return .Number(week.to_f64())
+    }
+    let offset: i64 = match mode {
+        1 => 6
+        2 => 0
+        n if n >= 11 && n <= 17 => n - 11
+        _ => return .Error("#NUM!")
+    }
+    let jan = mayotray.calendar.CivilDate { year: date.year, month: 1, day: 1 }
+    let first = (mayotray.calendar.days_from_civil(jan) ?? return .Error("#NUM!")) + UNIX_EPOCH_SERIAL
+    let back = (datetime_weekday(first) + 7 - offset) % 7
+    .Number(((serial - first + back) / 7 + 1).to_f64())
+}
+
+priv fn datetime_time(args: Vec<Arg>) -> Value {
+    let components: [f64; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3 {
+        let v = datetime_number(args[i], false, false)
+        let .Number(n) = v else { return v }
+        components[i] = n.floor()
+    }
+    for n in components { if n > 32767.0 { return .Error("#NUM!") } }
+    let total = components[0] * 3600.0 + components[1] * 60.0 + components[2]
+    if total < 0.0 { return .Error("#NUM!") }
+    .Number((total.to_i64() % 86400).to_f64() / 86400.0)
+}
+
+priv fn datetime_part(name: str, serial: f64) -> Value {
+    let seconds = ((serial - serial.floor()) * 86400.0).round().to_i64()
+    if serial.floor() > LAST_DATE_SERIAL.to_f64() ||
+        (serial.floor() == LAST_DATE_SERIAL.to_f64() && seconds == 86400) {
+        return .Error("#NUM!")
+    }
+    let part = match name {
+        "HOUR" => seconds / 3600 % 24
+        "MINUTE" => seconds / 60 % 60
+        _ => seconds % 60
+    }
+    .Number(part.to_f64())
+}
+
+priv fn datetime_dif(a: i64, b: i64, unit: Arg) -> Value {
+    if a > b || !datetime_valid(a) || !datetime_valid(b) { return .Error("#NUM!") }
+    let .Some(start) = discount_date(a.to_f64()) else { return .Error("#NUM!") }
+    let .Some(end) = discount_date(b.to_f64()) else { return .Error("#NUM!") }
+    let v = to_text(finance_scalar(unit))
+    let .Text(code) = v else { return v }
+    let years = end.year.to_i64() - start.year.to_i64()
+    let months = years * 12 + end.month.to_i64() - start.month.to_i64()
+    if end.day < start.day { months -= 1 }
+    let normalized = std.text.ascii_upper_str(code)
+    let result = match normalized {
+        "D" => b - a
+        "Y" => months / 12
+        "M" => months
+        "YM" => months % 12
+        "MD" | "YD" => {
+            let shift = if normalized == "YD" { years * 12 } else { months }
+            let .Some(anchor) = std.time.add_months_checked(start, shift) else { return .Error("#NUM!") }
+            if anchor > end {
+                anchor = std.time.add_months_checked(start, shift - 12) ?? return .Error("#NUM!")
+            }
+            std.time.days_from_civil(end) - std.time.days_from_civil(anchor)
+        }
+        _ => return .Error("#NUM!")
+    }
+    .Number(result.to_f64())
+}
+
+priv fn datetime_days360(a: f64, b: f64, european: bool) -> Value {
+    let x = ((a * 86400.0).round() / 86400.0).floor()
+    let y = ((b * 86400.0).round() / 86400.0).floor()
+    if !datetime_valid(x.to_i64()) || !datetime_valid(y.to_i64()) { return .Error("#NUM!") }
+    let .Some(start) = discount_date(x) else { return .Error("#NUM!") }
+    let .Some(end) = discount_date(y) else { return .Error("#NUM!") }
+    let days = discount_days(start, end, 4, false)
+    if !european {
+        if start.month == 2 && discount_month_end(start) {
+            days -= 30.0 - start.day.to_f64()
+        } else if start.day < 30 && end.day == 31 {
+            days += 1.0
+        }
+    }
+    .Number(days)
+}
+
+priv fn datetime_interval(name: str, args: Vec<Arg>, a: f64, b: f64) -> Value {
+    if name == "DAYS" {
+        for serial in [a, b] {
+            if !serial.is_finite() || serial < DATETIME_FIRST_SERIAL.to_f64() ||
+                serial >= (LAST_DATE_SERIAL + 1).to_f64() { return .Error("#NUM!") }
+        }
+        return .Number((a.floor().to_i64() - b.floor().to_i64()).to_f64())
+    }
+    if name == "DATEDIF" { return datetime_dif(a.floor().to_i64(), b.floor().to_i64(), args[2]) }
+    if name == "DAYS360" {
+        let method = if args.len() == 3 { finance_scalar(args[2]) } else { Value.Bool(false) }
+        if method is .Text(s) && s != s.trim_view() { return .Error("#VALUE!") }
+        let flag = to_bool(method)
+        let .Bool(european) = flag else { return flag }
+        return datetime_days360(a, b, european)
+    }
+    let basis: i64 = 0
+    if args.len() == 3 {
+        let v = datetime_number(args[2], true, false)
+        let .Number(n) = v else { return v }
+        basis = n.to_i64()
+    }
+    if !datetime_valid(a.floor().to_i64()) || !datetime_valid(b.floor().to_i64()) || basis < 0 || basis > 4 {
+        return .Error("#NUM!")
+    }
+    if basis == 4 {
+        let v = datetime_days360(a, b, true)
+        let .Number(days) = v else { return v }
+        return .Number(days.abs() / 360.0)
+    }
+    let .Some(start) = discount_date(a.min(b)) else { return .Error("#NUM!") }
+    let .Some(end) = discount_date(a.max(b)) else { return .Error("#NUM!") }
+    .Number(discount_fraction(start, end, basis).abs())
+}
+
+priv fn full_datetime(name: str, args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    let (minimum, maximum) = datetime_arity(name)
+    if minimum == 0 || args.len() < minimum || args.len() > maximum { return scalar_arg(.Error("#ERROR!")) }
+    charge(mut work, args.len())?
+    for arg in args {
+        if arg.values.len() == 1 && arg.values[0] is .Text(s) { charge(mut work, s.len())? }
+    }
+    if name == "TIME" { return scalar_arg(datetime_time(args)) }
+    if name == "DATEVALUE" || name == "TIMEVALUE" {
+        if name == "DATEVALUE" && args[0].ranged { return scalar_arg(.Error("#N/IMPL!")) }
+        let v = finance_scalar(args[0])
+        if v is .Error(_) { return scalar_arg(v) }
+        let .Text(s) = v else { return scalar_arg(.Error("#VALUE!")) }
+        let result = if name == "DATEVALUE" { datetime_datevalue(s, true) } else { datetime_timevalue(s) }
+        let .Some(n) = result else { return scalar_arg(.Error("#VALUE!")) }
+        return scalar_arg(.Number(n))
+    }
+    let business = name.starts_with("WORKDAY") || name.starts_with("NETWORKDAYS")
+    let strict = business || name == "YEARFRAC"
+    if strict && (datetime_omitted(args[0]) || datetime_omitted(args[1])) { return scalar_arg(.Error("#N/A")) }
+    let first = datetime_number(args[0], strict || name == "WEEKNUM", name == "DATEDIF")
+    let .Number(a) = first else { return scalar_arg(first) }
+    if name == "WEEKNUM" || name == "ISOWEEKNUM" { return scalar_arg(datetime_week(name, a.floor().to_i64(), args)) }
+    if args.len() == 1 { return scalar_arg(datetime_part(name, a)) }
+    if name.starts_with("WORKDAY") && !datetime_valid(a.floor().to_i64()) { return scalar_arg(.Error("#NUM!")) }
+    let second = datetime_number(args[1], strict, name == "DATEDIF")
+    let .Number(b) = second else { return scalar_arg(second) }
+    if business {
+        return scalar_arg(datetime_business(name, args, a.floor().to_i64(), b.floor().to_i64(), mut work, mut elements)?)
+    }
+    scalar_arg(datetime_interval(name, args, a, b))
+}

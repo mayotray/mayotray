@@ -1,0 +1,32 @@
+namespace mayotray.doc.docx
+
+@derive(Copy, Eq, Show)
+pub enum DocxError {
+    InvalidZip
+    InvalidPath
+    LimitExceeded
+    MissingPart
+    InvalidXml
+    InvalidDocument
+    Unsupported
+}
+
+@derive(Eq, std.Json)
+pub struct Loss { pub code: str, pub detail: str, pub location: str }
+
+@derive(std.Json)
+pub struct ImportResult {
+    pub losses: Vec<Loss>
+    pub snapshot: mayotray.doc.Snapshot
+}
+
+pub struct ExportResult {
+    pub bytes: Vec<u8>
+    pub losses: Vec<Loss>
+}
+
+priv fn loss(mut losses: Vec<Loss>, partial: bool, code: str, location: str, detail: str) fails { DocxError } {
+    if !partial { fail .Unsupported }
+    if losses.len() >= 4096 || detail.len() > 512 || location.len() > 512 { fail .LimitExceeded }
+    losses.push(Loss { code: code.clone(), location: location.clone(), detail: detail.clone() })
+}

@@ -1,0 +1,191 @@
+namespace mayotray.config
+
+pub const ENGINE: str = "mayotray.config/1"
+pub const SCHEMA: u32 = 1
+priv const MAX_LAYERS: u64 = 16
+priv const MAX_KEYS: u64 = 512
+priv const MAX_ENUMS: u64 = 128
+priv const MAX_MEMBERS: u64 = 256
+priv const MAX_ASSIGNMENTS: u64 = 2048
+priv const MAX_EDITS: u64 = 512
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Kind { Bool, I64, DecimalBps, Text, EnumRef, SecretRef }
+
+@derive(Eq, std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case", rename_all_fields: "camelCase", deny_unknown_fields)
+pub enum Data {
+    Bool { value: bool }
+    I64 { value: str }
+    DecimalBps { value: str }
+    Text { value: str }
+    EnumRef { enum_id: str, member: str }
+    SecretRef { key: str, scope: str }
+}
+
+@derive(Eq)
+pub struct Value { pub data: Data }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct EnumWire { enum_id: str, kind: Kind = .EnumRef, member: str }
+
+@derive(std.Json)
+priv struct SecretWire { key: str, kind: Kind = .SecretRef, scope: str }
+
+impl std.Json for Value {
+    fn to_json(x: Value, mut out: [u8], mut at: u64) {
+        match x.data {
+            .EnumRef { enum_id, member } =>
+                std.Json.to_json(EnumWire { enum_id: enum_id.clone(), member: member.clone() }, mut out, mut at)
+            .SecretRef { key, scope } =>
+                std.Json.to_json(SecretWire { key: key.clone(), scope: scope.clone() }, mut out, mut at)
+            _ => std.Json.to_json(x.data, mut out, mut at)
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Value fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Value fails { std.json.Bad } {
+        Value { data: std.Json.from_json_at(bytes, mut at, depth)? }
+    }
+
+    fn absent() -> Value fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "Value", found: .Missing }
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Status { Active, Deprecated }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Member { pub name: str, pub status: Status }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Vocabulary { pub id: str, pub layer: str, pub members: Vec<Member> }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct Key {
+    @std.Json(omit_empty) pub allowed_values: Option<Vec<str>> = .None
+    @std.Json(omit_empty) pub enum_id: Option<str> = .None
+    @std.Json(omit_empty) pub flag: Option<bool> = .None
+    pub key: str
+    @std.Json(omit_empty) pub max: Option<str> = .None
+    @std.Json(omit_empty) pub min: Option<str> = .None
+    @std.Json(rename: "type") pub kind: Kind
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Assignment {
+    pub key: str
+    pub layer: str
+    @std.Json(omit_empty) pub sealed: Option<bool> = .None
+    pub value: Value
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Snapshot {
+    pub assignments: Vec<Assignment>
+    pub engine: str
+    pub enums: Vec<Vocabulary>
+    pub keys: Vec<Key>
+    pub layers: Vec<str>
+    pub schema: u32
+    pub tx: str
+}
+
+pub fn init() -> Snapshot {
+    Snapshot {
+        assignments: [], engine: ENGINE, enums: [], keys: [],
+        layers: ["global", "org", "tray", "app"], schema: SCHEMA, tx: "0"
+    }
+}
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "camelCase", deny_unknown_fields)
+pub enum Edit {
+    SetLayers { layers: Vec<str> }
+    SetEnum { vocabulary: Vocabulary }
+    RemoveEnum { id: str, layer: str }
+    SetKey { schema: Key }
+    RemoveKey { key: str }
+    Set { assignment: Assignment }
+    Unset { key: str, layer: str }
+}
+
+@derive(Eq, std.Json)
+pub struct Finding { pub code: str, pub location: str, pub severity: str }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Effective {
+    pub overridden_layers: Vec<str>
+    pub sealed_by: Option<str>
+    pub value: Value
+    pub winning_layer: str
+}
+
+@derive(Eq, std.Json)
+pub struct Step { pub layer: str, pub status: str, pub value: Option<Value> }
+
+@derive(Eq, std.Json)
+pub struct Trace { pub effective: Option<Effective>, pub key: str, pub steps: Vec<Step> }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Symbol { pub enum_id: str, pub layer: str, pub member: str, pub status: Status }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Summary {
+    pub enums: u64
+    pub flags: u64
+    pub keys: u64
+    pub layers: u64
+    pub secret_refs: u64
+    pub tx: str
+}
+
+@derive(Eq, std.Json)
+pub struct Delta { pub after: Option<Effective>, pub before: Option<Effective>, pub key: str }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MutationDiff {
+    pub base_tx: str
+    pub changed_inputs: Vec<mayotray.link.ChangedElement>
+    pub effective: Vec<Delta>
+    pub recomputed_dependents: Vec<mayotray.link.ChangedElement>
+    pub tx: str
+    pub v: u32 = 1
+}
+
+@derive(Eq, std.Json)
+pub struct Mutation { pub diff: MutationDiff, pub state: Snapshot }
+
+@derive(Eq, std.Json)
+pub struct Preview { pub audit: Vec<Finding>, pub diff: MutationDiff }
+
+@derive(Eq, std.Json)
+pub struct Impact { pub conflicts: Vec<Finding>, pub keys: Vec<str>, pub selectors: Vec<str> }
+
+pub enum Refusal {
+    InvalidRequest
+    UnsupportedVersion
+    InvalidContext
+    EngineMismatch
+    Conflict { head_tx: str }
+    LimitExceeded
+    InvalidConfig
+    UnsafeSecret
+    UnknownMember
+}

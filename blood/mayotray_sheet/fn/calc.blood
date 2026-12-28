@@ -1,0 +1,62 @@
+namespace mayotray.sheet
+
+priv struct Accumulator {
+    name: str
+    count: u64 = 0
+    number: f64 = 0.0
+    discount: f64 = 1.0
+    error: Option<Value> = .None
+}
+
+priv fn accumulate(mut acc: Accumulator, v: Value, referenced: bool) {
+    if acc.error.is_some() || v is .Blank { return }
+    if acc.name == "COUNTA" {
+        acc.count += 1
+        return
+    }
+    if referenced && v is .Text(_) | .Bool(_) { return }
+    let numeric = to_number(v)
+    if numeric is .Number(x) {
+        if acc.name == "MIN" {
+            if acc.count == 0 || x < acc.number { acc.number = x }
+        } else if acc.name == "MAX" {
+            if acc.count == 0 || x > acc.number { acc.number = x }
+        } else if acc.name != "COUNT" {
+            acc.number += x
+        }
+        acc.count += 1
+    } else if acc.name != "COUNT" {
+        acc.error = .Some(numeric)
+    }
+}
+
+priv fn aggregate_result(acc: Accumulator) -> Value {
+    if acc.error is .Some(e) { return e.clone() }
+    match acc.name {
+        "COUNT" | "COUNTA" => .Number(acc.count.to_f64())
+        "AVERAGE" => if acc.count == 0 { .Error("#DIV/0!") } else { finite_number(acc.number / acc.count.to_f64()) }
+        _ => finite_number(acc.number)
+    }
+}
+
+priv fn round_value(x: f64, places: f64) -> Value {
+    let digits = places.trunc()
+    if digits > 308.0 { return .Number(x) }
+    if digits < -308.0 { return .Number(0.0) }
+    let scale = std.f64.pow(10.0, digits.abs())
+    if digits < 0.0 { return finite_number((x / scale).round() * scale) }
+    let shifted = x * scale
+    if !shifted.is_finite() { return .Number(x) }
+    finite_number(shifted.round() / scale)
+}
+
+priv fn calc_function(name: str, args: Vec<Arg>) -> Arg {
+    let arity: u64 = if name == "ABS" { 1 } else { 2 }
+    if args.len() != arity { return scalar_arg(.Error("#ERROR!")) }
+    let first = to_number(args[0].values[0])
+    let .Number(x) = first else { return scalar_arg(first) }
+    if name == "ABS" { return scalar_arg(.Number(x.abs())) }
+    let second = to_number(args[1].values[0])
+    let .Number(places) = second else { return scalar_arg(second) }
+    scalar_arg(round_value(x, places))
+}

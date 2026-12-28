@@ -1,0 +1,1632 @@
+[
+  {
+    "name": "mayotray.facts.inspect",
+    "description": "Use Facts.derived with the canonical snapshot's assertions and rules to count asserted and derived facts and rules. Page per-predicate counts in predicate order; rules are counted under their head predicate.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "additionalProperties": false,
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":4096},
+                "at": {
+                  "type": "object",
+                  "properties": {"kind":{"enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":1024}},
+                  "required": ["kind","id"],
+                  "additionalProperties": false
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":1024}
+              },
+              "required": ["kind","document","at","proofRef"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "AtomVal": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"str"},"value":{"type":"string","minLength":0,"maxLength":32767}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"int"},"value":{"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"bool"},"value":{"type":"boolean"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"entity"},"value":{"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Fact": {
+          "type": "object",
+          "properties": {
+            "predicate": {"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"},
+            "args": {"type":"array","items":{"$ref":"#/$defs/AtomVal"},"maxItems":32}
+          },
+          "required": ["predicate","args"],
+          "additionalProperties": false
+        },
+        "Term": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"var"},"name":{"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"}},
+              "required": ["kind","name"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"const"},"value":{"$ref":"#/$defs/AtomVal"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "AtomPattern": {
+          "type": "object",
+          "properties": {
+            "predicate": {"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"},
+            "args": {"type":"array","items":{"$ref":"#/$defs/Term"},"maxItems":32}
+          },
+          "required": ["predicate","args"],
+          "additionalProperties": false
+        },
+        "Literal": {
+          "type": "object",
+          "properties": {"kind":{"enum":["pos","neg"]},"pattern":{"$ref":"#/$defs/AtomPattern"}},
+          "required": ["kind","pattern"],
+          "additionalProperties": false
+        },
+        "Comparison": {
+          "type": "object",
+          "properties": {
+            "left": {"$ref":"#/$defs/Term"},
+            "op": {"enum":["eq","ne","lt","lte","gt","gte"]},
+            "right": {"$ref":"#/$defs/Term"}
+          },
+          "required": ["left","op","right"],
+          "additionalProperties": false
+        },
+        "Rule": {
+          "type": "object",
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"},
+            "head": {"$ref":"#/$defs/AtomPattern"},
+            "body": {"type":"array","items":{"$ref":"#/$defs/Literal"},"maxItems":32},
+            "filters": {"type":"array","items":{"$ref":"#/$defs/Comparison"},"maxItems":32}
+          },
+          "required": ["id","head","body","filters"],
+          "additionalProperties": false
+        },
+        "Snapshot": {
+          "type": "object",
+          "properties": {
+            "engine": {"const":"mayotray.facts/1"},
+            "schema": {"const":1},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "facts": {"type":"array","items":{"$ref":"#/$defs/Fact"},"maxItems":50000},
+            "rules": {"type":"array","items":{"$ref":"#/$defs/Rule"},"maxItems":256}
+          },
+          "required": ["engine","schema","tx","facts","rules"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "assertions": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "rules": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "derived": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "predicate": {"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"},
+              "assertions": {"type":"integer","minimum":0,"maximum":9007199254740991},
+              "rules": {"type":"integer","minimum":0,"maximum":9007199254740991},
+              "derived": {"type":"integer","minimum":0,"maximum":9007199254740991}
+            },
+            "required": ["predicate","assertions","rules","derived"],
+            "additionalProperties": false
+          },
+          "maxItems": 256
+        }
+      },
+      "required": ["tx","assertions","rules","derived","total","omitted","rows"],
+      "additionalProperties": false
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.facts.audit",
+    "description": "Use Facts.validate on the entire snapshot. Validation includes rule safety, stratification and derivation; report its structured refusal when the snapshot fails.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "additionalProperties": false,
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":4096},
+                "at": {
+                  "type": "object",
+                  "properties": {"kind":{"enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":1024}},
+                  "required": ["kind","id"],
+                  "additionalProperties": false
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":1024}
+              },
+              "required": ["kind","document","at","proofRef"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "AtomVal": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"str"},"value":{"type":"string","minLength":0,"maxLength":32767}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"int"},"value":{"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"bool"},"value":{"type":"boolean"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"entity"},"value":{"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Fact": {
+          "type": "object",
+          "properties": {
+            "predicate": {"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"},
+            "args": {"type":"array","items":{"$ref":"#/$defs/AtomVal"},"maxItems":32}
+          },
+          "required": ["predicate","args"],
+          "additionalProperties": false
+        },
+        "Term": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"var"},"name":{"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"}},
+              "required": ["kind","name"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"const"},"value":{"$ref":"#/$defs/AtomVal"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "AtomPattern": {
+          "type": "object",
+          "properties": {
+            "predicate": {"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"},
+            "args": {"type":"array","items":{"$ref":"#/$defs/Term"},"maxItems":32}
+          },
+          "required": ["predicate","args"],
+          "additionalProperties": false
+        },
+        "Literal": {
+          "type": "object",
+          "properties": {"kind":{"enum":["pos","neg"]},"pattern":{"$ref":"#/$defs/AtomPattern"}},
+          "required": ["kind","pattern"],
+          "additionalProperties": false
+        },
+        "Comparison": {
+          "type": "object",
+          "properties": {
+            "left": {"$ref":"#/$defs/Term"},
+            "op": {"enum":["eq","ne","lt","lte","gt","gte"]},
+            "right": {"$ref":"#/$defs/Term"}
+          },
+          "required": ["left","op","right"],
+          "additionalProperties": false
+        },
+        "Rule": {
+          "type": "object",
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"},
+            "head": {"$ref":"#/$defs/AtomPattern"},
+            "body": {"type":"array","items":{"$ref":"#/$defs/Literal"},"maxItems":32},
+            "filters": {"type":"array","items":{"$ref":"#/$defs/Comparison"},"maxItems":32}
+          },
+          "required": ["id","head","body","filters"],
+          "additionalProperties": false
+        },
+        "Snapshot": {
+          "type": "object",
+          "properties": {
+            "engine": {"const":"mayotray.facts/1"},
+            "schema": {"const":1},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "facts": {"type":"array","items":{"$ref":"#/$defs/Fact"},"maxItems":50000},
+            "rules": {"type":"array","items":{"$ref":"#/$defs/Rule"},"maxItems":256}
+          },
+          "required": ["engine","schema","tx","facts","rules"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "$ref": "#/$defs/Audit",
+      "$defs": {
+        "Refusal": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "enum": [
+                "InvalidRequest",
+                "InvalidContext",
+                "UnsupportedVersion",
+                "EngineMismatch",
+                "InvalidEdit",
+                "Conflict",
+                "ArityMismatch",
+                "UnsafeRule",
+                "Unstratifiable",
+                "LimitExceeded"
+              ]
+            },
+            "details": {
+              "type": "object",
+              "properties": {
+                "editIndex": {"type":"integer","minimum":0,"maximum":4095},
+                "headTx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+                "predicate": {"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"},
+                "predicates": {"type":"array","items":{"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"}},
+                "variable": {"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"}
+              },
+              "additionalProperties": false
+            }
+          },
+          "required": ["code","details"],
+          "additionalProperties": false
+        },
+        "Audit": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+                "clean": {"const":true},
+                "total": {"const":0},
+                "omitted": {"const":0},
+                "rows": {"type":"array","items":{"$ref":"#/$defs/Refusal"},"maxItems":0}
+              },
+              "required": ["tx","clean","total","omitted","rows"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+                "clean": {"const":false},
+                "total": {"const":1},
+                "omitted": {"type":"integer","minimum":0,"maximum":1},
+                "rows": {"type":"array","items":{"$ref":"#/$defs/Refusal"},"maxItems":1}
+              },
+              "required": ["tx","clean","total","omitted","rows"],
+              "additionalProperties": false
+            }
+          ]
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.facts.trace",
+    "description": "Use Facts.explain and proofDepth for the selected fact. Page the SDK's discriminated Explanation in preorder, retaining its fact, witness kind and rule id. A zero-based premise path (empty at the root) preserves parent-child evidence across pages.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "fact": {"$ref":"#/$defs/Fact"}
+      },
+      "required": ["source","limit","skip","fact"],
+      "additionalProperties": false,
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":4096},
+                "at": {
+                  "type": "object",
+                  "properties": {"kind":{"enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":1024}},
+                  "required": ["kind","id"],
+                  "additionalProperties": false
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":1024}
+              },
+              "required": ["kind","document","at","proofRef"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "AtomVal": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"str"},"value":{"type":"string","minLength":0,"maxLength":32767}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"int"},"value":{"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"bool"},"value":{"type":"boolean"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"entity"},"value":{"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Fact": {
+          "type": "object",
+          "properties": {
+            "predicate": {"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"},
+            "args": {"type":"array","items":{"$ref":"#/$defs/AtomVal"},"maxItems":32}
+          },
+          "required": ["predicate","args"],
+          "additionalProperties": false
+        },
+        "Term": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"var"},"name":{"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"}},
+              "required": ["kind","name"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"const"},"value":{"$ref":"#/$defs/AtomVal"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "AtomPattern": {
+          "type": "object",
+          "properties": {
+            "predicate": {"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"},
+            "args": {"type":"array","items":{"$ref":"#/$defs/Term"},"maxItems":32}
+          },
+          "required": ["predicate","args"],
+          "additionalProperties": false
+        },
+        "Literal": {
+          "type": "object",
+          "properties": {"kind":{"enum":["pos","neg"]},"pattern":{"$ref":"#/$defs/AtomPattern"}},
+          "required": ["kind","pattern"],
+          "additionalProperties": false
+        },
+        "Comparison": {
+          "type": "object",
+          "properties": {
+            "left": {"$ref":"#/$defs/Term"},
+            "op": {"enum":["eq","ne","lt","lte","gt","gte"]},
+            "right": {"$ref":"#/$defs/Term"}
+          },
+          "required": ["left","op","right"],
+          "additionalProperties": false
+        },
+        "Rule": {
+          "type": "object",
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"},
+            "head": {"$ref":"#/$defs/AtomPattern"},
+            "body": {"type":"array","items":{"$ref":"#/$defs/Literal"},"maxItems":32},
+            "filters": {"type":"array","items":{"$ref":"#/$defs/Comparison"},"maxItems":32}
+          },
+          "required": ["id","head","body","filters"],
+          "additionalProperties": false
+        },
+        "Snapshot": {
+          "type": "object",
+          "properties": {
+            "engine": {"const":"mayotray.facts/1"},
+            "schema": {"const":1},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "facts": {"type":"array","items":{"$ref":"#/$defs/Fact"},"maxItems":50000},
+            "rules": {"type":"array","items":{"$ref":"#/$defs/Rule"},"maxItems":256}
+          },
+          "required": ["engine","schema","tx","facts","rules"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "proofDepth": {"oneOf":[{"type":"integer","minimum":0,"maximum":64},{"type":"null"}]},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "rows": {"type":"array","items":{"$ref":"#/$defs/ExplanationRow"},"maxItems":256}
+      },
+      "required": ["tx","proofDepth","total","omitted","rows"],
+      "additionalProperties": false,
+      "$defs": {
+        "AtomVal": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"str"},"value":{"type":"string","minLength":0,"maxLength":32767}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"int"},"value":{"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"bool"},"value":{"type":"boolean"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"entity"},"value":{"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Fact": {
+          "type": "object",
+          "properties": {
+            "predicate": {"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"},
+            "args": {"type":"array","items":{"$ref":"#/$defs/AtomVal"},"maxItems":32}
+          },
+          "required": ["predicate","args"],
+          "additionalProperties": false
+        },
+        "ExplanationRow": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {"enum":["notDerived","asserted"]},
+                "fact": {"$ref":"#/$defs/Fact"},
+                "path": {"type":"array","items":{"type":"integer","minimum":0,"maximum":31},"maxItems":64}
+              },
+              "required": ["kind","fact","path"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {"const":"derived"},
+                "fact": {"$ref":"#/$defs/Fact"},
+                "path": {"type":"array","items":{"type":"integer","minimum":0,"maximum":31},"maxItems":64},
+                "ruleId": {"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"},
+                "premiseCount": {"type":"integer","minimum":0,"maximum":32}
+              },
+              "required": ["kind","fact","path","ruleId","premiseCount"],
+              "additionalProperties": false
+            }
+          ]
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.facts.impact",
+    "description": "Use Facts.apply on a detached snapshot for one assertion or rule edit. Page the native changedDerived additions followed by removals, and report full counts for that concrete edit. Nothing is persisted.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "edit": {"$ref":"#/$defs/Edit"},
+        "ctx": {"$ref":"#/$defs/Context"}
+      },
+      "required": ["source","limit","skip","edit"],
+      "additionalProperties": false,
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":4096},
+                "at": {
+                  "type": "object",
+                  "properties": {"kind":{"enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":1024}},
+                  "required": ["kind","id"],
+                  "additionalProperties": false
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":1024}
+              },
+              "required": ["kind","document","at","proofRef"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Context": {
+          "type": "object",
+          "properties": {
+            "clockMs": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,18})$"},
+            "timeZone": {"const":"UTC"},
+            "tzVersion": {"const":"2026e"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"],
+          "additionalProperties": false
+        },
+        "AtomVal": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"str"},"value":{"type":"string","minLength":0,"maxLength":32767}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"int"},"value":{"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"bool"},"value":{"type":"boolean"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"entity"},"value":{"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Fact": {
+          "type": "object",
+          "properties": {
+            "predicate": {"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"},
+            "args": {"type":"array","items":{"$ref":"#/$defs/AtomVal"},"maxItems":32}
+          },
+          "required": ["predicate","args"],
+          "additionalProperties": false
+        },
+        "Term": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"var"},"name":{"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"}},
+              "required": ["kind","name"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"const"},"value":{"$ref":"#/$defs/AtomVal"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "AtomPattern": {
+          "type": "object",
+          "properties": {
+            "predicate": {"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"},
+            "args": {"type":"array","items":{"$ref":"#/$defs/Term"},"maxItems":32}
+          },
+          "required": ["predicate","args"],
+          "additionalProperties": false
+        },
+        "Literal": {
+          "type": "object",
+          "properties": {"kind":{"enum":["pos","neg"]},"pattern":{"$ref":"#/$defs/AtomPattern"}},
+          "required": ["kind","pattern"],
+          "additionalProperties": false
+        },
+        "Comparison": {
+          "type": "object",
+          "properties": {
+            "left": {"$ref":"#/$defs/Term"},
+            "op": {"enum":["eq","ne","lt","lte","gt","gte"]},
+            "right": {"$ref":"#/$defs/Term"}
+          },
+          "required": ["left","op","right"],
+          "additionalProperties": false
+        },
+        "Rule": {
+          "type": "object",
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"},
+            "head": {"$ref":"#/$defs/AtomPattern"},
+            "body": {"type":"array","items":{"$ref":"#/$defs/Literal"},"maxItems":32},
+            "filters": {"type":"array","items":{"$ref":"#/$defs/Comparison"},"maxItems":32}
+          },
+          "required": ["id","head","body","filters"],
+          "additionalProperties": false
+        },
+        "Snapshot": {
+          "type": "object",
+          "properties": {
+            "engine": {"const":"mayotray.facts/1"},
+            "schema": {"const":1},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "facts": {"type":"array","items":{"$ref":"#/$defs/Fact"},"maxItems":50000},
+            "rules": {"type":"array","items":{"$ref":"#/$defs/Rule"},"maxItems":256}
+          },
+          "required": ["engine","schema","tx","facts","rules"],
+          "additionalProperties": false
+        },
+        "Edit": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"op":{"enum":["assert","retract"]},"fact":{"$ref":"#/$defs/Fact"}},
+              "required": ["op","fact"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"op":{"const":"addRule"},"rule":{"$ref":"#/$defs/Rule"}},
+              "required": ["op","rule"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"op":{"const":"removeRule"},"id":{"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"}},
+              "required": ["op","id"],
+              "additionalProperties": false
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "baseTx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "added": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "removed": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {"kind":{"enum":["added","removed"]},"fact":{"$ref":"#/$defs/Fact"}},
+            "required": ["kind","fact"],
+            "additionalProperties": false
+          },
+          "maxItems": 256
+        }
+      },
+      "required": ["baseTx","tx","added","removed","total","omitted","rows"],
+      "additionalProperties": false,
+      "$defs": {
+        "AtomVal": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"str"},"value":{"type":"string","minLength":0,"maxLength":32767}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"int"},"value":{"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"bool"},"value":{"type":"boolean"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"entity"},"value":{"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Fact": {
+          "type": "object",
+          "properties": {
+            "predicate": {"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"},
+            "args": {"type":"array","items":{"$ref":"#/$defs/AtomVal"},"maxItems":32}
+          },
+          "required": ["predicate","args"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.facts.preview",
+    "description": "Use Facts.apply on a detached snapshot at its source transaction, return its native MutationDiff and run Facts.validate on the entire resulting snapshot for the post-change audit. Pagination applies only to audit evidence; nothing is persisted.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "edits": {"type":"array","items":{"$ref":"#/$defs/Edit"},"maxItems":4096},
+        "ctx": {"$ref":"#/$defs/Context"}
+      },
+      "required": ["source","limit","skip","edits"],
+      "additionalProperties": false,
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":4096},
+                "at": {
+                  "type": "object",
+                  "properties": {"kind":{"enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":1024}},
+                  "required": ["kind","id"],
+                  "additionalProperties": false
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":1024}
+              },
+              "required": ["kind","document","at","proofRef"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Context": {
+          "type": "object",
+          "properties": {
+            "clockMs": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,18})$"},
+            "timeZone": {"const":"UTC"},
+            "tzVersion": {"const":"2026e"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"],
+          "additionalProperties": false
+        },
+        "AtomVal": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"str"},"value":{"type":"string","minLength":0,"maxLength":32767}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"int"},"value":{"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"bool"},"value":{"type":"boolean"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"entity"},"value":{"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Fact": {
+          "type": "object",
+          "properties": {
+            "predicate": {"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"},
+            "args": {"type":"array","items":{"$ref":"#/$defs/AtomVal"},"maxItems":32}
+          },
+          "required": ["predicate","args"],
+          "additionalProperties": false
+        },
+        "Term": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"var"},"name":{"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"}},
+              "required": ["kind","name"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"const"},"value":{"$ref":"#/$defs/AtomVal"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "AtomPattern": {
+          "type": "object",
+          "properties": {
+            "predicate": {"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"},
+            "args": {"type":"array","items":{"$ref":"#/$defs/Term"},"maxItems":32}
+          },
+          "required": ["predicate","args"],
+          "additionalProperties": false
+        },
+        "Literal": {
+          "type": "object",
+          "properties": {"kind":{"enum":["pos","neg"]},"pattern":{"$ref":"#/$defs/AtomPattern"}},
+          "required": ["kind","pattern"],
+          "additionalProperties": false
+        },
+        "Comparison": {
+          "type": "object",
+          "properties": {
+            "left": {"$ref":"#/$defs/Term"},
+            "op": {"enum":["eq","ne","lt","lte","gt","gte"]},
+            "right": {"$ref":"#/$defs/Term"}
+          },
+          "required": ["left","op","right"],
+          "additionalProperties": false
+        },
+        "Rule": {
+          "type": "object",
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"},
+            "head": {"$ref":"#/$defs/AtomPattern"},
+            "body": {"type":"array","items":{"$ref":"#/$defs/Literal"},"maxItems":32},
+            "filters": {"type":"array","items":{"$ref":"#/$defs/Comparison"},"maxItems":32}
+          },
+          "required": ["id","head","body","filters"],
+          "additionalProperties": false
+        },
+        "Snapshot": {
+          "type": "object",
+          "properties": {
+            "engine": {"const":"mayotray.facts/1"},
+            "schema": {"const":1},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "facts": {"type":"array","items":{"$ref":"#/$defs/Fact"},"maxItems":50000},
+            "rules": {"type":"array","items":{"$ref":"#/$defs/Rule"},"maxItems":256}
+          },
+          "required": ["engine","schema","tx","facts","rules"],
+          "additionalProperties": false
+        },
+        "Edit": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"op":{"enum":["assert","retract"]},"fact":{"$ref":"#/$defs/Fact"}},
+              "required": ["op","fact"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"op":{"const":"addRule"},"rule":{"$ref":"#/$defs/Rule"}},
+              "required": ["op","rule"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"op":{"const":"removeRule"},"id":{"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"}},
+              "required": ["op","id"],
+              "additionalProperties": false
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {"diff":{"$ref":"#/$defs/MutationDiff"},"audit":{"$ref":"#/$defs/Audit"}},
+      "required": ["diff","audit"],
+      "additionalProperties": false,
+      "$defs": {
+        "AtomVal": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"str"},"value":{"type":"string","minLength":0,"maxLength":32767}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"int"},"value":{"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"bool"},"value":{"type":"boolean"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"entity"},"value":{"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Fact": {
+          "type": "object",
+          "properties": {
+            "predicate": {"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"},
+            "args": {"type":"array","items":{"$ref":"#/$defs/AtomVal"},"maxItems":32}
+          },
+          "required": ["predicate","args"],
+          "additionalProperties": false
+        },
+        "Term": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"var"},"name":{"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"}},
+              "required": ["kind","name"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"const"},"value":{"$ref":"#/$defs/AtomVal"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "AtomPattern": {
+          "type": "object",
+          "properties": {
+            "predicate": {"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"},
+            "args": {"type":"array","items":{"$ref":"#/$defs/Term"},"maxItems":32}
+          },
+          "required": ["predicate","args"],
+          "additionalProperties": false
+        },
+        "Literal": {
+          "type": "object",
+          "properties": {"kind":{"enum":["pos","neg"]},"pattern":{"$ref":"#/$defs/AtomPattern"}},
+          "required": ["kind","pattern"],
+          "additionalProperties": false
+        },
+        "Comparison": {
+          "type": "object",
+          "properties": {
+            "left": {"$ref":"#/$defs/Term"},
+            "op": {"enum":["eq","ne","lt","lte","gt","gte"]},
+            "right": {"$ref":"#/$defs/Term"}
+          },
+          "required": ["left","op","right"],
+          "additionalProperties": false
+        },
+        "Rule": {
+          "type": "object",
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"},
+            "head": {"$ref":"#/$defs/AtomPattern"},
+            "body": {"type":"array","items":{"$ref":"#/$defs/Literal"},"maxItems":32},
+            "filters": {"type":"array","items":{"$ref":"#/$defs/Comparison"},"maxItems":32}
+          },
+          "required": ["id","head","body","filters"],
+          "additionalProperties": false
+        },
+        "MutationDiff": {
+          "type": "object",
+          "properties": {
+            "v": {"const":1},
+            "baseTx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "changedAssertions": {
+              "type": "object",
+              "properties": {
+                "added": {"type":"array","items":{"$ref":"#/$defs/Fact"}},
+                "removed": {"type":"array","items":{"$ref":"#/$defs/Fact"}}
+              },
+              "required": ["added","removed"],
+              "additionalProperties": false
+            },
+            "changedDerived": {
+              "type": "object",
+              "properties": {
+                "added": {"type":"array","items":{"$ref":"#/$defs/Fact"}},
+                "removed": {"type":"array","items":{"$ref":"#/$defs/Fact"}}
+              },
+              "required": ["added","removed"],
+              "additionalProperties": false
+            },
+            "changedRules": {
+              "type": "object",
+              "properties": {
+                "added": {"type":"array","items":{"$ref":"#/$defs/Rule"}},
+                "removed": {"type":"array","items":{"$ref":"#/$defs/Rule"}}
+              },
+              "required": ["added","removed"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["v","baseTx","tx","changedAssertions","changedDerived","changedRules"],
+          "additionalProperties": false
+        },
+        "Refusal": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "enum": [
+                "InvalidRequest",
+                "InvalidContext",
+                "UnsupportedVersion",
+                "EngineMismatch",
+                "InvalidEdit",
+                "Conflict",
+                "ArityMismatch",
+                "UnsafeRule",
+                "Unstratifiable",
+                "LimitExceeded"
+              ]
+            },
+            "details": {
+              "type": "object",
+              "properties": {
+                "editIndex": {"type":"integer","minimum":0,"maximum":4095},
+                "headTx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+                "predicate": {"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"},
+                "predicates": {"type":"array","items":{"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"}},
+                "variable": {"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"}
+              },
+              "additionalProperties": false
+            }
+          },
+          "required": ["code","details"],
+          "additionalProperties": false
+        },
+        "Audit": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+                "clean": {"const":true},
+                "total": {"const":0},
+                "omitted": {"const":0},
+                "rows": {"type":"array","items":{"$ref":"#/$defs/Refusal"},"maxItems":0}
+              },
+              "required": ["tx","clean","total","omitted","rows"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+                "clean": {"const":false},
+                "total": {"const":1},
+                "omitted": {"type":"integer","minimum":0,"maximum":1},
+                "rows": {"type":"array","items":{"$ref":"#/$defs/Refusal"},"maxItems":1}
+              },
+              "required": ["tx","clean","total","omitted","rows"],
+              "additionalProperties": false
+            }
+          ]
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.facts.query",
+    "description": "Use Facts.query with the supplied goal, selected variables and optional comparisons, then page the bounded SDK result in its canonical binding order. The SDK can refuse execution at its result or work limits.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "goal": {"type":"array","items":{"$ref":"#/$defs/Literal"},"maxItems":32},
+        "select": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"},"maxItems":32},
+        "filters": {"type":"array","items":{"$ref":"#/$defs/Comparison"},"maxItems":32}
+      },
+      "required": ["source","limit","skip","goal","select"],
+      "additionalProperties": false,
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":4096},
+                "at": {
+                  "type": "object",
+                  "properties": {"kind":{"enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":1024}},
+                  "required": ["kind","id"],
+                  "additionalProperties": false
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":1024}
+              },
+              "required": ["kind","document","at","proofRef"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "AtomVal": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"str"},"value":{"type":"string","minLength":0,"maxLength":32767}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"int"},"value":{"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"bool"},"value":{"type":"boolean"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"entity"},"value":{"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Fact": {
+          "type": "object",
+          "properties": {
+            "predicate": {"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"},
+            "args": {"type":"array","items":{"$ref":"#/$defs/AtomVal"},"maxItems":32}
+          },
+          "required": ["predicate","args"],
+          "additionalProperties": false
+        },
+        "Term": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"var"},"name":{"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"}},
+              "required": ["kind","name"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"const"},"value":{"$ref":"#/$defs/AtomVal"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "AtomPattern": {
+          "type": "object",
+          "properties": {
+            "predicate": {"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"},
+            "args": {"type":"array","items":{"$ref":"#/$defs/Term"},"maxItems":32}
+          },
+          "required": ["predicate","args"],
+          "additionalProperties": false
+        },
+        "Literal": {
+          "type": "object",
+          "properties": {"kind":{"enum":["pos","neg"]},"pattern":{"$ref":"#/$defs/AtomPattern"}},
+          "required": ["kind","pattern"],
+          "additionalProperties": false
+        },
+        "Comparison": {
+          "type": "object",
+          "properties": {
+            "left": {"$ref":"#/$defs/Term"},
+            "op": {"enum":["eq","ne","lt","lte","gt","gte"]},
+            "right": {"$ref":"#/$defs/Term"}
+          },
+          "required": ["left","op","right"],
+          "additionalProperties": false
+        },
+        "Rule": {
+          "type": "object",
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"},
+            "head": {"$ref":"#/$defs/AtomPattern"},
+            "body": {"type":"array","items":{"$ref":"#/$defs/Literal"},"maxItems":32},
+            "filters": {"type":"array","items":{"$ref":"#/$defs/Comparison"},"maxItems":32}
+          },
+          "required": ["id","head","body","filters"],
+          "additionalProperties": false
+        },
+        "Snapshot": {
+          "type": "object",
+          "properties": {
+            "engine": {"const":"mayotray.facts/1"},
+            "schema": {"const":1},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "facts": {"type":"array","items":{"$ref":"#/$defs/Fact"},"maxItems":50000},
+            "rules": {"type":"array","items":{"$ref":"#/$defs/Rule"},"maxItems":256}
+          },
+          "required": ["engine","schema","tx","facts","rules"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "rows": {"type":"array","items":{"$ref":"#/$defs/BindingRow"},"maxItems":256}
+      },
+      "required": ["tx","total","omitted","rows"],
+      "additionalProperties": false,
+      "$defs": {
+        "AtomVal": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"str"},"value":{"type":"string","minLength":0,"maxLength":32767}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"int"},"value":{"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"bool"},"value":{"type":"boolean"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"entity"},"value":{"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "BindingRow": {
+          "type": "object",
+          "properties": {
+            "bindings": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {"name":{"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"},"value":{"$ref":"#/$defs/AtomVal"}},
+                "required": ["name","value"],
+                "additionalProperties": false
+              },
+              "maxItems": 32
+            }
+          },
+          "required": ["bindings"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "mode": "read"
+  },
+  {
+    "name": "mayotray.facts.derived",
+    "description": "Use Facts.derived and page the canonical fact list of derived conclusions. Asserted facts are not included.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "additionalProperties": false,
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":4096},
+                "at": {
+                  "type": "object",
+                  "properties": {"kind":{"enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":1024}},
+                  "required": ["kind","id"],
+                  "additionalProperties": false
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":1024}
+              },
+              "required": ["kind","document","at","proofRef"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "AtomVal": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"str"},"value":{"type":"string","minLength":0,"maxLength":32767}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"int"},"value":{"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"bool"},"value":{"type":"boolean"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"entity"},"value":{"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Fact": {
+          "type": "object",
+          "properties": {
+            "predicate": {"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"},
+            "args": {"type":"array","items":{"$ref":"#/$defs/AtomVal"},"maxItems":32}
+          },
+          "required": ["predicate","args"],
+          "additionalProperties": false
+        },
+        "Term": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"var"},"name":{"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"}},
+              "required": ["kind","name"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"const"},"value":{"$ref":"#/$defs/AtomVal"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "AtomPattern": {
+          "type": "object",
+          "properties": {
+            "predicate": {"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"},
+            "args": {"type":"array","items":{"$ref":"#/$defs/Term"},"maxItems":32}
+          },
+          "required": ["predicate","args"],
+          "additionalProperties": false
+        },
+        "Literal": {
+          "type": "object",
+          "properties": {"kind":{"enum":["pos","neg"]},"pattern":{"$ref":"#/$defs/AtomPattern"}},
+          "required": ["kind","pattern"],
+          "additionalProperties": false
+        },
+        "Comparison": {
+          "type": "object",
+          "properties": {
+            "left": {"$ref":"#/$defs/Term"},
+            "op": {"enum":["eq","ne","lt","lte","gt","gte"]},
+            "right": {"$ref":"#/$defs/Term"}
+          },
+          "required": ["left","op","right"],
+          "additionalProperties": false
+        },
+        "Rule": {
+          "type": "object",
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"},
+            "head": {"$ref":"#/$defs/AtomPattern"},
+            "body": {"type":"array","items":{"$ref":"#/$defs/Literal"},"maxItems":32},
+            "filters": {"type":"array","items":{"$ref":"#/$defs/Comparison"},"maxItems":32}
+          },
+          "required": ["id","head","body","filters"],
+          "additionalProperties": false
+        },
+        "Snapshot": {
+          "type": "object",
+          "properties": {
+            "engine": {"const":"mayotray.facts/1"},
+            "schema": {"const":1},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "facts": {"type":"array","items":{"$ref":"#/$defs/Fact"},"maxItems":50000},
+            "rules": {"type":"array","items":{"$ref":"#/$defs/Rule"},"maxItems":256}
+          },
+          "required": ["engine","schema","tx","facts","rules"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "rows": {"type":"array","items":{"$ref":"#/$defs/Fact"},"maxItems":256}
+      },
+      "required": ["tx","total","omitted","rows"],
+      "additionalProperties": false,
+      "$defs": {
+        "AtomVal": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"str"},"value":{"type":"string","minLength":0,"maxLength":32767}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"int"},"value":{"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"bool"},"value":{"type":"boolean"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"entity"},"value":{"type":"string","pattern":"^[A-Za-z0-9_.:/-]{1,128}$"}},
+              "required": ["kind","value"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Fact": {
+          "type": "object",
+          "properties": {
+            "predicate": {"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"},
+            "args": {"type":"array","items":{"$ref":"#/$defs/AtomVal"},"maxItems":32}
+          },
+          "required": ["predicate","args"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "mode": "read"
+  }
+]

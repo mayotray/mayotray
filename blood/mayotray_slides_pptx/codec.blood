@@ -1,0 +1,47 @@
+namespace mayotray.slides.pptx
+
+priv const SNAPSHOT_PART: str = "ppt/mayotray.json"
+
+pub fn export_pptx(state: mayotray.slides.Snapshot, partial: bool = false) -> ExportResult fails { PptxError, mayotray.slides.Refusal } {
+    mayotray.slides.publication(state)?
+    write_parts(state, partial)?
+}
+
+priv fn native_snapshot(bytes: [u8]) -> mayotray.slides.Snapshot fails { PptxError } {
+    if bytes.len() > 2097152 { fail .LimitExceeded }
+    mayotray.slides.check_frame(bytes, false) catch { _ => fail .InvalidPresentation }
+    let state = std.json.decode_bytes<mayotray.slides.Snapshot>(bytes) catch { _ => fail .InvalidPresentation }
+    mayotray.slides.publication(state) catch { _ => fail .InvalidPresentation }
+    state
+}
+
+priv fn matches(original: Map<str, Vec<u8>>, generated: [u8]) -> bool fails { PptxError } {
+    let parts = open_parts(generated)?
+    if parts.len() != original.len() { return false }
+    for path in parts.keys_view() {
+        let .Some(actual) = original.get_view(path) else { return false }
+        let .Some(expected) = parts.get_view(path) else { return false }
+        if actual != expected { return false }
+    }
+    true
+}
+
+pub fn import_pptx(bytes: [u8], partial: bool = false) -> ImportResult fails { PptxError } {
+    let parts = open_parts(bytes)?
+    if parts.get_view(SNAPSHOT_PART) is .Some(data) {
+        if (try native_snapshot(data.view_of())) is .Ok(snapshot) {
+            let generated = write_parts(snapshot, true)?
+            if matches(parts, generated.bytes)? {
+                if !partial && !generated.losses.is_empty() { fail .Unsupported }
+                return ImportResult { snapshot, losses: generated.losses }
+            }
+        }
+        if !partial { fail .Unsupported }
+    }
+    let result = import_parts(parts, partial)?
+    if parts.contains(SNAPSHOT_PART) {
+        loss(mut result.losses, partial, "StaleSnapshot", SNAPSHOT_PART, "Ignored native metadata that did not reproduce the presentation")?
+    }
+    let _ = mayotray.slides.validate(result.snapshot) catch { _ => fail .InvalidPresentation }
+    result
+}

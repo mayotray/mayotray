@@ -1,0 +1,145 @@
+namespace mayotray.sheet.xlsx
+
+priv const MAX_XML_TOKEN: u64 = mayotray.ooxml.MAX_XML_TOKEN
+priv const MAX_XML_ATTRIBUTES: u64 = 256
+priv const MAX_XML_DEPTH: u64 = 64
+priv const MAX_XML_NODES: u64 = 4 * MAX_CELLS + 2
+priv const MAX_XML_TOKENS: u64 = 4 * MAX_XML_NODES
+priv const MAX_XML_BINDINGS: u64 = 1024
+priv const MAX_XML_REFERENCE: u64 = mayotray.ooxml.MAX_XML_REFERENCE
+
+priv struct Element {
+    tag: xml.Token
+    after: u64
+    text: str = ""
+    relevant: bool
+}
+
+priv struct Document {
+    scan: xml.Scanner
+    nodes: Vec<Element>
+    extensions: bool
+}
+
+priv fn attribute(tag: xml.Token, buf: [u8], name: str) -> Option<str> {
+    let .Some(attr) = tag.attr_qualified(buf, name) else { return .None }
+    .Some(mayotray.ooxml.xml_value(attr, buf))
+}
+
+priv fn attr(doc: Document, i: u64, name: str) -> Option<str> {
+    attribute(doc.nodes[i].tag, doc.scan.buffer(), name)
+}
+
+priv fn required(doc: Document, i: u64, name: str) -> str fails { XlsxError } {
+    let .Some(value) = attr(doc, i, name) else { fail .InvalidXml }
+    value
+}
+
+priv fn flag(doc: Document, i: u64, name: str, default_value: bool) -> bool fails { XlsxError } {
+    let .Some(s) = attr(doc, i, name) else { return default_value }
+    boolean(s) catch { _ => fail .InvalidXml }
+}
+
+priv fn extension(doc: Document, i: u64, key: str) -> Option<str> {
+    if !doc.extensions { return .None }
+    attr(doc, i, "m:$key")
+}
+
+priv fn named(doc: Document, i: u64, name: str) -> bool {
+    doc.nodes[i].relevant && doc.nodes[i].tag.named(doc.scan.buffer(), name)
+}
+
+priv fn children(doc: Document, i: u64, name: str) -> Vec<u64> {
+    let result: Vec<u64> = []
+    let j = i + 1
+    while j < doc.nodes[i].after {
+        if named(doc, j, name) { result.push(j) }
+        j = doc.nodes[j].after
+    }
+    result
+}
+
+priv fn child(doc: Document, i: u64, name: str) -> Option<u64> fails { XlsxError } {
+    let found: Option<u64> = .None
+    let j = i + 1
+    while j < doc.nodes[i].after {
+        if named(doc, j, name) {
+            if found.is_some() { fail .InvalidXml }
+            found = .Some(j)
+        }
+        j = doc.nodes[j].after
+    }
+    found
+}
+
+priv fn only_text(doc: Document, i: u64) -> str fails { XlsxError } {
+    if doc.nodes[i].after != i + 1 { fail .InvalidXml }
+    doc.nodes[i].text.clone()
+}
+
+priv fn document(bytes: [u8], root: str, ns: str) -> Document fails { XlsxError } {
+    let scan = mayotray.ooxml.scanner(bytes, MAX_PART, MAX_XML_ATTRIBUTES) catch { e => fail package_error(e) }
+    let nodes: Vec<Element> = []
+    let stack: Vec<u64> = []
+    let bindings: Map<str, Vec<bool>> = Map.new()
+    let extensions = false
+    let tokens: u64 = 0
+    loop {
+        let next = mayotray.ooxml.next_token(mut scan, mut tokens, MAX_XML_TOKENS, stack.is_empty()) catch { e => fail package_error(e) }
+        let .Some(token) = next else { break }
+        let buf = scan.buffer()
+        match token.kind {
+            .Text | .Cdata => {
+                let parent = stack[stack.len() - 1]
+                mayotray.ooxml.append_text(token, buf, mut nodes[parent].text) catch { e => fail package_error(e) }
+            }
+            .StartTag | .EmptyTag => {
+                if stack.len() >= MAX_XML_DEPTH || nodes.len() >= MAX_XML_NODES { fail .LimitExceeded }
+                if stack.is_empty() && (!nodes.is_empty() || !token.named(buf, root)) { fail .InvalidXml }
+                let attrs = token.attrs(buf)
+                while attrs.next(buf) is .Some(a) {
+                    let decl = mayotray.ooxml.declaration(a, buf) catch { e => fail package_error(e) }
+                    if decl is .Some((prefix, uri)) {
+                        if prefix == "m" {
+                            if !stack.is_empty() && extensions && uri != EXT { fail .InvalidXml }
+                            if stack.is_empty() && uri == EXT { extensions = true }
+                        }
+                        let values: Vec<bool> = if bindings.remove(prefix) is .Some(existing) {
+                            existing
+                        } else {
+                            if bindings.len() == MAX_XML_BINDINGS { fail .LimitExceeded }
+                            []
+                        }
+                        values.push(uri == ns)
+                        bindings.insert(prefix, move values)
+                    }
+                }
+                let all = token.attrs(buf)
+                while all.next(buf) is .Some(a) {
+                    let prefix = a.prefix(buf)
+                    if !prefix.is_empty() && !std.bytes.eq(prefix, "xmlns") && !std.bytes.eq(prefix, "xml") &&
+                        !bindings.contains(std.text.from_utf8_lossy(prefix)) { fail .InvalidXml }
+                }
+                let prefix = std.text.from_utf8_lossy(token.prefix(buf))
+                let relevant = if bindings.get_view(prefix) is .Some(values) {
+                    values[values.len() - 1]
+                } else {
+                    if !prefix.is_empty() && prefix != "xml" { fail .InvalidXml }
+                    false
+                }
+                if stack.is_empty() && !relevant { fail .InvalidXml }
+                stack.push(nodes.len())
+                nodes.push(Element { tag: token, after: 0, relevant })
+            }
+            _ => {}
+        }
+        if token.kind is .EndTag | .EmptyTag {
+            let index = stack.pop() catch { _ => fail .InvalidXml }
+            let open = nodes[index].tag
+            mayotray.ooxml.close_tag(open, token, buf, mut bindings) catch { e => fail package_error(e) }
+            nodes[index].after = nodes.len()
+        }
+    }
+    if !stack.is_empty() || nodes.is_empty() { fail .InvalidXml }
+    Document { scan, nodes, extensions }
+}

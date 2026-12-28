@@ -1,0 +1,132 @@
+namespace mayotray.doc
+
+priv fn sample(slot: Binding) -> Edit {
+    let block: Block<Part> = Block { id: "note", kind: .Paragraph, rows: [[.Slot { slot: slot.clone() }]] }
+    .SetTemplate { root: Root { kind: .Document, title: "Memo" },
+        nodes: [Node { id: "one", kind: .Section, title: "Close", blocks: [block] }] }
+}
+
+priv fn input(value: mayotray.link.Scalar, tx: str = "1") -> Edit {
+    .Bind { slot: Slot {
+        slot_key: "metric", source_doc: "sales", value: value.clone(),
+        source_rev: Revision { tx: tx.clone(), engine: "mayotray.ledger/1",
+            digest: "abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd" }
+    } }
+}
+
+test "lossless signed decimal formatting never passes through float or abs of i64 min" {
+    let amount = Binding { expected: .CurrencyMinor, format: .Some("USD"), slot_key: "metric" }
+    let first = apply(init(), 0, [sample(amount), input(.I64Decimal { value: "-9223372036854775808" })])?
+    assert render_markdown(first.state)? == "# Memo\n\n## Close\n\nUSD -92233720368547758.08\n"
+    let change = apply(first.state, 1, [input(.I64Decimal { value: "-1" }, "2")])?
+    assert render_markdown(change.state)? == "# Memo\n\n## Close\n\nUSD -0.01\n"
+    assert change.diff.sections == ["one"] && change.diff.blocks == ["note"] && change.diff.slides.is_empty()
+    assert change.diff == diff_revisions(first.state, change.state)?
+    let again = apply(change.state, 2, [input(.I64Decimal { value: "-1" }, "3")])?
+    assert again.diff == diff_revisions(change.state, again.state)?
+    assert again.diff.blocks == ["note"]
+    assert (try apply(change.state, 2, [input(.I64Decimal { value: "1" })])).err() is .Some(.StaleRevision { .. })
+    assert (try apply(change.state, 2, [input(.I64Decimal { value: "1" }, "2")])).err() is .Some(.StaleRevision { .. })
+    assert (try apply(change.state, 1, [sample(amount)])).err() is .Some(.Conflict { head_tx: "2" })
+    let reverted = transition(change.state, 2, first.state)?
+    assert reverted.state.tx == "3" && reverted.diff.blocks == ["note"]
+    assert fork(reverted.state)?.tx == "0"
+}
+
+test "only missing and blank scalars can use explicit type checked fallback" {
+    let required = Binding { expected: .Date, slot_key: "metric" }
+    assert (try apply(init(), 0, [sample(required)])).err() is .Some(.UnboundSlot { .. })
+    assert (try apply(init(), 0, [sample(required), input(.Blank)])).err() is .Some(.UnboundSlot { .. })
+    let date = required.clone()
+    date.fallback = .Some(.Text { value: "2024-02-29" })
+    let first = apply(init(), 0, [sample(date)])?
+    let blank = apply(first.state, 1, [input(.Blank)])?
+    assert render_markdown(blank.state)? == "# Memo\n\n## Close\n\n2024-02-29\n"
+    let ast = render_resolved_ast(blank.state)?
+    assert ast.nodes[0].blocks[0].rows[0][0].provenance is .Some(Provenance { fallback: true, source_rev: .Some(_), .. })
+    let bad: Vec<mayotray.link.Scalar> = [
+        .Text { value: "2025-02-29" }, .I64Decimal { value: "1" },
+        .Bool { value: true }, .FloatBits { value: "7ff8000000000000" }
+    ]
+    for value in bad {
+        assert (try apply(first.state, 1, [input(value)])).err() is .Some(.TypeMismatch { .. })
+    }
+    for code in ["#REF!", "#DIV/0!"] {
+        assert (try apply(first.state, 1, [input(.ErrorCode { value: code.clone() })])).err()
+            is .Some(.ErrorValueBlocked { .. })
+    }
+    assert (try apply(first.state, 1, [input(.FloatBits { value: "NaN" })])).err() is .Some(.InvalidRequest)
+    assert (try apply(first.state, 1, [input(.I64Decimal { value: "01" })])).err() is .Some(.InvalidRequest)
+    assert (try apply(first.state, 1, [input(.I64Decimal { value: "9223372036854775808" })])).err() is .Some(.InvalidRequest)
+}
+
+test "a static brand token changes only referencing blocks and ordered nodes" {
+    let template = init()
+    template.doc_root = Root { kind: .Deck, title: "Close", theme: [Token { key: "logo", value: "brand:logo_v1" }] }
+    template.doc_nodes = [
+        Node { id: "b", kind: .Slide, title: "Start", blocks: [
+            Block { id: "logo", kind: .AssetRef, rows: [[.Token { token: "logo" }]] }
+        ] },
+        Node { id: "a", kind: .Slide, title: "End", blocks: [
+            Block { id: "end", kind: .Heading, rows: [[.Literal { text: "Thanks" }]] }
+        ] }
+    ]
+    let next = template.clone()
+    next.doc_root.theme[0].value = "brand:logo_v2"
+    let diff = diff_revisions(template, next)?
+    assert diff.slides == ["b"] && diff.sections.is_empty() && diff.blocks == ["logo"]
+    assert diff.changed_inputs.len() == 1 && diff.recomputed_dependents.len() == 2
+    assert render_markdown(next)? == "# Close\n\n## Start\n\n![logo](brand:logo_v2)\n\n---\n\n## End\n\n### Thanks\n"
+    let _ = next.doc_nodes.pop()?
+    let removed = diff_revisions(template, next)?
+    assert removed.slides == ["a", "b"] && removed.blocks == ["end", "logo"]
+    next.doc_root.theme[0].value = "javascript:alert(1)"
+    assert (try validate(next)).err() is .Some(.InvalidRequest)
+}
+
+test "state and wire bounds reject malformed or oversized content" {
+    let state = init()
+    state.doc_nodes = [Node { id: "a", title: "A", kind: .Section, blocks: [
+        Block { id: "t", kind: .Table, rows: [[.Literal { text: "x" }], []] }
+    ] }]
+    assert (try validate(state)).err() is .Some(.InvalidRequest)
+    state.doc_nodes[0].blocks[0].rows = [Vec.filled(65, .Literal { text: "x" })]
+    assert (try validate(state)).err() is .Some(.LimitExceeded)
+    assert dispatch(r#"{"op":"info","op":"init","v":1}"#).contains("InvalidRequest")
+    assert dispatch(r#"{"op":"info","v":2}"#).contains("UnsupportedVersion")
+    assert dispatch(r#"{"op":"info","v":1,"other":false}"#).contains("InvalidRequest")
+}
+
+test "node order, block moves and removals are distinguished from scalar invalidation" {
+    let a: Node<Part> = Node { id: "a", title: "First", kind: .Section, blocks: [
+        Block { id: "p", kind: .Paragraph, rows: [[.Literal { text: "Move me" }]] }
+    ] }
+    let b: Node<Part> = Node { id: "b", title: "Last", kind: .Section, blocks: [] }
+    let first = init()
+    first.doc_nodes = [a.clone(), b.clone()]
+    let second = first.clone()
+    second.doc_nodes = [b.clone(), a.clone()]
+    let reordered = diff_revisions(first, second)?
+    assert reordered.sections == ["a", "b"] && reordered.blocks.is_empty()
+    let block = second.doc_nodes[1].blocks.pop()?
+    second.doc_nodes[0].blocks.push(move block)
+    let moved = diff_revisions(first, second)?
+    assert moved.sections == ["a", "b"] && moved.blocks == ["p"]
+    let same = diff_revisions(first, first)?
+    assert same.sections.is_empty() && same.blocks.is_empty() && same.changed_inputs.is_empty()
+    second.doc_nodes.push(a.clone())
+    assert (try validate(second)).err() is .Some(.InvalidRequest)
+}
+
+test "one atomic batch can remove a binding and its last reference" {
+    let binding = Binding { expected: .Text, slot_key: "metric" }
+    let initial = apply(init(), 0, [sample(binding), input(.Text { value: "Published" })])?
+    let clear: Edit = .Unbind { slot_key: "metric" }
+    assert (try apply(initial.state, 1, [clear.clone()])).err() is .Some(.UnboundSlot { .. })
+    let empty: Edit = .SetTemplate { root: Root { kind: .Document, title: "Memo" }, nodes: [] }
+    assert (try apply(initial.state, 1, [empty.clone()])).err() is .Some(.InvalidRequest)
+    let removed = apply(initial.state, 1, [clear, empty])?
+    assert removed.state.doc_slots.is_empty() && removed.state.doc_nodes.is_empty()
+    assert removed.diff.sections == ["one"] && removed.diff.blocks == ["note"]
+    assert render_markdown(initial.state)? == "# Memo\n\n## Close\n\nPublished\n"
+}

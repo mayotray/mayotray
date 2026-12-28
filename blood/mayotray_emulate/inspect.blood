@@ -1,0 +1,164 @@
+namespace mayotray.emulate
+
+pub fn inspect(state: Snapshot) -> Summary fails { Refusal } {
+    let _ = validate(state)?
+    let w = state.world
+    let out = Summary {
+        tx: state.tx.clone(), services: state.blueprint.services.len(), rows: w.collections.len(), bound_inputs: w.inputs.len()
+    }
+    for s in state.blueprint.services { out.collections += s.collections.len() }
+    for t in w.tokens { if active(w, t, state.ctx.clock_ms) { out.active_tokens += 1 } }
+    for d in w.deliveries { if d.state == "pending" { out.pending_deliveries += 1 } }
+    out
+}
+
+pub fn audit(state: Snapshot) -> Vec<Finding> fails { Refusal } {
+    if state.engine != ENGINE || state.schema != SCHEMA { fail .EngineMismatch }
+    let findings = definitions(state.blueprint)?
+    if !findings.is_empty() { return findings }
+    let _ = validate(state)?
+    let w = state.world
+    for t in w.tokens {
+        if !active(w, t, state.ctx.clock_ms) { note(mut findings, "ExpiredToken", t.service, t.id) }
+    }
+    for b in w.inputs {
+        if b.value is .ErrorCode { .. } { note(mut findings, "InputError", b.service, b.name) }
+    }
+    for d in w.deliveries {
+        if d.state == "failed" { note(mut findings, "FailedDelivery", d.service, d.id) }
+        if d.state != "pending" { continue }
+        for e in w.outbox {
+            if e.service == d.service && e.id == d.event_id {
+                let age = std.i64.checked_sub(integer(state.ctx.clock_ms)?, integer(e.created_at_utc)?) ?? std.i64.MAX
+                if age >= 86400000 { note(mut findings, "StuckDelivery", d.service, d.id) }
+                break
+            }
+        }
+    }
+    findings
+}
+
+priv fn target_parts(state: Snapshot, target: str) -> Vec<str> fails { Refusal } {
+    let _ = validate(state)?
+    let parts = target.split("/")
+    if parts.len() != 3 { fail .UnknownTarget }
+    let _ = service_index(state.blueprint, parts[1]) catch { _ => fail .UnknownTarget }
+    parts
+}
+
+pub fn trace(state: Snapshot, target: str) -> Vec<str> fails { Refusal } {
+    let p = target_parts(state, target)?
+    let s = state.blueprint.services[service_index(state.blueprint, p[1])?]
+    let rows: Vec<str> = []
+    if p[0] == "route" {
+        for r in s.routes {
+            if r.id != p[2] { continue }
+            rows.push("${r.method} ${r.path}")
+            if !r.auth.is_empty() { rows.push("auth ${r.auth}") }
+            if r.idempotent { rows.push("idempotency-key ttl ${s.ttl_ms}") }
+            for step in r.steps {
+                if step.op == "emit" {
+                    rows.push("emit ${step.event}")
+                    for sub in s.subscriptions {
+                        if sub.events.contains(step.event) { rows.push("subscription ${sub.id}") }
+                    }
+                } else { rows.push("${step.op} ${step.collection}".trim()) }
+            }
+            return rows
+        }
+    } else if p[0] == "event" {
+        for event in state.world.outbox {
+            if event.service != s.id || event.id != p[2] { continue }
+            rows.push(event.r#type.clone())
+            for d in state.world.deliveries {
+                if d.service == s.id && d.event_id == event.id {
+                    rows.push("subscription ${d.subscription_id} ${d.state}")
+                }
+            }
+            return rows
+        }
+    }
+    fail .UnknownTarget
+}
+
+priv fn references(step: Step, source: str) -> bool {
+    if step.key == source || step.left == source || step.right == source { return true }
+    for t in step.fields { if t.source == source { return true } }
+    for t in step.headers { if t.source == source { return true } }
+    false
+}
+
+priv fn sorted(keys: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in keys.items_view() { out.push(key.clone()) }
+    out.sort()
+    out
+}
+
+pub fn impact(state: Snapshot, target: str) -> Impact fails { Refusal } {
+    let p = target_parts(state, target)?
+    let s = state.blueprint.services[service_index(state.blueprint, p[1])?]
+    let routes: Set<str> = []
+    let collections: Set<str> = []
+    let subs: Set<str> = []
+    let links: Set<str> = []
+    let input = p[0] == "input" && s.inputs.contains(p[2])
+    if p[2].is_empty() { fail .UnknownTarget }
+    if input { let _ = links.insert(target.clone()) }
+    for r in s.routes {
+        let affected = (p[0] is "route" | "rule") && r.id == p[2] || p[0] == "auth" && !r.auth.is_empty() && r.auth == p[2]
+        for step in r.steps {
+            if input && references(step, "input.${p[2]}") || p[0] == "collection" && step.collection == p[2] ||
+                p[0] == "machine" && step.machine == p[2] ||
+                p[0] == "sequence" && (step.sequence == p[2] || references(step, "seq.${p[2]}")) ||
+                p[0] == "singleton" && references(step, "singleton.${p[2]}") {
+                affected = true
+            }
+            if p[0] == "subscription" && step.op == "emit" {
+                for sub in s.subscriptions {
+                    if sub.id == p[2] && sub.events.contains(step.event) { affected = true }
+                }
+            }
+        }
+        if affected { let _ = routes.insert(r.id.clone()) }
+    }
+    let writes: Set<str> = []
+    for _ in 0..s.routes.len() {
+        let size = routes.len()
+        for r in s.routes {
+            if !routes.contains(r.id) { continue }
+            for step in r.steps {
+                if step.op is "insert" | "upsert" | "remove" | "patch" { let _ = writes.insert(step.collection.clone()) }
+            }
+        }
+        for r in s.routes {
+            for step in r.steps {
+                if writes.contains(step.collection) && step.op is "lookup" | "patch" | "remove" | "list" {
+                    let _ = routes.insert(r.id.clone())
+                }
+            }
+        }
+        if routes.len() == size { break }
+    }
+    for r in s.routes {
+        if !routes.contains(r.id) { continue }
+        for step in r.steps {
+            if !step.collection.is_empty() {
+                let _ = collections.insert(step.collection.clone())
+                let c = s.collections[collection_index(s, step.collection)?]
+                for rule in c.fields { let _ = links.insert("field/${s.id}.${c.id}/*#${rule.key}") }
+            }
+            if step.op == "emit" {
+                let _ = links.insert("event/${s.id}/*")
+                for sub in s.subscriptions {
+                    if sub.events.contains(step.event) {
+                        let _ = subs.insert(sub.id.clone())
+                        let _ = links.insert("delivery/${s.id}/*_${sub.id}")
+                    }
+                }
+            }
+        }
+    }
+    if !input && routes.len() == 0 { fail .UnknownTarget }
+    Impact { routes: sorted(routes), collections: sorted(collections), subscriptions: sorted(subs), selectors: sorted(links) }
+}

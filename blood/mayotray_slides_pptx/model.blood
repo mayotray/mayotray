@@ -1,0 +1,29 @@
+namespace mayotray.slides.pptx
+
+@derive(Copy, Eq, Show)
+pub enum PptxError {
+    InvalidZip
+    InvalidPath
+    LimitExceeded
+    MissingPart
+    InvalidXml
+    InvalidPresentation
+    Unsupported
+}
+
+@derive(std.Json)
+pub struct ImportResult {
+    pub losses: Vec<mayotray.slides.Finding>
+    pub snapshot: mayotray.slides.Snapshot
+}
+
+pub struct ExportResult {
+    pub bytes: Vec<u8>
+    pub losses: Vec<mayotray.slides.Finding>
+}
+
+pub fn loss(mut losses: Vec<mayotray.slides.Finding>, partial: bool, code: str, location: str, detail: str) fails { PptxError } {
+    if !partial { fail .Unsupported }
+    if losses.len() >= 4096 || detail.len() > 512 || location.len() > 512 { fail .LimitExceeded }
+    losses.push(mayotray.slides.Finding { code: code.clone(), location: location.clone(), detail: detail.clone() })
+}

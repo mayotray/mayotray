@@ -1,0 +1,251 @@
+namespace mayotray.sheet
+
+priv const FORMULA_NODE_LIMIT: u64 = 200001
+priv const FORMULA_DEPTH: u32 = 64
+
+@derive(Copy)
+priv struct ParsedOperand {
+    index: u32
+    depth: u32
+    endpoint: Option<Endpoint> = .None
+}
+
+priv struct PendingOp {
+    op: str
+    priority: u8
+    unary: bool = false
+    base: u64 = 0
+    callee: Option<ParsedOperand> = .None
+}
+
+priv struct ParseState {
+    nodes: Vec<Node> = []
+    operands: Vec<ParsedOperand> = []
+    operators: Vec<PendingOp> = []
+}
+
+priv fn binary_priority(op: str) -> u8 fails { SyntaxIssue } {
+    match op {
+        "=" | "<>" | "<" | ">" | "<=" | ">=" => 1
+        "&" => 2
+        "+" | "-" => 3
+        "*" | "/" => 4
+        "^" => 5
+        ":" => 9
+        _ => fail .Malformed
+    }
+}
+
+priv fn emit_formula_node(mut state: ParseState, move node: Node) -> u32 fails { SyntaxIssue } {
+    if state.nodes.len() >= FORMULA_NODE_LIMIT { fail .Limit }
+    let index = state.nodes.len().to_u32()
+    state.nodes.push(move node)
+    index
+}
+
+priv fn push_operand(mut state: ParseState, move node: Node, depth: u32, endpoint: Option<Endpoint>) fails { SyntaxIssue } {
+    if depth > FORMULA_DEPTH { fail .Depth }
+    let index = emit_formula_node(mut state, move node)?
+    state.operands.push(ParsedOperand { index, depth, endpoint })
+}
+
+priv fn push_pending(mut state: ParseState, move pending: PendingOp) fails { SyntaxIssue } {
+    if state.operators.len() >= FORMULA_DEPTH { fail .Depth }
+    state.operators.push(move pending)
+}
+
+priv fn pop_operand(mut state: ParseState) -> ParsedOperand fails { SyntaxIssue } {
+    state.operands.pop() catch { NotFound {} => fail .Malformed }
+}
+
+priv fn apply_prefix(mut state: ParseState, op: str) fails { SyntaxIssue } {
+    let child = pop_operand(mut state)?
+    let node = Node.Unary { op: op.clone(), operand: child.index }
+    push_operand(mut state, move node, child.depth + 1, .None)?
+}
+
+priv fn apply_infix(mut state: ParseState, op: str) fails { SyntaxIssue } {
+    let right = pop_operand(mut state)?
+    let left = pop_operand(mut state)?
+    let depth = 1 + std.num.max(left.depth, right.depth)
+    if op == ":" && left.endpoint is .Some(a) && right.endpoint is .Some(b) {
+        state.nodes.truncate(left.index.to_u64())
+        if endpoint_range(a, b) is .Some(span) {
+            let node = Node.Reference(span)
+            if span.first == span.last {
+                let operand = emit_formula_node(mut state, move node)?
+                push_operand(mut state, .Unary { op: ":", operand }, depth, .None)?
+            } else {
+                push_operand(mut state, move node, depth, .None)?
+            }
+        } else {
+            push_operand(mut state, .Literal(.Error("#REF!")), depth, .None)?
+        }
+        return
+    }
+    let node = Node.Binary { op: op.clone(), left: left.index, right: right.index }
+    push_operand(mut state, move node, depth, .None)?
+}
+
+priv fn reduce_operators(mut state: ParseState, priority: u8) fails { SyntaxIssue } {
+    while !state.operators.is_empty() {
+        if state.operators[state.operators.len() - 1].priority < priority { break }
+        let pending = state.operators.pop() catch { NotFound {} => fail .Malformed }
+        if pending.unary {
+            apply_prefix(mut state, pending.op)?
+        } else {
+            apply_infix(mut state, pending.op)?
+        }
+    }
+}
+
+priv fn finish_argument(mut state: ParseState, close: bool, empty: bool) fails { SyntaxIssue } {
+    if !empty { reduce_operators(mut state, 1)? }
+    if state.operators.is_empty() { fail .Malformed }
+    let top = state.operators.len() - 1
+    if state.operators[top].priority != 0 { fail .Malformed }
+    let base = state.operators[top].base
+    if base > state.operands.len() { fail .Malformed }
+    if state.operators[top].op.is_empty() && state.operators[top].callee.is_none() {
+        if !close || empty || state.operands.len() != base + 1 { fail .Malformed }
+        state.operators.truncate(top)
+        let child = pop_operand(mut state)?
+        if child.depth >= FORMULA_DEPTH { fail .Depth }
+        state.operands.push(ParsedOperand { depth: child.depth + 1, ..child })
+        return
+    }
+    if empty && (!close || state.operands.len() > base) {
+        push_operand(mut state, .Literal(.Blank), 0, .None)?
+    }
+    if !close { return }
+    let call = state.operators.pop() catch { NotFound {} => fail .Malformed }
+    let depth: u32 = 1
+    let args: Vec<u32> = []
+    for i in base..state.operands.len() {
+        let item = state.operands[i]
+        depth = std.num.max(depth, item.depth + 1)
+        args.push(item.index)
+    }
+    state.operands.truncate(base)
+    if call.callee is .Some(callee) {
+        depth = std.num.max(depth, callee.depth + 1)
+        push_operand(mut state, .Invoke { callee: callee.index, args }, depth, .None)?
+    } else {
+        push_operand(mut state, .Call { name: call.op, args }, depth, .None)?
+    }
+}
+
+priv fn array_constant(tokens: Vec<Lexeme>, mut at: u64) -> Value fails { SyntaxIssue } {
+    if at >= tokens.len() { fail .Malformed }
+    let negate = tokens[at] is .Op("-")
+    if negate || tokens[at] is .Op("+") {
+        at += 1
+        if at >= tokens.len() || !(tokens[at] is .Decimal(_)) { fail .Malformed }
+    }
+    let value = formula_constant(tokens[at])?
+    at += 1
+    if negate && value is .Number(x) { return .Number(-x) }
+    value
+}
+
+priv fn parse_array(mut state: ParseState, tokens: Vec<Lexeme>, mut at: u64) fails { SyntaxIssue } {
+    let width: u32 = 0
+    let height: u32 = 1
+    let cols: u32 = 0
+    let items: Vec<u32> = []
+    while at < tokens.len() {
+        if items.len() >= ARRAY_ELEMENT_LIMIT { fail .Limit }
+        let value = array_constant(tokens, mut at)?
+        items.push(emit_formula_node(mut state, .Literal(value))?)
+        cols += 1
+        if at >= tokens.len() { fail .Malformed }
+        let separator = tokens[at]
+        at += 1
+        if separator is .Op(",") { continue }
+        if width == 0 { width = cols }
+        if width != cols { fail .Malformed }
+        if separator is .Op("}") {
+            push_operand(mut state, .Array { height, width, items }, 0, .None)?
+            return
+        }
+        if !(separator is .Op(";")) { fail .Malformed }
+        height += 1
+        cols = 0
+    }
+    fail .Malformed
+}
+
+priv fn parse_formula_tokens(tokens: Vec<Lexeme>, catalog: Vec<Sheet>, allow_invoke: bool) -> Plan fails { SyntaxIssue } {
+    let state = ParseState {}
+    let at: u64 = 0
+    let expect = true
+    while at < tokens.len() {
+        let token = tokens[at]
+        at += 1
+        if token is .Op(")") | .Op(",") {
+            let close = token is .Op(")")
+            finish_argument(mut state, close, expect)?
+            expect = !close
+            continue
+        }
+        if allow_invoke && (expect && token is .LocalCall(_) ||
+            !expect && token is .Op("(") && at >= 2 && tokens[at - 2] is .Op(")")) {
+            let callee = if token is .LocalCall(name) {
+                ParsedOperand { index: emit_formula_node(mut state, .Local(name.clone()))?, depth: 0 }
+            } else {
+                pop_operand(mut state)?
+            }
+            let base = state.operands.len()
+            push_pending(mut state, PendingOp { op: "", priority: 0, base, callee: .Some(callee) })?
+            expect = true
+            continue
+        }
+        if !expect {
+            let .Op(op) = token else { fail .Malformed }
+            if op == "#" || op == "%" {
+                if op == "%" { reduce_operators(mut state, 6)? }
+                apply_prefix(mut state, op)?
+                continue
+            }
+            let priority = binary_priority(op)?
+            reduce_operators(mut state, priority)?
+            push_pending(mut state, PendingOp { op: op.clone(), priority })?
+            expect = true
+            continue
+        }
+        if token is .Call(_) | .Op("(") {
+            let op = if token is .Call(name) { name.clone() } else { "" }
+            if op.is_empty() && token is .Call(_) { fail .Malformed }
+            let base = state.operands.len()
+            push_pending(mut state, PendingOp { op, priority: 0, base })?
+            continue
+        }
+        if token is .Op(op) && (op == "-" || op == "+" || op == "@") {
+            let priority: u8 = if op == "@" { 8 } else { 7 }
+            push_pending(mut state, PendingOp { op: op.clone(), priority, unary: true })?
+            continue
+        }
+        if token is .Op("{") {
+            parse_array(mut state, tokens, mut at)?
+        } else {
+            let atom = if token is .Sheet(name) {
+                if at >= tokens.len() { fail .Malformed }
+                let qualified = formula_atom(tokens[at], resolve_sheet(catalog, name))?
+                at += 1
+                qualified
+            } else {
+                formula_atom(token, .Some(0))?
+            }
+            push_operand(mut state, move atom.node, 0, atom.endpoint)?
+        }
+        expect = false
+    }
+    if expect { fail .Malformed }
+    reduce_operators(mut state, 1)?
+    if !state.operators.is_empty() || state.operands.len() != 1 { fail .Malformed }
+    let mentions: Vec<Mention> = []
+    for node in state.nodes {
+        if node is .Reference(span) { mentions.push(span) }
+    }
+    Plan { nodes: state.nodes, root: state.operands[0].index, mentions }
+}

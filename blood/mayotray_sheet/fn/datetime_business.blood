@@ -1,0 +1,103 @@
+namespace mayotray.sheet
+
+priv fn datetime_weekend(arg: Arg) -> Result<[bool; 7], Value> {
+    if arg.ranged || arg.values.len() != 1 { return .Err(.Error("#VALUE!")) }
+    let mask = [false, false, false, false, false, false, false]
+    match arg.values[0] {
+        .Text(s) => {
+            if s.len() != 7 { return .Err(.Error("#VALUE!")) }
+            for i in 0..7 {
+                if s.byte(i) != '0' && s.byte(i) != '1' { return .Err(.Error("#VALUE!")) }
+                mask[i] = s.byte(i) == '1'
+            }
+        }
+        .Number(n) => {
+            let code = n.trunc()
+            if (n - code).abs() > std.f64.EPSILON { return .Err(.Error("#NUM!")) }
+            if code >= 1.0 && code <= 7.0 {
+                mask[(code.to_u64() + 4) % 7] = true
+                mask[(code.to_u64() + 5) % 7] = true
+            } else if code >= 11.0 && code <= 17.0 {
+                mask[(code.to_u64() - 5) % 7] = true
+            } else {
+                return .Err(.Error("#NUM!"))
+            }
+        }
+        .Blank => return .Err(.Error("#NUM!"))
+        .Error(code) => return .Err(.Error(code.clone()))
+        _ => return .Err(.Error("#VALUE!"))
+    }
+    .Ok(mask)
+}
+
+priv fn datetime_network(a: i64, b: i64, mask: [bool; 7], weekly: i64, holidays: Set<i64>) -> Value {
+    if !datetime_valid(a) || !datetime_valid(b) { return .Error("#NUM!") }
+    let first = std.num.min(a, b)
+    let last = std.num.max(a, b)
+    let length = last - first + 1
+    let count = length / 7 * weekly
+    for offset in 0..(length % 7) {
+        if !mask[datetime_weekday(first + offset).to_u64()] { count += 1 }
+    }
+    for day in holidays.items_view() {
+        if day >= first && day <= last { count -= 1 }
+    }
+    .Number(if a > b { -count.to_f64() } else { count.to_f64() })
+}
+
+priv fn datetime_workday(start: i64, delta: i64, mask: [bool; 7], weekly: i64,
+                         holidays: Set<i64>, mut work: u64) -> Value fails { Refusal } {
+    if weekly == 0 { return .Error("#VALUE!") }
+    if delta < DATETIME_FIRST_SERIAL - start || delta > LAST_DATE_SERIAL - start { return .Error("#NUM!") }
+    let direction: i64 = if delta < 0 { -1 } else { 1 }
+    let remaining = delta * direction
+    let day = start
+    if remaining > weekly {
+        let weeks = (remaining - 1) / weekly
+        day += direction * 7 * weeks
+        if !datetime_valid(day) { return .Error("#NUM!") }
+        remaining -= weekly * weeks
+        for holiday in holidays.items_view() {
+            if (holiday - start) * direction > 0 && (day - holiday) * direction >= 0 { remaining += 1 }
+        }
+    }
+    while remaining > 0 {
+        charge(mut work, 1)?
+        day += direction
+        if !datetime_valid(day) { return .Error("#NUM!") }
+        if !mask[datetime_weekday(day).to_u64()] && !holidays.contains(day) { remaining -= 1 }
+    }
+    .Number(day.to_f64())
+}
+
+priv fn datetime_business(name: str, args: Vec<Arg>, a: i64, b: i64, mut work: u64,
+                          mut elements: u64) -> Value fails { Refusal } {
+    let intl = name.ends_with(".INTL")
+    let weekend = [false, false, false, false, false, true, true]
+    if intl && args.len() >= 3 && !datetime_omitted(args[2]) {
+        match datetime_weekend(args[2]) {
+            .Ok(mask) => weekend = mask
+            .Err(e) => return e.clone()
+        }
+    }
+    let weekly: i64 = 0
+    for off in weekend { if !off { weekly += 1 } }
+    let holidays = Set.new<i64>()
+    let index: u64 = if intl { 3 } else { 2 }
+    if args.len() > index && !datetime_omitted(args[index]) {
+        charge(mut work, args[index].values.len())?
+        for v in args[index].values {
+            if v is .Blank && args[index].ranged && args[index].reference.is_some() { continue }
+            if v is .Error(_) { return v.clone() }
+            let .Number(n) = v else { return .Error("#VALUE!") }
+            let day = n.floor().to_i64()
+            if !datetime_valid(day) { return .Error("#NUM!") }
+            if !weekend[datetime_weekday(day).to_u64()] && holidays.insert(day) {
+                reserve_elements(mut elements, 1)?
+            }
+        }
+        charge(mut work, holidays.len())?
+    }
+    if name.starts_with("NETWORK") { return datetime_network(a, b, weekend, weekly, holidays) }
+    datetime_workday(a, b, weekend, weekly, holidays, mut work)?
+}

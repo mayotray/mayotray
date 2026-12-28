@@ -1,0 +1,2853 @@
+[
+  {
+    "name": "mayotray.inventory.inspect",
+    "description": "Count journal events and bins; use inventory.stock for balance summaries of the bins referenced by the journal. Page bin summaries without returning lots or the journal.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source","limit","skip"],
+      "properties": {
+        "source": {"$ref": "#/$defs/Source"},
+        "limit": {"type": "integer","minimum": 1,"maximum": 256},
+        "skip": {"type": "integer","minimum": 0,"maximum": 9007199254740991}
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "I64": {"type": "string","pattern": "^(0|-?[1-9][0-9]{0,18})$"},
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","snapshot"],
+              "properties": {"kind": {"const": "snapshot"},"snapshot": {"$ref": "#/$defs/Snapshot"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","document","at","proofRef"],
+              "properties": {
+                "kind": {"const": "history"},
+                "document": {"type": "string","minLength": 1,"maxLength": 256},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind","id"],
+                  "properties": {
+                    "kind": {"enum": ["revision","cut","tag"]},
+                    "id": {"type": "string","minLength": 1,"maxLength": 256}
+                  }
+                },
+                "proofRef": {"type": "string","minLength": 1,"maxLength": 1024}
+              }
+            }
+          ]
+        },
+        "Policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","location","onOrder","safetyStock","reorderPoint","reorderQuantity"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "location": {"type": "string","minLength": 1,"maxLength": 128},
+            "onOrder": {"$ref": "#/$defs/I64"},
+            "safetyStock": {"$ref": "#/$defs/I64"},
+            "reorderPoint": {"$ref": "#/$defs/I64"},
+            "reorderQuantity": {"$ref": "#/$defs/I64"}
+          }
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["engine","schema","tx","events"],
+          "properties": {
+            "engine": {"const": "mayotray.inventory/1"},
+            "schema": {"const": 1},
+            "tx": {"$ref": "#/$defs/Tx"},
+            "events": {"type": "array","items": {"$ref": "#/$defs/Event"},"maxItems": 2048}
+          }
+        },
+        "Event": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","location","quantity","currency","unitCost","expiresUtc","serial"],
+              "properties": {
+                "action": {"const": "receive"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "currency": {"type": "string","pattern": "^[A-Z]{3}$"},
+                "unitCost": {"$ref": "#/$defs/I64"},
+                "expiresUtc": {"oneOf": [{"$ref": "#/$defs/I64"},{"type": "null"}]},
+                "serial": {"oneOf": [{"type": "string","minLength": 1,"maxLength": 128},{"type": "null"}]}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","lotId","from","to","quantity"],
+              "properties": {
+                "action": {"const": "transfer"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "lotId": {"type": "string","minLength": 1,"maxLength": 128},
+                "from": {"type": "string","minLength": 1,"maxLength": 128},
+                "to": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","lotId","location","delta"],
+              "properties": {
+                "action": {"const": "adjust"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "lotId": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "delta": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","location","quantity","allowBackorder"],
+              "properties": {
+                "action": {"const": "reserve"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "allowBackorder": {"oneOf": [{"type": "boolean"},{"type": "null"}]}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","reservationId","quantity"],
+              "properties": {
+                "action": {"const": "release"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "reservationId": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "action",
+                "id",
+                "sku",
+                "location",
+                "quantity",
+                "reservationId",
+                "method",
+                "atUtc",
+                "cogsAccount",
+                "inventoryAccount"
+              ],
+              "properties": {
+                "action": {"const": "ship"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "reservationId": {"oneOf": [{"type": "string","minLength": 1,"maxLength": 128},{"type": "null"}]},
+                "method": {"enum": ["fifo","fefo"]},
+                "atUtc": {"$ref": "#/$defs/I64"},
+                "cogsAccount": {"type": "string","minLength": 1,"maxLength": 128},
+                "inventoryAccount": {"type": "string","minLength": 1,"maxLength": 128}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","components"],
+              "properties": {
+                "action": {"const": "setRecipe"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "components": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["sku","quantity"],
+                    "properties": {
+                      "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                      "quantity": {"$ref": "#/$defs/I64"}
+                    }
+                  },
+                  "maxItems": 64
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","policy"],
+              "properties": {
+                "action": {"const": "setReorder"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "policy": {"$ref": "#/$defs/Policy"}
+              }
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tx","eventCount","binCount","total","omitted","rows"],
+      "properties": {
+        "tx": {"$ref": "#/$defs/Tx"},
+        "eventCount": {"type": "integer","minimum": 0,"maximum": 2048},
+        "binCount": {"type": "integer","minimum": 0,"maximum": 4096},
+        "total": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "omitted": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "rows": {"type": "array","items": {"$ref": "#/$defs/StockSummary"},"maxItems": 256}
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "I64": {"type": "string","pattern": "^(0|-?[1-9][0-9]{0,18})$"},
+        "StockSummary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","location","onHand","reserved","available"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "location": {"type": "string","minLength": 1,"maxLength": 128},
+            "onHand": {"$ref": "#/$defs/I64"},
+            "reserved": {"$ref": "#/$defs/I64"},
+            "available": {"$ref": "#/$defs/I64"}
+          }
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.inventory.audit",
+    "description": "Use inventory.validate, stock and checkReorders plus optional inventory.explode builds. Distinguish negative on-hand from allowed backorders; reorder and build shortages are findings. Clean considers all findings.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source","limit","skip"],
+      "properties": {
+        "source": {"$ref": "#/$defs/Source"},
+        "limit": {"type": "integer","minimum": 1,"maximum": 256},
+        "skip": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "builds": {"type": "array","items": {"$ref": "#/$defs/Build"},"maxItems": 16}
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "I64": {"type": "string","pattern": "^(0|-?[1-9][0-9]{0,18})$"},
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","snapshot"],
+              "properties": {"kind": {"const": "snapshot"},"snapshot": {"$ref": "#/$defs/Snapshot"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","document","at","proofRef"],
+              "properties": {
+                "kind": {"const": "history"},
+                "document": {"type": "string","minLength": 1,"maxLength": 256},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind","id"],
+                  "properties": {
+                    "kind": {"enum": ["revision","cut","tag"]},
+                    "id": {"type": "string","minLength": 1,"maxLength": 256}
+                  }
+                },
+                "proofRef": {"type": "string","minLength": 1,"maxLength": 1024}
+              }
+            }
+          ]
+        },
+        "StockKey": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","location"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "location": {"type": "string","minLength": 1,"maxLength": 128}
+          }
+        },
+        "Build": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["key","units"],
+          "properties": {"key": {"$ref": "#/$defs/StockKey"},"units": {"$ref": "#/$defs/I64"}}
+        },
+        "Policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","location","onOrder","safetyStock","reorderPoint","reorderQuantity"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "location": {"type": "string","minLength": 1,"maxLength": 128},
+            "onOrder": {"$ref": "#/$defs/I64"},
+            "safetyStock": {"$ref": "#/$defs/I64"},
+            "reorderPoint": {"$ref": "#/$defs/I64"},
+            "reorderQuantity": {"$ref": "#/$defs/I64"}
+          }
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["engine","schema","tx","events"],
+          "properties": {
+            "engine": {"const": "mayotray.inventory/1"},
+            "schema": {"const": 1},
+            "tx": {"$ref": "#/$defs/Tx"},
+            "events": {"type": "array","items": {"$ref": "#/$defs/Event"},"maxItems": 2048}
+          }
+        },
+        "Event": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","location","quantity","currency","unitCost","expiresUtc","serial"],
+              "properties": {
+                "action": {"const": "receive"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "currency": {"type": "string","pattern": "^[A-Z]{3}$"},
+                "unitCost": {"$ref": "#/$defs/I64"},
+                "expiresUtc": {"oneOf": [{"$ref": "#/$defs/I64"},{"type": "null"}]},
+                "serial": {"oneOf": [{"type": "string","minLength": 1,"maxLength": 128},{"type": "null"}]}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","lotId","from","to","quantity"],
+              "properties": {
+                "action": {"const": "transfer"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "lotId": {"type": "string","minLength": 1,"maxLength": 128},
+                "from": {"type": "string","minLength": 1,"maxLength": 128},
+                "to": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","lotId","location","delta"],
+              "properties": {
+                "action": {"const": "adjust"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "lotId": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "delta": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","location","quantity","allowBackorder"],
+              "properties": {
+                "action": {"const": "reserve"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "allowBackorder": {"oneOf": [{"type": "boolean"},{"type": "null"}]}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","reservationId","quantity"],
+              "properties": {
+                "action": {"const": "release"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "reservationId": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "action",
+                "id",
+                "sku",
+                "location",
+                "quantity",
+                "reservationId",
+                "method",
+                "atUtc",
+                "cogsAccount",
+                "inventoryAccount"
+              ],
+              "properties": {
+                "action": {"const": "ship"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "reservationId": {"oneOf": [{"type": "string","minLength": 1,"maxLength": 128},{"type": "null"}]},
+                "method": {"enum": ["fifo","fefo"]},
+                "atUtc": {"$ref": "#/$defs/I64"},
+                "cogsAccount": {"type": "string","minLength": 1,"maxLength": 128},
+                "inventoryAccount": {"type": "string","minLength": 1,"maxLength": 128}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","components"],
+              "properties": {
+                "action": {"const": "setRecipe"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "components": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["sku","quantity"],
+                    "properties": {
+                      "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                      "quantity": {"$ref": "#/$defs/I64"}
+                    }
+                  },
+                  "maxItems": 64
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","policy"],
+              "properties": {
+                "action": {"const": "setReorder"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "policy": {"$ref": "#/$defs/Policy"}
+              }
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "$ref": "#/$defs/Audit",
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "I64": {"type": "string","pattern": "^(0|-?[1-9][0-9]{0,18})$"},
+        "StockKey": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","location"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "location": {"type": "string","minLength": 1,"maxLength": 128}
+          }
+        },
+        "StockSummary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","location","onHand","reserved","available"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "location": {"type": "string","minLength": 1,"maxLength": 128},
+            "onHand": {"$ref": "#/$defs/I64"},
+            "reserved": {"$ref": "#/$defs/I64"},
+            "available": {"$ref": "#/$defs/I64"}
+          }
+        },
+        "Policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","location","onOrder","safetyStock","reorderPoint","reorderQuantity"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "location": {"type": "string","minLength": 1,"maxLength": 128},
+            "onOrder": {"$ref": "#/$defs/I64"},
+            "safetyStock": {"$ref": "#/$defs/I64"},
+            "reorderPoint": {"$ref": "#/$defs/I64"},
+            "reorderQuantity": {"$ref": "#/$defs/I64"}
+          }
+        },
+        "Reorder": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["policy","available","projected","quantity"],
+          "properties": {
+            "policy": {"$ref": "#/$defs/Policy"},
+            "available": {"$ref": "#/$defs/I64"},
+            "projected": {"$ref": "#/$defs/I64"},
+            "quantity": {"$ref": "#/$defs/I64"}
+          }
+        },
+        "Requirement": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","required","available","shortage"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "required": {"$ref": "#/$defs/I64"},
+            "available": {"$ref": "#/$defs/I64"},
+            "shortage": {"$ref": "#/$defs/I64"}
+          }
+        },
+        "Audit": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tx","clean","total","omitted","rows"],
+          "properties": {
+            "tx": {"$ref": "#/$defs/Tx"},
+            "clean": {"type": "boolean"},
+            "total": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+            "omitted": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+            "rows": {
+              "type": "array",
+              "items": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind","operation","code"],
+                    "properties": {
+                      "kind": {"const": "refusal"},
+                      "operation": {"enum": ["validate","checkReorders"]},
+                      "code": {"type": "string","minLength": 1,"maxLength": 64}
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind","operation","code","key"],
+                    "properties": {
+                      "kind": {"const": "refusal"},
+                      "operation": {"const": "stock"},
+                      "code": {"type": "string","minLength": 1,"maxLength": 64},
+                      "key": {"$ref": "#/$defs/StockKey"}
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind","operation","code","buildIndex"],
+                    "properties": {
+                      "kind": {"const": "refusal"},
+                      "operation": {"const": "explode"},
+                      "code": {"type": "string","minLength": 1,"maxLength": 64},
+                      "buildIndex": {"type": "integer","minimum": 0,"maximum": 15}
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind","stock"],
+                    "properties": {"kind": {"enum": ["negativeOnHand","backorder"]},"stock": {"$ref": "#/$defs/StockSummary"}}
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind","reorder"],
+                    "properties": {"kind": {"const": "reorder"},"reorder": {"$ref": "#/$defs/Reorder"}}
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind","buildIndex","requirement"],
+                    "properties": {
+                      "kind": {"const": "bomShortage"},
+                      "buildIndex": {"type": "integer","minimum": 0,"maximum": 15},
+                      "requirement": {"$ref": "#/$defs/Requirement"}
+                    }
+                  }
+                ]
+              },
+              "maxItems": 256
+            }
+          }
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.inventory.trace",
+    "description": "Read inventory.stock and page lots, reservations and journal events associated with a SKU and location. An optional lot or event selector narrows direct journal evidence; it does not infer shipment allocation.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source","limit","skip","key"],
+      "properties": {
+        "source": {"$ref": "#/$defs/Source"},
+        "limit": {"type": "integer","minimum": 1,"maximum": 256},
+        "skip": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "key": {"$ref": "#/$defs/StockKey"},
+        "lotId": {"type": "string","minLength": 1,"maxLength": 128},
+        "eventId": {"type": "string","minLength": 1,"maxLength": 128}
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "I64": {"type": "string","pattern": "^(0|-?[1-9][0-9]{0,18})$"},
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","snapshot"],
+              "properties": {"kind": {"const": "snapshot"},"snapshot": {"$ref": "#/$defs/Snapshot"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","document","at","proofRef"],
+              "properties": {
+                "kind": {"const": "history"},
+                "document": {"type": "string","minLength": 1,"maxLength": 256},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind","id"],
+                  "properties": {
+                    "kind": {"enum": ["revision","cut","tag"]},
+                    "id": {"type": "string","minLength": 1,"maxLength": 256}
+                  }
+                },
+                "proofRef": {"type": "string","minLength": 1,"maxLength": 1024}
+              }
+            }
+          ]
+        },
+        "StockKey": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","location"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "location": {"type": "string","minLength": 1,"maxLength": 128}
+          }
+        },
+        "Policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","location","onOrder","safetyStock","reorderPoint","reorderQuantity"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "location": {"type": "string","minLength": 1,"maxLength": 128},
+            "onOrder": {"$ref": "#/$defs/I64"},
+            "safetyStock": {"$ref": "#/$defs/I64"},
+            "reorderPoint": {"$ref": "#/$defs/I64"},
+            "reorderQuantity": {"$ref": "#/$defs/I64"}
+          }
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["engine","schema","tx","events"],
+          "properties": {
+            "engine": {"const": "mayotray.inventory/1"},
+            "schema": {"const": 1},
+            "tx": {"$ref": "#/$defs/Tx"},
+            "events": {"type": "array","items": {"$ref": "#/$defs/Event"},"maxItems": 2048}
+          }
+        },
+        "Event": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","location","quantity","currency","unitCost","expiresUtc","serial"],
+              "properties": {
+                "action": {"const": "receive"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "currency": {"type": "string","pattern": "^[A-Z]{3}$"},
+                "unitCost": {"$ref": "#/$defs/I64"},
+                "expiresUtc": {"oneOf": [{"$ref": "#/$defs/I64"},{"type": "null"}]},
+                "serial": {"oneOf": [{"type": "string","minLength": 1,"maxLength": 128},{"type": "null"}]}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","lotId","from","to","quantity"],
+              "properties": {
+                "action": {"const": "transfer"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "lotId": {"type": "string","minLength": 1,"maxLength": 128},
+                "from": {"type": "string","minLength": 1,"maxLength": 128},
+                "to": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","lotId","location","delta"],
+              "properties": {
+                "action": {"const": "adjust"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "lotId": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "delta": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","location","quantity","allowBackorder"],
+              "properties": {
+                "action": {"const": "reserve"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "allowBackorder": {"oneOf": [{"type": "boolean"},{"type": "null"}]}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","reservationId","quantity"],
+              "properties": {
+                "action": {"const": "release"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "reservationId": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "action",
+                "id",
+                "sku",
+                "location",
+                "quantity",
+                "reservationId",
+                "method",
+                "atUtc",
+                "cogsAccount",
+                "inventoryAccount"
+              ],
+              "properties": {
+                "action": {"const": "ship"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "reservationId": {"oneOf": [{"type": "string","minLength": 1,"maxLength": 128},{"type": "null"}]},
+                "method": {"enum": ["fifo","fefo"]},
+                "atUtc": {"$ref": "#/$defs/I64"},
+                "cogsAccount": {"type": "string","minLength": 1,"maxLength": 128},
+                "inventoryAccount": {"type": "string","minLength": 1,"maxLength": 128}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","components"],
+              "properties": {
+                "action": {"const": "setRecipe"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "components": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["sku","quantity"],
+                    "properties": {
+                      "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                      "quantity": {"$ref": "#/$defs/I64"}
+                    }
+                  },
+                  "maxItems": 64
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","policy"],
+              "properties": {
+                "action": {"const": "setReorder"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "policy": {"$ref": "#/$defs/Policy"}
+              }
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tx","stock","total","omitted","rows"],
+      "properties": {
+        "tx": {"$ref": "#/$defs/Tx"},
+        "stock": {"$ref": "#/$defs/StockSummary"},
+        "total": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "omitted": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "rows": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind","lot"],
+                "properties": {"kind": {"const": "lot"},"lot": {"$ref": "#/$defs/Lot"}}
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind","reservation"],
+                "properties": {"kind": {"const": "reservation"},"reservation": {"$ref": "#/$defs/Reservation"}}
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind","event"],
+                "properties": {"kind": {"const": "event"},"event": {"$ref": "#/$defs/Event"}}
+              }
+            ]
+          },
+          "maxItems": 256
+        }
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "I64": {"type": "string","pattern": "^(0|-?[1-9][0-9]{0,18})$"},
+        "StockSummary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","location","onHand","reserved","available"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "location": {"type": "string","minLength": 1,"maxLength": 128},
+            "onHand": {"$ref": "#/$defs/I64"},
+            "reserved": {"$ref": "#/$defs/I64"},
+            "available": {"$ref": "#/$defs/I64"}
+          }
+        },
+        "Policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","location","onOrder","safetyStock","reorderPoint","reorderQuantity"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "location": {"type": "string","minLength": 1,"maxLength": 128},
+            "onOrder": {"$ref": "#/$defs/I64"},
+            "safetyStock": {"$ref": "#/$defs/I64"},
+            "reorderPoint": {"$ref": "#/$defs/I64"},
+            "reorderQuantity": {"$ref": "#/$defs/I64"}
+          }
+        },
+        "Event": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","location","quantity","currency","unitCost","expiresUtc","serial"],
+              "properties": {
+                "action": {"const": "receive"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "currency": {"type": "string","pattern": "^[A-Z]{3}$"},
+                "unitCost": {"$ref": "#/$defs/I64"},
+                "expiresUtc": {"oneOf": [{"$ref": "#/$defs/I64"},{"type": "null"}]},
+                "serial": {"oneOf": [{"type": "string","minLength": 1,"maxLength": 128},{"type": "null"}]}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","lotId","from","to","quantity"],
+              "properties": {
+                "action": {"const": "transfer"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "lotId": {"type": "string","minLength": 1,"maxLength": 128},
+                "from": {"type": "string","minLength": 1,"maxLength": 128},
+                "to": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","lotId","location","delta"],
+              "properties": {
+                "action": {"const": "adjust"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "lotId": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "delta": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","location","quantity","allowBackorder"],
+              "properties": {
+                "action": {"const": "reserve"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "allowBackorder": {"oneOf": [{"type": "boolean"},{"type": "null"}]}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","reservationId","quantity"],
+              "properties": {
+                "action": {"const": "release"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "reservationId": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "action",
+                "id",
+                "sku",
+                "location",
+                "quantity",
+                "reservationId",
+                "method",
+                "atUtc",
+                "cogsAccount",
+                "inventoryAccount"
+              ],
+              "properties": {
+                "action": {"const": "ship"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "reservationId": {"oneOf": [{"type": "string","minLength": 1,"maxLength": 128},{"type": "null"}]},
+                "method": {"enum": ["fifo","fefo"]},
+                "atUtc": {"$ref": "#/$defs/I64"},
+                "cogsAccount": {"type": "string","minLength": 1,"maxLength": 128},
+                "inventoryAccount": {"type": "string","minLength": 1,"maxLength": 128}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","components"],
+              "properties": {
+                "action": {"const": "setRecipe"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "components": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["sku","quantity"],
+                    "properties": {
+                      "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                      "quantity": {"$ref": "#/$defs/I64"}
+                    }
+                  },
+                  "maxItems": 64
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","policy"],
+              "properties": {
+                "action": {"const": "setReorder"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "policy": {"$ref": "#/$defs/Policy"}
+              }
+            }
+          ]
+        },
+        "Lot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["lotId","quantity","unitCost","currency","expiresUtc","serial"],
+          "properties": {
+            "lotId": {"type": "string","minLength": 1,"maxLength": 128},
+            "quantity": {"$ref": "#/$defs/I64"},
+            "unitCost": {"$ref": "#/$defs/I64"},
+            "currency": {"type": "string","pattern": "^[A-Z]{3}$"},
+            "expiresUtc": {"oneOf": [{"$ref": "#/$defs/I64"},{"type": "null"}]},
+            "serial": {"oneOf": [{"type": "string","minLength": 1,"maxLength": 128},{"type": "null"}]}
+          }
+        },
+        "Reservation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id","quantity"],
+          "properties": {"id": {"type": "string","minLength": 1,"maxLength": 128},"quantity": {"$ref": "#/$defs/I64"}}
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.inventory.impact",
+    "description": "Use inventory.stock, optional inventory.explode units, and optional detached inventory.apply edits. Compare stock and BOM requirements and page native shipment valuation for the selected bin.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source","limit","skip","key"],
+      "properties": {
+        "source": {"$ref": "#/$defs/Source"},
+        "limit": {"type": "integer","minimum": 1,"maximum": 256},
+        "skip": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "key": {"$ref": "#/$defs/StockKey"},
+        "units": {"$ref": "#/$defs/I64"},
+        "ctx": {"$ref": "#/$defs/Ctx"},
+        "edits": {"$ref": "#/$defs/Edits"}
+      },
+      "dependentRequired": {"edits": ["ctx"],"ctx": ["edits"]},
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "I64": {"type": "string","pattern": "^(0|-?[1-9][0-9]{0,18})$"},
+        "Ctx": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["clockMs","seed","timeZone","tzVersion"],
+          "properties": {
+            "clockMs": {"$ref": "#/$defs/I64"},
+            "seed": {"type": "string","pattern": "^(0|[1-9][0-9]{0,18})$"},
+            "timeZone": {"const": "UTC"},
+            "tzVersion": {"const": "2026e"}
+          }
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","snapshot"],
+              "properties": {"kind": {"const": "snapshot"},"snapshot": {"$ref": "#/$defs/Snapshot"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","document","at","proofRef"],
+              "properties": {
+                "kind": {"const": "history"},
+                "document": {"type": "string","minLength": 1,"maxLength": 256},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind","id"],
+                  "properties": {
+                    "kind": {"enum": ["revision","cut","tag"]},
+                    "id": {"type": "string","minLength": 1,"maxLength": 256}
+                  }
+                },
+                "proofRef": {"type": "string","minLength": 1,"maxLength": 1024}
+              }
+            }
+          ]
+        },
+        "StockKey": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","location"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "location": {"type": "string","minLength": 1,"maxLength": 128}
+          }
+        },
+        "Policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","location","onOrder","safetyStock","reorderPoint","reorderQuantity"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "location": {"type": "string","minLength": 1,"maxLength": 128},
+            "onOrder": {"$ref": "#/$defs/I64"},
+            "safetyStock": {"$ref": "#/$defs/I64"},
+            "reorderPoint": {"$ref": "#/$defs/I64"},
+            "reorderQuantity": {"$ref": "#/$defs/I64"}
+          }
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["engine","schema","tx","events"],
+          "properties": {
+            "engine": {"const": "mayotray.inventory/1"},
+            "schema": {"const": 1},
+            "tx": {"$ref": "#/$defs/Tx"},
+            "events": {"type": "array","items": {"$ref": "#/$defs/Event"},"maxItems": 2048}
+          }
+        },
+        "Event": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","location","quantity","currency","unitCost","expiresUtc","serial"],
+              "properties": {
+                "action": {"const": "receive"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "currency": {"type": "string","pattern": "^[A-Z]{3}$"},
+                "unitCost": {"$ref": "#/$defs/I64"},
+                "expiresUtc": {"oneOf": [{"$ref": "#/$defs/I64"},{"type": "null"}]},
+                "serial": {"oneOf": [{"type": "string","minLength": 1,"maxLength": 128},{"type": "null"}]}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","lotId","from","to","quantity"],
+              "properties": {
+                "action": {"const": "transfer"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "lotId": {"type": "string","minLength": 1,"maxLength": 128},
+                "from": {"type": "string","minLength": 1,"maxLength": 128},
+                "to": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","lotId","location","delta"],
+              "properties": {
+                "action": {"const": "adjust"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "lotId": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "delta": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","location","quantity","allowBackorder"],
+              "properties": {
+                "action": {"const": "reserve"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "allowBackorder": {"oneOf": [{"type": "boolean"},{"type": "null"}]}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","reservationId","quantity"],
+              "properties": {
+                "action": {"const": "release"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "reservationId": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "action",
+                "id",
+                "sku",
+                "location",
+                "quantity",
+                "reservationId",
+                "method",
+                "atUtc",
+                "cogsAccount",
+                "inventoryAccount"
+              ],
+              "properties": {
+                "action": {"const": "ship"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "reservationId": {"oneOf": [{"type": "string","minLength": 1,"maxLength": 128},{"type": "null"}]},
+                "method": {"enum": ["fifo","fefo"]},
+                "atUtc": {"$ref": "#/$defs/I64"},
+                "cogsAccount": {"type": "string","minLength": 1,"maxLength": 128},
+                "inventoryAccount": {"type": "string","minLength": 1,"maxLength": 128}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","components"],
+              "properties": {
+                "action": {"const": "setRecipe"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "components": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["sku","quantity"],
+                    "properties": {
+                      "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                      "quantity": {"$ref": "#/$defs/I64"}
+                    }
+                  },
+                  "maxItems": 64
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","policy"],
+              "properties": {
+                "action": {"const": "setReorder"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "policy": {"$ref": "#/$defs/Policy"}
+              }
+            }
+          ]
+        },
+        "Edit": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","location","quantity","currency","unitCost"],
+              "properties": {
+                "action": {"const": "receive"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "currency": {"type": "string","pattern": "^[A-Z]{3}$"},
+                "unitCost": {"$ref": "#/$defs/I64"},
+                "expiresUtc": {"oneOf": [{"$ref": "#/$defs/I64"},{"type": "null"}]},
+                "serial": {"oneOf": [{"type": "string","minLength": 1,"maxLength": 128},{"type": "null"}]}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","lotId","from","to","quantity"],
+              "properties": {
+                "action": {"const": "transfer"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "lotId": {"type": "string","minLength": 1,"maxLength": 128},
+                "from": {"type": "string","minLength": 1,"maxLength": 128},
+                "to": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","lotId","location","delta"],
+              "properties": {
+                "action": {"const": "adjust"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "lotId": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "delta": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","location","quantity"],
+              "properties": {
+                "action": {"const": "reserve"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "allowBackorder": {"oneOf": [{"type": "boolean"},{"type": "null"}]}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","reservationId","quantity"],
+              "properties": {
+                "action": {"const": "release"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "reservationId": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","location","quantity","method","atUtc","cogsAccount","inventoryAccount"],
+              "properties": {
+                "action": {"const": "ship"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "reservationId": {"oneOf": [{"type": "string","minLength": 1,"maxLength": 128},{"type": "null"}]},
+                "method": {"enum": ["fifo","fefo"]},
+                "atUtc": {"$ref": "#/$defs/I64"},
+                "cogsAccount": {"type": "string","minLength": 1,"maxLength": 128},
+                "inventoryAccount": {"type": "string","minLength": 1,"maxLength": 128}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","components"],
+              "properties": {
+                "action": {"const": "setRecipe"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "components": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["sku","quantity"],
+                    "properties": {
+                      "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                      "quantity": {"$ref": "#/$defs/I64"}
+                    }
+                  },
+                  "maxItems": 64
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","policy"],
+              "properties": {
+                "action": {"const": "setReorder"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "policy": {"$ref": "#/$defs/Policy"}
+              }
+            }
+          ]
+        },
+        "Edits": {"type": "array","items": {"$ref": "#/$defs/Edit"},"maxItems": 128}
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tx","before","after","beforeMaxBuildable","afterMaxBuildable","total","omitted","rows"],
+      "properties": {
+        "tx": {"$ref": "#/$defs/Tx"},
+        "before": {"$ref": "#/$defs/StockSummary"},
+        "after": {"$ref": "#/$defs/StockSummary"},
+        "beforeMaxBuildable": {"oneOf": [{"$ref": "#/$defs/I64"},{"type": "null"}]},
+        "afterMaxBuildable": {"oneOf": [{"$ref": "#/$defs/I64"},{"type": "null"}]},
+        "total": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "omitted": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "rows": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind","sku","before","after"],
+                "properties": {
+                  "kind": {"const": "requirement"},
+                  "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                  "before": {"oneOf": [{"$ref": "#/$defs/Requirement"},{"type": "null"}]},
+                  "after": {"oneOf": [{"$ref": "#/$defs/Requirement"},{"type": "null"}]}
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind","shipment"],
+                "properties": {"kind": {"const": "shipment"},"shipment": {"$ref": "#/$defs/Shipment"}}
+              }
+            ]
+          },
+          "maxItems": 256
+        }
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "I64": {"type": "string","pattern": "^(0|-?[1-9][0-9]{0,18})$"},
+        "StockSummary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","location","onHand","reserved","available"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "location": {"type": "string","minLength": 1,"maxLength": 128},
+            "onHand": {"$ref": "#/$defs/I64"},
+            "reserved": {"$ref": "#/$defs/I64"},
+            "available": {"$ref": "#/$defs/I64"}
+          }
+        },
+        "Lot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["lotId","quantity","unitCost","currency","expiresUtc","serial"],
+          "properties": {
+            "lotId": {"type": "string","minLength": 1,"maxLength": 128},
+            "quantity": {"$ref": "#/$defs/I64"},
+            "unitCost": {"$ref": "#/$defs/I64"},
+            "currency": {"type": "string","pattern": "^[A-Z]{3}$"},
+            "expiresUtc": {"oneOf": [{"$ref": "#/$defs/I64"},{"type": "null"}]},
+            "serial": {"oneOf": [{"type": "string","minLength": 1,"maxLength": 128},{"type": "null"}]}
+          }
+        },
+        "LedgerLine": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["accountId","amount","currency","side"],
+          "properties": {
+            "accountId": {"type": "string","minLength": 1,"maxLength": 128},
+            "amount": {"$ref": "#/$defs/I64"},
+            "currency": {"type": "string","pattern": "^[A-Z]{3}$"},
+            "side": {"enum": ["debit","credit"]}
+          }
+        },
+        "Shipment": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id","valuation","total","lines"],
+          "properties": {
+            "id": {"type": "string","minLength": 1,"maxLength": 128},
+            "valuation": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["amount","lot"],
+                "properties": {"amount": {"$ref": "#/$defs/I64"},"lot": {"$ref": "#/$defs/Lot"}}
+              },
+              "maxItems": 2048
+            },
+            "total": {"$ref": "#/$defs/I64"},
+            "lines": {"type": "array","items": {"$ref": "#/$defs/LedgerLine"},"maxItems": 2}
+          }
+        },
+        "Requirement": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","required","available","shortage"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "required": {"$ref": "#/$defs/I64"},
+            "available": {"$ref": "#/$defs/I64"},
+            "shortage": {"$ref": "#/$defs/I64"}
+          }
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.inventory.preview",
+    "description": "Use detached inventory.apply with explicit context and resolved transaction. Return the complete native MutationDiff, including shipment valuations and ledger lines, plus the resulting state’s inventory.audit projection.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source","limit","skip","ctx","edits"],
+      "properties": {
+        "source": {"$ref": "#/$defs/Source"},
+        "limit": {"type": "integer","minimum": 1,"maximum": 256},
+        "skip": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "ctx": {"$ref": "#/$defs/Ctx"},
+        "edits": {"$ref": "#/$defs/Edits"},
+        "builds": {"type": "array","items": {"$ref": "#/$defs/Build"},"maxItems": 16}
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "I64": {"type": "string","pattern": "^(0|-?[1-9][0-9]{0,18})$"},
+        "Ctx": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["clockMs","seed","timeZone","tzVersion"],
+          "properties": {
+            "clockMs": {"$ref": "#/$defs/I64"},
+            "seed": {"type": "string","pattern": "^(0|[1-9][0-9]{0,18})$"},
+            "timeZone": {"const": "UTC"},
+            "tzVersion": {"const": "2026e"}
+          }
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","snapshot"],
+              "properties": {"kind": {"const": "snapshot"},"snapshot": {"$ref": "#/$defs/Snapshot"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","document","at","proofRef"],
+              "properties": {
+                "kind": {"const": "history"},
+                "document": {"type": "string","minLength": 1,"maxLength": 256},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind","id"],
+                  "properties": {
+                    "kind": {"enum": ["revision","cut","tag"]},
+                    "id": {"type": "string","minLength": 1,"maxLength": 256}
+                  }
+                },
+                "proofRef": {"type": "string","minLength": 1,"maxLength": 1024}
+              }
+            }
+          ]
+        },
+        "StockKey": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","location"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "location": {"type": "string","minLength": 1,"maxLength": 128}
+          }
+        },
+        "Build": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["key","units"],
+          "properties": {"key": {"$ref": "#/$defs/StockKey"},"units": {"$ref": "#/$defs/I64"}}
+        },
+        "Policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","location","onOrder","safetyStock","reorderPoint","reorderQuantity"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "location": {"type": "string","minLength": 1,"maxLength": 128},
+            "onOrder": {"$ref": "#/$defs/I64"},
+            "safetyStock": {"$ref": "#/$defs/I64"},
+            "reorderPoint": {"$ref": "#/$defs/I64"},
+            "reorderQuantity": {"$ref": "#/$defs/I64"}
+          }
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["engine","schema","tx","events"],
+          "properties": {
+            "engine": {"const": "mayotray.inventory/1"},
+            "schema": {"const": 1},
+            "tx": {"$ref": "#/$defs/Tx"},
+            "events": {"type": "array","items": {"$ref": "#/$defs/Event"},"maxItems": 2048}
+          }
+        },
+        "Event": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","location","quantity","currency","unitCost","expiresUtc","serial"],
+              "properties": {
+                "action": {"const": "receive"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "currency": {"type": "string","pattern": "^[A-Z]{3}$"},
+                "unitCost": {"$ref": "#/$defs/I64"},
+                "expiresUtc": {"oneOf": [{"$ref": "#/$defs/I64"},{"type": "null"}]},
+                "serial": {"oneOf": [{"type": "string","minLength": 1,"maxLength": 128},{"type": "null"}]}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","lotId","from","to","quantity"],
+              "properties": {
+                "action": {"const": "transfer"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "lotId": {"type": "string","minLength": 1,"maxLength": 128},
+                "from": {"type": "string","minLength": 1,"maxLength": 128},
+                "to": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","lotId","location","delta"],
+              "properties": {
+                "action": {"const": "adjust"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "lotId": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "delta": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","location","quantity","allowBackorder"],
+              "properties": {
+                "action": {"const": "reserve"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "allowBackorder": {"oneOf": [{"type": "boolean"},{"type": "null"}]}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","reservationId","quantity"],
+              "properties": {
+                "action": {"const": "release"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "reservationId": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "action",
+                "id",
+                "sku",
+                "location",
+                "quantity",
+                "reservationId",
+                "method",
+                "atUtc",
+                "cogsAccount",
+                "inventoryAccount"
+              ],
+              "properties": {
+                "action": {"const": "ship"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "reservationId": {"oneOf": [{"type": "string","minLength": 1,"maxLength": 128},{"type": "null"}]},
+                "method": {"enum": ["fifo","fefo"]},
+                "atUtc": {"$ref": "#/$defs/I64"},
+                "cogsAccount": {"type": "string","minLength": 1,"maxLength": 128},
+                "inventoryAccount": {"type": "string","minLength": 1,"maxLength": 128}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","components"],
+              "properties": {
+                "action": {"const": "setRecipe"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "components": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["sku","quantity"],
+                    "properties": {
+                      "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                      "quantity": {"$ref": "#/$defs/I64"}
+                    }
+                  },
+                  "maxItems": 64
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","policy"],
+              "properties": {
+                "action": {"const": "setReorder"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "policy": {"$ref": "#/$defs/Policy"}
+              }
+            }
+          ]
+        },
+        "Edit": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","location","quantity","currency","unitCost"],
+              "properties": {
+                "action": {"const": "receive"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "currency": {"type": "string","pattern": "^[A-Z]{3}$"},
+                "unitCost": {"$ref": "#/$defs/I64"},
+                "expiresUtc": {"oneOf": [{"$ref": "#/$defs/I64"},{"type": "null"}]},
+                "serial": {"oneOf": [{"type": "string","minLength": 1,"maxLength": 128},{"type": "null"}]}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","lotId","from","to","quantity"],
+              "properties": {
+                "action": {"const": "transfer"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "lotId": {"type": "string","minLength": 1,"maxLength": 128},
+                "from": {"type": "string","minLength": 1,"maxLength": 128},
+                "to": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","lotId","location","delta"],
+              "properties": {
+                "action": {"const": "adjust"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "lotId": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "delta": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","location","quantity"],
+              "properties": {
+                "action": {"const": "reserve"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "allowBackorder": {"oneOf": [{"type": "boolean"},{"type": "null"}]}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","reservationId","quantity"],
+              "properties": {
+                "action": {"const": "release"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "reservationId": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","location","quantity","method","atUtc","cogsAccount","inventoryAccount"],
+              "properties": {
+                "action": {"const": "ship"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "reservationId": {"oneOf": [{"type": "string","minLength": 1,"maxLength": 128},{"type": "null"}]},
+                "method": {"enum": ["fifo","fefo"]},
+                "atUtc": {"$ref": "#/$defs/I64"},
+                "cogsAccount": {"type": "string","minLength": 1,"maxLength": 128},
+                "inventoryAccount": {"type": "string","minLength": 1,"maxLength": 128}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","components"],
+              "properties": {
+                "action": {"const": "setRecipe"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "components": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["sku","quantity"],
+                    "properties": {
+                      "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                      "quantity": {"$ref": "#/$defs/I64"}
+                    }
+                  },
+                  "maxItems": 64
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","policy"],
+              "properties": {
+                "action": {"const": "setReorder"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "policy": {"$ref": "#/$defs/Policy"}
+              }
+            }
+          ]
+        },
+        "Edits": {"type": "array","items": {"$ref": "#/$defs/Edit"},"maxItems": 128}
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tx","diff","audit"],
+      "properties": {"tx": {"$ref": "#/$defs/Tx"},"diff": {"$ref": "#/$defs/MutationDiff"},"audit": {"$ref": "#/$defs/Audit"}},
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "I64": {"type": "string","pattern": "^(0|-?[1-9][0-9]{0,18})$"},
+        "StockKey": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","location"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "location": {"type": "string","minLength": 1,"maxLength": 128}
+          }
+        },
+        "StockSummary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","location","onHand","reserved","available"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "location": {"type": "string","minLength": 1,"maxLength": 128},
+            "onHand": {"$ref": "#/$defs/I64"},
+            "reserved": {"$ref": "#/$defs/I64"},
+            "available": {"$ref": "#/$defs/I64"}
+          }
+        },
+        "Policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","location","onOrder","safetyStock","reorderPoint","reorderQuantity"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "location": {"type": "string","minLength": 1,"maxLength": 128},
+            "onOrder": {"$ref": "#/$defs/I64"},
+            "safetyStock": {"$ref": "#/$defs/I64"},
+            "reorderPoint": {"$ref": "#/$defs/I64"},
+            "reorderQuantity": {"$ref": "#/$defs/I64"}
+          }
+        },
+        "Lot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["lotId","quantity","unitCost","currency","expiresUtc","serial"],
+          "properties": {
+            "lotId": {"type": "string","minLength": 1,"maxLength": 128},
+            "quantity": {"$ref": "#/$defs/I64"},
+            "unitCost": {"$ref": "#/$defs/I64"},
+            "currency": {"type": "string","pattern": "^[A-Z]{3}$"},
+            "expiresUtc": {"oneOf": [{"$ref": "#/$defs/I64"},{"type": "null"}]},
+            "serial": {"oneOf": [{"type": "string","minLength": 1,"maxLength": 128},{"type": "null"}]}
+          }
+        },
+        "LedgerLine": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["accountId","amount","currency","side"],
+          "properties": {
+            "accountId": {"type": "string","minLength": 1,"maxLength": 128},
+            "amount": {"$ref": "#/$defs/I64"},
+            "currency": {"type": "string","pattern": "^[A-Z]{3}$"},
+            "side": {"enum": ["debit","credit"]}
+          }
+        },
+        "Shipment": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id","valuation","total","lines"],
+          "properties": {
+            "id": {"type": "string","minLength": 1,"maxLength": 128},
+            "valuation": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["amount","lot"],
+                "properties": {"amount": {"$ref": "#/$defs/I64"},"lot": {"$ref": "#/$defs/Lot"}}
+              },
+              "maxItems": 2048
+            },
+            "total": {"$ref": "#/$defs/I64"},
+            "lines": {"type": "array","items": {"$ref": "#/$defs/LedgerLine"},"maxItems": 2}
+          }
+        },
+        "MutationDiff": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["v","baseTx","tx","changedInputs","recomputedDependents","shipments"],
+          "properties": {
+            "v": {"const": 1},
+            "baseTx": {"$ref": "#/$defs/Tx"},
+            "tx": {"$ref": "#/$defs/Tx"},
+            "changedInputs": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["element"],
+                "properties": {
+                  "element": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["named"],
+                    "properties": {
+                      "named": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["namespace","key"],
+                        "properties": {
+                          "namespace": {"const": "mayotray.inventory"},
+                          "key": {"type": "string","pattern": "^event/.+$"}
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "maxItems": 128
+            },
+            "recomputedDependents": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["element"],
+                "properties": {
+                  "element": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["named"],
+                    "properties": {
+                      "named": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["namespace","key"],
+                        "properties": {
+                          "namespace": {"const": "mayotray.inventory"},
+                          "key": {
+                            "oneOf": [
+                              {"enum": ["explode","checkReorders"]},
+                              {"type": "string","pattern": "^stock/[^/]+/[^/]+$"}
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "maxItems": 258
+            },
+            "shipments": {"type": "array","items": {"$ref": "#/$defs/Shipment"},"maxItems": 128}
+          }
+        },
+        "Reorder": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["policy","available","projected","quantity"],
+          "properties": {
+            "policy": {"$ref": "#/$defs/Policy"},
+            "available": {"$ref": "#/$defs/I64"},
+            "projected": {"$ref": "#/$defs/I64"},
+            "quantity": {"$ref": "#/$defs/I64"}
+          }
+        },
+        "Requirement": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","required","available","shortage"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "required": {"$ref": "#/$defs/I64"},
+            "available": {"$ref": "#/$defs/I64"},
+            "shortage": {"$ref": "#/$defs/I64"}
+          }
+        },
+        "Audit": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tx","clean","total","omitted","rows"],
+          "properties": {
+            "tx": {"$ref": "#/$defs/Tx"},
+            "clean": {"type": "boolean"},
+            "total": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+            "omitted": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+            "rows": {
+              "type": "array",
+              "items": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind","operation","code"],
+                    "properties": {
+                      "kind": {"const": "refusal"},
+                      "operation": {"enum": ["validate","checkReorders"]},
+                      "code": {"type": "string","minLength": 1,"maxLength": 64}
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind","operation","code","key"],
+                    "properties": {
+                      "kind": {"const": "refusal"},
+                      "operation": {"const": "stock"},
+                      "code": {"type": "string","minLength": 1,"maxLength": 64},
+                      "key": {"$ref": "#/$defs/StockKey"}
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind","operation","code","buildIndex"],
+                    "properties": {
+                      "kind": {"const": "refusal"},
+                      "operation": {"const": "explode"},
+                      "code": {"type": "string","minLength": 1,"maxLength": 64},
+                      "buildIndex": {"type": "integer","minimum": 0,"maximum": 15}
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind","stock"],
+                    "properties": {"kind": {"enum": ["negativeOnHand","backorder"]},"stock": {"$ref": "#/$defs/StockSummary"}}
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind","reorder"],
+                    "properties": {"kind": {"const": "reorder"},"reorder": {"$ref": "#/$defs/Reorder"}}
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind","buildIndex","requirement"],
+                    "properties": {
+                      "kind": {"const": "bomShortage"},
+                      "buildIndex": {"type": "integer","minimum": 0,"maximum": 15},
+                      "requirement": {"$ref": "#/$defs/Requirement"}
+                    }
+                  }
+                ]
+              },
+              "maxItems": 256
+            }
+          }
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.inventory.stock",
+    "description": "Use inventory.stock; return balances with a shared page of native Lot and reservation rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source","limit","skip","key"],
+      "properties": {
+        "source": {"$ref": "#/$defs/Source"},
+        "limit": {"type": "integer","minimum": 1,"maximum": 256},
+        "skip": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "key": {"$ref": "#/$defs/StockKey"}
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "I64": {"type": "string","pattern": "^(0|-?[1-9][0-9]{0,18})$"},
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","snapshot"],
+              "properties": {"kind": {"const": "snapshot"},"snapshot": {"$ref": "#/$defs/Snapshot"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","document","at","proofRef"],
+              "properties": {
+                "kind": {"const": "history"},
+                "document": {"type": "string","minLength": 1,"maxLength": 256},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind","id"],
+                  "properties": {
+                    "kind": {"enum": ["revision","cut","tag"]},
+                    "id": {"type": "string","minLength": 1,"maxLength": 256}
+                  }
+                },
+                "proofRef": {"type": "string","minLength": 1,"maxLength": 1024}
+              }
+            }
+          ]
+        },
+        "StockKey": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","location"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "location": {"type": "string","minLength": 1,"maxLength": 128}
+          }
+        },
+        "Policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","location","onOrder","safetyStock","reorderPoint","reorderQuantity"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "location": {"type": "string","minLength": 1,"maxLength": 128},
+            "onOrder": {"$ref": "#/$defs/I64"},
+            "safetyStock": {"$ref": "#/$defs/I64"},
+            "reorderPoint": {"$ref": "#/$defs/I64"},
+            "reorderQuantity": {"$ref": "#/$defs/I64"}
+          }
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["engine","schema","tx","events"],
+          "properties": {
+            "engine": {"const": "mayotray.inventory/1"},
+            "schema": {"const": 1},
+            "tx": {"$ref": "#/$defs/Tx"},
+            "events": {"type": "array","items": {"$ref": "#/$defs/Event"},"maxItems": 2048}
+          }
+        },
+        "Event": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","location","quantity","currency","unitCost","expiresUtc","serial"],
+              "properties": {
+                "action": {"const": "receive"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "currency": {"type": "string","pattern": "^[A-Z]{3}$"},
+                "unitCost": {"$ref": "#/$defs/I64"},
+                "expiresUtc": {"oneOf": [{"$ref": "#/$defs/I64"},{"type": "null"}]},
+                "serial": {"oneOf": [{"type": "string","minLength": 1,"maxLength": 128},{"type": "null"}]}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","lotId","from","to","quantity"],
+              "properties": {
+                "action": {"const": "transfer"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "lotId": {"type": "string","minLength": 1,"maxLength": 128},
+                "from": {"type": "string","minLength": 1,"maxLength": 128},
+                "to": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","lotId","location","delta"],
+              "properties": {
+                "action": {"const": "adjust"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "lotId": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "delta": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","location","quantity","allowBackorder"],
+              "properties": {
+                "action": {"const": "reserve"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "allowBackorder": {"oneOf": [{"type": "boolean"},{"type": "null"}]}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","reservationId","quantity"],
+              "properties": {
+                "action": {"const": "release"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "reservationId": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "action",
+                "id",
+                "sku",
+                "location",
+                "quantity",
+                "reservationId",
+                "method",
+                "atUtc",
+                "cogsAccount",
+                "inventoryAccount"
+              ],
+              "properties": {
+                "action": {"const": "ship"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "reservationId": {"oneOf": [{"type": "string","minLength": 1,"maxLength": 128},{"type": "null"}]},
+                "method": {"enum": ["fifo","fefo"]},
+                "atUtc": {"$ref": "#/$defs/I64"},
+                "cogsAccount": {"type": "string","minLength": 1,"maxLength": 128},
+                "inventoryAccount": {"type": "string","minLength": 1,"maxLength": 128}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","components"],
+              "properties": {
+                "action": {"const": "setRecipe"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "components": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["sku","quantity"],
+                    "properties": {
+                      "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                      "quantity": {"$ref": "#/$defs/I64"}
+                    }
+                  },
+                  "maxItems": 64
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","policy"],
+              "properties": {
+                "action": {"const": "setReorder"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "policy": {"$ref": "#/$defs/Policy"}
+              }
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tx","stock","total","omitted","rows"],
+      "properties": {
+        "tx": {"$ref": "#/$defs/Tx"},
+        "stock": {"$ref": "#/$defs/StockSummary"},
+        "total": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "omitted": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "rows": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind","lot"],
+                "properties": {"kind": {"const": "lot"},"lot": {"$ref": "#/$defs/Lot"}}
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind","reservation"],
+                "properties": {"kind": {"const": "reservation"},"reservation": {"$ref": "#/$defs/Reservation"}}
+              }
+            ]
+          },
+          "maxItems": 256
+        }
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "I64": {"type": "string","pattern": "^(0|-?[1-9][0-9]{0,18})$"},
+        "StockSummary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","location","onHand","reserved","available"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "location": {"type": "string","minLength": 1,"maxLength": 128},
+            "onHand": {"$ref": "#/$defs/I64"},
+            "reserved": {"$ref": "#/$defs/I64"},
+            "available": {"$ref": "#/$defs/I64"}
+          }
+        },
+        "Lot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["lotId","quantity","unitCost","currency","expiresUtc","serial"],
+          "properties": {
+            "lotId": {"type": "string","minLength": 1,"maxLength": 128},
+            "quantity": {"$ref": "#/$defs/I64"},
+            "unitCost": {"$ref": "#/$defs/I64"},
+            "currency": {"type": "string","pattern": "^[A-Z]{3}$"},
+            "expiresUtc": {"oneOf": [{"$ref": "#/$defs/I64"},{"type": "null"}]},
+            "serial": {"oneOf": [{"type": "string","minLength": 1,"maxLength": 128},{"type": "null"}]}
+          }
+        },
+        "Reservation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id","quantity"],
+          "properties": {"id": {"type": "string","minLength": 1,"maxLength": 128},"quantity": {"$ref": "#/$defs/I64"}}
+        }
+      }
+    },
+    "mode": "read"
+  },
+  {
+    "name": "mayotray.inventory.explode",
+    "description": "Use inventory.explode; return max buildable and page native BOM Requirement rows. A positive shortage denotes a row from the native shortages list.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source","limit","skip","key","units"],
+      "properties": {
+        "source": {"$ref": "#/$defs/Source"},
+        "limit": {"type": "integer","minimum": 1,"maximum": 256},
+        "skip": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "key": {"$ref": "#/$defs/StockKey"},
+        "units": {"$ref": "#/$defs/I64"}
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "I64": {"type": "string","pattern": "^(0|-?[1-9][0-9]{0,18})$"},
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","snapshot"],
+              "properties": {"kind": {"const": "snapshot"},"snapshot": {"$ref": "#/$defs/Snapshot"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","document","at","proofRef"],
+              "properties": {
+                "kind": {"const": "history"},
+                "document": {"type": "string","minLength": 1,"maxLength": 256},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind","id"],
+                  "properties": {
+                    "kind": {"enum": ["revision","cut","tag"]},
+                    "id": {"type": "string","minLength": 1,"maxLength": 256}
+                  }
+                },
+                "proofRef": {"type": "string","minLength": 1,"maxLength": 1024}
+              }
+            }
+          ]
+        },
+        "StockKey": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","location"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "location": {"type": "string","minLength": 1,"maxLength": 128}
+          }
+        },
+        "Policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","location","onOrder","safetyStock","reorderPoint","reorderQuantity"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "location": {"type": "string","minLength": 1,"maxLength": 128},
+            "onOrder": {"$ref": "#/$defs/I64"},
+            "safetyStock": {"$ref": "#/$defs/I64"},
+            "reorderPoint": {"$ref": "#/$defs/I64"},
+            "reorderQuantity": {"$ref": "#/$defs/I64"}
+          }
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["engine","schema","tx","events"],
+          "properties": {
+            "engine": {"const": "mayotray.inventory/1"},
+            "schema": {"const": 1},
+            "tx": {"$ref": "#/$defs/Tx"},
+            "events": {"type": "array","items": {"$ref": "#/$defs/Event"},"maxItems": 2048}
+          }
+        },
+        "Event": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","location","quantity","currency","unitCost","expiresUtc","serial"],
+              "properties": {
+                "action": {"const": "receive"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "currency": {"type": "string","pattern": "^[A-Z]{3}$"},
+                "unitCost": {"$ref": "#/$defs/I64"},
+                "expiresUtc": {"oneOf": [{"$ref": "#/$defs/I64"},{"type": "null"}]},
+                "serial": {"oneOf": [{"type": "string","minLength": 1,"maxLength": 128},{"type": "null"}]}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","lotId","from","to","quantity"],
+              "properties": {
+                "action": {"const": "transfer"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "lotId": {"type": "string","minLength": 1,"maxLength": 128},
+                "from": {"type": "string","minLength": 1,"maxLength": 128},
+                "to": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","lotId","location","delta"],
+              "properties": {
+                "action": {"const": "adjust"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "lotId": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "delta": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","location","quantity","allowBackorder"],
+              "properties": {
+                "action": {"const": "reserve"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "allowBackorder": {"oneOf": [{"type": "boolean"},{"type": "null"}]}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","reservationId","quantity"],
+              "properties": {
+                "action": {"const": "release"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "reservationId": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "action",
+                "id",
+                "sku",
+                "location",
+                "quantity",
+                "reservationId",
+                "method",
+                "atUtc",
+                "cogsAccount",
+                "inventoryAccount"
+              ],
+              "properties": {
+                "action": {"const": "ship"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "reservationId": {"oneOf": [{"type": "string","minLength": 1,"maxLength": 128},{"type": "null"}]},
+                "method": {"enum": ["fifo","fefo"]},
+                "atUtc": {"$ref": "#/$defs/I64"},
+                "cogsAccount": {"type": "string","minLength": 1,"maxLength": 128},
+                "inventoryAccount": {"type": "string","minLength": 1,"maxLength": 128}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","components"],
+              "properties": {
+                "action": {"const": "setRecipe"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "components": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["sku","quantity"],
+                    "properties": {
+                      "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                      "quantity": {"$ref": "#/$defs/I64"}
+                    }
+                  },
+                  "maxItems": 64
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","policy"],
+              "properties": {
+                "action": {"const": "setReorder"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "policy": {"$ref": "#/$defs/Policy"}
+              }
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tx","maxBuildable","shortageCount","total","omitted","rows"],
+      "properties": {
+        "tx": {"$ref": "#/$defs/Tx"},
+        "maxBuildable": {"$ref": "#/$defs/I64"},
+        "shortageCount": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "total": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "omitted": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "rows": {"type": "array","items": {"$ref": "#/$defs/Requirement"},"maxItems": 256}
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "I64": {"type": "string","pattern": "^(0|-?[1-9][0-9]{0,18})$"},
+        "Requirement": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","required","available","shortage"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "required": {"$ref": "#/$defs/I64"},
+            "available": {"$ref": "#/$defs/I64"},
+            "shortage": {"$ref": "#/$defs/I64"}
+          }
+        }
+      }
+    },
+    "mode": "read"
+  },
+  {
+    "name": "mayotray.inventory.checkReorders",
+    "description": "Use inventory.checkReorders and page its native Reorder rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source","limit","skip"],
+      "properties": {
+        "source": {"$ref": "#/$defs/Source"},
+        "limit": {"type": "integer","minimum": 1,"maximum": 256},
+        "skip": {"type": "integer","minimum": 0,"maximum": 9007199254740991}
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "I64": {"type": "string","pattern": "^(0|-?[1-9][0-9]{0,18})$"},
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","snapshot"],
+              "properties": {"kind": {"const": "snapshot"},"snapshot": {"$ref": "#/$defs/Snapshot"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","document","at","proofRef"],
+              "properties": {
+                "kind": {"const": "history"},
+                "document": {"type": "string","minLength": 1,"maxLength": 256},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind","id"],
+                  "properties": {
+                    "kind": {"enum": ["revision","cut","tag"]},
+                    "id": {"type": "string","minLength": 1,"maxLength": 256}
+                  }
+                },
+                "proofRef": {"type": "string","minLength": 1,"maxLength": 1024}
+              }
+            }
+          ]
+        },
+        "Policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","location","onOrder","safetyStock","reorderPoint","reorderQuantity"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "location": {"type": "string","minLength": 1,"maxLength": 128},
+            "onOrder": {"$ref": "#/$defs/I64"},
+            "safetyStock": {"$ref": "#/$defs/I64"},
+            "reorderPoint": {"$ref": "#/$defs/I64"},
+            "reorderQuantity": {"$ref": "#/$defs/I64"}
+          }
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["engine","schema","tx","events"],
+          "properties": {
+            "engine": {"const": "mayotray.inventory/1"},
+            "schema": {"const": 1},
+            "tx": {"$ref": "#/$defs/Tx"},
+            "events": {"type": "array","items": {"$ref": "#/$defs/Event"},"maxItems": 2048}
+          }
+        },
+        "Event": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","location","quantity","currency","unitCost","expiresUtc","serial"],
+              "properties": {
+                "action": {"const": "receive"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "currency": {"type": "string","pattern": "^[A-Z]{3}$"},
+                "unitCost": {"$ref": "#/$defs/I64"},
+                "expiresUtc": {"oneOf": [{"$ref": "#/$defs/I64"},{"type": "null"}]},
+                "serial": {"oneOf": [{"type": "string","minLength": 1,"maxLength": 128},{"type": "null"}]}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","lotId","from","to","quantity"],
+              "properties": {
+                "action": {"const": "transfer"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "lotId": {"type": "string","minLength": 1,"maxLength": 128},
+                "from": {"type": "string","minLength": 1,"maxLength": 128},
+                "to": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","lotId","location","delta"],
+              "properties": {
+                "action": {"const": "adjust"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "lotId": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "delta": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","location","quantity","allowBackorder"],
+              "properties": {
+                "action": {"const": "reserve"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "allowBackorder": {"oneOf": [{"type": "boolean"},{"type": "null"}]}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","reservationId","quantity"],
+              "properties": {
+                "action": {"const": "release"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "reservationId": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "action",
+                "id",
+                "sku",
+                "location",
+                "quantity",
+                "reservationId",
+                "method",
+                "atUtc",
+                "cogsAccount",
+                "inventoryAccount"
+              ],
+              "properties": {
+                "action": {"const": "ship"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "location": {"type": "string","minLength": 1,"maxLength": 128},
+                "quantity": {"$ref": "#/$defs/I64"},
+                "reservationId": {"oneOf": [{"type": "string","minLength": 1,"maxLength": 128},{"type": "null"}]},
+                "method": {"enum": ["fifo","fefo"]},
+                "atUtc": {"$ref": "#/$defs/I64"},
+                "cogsAccount": {"type": "string","minLength": 1,"maxLength": 128},
+                "inventoryAccount": {"type": "string","minLength": 1,"maxLength": 128}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","sku","components"],
+              "properties": {
+                "action": {"const": "setRecipe"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                "components": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["sku","quantity"],
+                    "properties": {
+                      "sku": {"type": "string","minLength": 1,"maxLength": 128},
+                      "quantity": {"$ref": "#/$defs/I64"}
+                    }
+                  },
+                  "maxItems": 64
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action","id","policy"],
+              "properties": {
+                "action": {"const": "setReorder"},
+                "id": {"type": "string","minLength": 1,"maxLength": 128},
+                "policy": {"$ref": "#/$defs/Policy"}
+              }
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tx","total","omitted","rows"],
+      "properties": {
+        "tx": {"$ref": "#/$defs/Tx"},
+        "total": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "omitted": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "rows": {"type": "array","items": {"$ref": "#/$defs/Reorder"},"maxItems": 256}
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "I64": {"type": "string","pattern": "^(0|-?[1-9][0-9]{0,18})$"},
+        "Policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sku","location","onOrder","safetyStock","reorderPoint","reorderQuantity"],
+          "properties": {
+            "sku": {"type": "string","minLength": 1,"maxLength": 128},
+            "location": {"type": "string","minLength": 1,"maxLength": 128},
+            "onOrder": {"$ref": "#/$defs/I64"},
+            "safetyStock": {"$ref": "#/$defs/I64"},
+            "reorderPoint": {"$ref": "#/$defs/I64"},
+            "reorderQuantity": {"$ref": "#/$defs/I64"}
+          }
+        },
+        "Reorder": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["policy","available","projected","quantity"],
+          "properties": {
+            "policy": {"$ref": "#/$defs/Policy"},
+            "available": {"$ref": "#/$defs/I64"},
+            "projected": {"$ref": "#/$defs/I64"},
+            "quantity": {"$ref": "#/$defs/I64"}
+          }
+        }
+      }
+    },
+    "mode": "read"
+  }
+]

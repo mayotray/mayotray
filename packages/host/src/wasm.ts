@@ -1,0 +1,217 @@
+import { canonical, parseCanonical } from "./canonical.js";
+import { observe, resolveBuild } from "./build.js";
+import { check, checkModuleExports, EngineError, entrypoints, instantiateABI, xlsxEntrypoint } from "./wasm-abi.js";
+import type { Entrypoint, Guest } from "./wasm-abi.js";
+
+export { EngineError } from "./wasm-abi.js";
+export type { Entrypoint } from "./wasm-abi.js";
+
+const frameLimit = 8 * 1024 * 1024;
+const minOutputCapacity = 64 * 1024;
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const encoder = new TextEncoder();
+
+export type RunOptions = { initialOutputCapacity?: number; entrypoint?: Entrypoint };
+export type EngineReply =
+  | { v: 1; ok: true; value: unknown }
+  | { v: 1; ok: false; code: string; details: Record<string, unknown> };
+type ReplyFrame = { bytes: Uint8Array; reply: EngineReply; entrypoint: Entrypoint };
+const instances = new WeakMap<WebAssembly.Module, Guest | null>();
+
+export function checkEngineExports(module: WebAssembly.Module, entrypoint: Entrypoint): void {
+  check(entrypoints.includes(entrypoint));
+  const exported = WebAssembly.Module.exports(module).map(({ name }) => name);
+  if (!exported.includes(entrypoint)) {
+    throw new EngineError("EngineProtocol", { expected: entrypoint, actual: exported.filter(name => /_run$/.test(name)) });
+  }
+  checkModuleExports(module, entrypoint);
+}
+
+function load(module: WebAssembly.Module, requested: Entrypoint | undefined, discoverLegacy: boolean): Guest {
+  const guest = instantiateABI(module, requested, discoverLegacy);
+  if (guest.__wasm_call_ctors) {
+    check(guest.__wasm_call_ctors() === undefined);
+  }
+  return guest;
+}
+
+function record(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function validate(bytes: Uint8Array): EngineReply {
+  const response = parseCanonical(decoder.decode(bytes));
+  check(record(response) && response.v === 1 && typeof response.ok === "boolean");
+  const fields = response.ok ? ["v", "ok", "value"] : ["v", "ok", "code", "details"];
+  check(Object.keys(response).length === fields.length && fields.every(key => Object.hasOwn(response, key)));
+  if (response.ok) return { v: 1, ok: true, value: response.value };
+  check(typeof response.code === "string" && response.code.length > 0 && record(response.details));
+  return { v: 1, ok: false, code: response.code, details: response.details };
+}
+
+function unsigned(value: number): number {
+  check(typeof value === "number" && value === (value | 0));
+  return value >>> 0;
+}
+
+type Block = { ptr: number; size: number };
+
+function execute(guest: Guest, request: Uint8Array, initialOutputCapacity: number): ReplyFrame {
+  function allocate(size: number): Block {
+    const ptr = unsigned(guest.blood_alloc(size, 16));
+    if (!ptr) throw new EngineError("ResourceExhausted");
+    check(ptr % 16 === 0 && size <= guest.memory.buffer.byteLength - ptr);
+    return { ptr, size };
+  }
+
+  function view(block: Block) {
+    return new Uint8Array(guest.memory.buffer, block.ptr, block.size);
+  }
+
+  function free(block: Block) {
+    view(block).fill(0);
+    check(guest.blood_free(block.ptr, block.size) === undefined);
+  }
+
+  const input = allocate(Math.max(1, request.length));
+  function invoke(output: Block) {
+    check(input.ptr + input.size <= output.ptr || output.ptr + output.size <= input.ptr);
+    view(input).set(request);
+    view(output).fill(0xff);
+    const n = unsigned(guest.run(input.ptr, request.length, output.ptr, output.size));
+    check(n > 0 && n <= frameLimit);
+    return n;
+  }
+
+  let output = allocate(initialOutputCapacity);
+  const n = invoke(output);
+  if (n > output.size) {
+    check(view(output).every(byte => byte === 0xff));
+    free(output);
+    output = allocate(n);
+    check(invoke(output) === n);
+  }
+  const bytes = view(output).slice(0, n);
+  const reply = validate(bytes);
+  free(output);
+  free(input);
+  return { bytes, reply, entrypoint: guest.entrypoint };
+}
+
+function invoke(module: WebAssembly.Module, bytes: Uint8Array, {
+  entrypoint,
+  initialOutputCapacity = Math.min(frameLimit, Math.max(minOutputCapacity, bytes.byteLength * 3)),
+}: RunOptions = {}, discoverLegacy = false): ReplyFrame {
+  observe(module);
+  check(entrypoint === undefined || entrypoints.includes(entrypoint));
+  check(Number.isInteger(initialOutputCapacity) && initialOutputCapacity > 0 && initialOutputCapacity <= frameLimit);
+  const cached = instances.get(module);
+  check(cached !== null && (cached === undefined || (entrypoint === undefined
+    ? cached.entrypoint !== xlsxEntrypoint && (discoverLegacy || cached.entrypoint !== "mayotray_link_run")
+    : cached.entrypoint === entrypoint)));
+  try {
+    instances.set(module, null);
+    const guest = cached ?? load(module, entrypoint, discoverLegacy);
+    let result: ReplyFrame;
+    if (bytes.byteLength > frameLimit) {
+      const reply = { v: 1, ok: false, code: "LimitExceeded", details: {} } as const;
+      result = { bytes: encoder.encode(canonical(reply)), reply, entrypoint: guest.entrypoint };
+    } else {
+      result = execute(guest, new Uint8Array(bytes), initialOutputCapacity);
+    }
+    instances.set(module, guest);
+    return result;
+  } catch (error) {
+    instances.delete(module);
+    if (error instanceof EngineError) throw error;
+    if (error instanceof WebAssembly.RuntimeError) throw new EngineError("EngineTrap");
+    if (error instanceof RangeError) throw new EngineError("ResourceExhausted");
+    throw new EngineError("EngineProtocol");
+  }
+}
+
+export function run(module: WebAssembly.Module, bytes: Uint8Array, options?: RunOptions): Uint8Array {
+  return invoke(module, bytes, options).bytes;
+}
+
+export type EngineHook = Readonly<{ op: string; phase: string }>;
+export type EngineInfo = Readonly<{
+  abi: 1;
+  kit: string;
+  schema: number;
+  capabilities: readonly string[];
+  hooks: readonly EngineHook[];
+}>;
+export type LegacyEngineInfo = Readonly<{
+  abi: 1;
+  engine: string;
+  schema: number;
+  tier?: string;
+  tzVersion?: string;
+}>;
+export type WasmEngine<I = EngineInfo | LegacyEngineInfo> = Readonly<{
+  info: I;
+  run<T extends { v: number; op: string }>(request: T, options?: Pick<RunOptions, "initialOutputCapacity">): EngineReply;
+}>;
+
+function identifier(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z]/.test(value) && !/[^A-Za-z0-9._-]/.test(value);
+}
+
+function fields(value: Record<string, unknown>, ...keys: string[]): boolean {
+  return Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+}
+
+function engineInfo(value: unknown, entrypoint: Entrypoint): EngineInfo | LegacyEngineInfo {
+  check(record(value) && value.abi === 1 && typeof value.schema === "number" &&
+    Number.isInteger(value.schema) && value.schema > 0 && value.schema <= 0xffff_ffff);
+  const { schema } = value;
+  if (entrypoint === "mayotray_run") {
+    check(fields(value, "abi", "schema", "kit", "capabilities", "hooks") && identifier(value.kit));
+    const { kit, capabilities, hooks } = value;
+    check(Array.isArray(capabilities) && capabilities.every(identifier) &&
+      new Set(capabilities).size === capabilities.length && Array.isArray(hooks));
+    const descriptors = (hooks as unknown[]).map(hook => {
+      check(record(hook) && fields(hook, "op", "phase") && identifier(hook.op) && hook.op !== "info" && identifier(hook.phase));
+      return Object.freeze({ op: hook.op, phase: hook.phase });
+    });
+    check(new Set(descriptors.map(({ op }) => op)).size === descriptors.length);
+    return Object.freeze({ abi: 1, schema, kit, capabilities: Object.freeze(capabilities), hooks: Object.freeze(descriptors) });
+  }
+  check(typeof value.engine === "string" && value.engine.length > 0);
+  const base = { abi: 1 as const, schema, engine: value.engine };
+  if (entrypoint === "mayotray_sheet_run") {
+    check(fields(value, "abi", "schema", "engine", "tier", "tzVersion") && typeof value.tier === "string" &&
+      value.tier.length > 0 && typeof value.tzVersion === "string" && value.tzVersion.length > 0);
+    return Object.freeze({ ...base, tier: value.tier, tzVersion: value.tzVersion });
+  }
+  check(fields(value, "abi", "schema", "engine"));
+  return Object.freeze(base);
+}
+
+type WasmSource = WebAssembly.Module | BufferSource;
+export function loadEngine<K extends string>(source: WasmSource, expected: { kit: K }): WasmEngine<EngineInfo & { kit: K; schema: 1 }>;
+export function loadEngine<E extends string>(source: WasmSource, expected: { engine: E }): WasmEngine<LegacyEngineInfo & { engine: E; schema: 1 }>;
+export function loadEngine(source: WasmSource): WasmEngine;
+export function loadEngine(source: WasmSource, expected?: { kit: string } | { engine: string }): WasmEngine {
+  const module = resolveBuild(source);
+  const discovered = invoke(module, encoder.encode(canonical({ op: "info", v: 1 })), undefined, true);
+  check(discovered.reply.ok);
+  const info = engineInfo(discovered.reply.value, discovered.entrypoint);
+  if (expected && (info.schema !== 1 || ("kit" in expected
+    ? !("kit" in info) || info.kit !== expected.kit : !("engine" in info) || info.engine !== expected.engine))) {
+    throw new EngineError("EngineProtocol", {
+      expected: "kit" in expected ? expected.kit : expected.engine,
+      actual: "kit" in info ? info.kit : info.engine,
+      ...(info.schema !== 1 && { expectedSchema: 1, actualSchema: info.schema }),
+    });
+  }
+  return Object.freeze({
+    info,
+    run(request, options) {
+      return invoke(module, encoder.encode(canonical(request)), {
+        ...options, entrypoint: discovered.entrypoint,
+      }).reply;
+    },
+  } satisfies WasmEngine);
+}

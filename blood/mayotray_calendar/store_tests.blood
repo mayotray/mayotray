@@ -1,0 +1,324 @@
+namespace mayotray.calendar
+
+priv fn store_test_context(zone: str = "UTC") -> Context {
+    Context { clock_ms: 1700000000000, seed: 7, time_zone: zone.clone(), tz_version: "test-1" }
+}
+
+priv fn store_test_day(day: u8) -> CivilDate { CivilDate { year: 2024, month: 2, day } }
+
+priv fn store_test_local(day: u8) -> LocalDateTime {
+    LocalDateTime { date: store_test_day(day), hour: 9, minute: 0, second: 0, millisecond: 0 }
+}
+
+priv fn store_test_calendar(id: str) -> Edit {
+    .CreateCalendar { calendar: Calendar { id: id.clone(), name: "Work" } }
+}
+
+priv fn store_test_zone(id: str, offset: str) -> Edit {
+    .RegisterZone { zone: ZoneRecord { id: id.clone(), source: .Fixed { offset: offset.clone() } } }
+}
+
+priv fn store_test_event(id: str, calendar_id: str, zone: str = "UTC") -> Event {
+    Event {
+        id: id.clone(), calendar_id: calendar_id.clone(), start: store_test_local(26),
+        zone: zone.clone(), duration_ms: 3600000, policy: .First, busy: true,
+        rrule: .None, rdates: [], exdates: [], overrides: []
+    }
+}
+
+priv fn store_test_apply(state: Snapshot, edits: Vec<Edit>) -> Mutation fails { CalendarError } {
+    apply(state, state.tx, state.ctx, edits)?
+}
+
+test "calendar edits only see already-staged records and roll back at the first bad index" {
+    let ctx = store_test_context()
+    let initial = init(ctx)?
+    let calendar = store_test_calendar("work")
+    let zone = store_test_zone("Test/Local", "+02:00")
+    let event: Edit = .UpsertEvent { event: store_test_event("a", "work", "Test/Local") }
+    assert (try store_test_apply(initial, [calendar.clone(), event.clone(), zone.clone()])) is
+        .Err(.InvalidEdit { edit_index: 1, reason: "InvalidZone" })
+    assert (try store_test_apply(initial, [zone.clone(), event.clone(), calendar.clone()])) is
+        .Err(.InvalidEdit { edit_index: 1, reason: "InvalidEvent" })
+    assert (try store_test_apply(initial, [calendar.clone(), zone.clone(), event.clone(), zone.clone()])) is
+        .Err(.InvalidEdit { edit_index: 3, reason: "InvalidZone" })
+    assert initial == init(ctx)?
+    let selected = store_test_context("Test/Local")
+    let first = apply(initial, 0, selected, [calendar, zone, event])?
+    assert first.state.tx == 1 && first.state.ctx == selected
+    assert first.state.events[0].id == "a"
+    assert resolve_local(resolve_zone(first.state, "Test/Local")?, store_test_local(26), .First)? ==
+        local_millis(store_test_local(26))? - 7200000
+    assert (try store_test_apply(first.state, [store_test_zone("Test/Local", "+03:00")])) is
+        .Err(.InvalidEdit { edit_index: 0, reason: "InvalidZone" })
+    assert (try store_test_apply(first.state, [store_test_zone("+02:00", "+03:00")])) is
+        .Err(.InvalidEdit { edit_index: 0, reason: "InvalidZone" })
+    assert (try store_test_apply(first.state, [.DeleteCalendar { calendar_id: "work" }, .DeleteEvent { event_id: "a" }])) is
+        .Err(.InvalidEdit { edit_index: 0, .. })
+    let removed = store_test_apply(first.state, [.DeleteEvent { event_id: "a" }, .DeleteCalendar { calendar_id: "work" }])?
+    assert removed.state.calendars.is_empty() && removed.state.events.is_empty()
+    assert removed.state.zones == first.state.zones
+}
+
+test "calendar snapshots reject noncanonical key order, duplicates and dangling records" {
+    let initial = init(store_test_context())?
+    let first = store_test_apply(initial, [
+        store_test_calendar("ä"), store_test_calendar("Z"),
+        store_test_zone("Z-zone", "+00:00"), store_test_zone("A-zone", "-01:30"),
+        .DefineHolidaySet { holiday_set: HolidaySet { id: "z", dates: [store_test_day(29)] } },
+        .DefineHolidaySet { holiday_set: HolidaySet { id: "a", dates: [store_test_day(28)] } },
+        .UpsertEvent { event: store_test_event("b", "ä", "Z-zone") },
+        .UpsertEvent { event: store_test_event("a", "Z", "A-zone") }
+    ])?
+    validate(first.state)?
+    assert first.state.calendars.map { row => row.id.clone() } == ["Z", "ä"]
+    assert first.state.events.map { row => row.id.clone() } == ["a", "b"]
+    assert first.state.holiday_sets.map { row => row.id.clone() } == ["a", "z"]
+    assert first.state.zones.map { row => row.id.clone() } == ["A-zone", "Z-zone"]
+    let corrupt = first.state.clone()
+    corrupt.calendars.reverse()
+    assert (try validate(corrupt)) is .Err(.InvalidSnapshot)
+    corrupt.calendars.reverse()
+    corrupt.events[1].id = "a"
+    assert (try validate(corrupt)) is .Err(.InvalidSnapshot)
+    corrupt.events[1].id = "b"
+    corrupt.holiday_sets.reverse()
+    assert (try validate(corrupt)) is .Err(.InvalidSnapshot)
+    corrupt.holiday_sets.reverse()
+    corrupt.zones.reverse()
+    assert (try validate(corrupt)) is .Err(.InvalidSnapshot)
+    corrupt.zones.reverse()
+    corrupt.events[1].calendar_id = "missing"
+    assert (try validate(corrupt)) is .Err(.InvalidEvent)
+    corrupt.events[1].calendar_id = "ä"
+    corrupt.events[1].zone = "missing"
+    assert (try validate(corrupt)) is .Err(.InvalidZone)
+    corrupt.engine = "mayotray.calendar/2"
+    assert (try validate(corrupt)) is .Err(.EngineMismatch)
+    corrupt.schema = 2
+    assert (try validate(corrupt)) is .Err(.UnsupportedVersion)
+}
+
+test "event edits validate dates, recurrence and durations even when immediately overwritten" {
+    let first = store_test_apply(init(store_test_context())?, [store_test_calendar("work")])?
+    let good = store_test_event("id", "work")
+    validate_event(first.state, good)?
+    assert first.state.events.is_empty()
+    let bad = good.clone()
+    bad.duration_ms = 0
+    assert (try store_test_apply(first.state, [
+        .UpsertEvent { event: bad.clone() }, .UpsertEvent { event: good.clone() }
+    ])) is .Err(.InvalidEdit { edit_index: 0, reason: "InvalidEvent" })
+    bad.duration_ms = MAX_DURATION_MS + 1
+    assert (try validate_event(first.state, bad)) is .Err(.InvalidEvent)
+    bad.duration_ms = good.duration_ms
+    bad.start.date.year = 10000
+    assert (try validate_event(first.state, bad)) is .Err(.InvalidDate)
+    bad.start = good.start
+    bad.rrule = .Some("FREQ=BOGUS")
+    assert (try validate_event(first.state, bad)) is .Err(.InvalidRule)
+    bad.rrule = .None
+    bad.rdates = [store_test_local(27), store_test_local(26)]
+    assert (try validate_event(first.state, bad)) is .Err(.InvalidSnapshot)
+    bad.rdates = [store_test_local(27)]
+    bad.exdates = [store_test_local(28), store_test_local(28)]
+    assert (try validate_event(first.state, bad)) is .Err(.InvalidSnapshot)
+    bad.exdates = [store_test_local(30)]
+    assert (try validate_event(first.state, bad)) is .Err(.InvalidDate)
+    bad.exdates = []
+    bad.overrides = [
+        Override { recurrence_id: store_test_local(29), replacement: .None },
+        Override { recurrence_id: store_test_local(28), replacement: .None }
+    ]
+    assert (try validate_event(first.state, bad)) is .Err(.InvalidSnapshot)
+    let date = CivilDate { year: 10000, month: 2, day: 29 }
+    let holiday = store_test_apply(first.state, [
+        .DefineHolidaySet { holiday_set: HolidaySet { dates: [date], id: "long-view" } }
+    ])?
+    assert holiday.state.holiday_sets[0].dates == [date]
+    assert (try store_test_apply(first.state, [
+        .DefineHolidaySet { holiday_set: HolidaySet { dates: [date, date], id: "duplicate" } }
+    ])) is .Err(.InvalidEdit { edit_index: 0, reason: "NoncanonicalRecord" })
+}
+
+test "calendar exceptions and overrides are sparse sets; nonmember IDs are accepted" {
+    let first = store_test_apply(init(store_test_context())?, [
+        store_test_calendar("work"), .UpsertEvent { event: store_test_event("event", "work") }
+    ])?
+    let second = store_test_apply(first.state, [
+        .AddException { event_id: "event", recurrence_id: store_test_local(29) },
+        .AddException { event_id: "event", recurrence_id: store_test_local(27) },
+        .OverrideOccurrence { event_id: "event", instance: Override { recurrence_id: store_test_local(28), replacement: .None } },
+        .OverrideOccurrence { event_id: "event", instance: Override { recurrence_id: store_test_local(26), replacement: .None } }
+    ])?
+    assert second.state.events[0].exdates == [store_test_local(27), store_test_local(29)]
+    assert second.state.events[0].overrides.map { row => row.recurrence_id } == [store_test_local(26), store_test_local(28)]
+    let replacement = Replacement { start: store_test_local(28), duration_ms: 1800000 }
+    let changed = Override { recurrence_id: store_test_local(26), replacement: .Some(replacement) }
+    let third = store_test_apply(second.state, [.OverrideOccurrence { event_id: "event", instance: changed.clone() }])?
+    assert third.state.events[0].overrides[0] == changed
+    assert third.state.events[0].overrides.len() == 2
+    assert third.diff.changed_events[0].before == .Some(second.state.events[0].clone())
+    assert third.diff.changed_events[0].after == .Some(third.state.events[0].clone())
+    assert (try store_test_apply(third.state, [.AddException { event_id: "event", recurrence_id: store_test_local(29) }])) is
+        .Err(.InvalidEdit { edit_index: 0, reason: "InvalidEvent" })
+    let invalid = Override {
+        recurrence_id: store_test_local(27),
+        replacement: .Some(Replacement { start: store_test_local(30), duration_ms: 1800000 })
+    }
+    assert (try store_test_apply(third.state, [.OverrideOccurrence { event_id: "event", instance: invalid }])) is
+        .Err(.InvalidEdit { edit_index: 0, reason: "InvalidDate" })
+}
+
+test "calendar diff has exactly the sorted before and after images for changed keys" {
+    let a = store_test_event("a", "work")
+    let b = store_test_event("b", "work")
+    let c = store_test_event("c", "work")
+    let holidays = HolidaySet { id: "work", dates: [store_test_day(27)] }
+    let first = store_test_apply(init(store_test_context())?, [
+        store_test_calendar("old"), store_test_calendar("work"),
+        .UpsertEvent { event: b.clone() }, .UpsertEvent { event: a.clone() },
+        .DefineHolidaySet { holiday_set: holidays.clone() }
+    ])?
+    let changed = b.clone()
+    changed.busy = false
+    let new_holidays = HolidaySet { id: "work", dates: [store_test_day(28)] }
+    let second = store_test_apply(first.state, [
+        store_test_calendar("transient"), .DeleteCalendar { calendar_id: "transient" },
+        .DeleteCalendar { calendar_id: "old" }, store_test_calendar("new"),
+        .UpsertEvent { event: c.clone() }, .UpsertEvent { event: a.clone() }, .DeleteEvent { event_id: "a" },
+        .UpsertEvent { event: changed.clone() }, .DefineHolidaySet { holiday_set: new_holidays.clone() }
+    ])?
+    assert second.diff.base_tx == 1 && second.diff.tx == 2 && second.diff.v == 1
+    assert second.diff.changed_calendars == [
+        Change { id: "new", before: .None, after: .Some(Calendar { id: "new", name: "Work" }) },
+        Change { id: "old", before: .Some(Calendar { id: "old", name: "Work" }), after: .None }
+    ]
+    assert second.diff.changed_events == [
+        Change { id: "a", before: .Some(a), after: .None },
+        Change { id: "b", before: .Some(b), after: .Some(changed.clone()) },
+        Change { id: "c", before: .None, after: .Some(c) }
+    ]
+    assert second.diff.changed_holiday_sets == [
+        Change { id: "work", before: .Some(holidays), after: .Some(new_holidays.clone()) }
+    ]
+    let third = store_test_apply(second.state, [
+        .UpsertEvent { event: changed }, .DefineHolidaySet { holiday_set: new_holidays }, store_test_zone("X", "+01:00")
+    ])?
+    assert third.state.tx == 3 && third.state.zones.len() == 1
+    assert third.diff.changed_events.is_empty() && third.diff.changed_calendars.is_empty() &&
+        third.diff.changed_holiday_sets.is_empty()
+}
+
+test "historical calendar transition appends with fresh context and fork preserves contents" {
+    let initial = init(store_test_context())?
+    let early = store_test_apply(initial, [
+        store_test_calendar("work"), store_test_zone("Test/Local", "+01:00"),
+        .UpsertEvent { event: store_test_event("event", "work", "Test/Local") }
+    ])?
+    let later = store_test_apply(early.state, [.DeleteEvent { event_id: "event" }, store_test_zone("Later", "+03:00")])?
+    let ctx = store_test_context("Test/Local")
+    ctx.clock_ms = 99
+    ctx.seed = 42
+    let restored = transition(later.state, 2, ctx, early.state)?
+    assert restored.state.ctx == ctx && restored.state.tx == 3
+    assert restored.state.events == early.state.events && restored.state.zones == early.state.zones
+    assert restored.diff.changed_events == [Change { id: "event", before: .None, after: .Some(early.state.events[0].clone()) }]
+    let branch = fork(restored.state)?
+    let expected = restored.state.clone()
+    expected.tx = 0
+    assert branch == expected
+    assert store_test_apply(branch, [])?.state.tx == 1 && restored.state.tx == 3
+    assert (try transition(later.state, 2, store_test_context("Later"), early.state)) is .Err(.InvalidContext)
+    let alternate = store_test_apply(initial, [store_test_zone("Test/Local", "-02:00")])?
+    let rewound = transition(restored.state, 3, ctx, alternate.state)?
+    assert rewound.state.zones == alternate.state.zones
+    assert resolve_local(resolve_zone(rewound.state, "Test/Local")?, store_test_local(26), .First)? ==
+        local_millis(store_test_local(26))? + 7200000
+    assert restored.state.zones[0].source == .Fixed { offset: "+01:00" }
+}
+
+test "calendar transaction context and resource refusals never advance the revision" {
+    let ctx = store_test_context()
+    let initial = init(ctx)?
+    assert (try init(store_test_context("unknown"))) is .Err(.InvalidContext)
+    let invalid = ctx.clone()
+    invalid.seed = std.u64.MAX
+    assert (try apply(initial, 1, invalid, [])) is .Err(.Conflict { head_tx: 0 })
+    assert (try apply(initial, 0, invalid, [])) is .Err(.InvalidContext)
+    invalid.seed = ctx.seed
+    invalid.tz_version = "test-2"
+    assert (try apply(initial, 0, invalid, [])) is .Err(.InvalidContext)
+    let target = init(invalid)?
+    assert (try transition(initial, 0, ctx, target)) is .Err(.InvalidContext)
+    assert (try apply(initial, 0, ctx, Vec.filled(EDIT_LIMIT + 1, store_test_calendar("x")))) is .Err(.LimitExceeded)
+    let saturated = initial.clone()
+    saturated.tx = std.u64.MAX
+    assert (try store_test_apply(saturated, [])) is .Err(.LimitExceeded)
+    assert (try transition(saturated, saturated.tx, ctx, initial)) is .Err(.LimitExceeded)
+    assert (try apply(initial, 0, ctx, [
+        .RegisterZone { zone: ZoneRecord { id: "bad", source: .Tzif { bytes: Vec.filled(TZIF_LIMIT + 1, 0u8) } } }
+    ])) is .Err(.InvalidEdit { edit_index: 0, reason: "LimitExceeded" })
+    assert initial.tx == 0
+    assert store_test_apply(initial, [])?.state.tx == 1
+}
+
+test "calendar store bounds the total size of detached and staged source records" {
+    let initial = init(store_test_context())?
+    let dates: Vec<CivilDate> = []
+    for year in 1..=DATE_LIST_LIMIT {
+        dates.push(CivilDate { year: year.to_i32(), month: 1, day: 1 })
+    }
+    let rows: Vec<HolidaySet> = []
+    let edits: Vec<Edit> = []
+    let example = HolidaySet { id: "00", dates: dates.clone() }
+    let row_size = std.json.encode(example).len() + 1
+    let count = (SNAPSHOT_LIMIT - wire_snapshot_header_size(initial.ctx, 1) + 1) / row_size + 1
+    for i in 0..count {
+        let row = HolidaySet { id: std.text.fmt_hex_u64(i, 2), dates: dates.clone() }
+        edits.push(.DefineHolidaySet { holiday_set: row.clone() })
+        rows.push(move row)
+    }
+    assert (try store_test_apply(initial, edits)) ==
+        .Err(CalendarError.InvalidEdit { edit_index: (count - 1).to_u32(), reason: "LimitExceeded" })
+    assert initial.holiday_sets.is_empty() && initial.tx == 0
+    let imported = initial.clone()
+    imported.holiday_sets = move rows
+    assert (try validate(imported)) is .Err(.LimitExceeded)
+}
+
+test "calendar admission resolves starts but permits nominal recurrence dates in a daylight gap" {
+    let bytes = std.enc.hex_decode_vec(TZ_PINNED_NEW_YORK)?
+    let initial = init(store_test_context())?
+    let first = store_test_apply(initial, [
+        store_test_calendar("work"),
+        .RegisterZone { zone: ZoneRecord { id: "Test/DST", source: .Tzif { bytes: move bytes } } }
+    ])?
+    let gap = LocalDateTime {
+        date: CivilDate { year: 2025, month: 3, day: 9 }, hour: 2, minute: 30, second: 0, millisecond: 0
+    }
+    let fold = LocalDateTime {
+        date: CivilDate { year: 2025, month: 11, day: 2 }, hour: 1, minute: 30, second: 0, millisecond: 0
+    }
+    let event = store_test_event("event", "work", "Test/DST")
+    event.rdates = [gap]
+    let second = store_test_apply(first.state, [.UpsertEvent { event: event.clone() }])?
+    event.start = gap
+    assert (try validate_event(second.state, event)) is .Err(.NonexistentLocalTime)
+    event.start = fold
+    event.policy = .Reject
+    assert (try validate_event(second.state, event)) is .Err(.AmbiguousLocalTime)
+    event.policy = .Second
+    validate_event(second.state, event)?
+    let bad = Override {
+        recurrence_id: gap, replacement: .Some(Replacement { start: gap, duration_ms: 1800000 })
+    }
+    assert (try store_test_apply(second.state, [.OverrideOccurrence { event_id: "event", instance: bad }])) is
+        .Err(.InvalidEdit { edit_index: 0, reason: "NonexistentLocalTime" })
+    let move_gap = Override {
+        recurrence_id: gap, replacement: .Some(Replacement { start: fold, duration_ms: 1800000 })
+    }
+    let moved = store_test_apply(second.state, [.OverrideOccurrence { event_id: "event", instance: move_gap }])?
+    let day_start = days_from_civil(fold.date)? * DAY_MS
+    assert expand(moved.state, day_start, day_start + DAY_MS)?.is_empty()
+}

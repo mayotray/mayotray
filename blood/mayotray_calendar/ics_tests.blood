@@ -1,0 +1,157 @@
+namespace mayotray.calendar
+
+priv fn ics_assertion(value: str) -> StateAssertion {
+    let set = Map.new<str, str>()
+    set.insert("porch", value.clone())
+    StateAssertion { priority: 7, set }
+}
+
+priv fn ics_property(text: str, prefix: str) -> str fails { CalendarError } {
+    for line in text.replace("\r\n ", "").split("\r\n") {
+        if line.starts_with(prefix) {
+            let value = line[prefix.len()..line.len()].clone()
+            return value.replace("\\,", ",").replace("\\;", ";").replace("\\\\", "\\")
+        }
+    }
+    fail .InvalidRequest
+}
+
+test "calendar iCalendar custom JSON survives UTF-8 folding and TEXT escaping" {
+    let zone = "America/Chicago"
+    let event = query_event("porch", query_local(2027, 3, 1, 17, 30), .Some("rrule:freq=daily"), zone)
+    event.title = std.text.repeat("灯💡", 24)
+    event.categories = ["home,automation", "lights;outside", "path\\name"]
+    event.busy = false
+    event.tentative = true
+    event.gap = .Shift
+    let assertion = ics_assertion("warm,dim;室内\\夜")
+    event.state = .Some(assertion.clone())
+    let solar = Solar {
+        at: "sunset", lat: "41.8781", lon: "-87.6298", offset_minutes: -30, duration_minutes: .Some(300)
+    }
+    event.solar = .Some(solar.clone())
+    let state = query_state([event.clone()], [store_test_zone(zone, "-06:00")])?
+    let text = export_ics(state, .None)?
+    assert text == export_ics(state, .None)?
+    assert text.starts_with("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n")
+    assert text.ends_with("END:VEVENT\r\nEND:VCALENDAR\r\n")
+    assert text.contains("\r\n ")
+    for line in text.split("\r\n") {
+        assert line.len() <= 75
+        assert !line.contains("\r") && !line.contains("\n")
+    }
+    assert text.contains("DTSTAMP:19700101T000000Z\r\n")
+    assert text.contains("DTSTART;TZID=America/Chicago:20270301T173000\r\n")
+    assert text.contains("\r\nRRULE:FREQ=DAILY\r\n")
+    assert text.contains("X-MAYOTRAY-GAP:SHIFT\r\n")
+    assert text.contains("STATUS:TENTATIVE\r\nTRANSP:TRANSPARENT\r\n")
+    assert text.contains("CATEGORIES:home\\,automation,lights\\;outside,path\\\\name\r\n")
+    assert ics_property(text, "SUMMARY:")? == event.title
+    assert std.json.decode<StateAssertion>(ics_property(text, "X-MAYOTRAY-STATE;VALUE=TEXT:")?)? == assertion
+    assert std.json.decode<Solar>(ics_property(text, "X-MAYOTRAY-SOLAR;VALUE=TEXT:")?)? == solar
+    let noon = local_millis(query_local(2027, 3, 1, 12))?
+    let instances = expand(state, noon, noon + DAY_MS)?
+    assert instances.len() == 1
+    let projected = export_ics(state, .Some(Interval { start_ms: noon, end_ms: noon + DAY_MS }))?
+    assert !projected.contains("X-MAYOTRAY-SOLAR") && !projected.contains("RRULE:")
+    assert projected.contains("UID:porch#20270301T173000\r\n")
+    assert projected.contains("DTSTART:${ics_time(local_from_millis(instances[0].start_ms)?)?}Z\r\n")
+    assert projected.contains("DTEND:${ics_time(local_from_millis(instances[0].end_ms)?)?}Z\r\n")
+}
+
+test "calendar iCalendar rules respect cancellations, exclusions, override membership and state" {
+    let start = query_local(2024, 1, 1, 9)
+    let extra = query_local(2024, 1, 12, 9)
+    let event = query_event("heat", start, .Some("FREQ=DAILY;COUNT=4"))
+    event.rdates = [extra]
+    event.exdates = [query_local(2024, 1, 3, 9)]
+    event.state = .Some(ics_assertion("heat"))
+    let moved = Replacement { start: query_local(2024, 1, 10, 10), duration_ms: 1800000 }
+    event.overrides = [
+        Override { recurrence_id: query_local(2024, 1, 2, 9), replacement: .None },
+        Override { recurrence_id: query_local(2024, 1, 3, 9), replacement: .Some(moved) },
+        Override { recurrence_id: query_local(2024, 1, 4, 9), replacement: .Some(moved), state: .Some(ics_assertion("off")) },
+        Override { recurrence_id: query_local(2024, 1, 5, 9), replacement: .Some(moved) }
+    ]
+    let state = query_state([event])?
+    let text = export_ics(state, .None)?
+    assert text.contains("RDATE:20240112T090000Z\r\n")
+    assert text.contains("EXDATE:20240102T090000Z\r\n")
+    assert text.contains("EXDATE:20240103T090000Z\r\n")
+    assert text.split("BEGIN:VEVENT").len() == 3
+    assert text.split("UID:heat\r\n").len() == 3
+    assert text.contains("RECURRENCE-ID:20240104T090000Z\r\nDTSTART:20240110T100000Z\r\nDURATION:PT1800S\r\n")
+    let parts = text.split("BEGIN:VEVENT")
+    let prefix = "X-MAYOTRAY-STATE;VALUE=TEXT:"
+    assert std.json.decode<StateAssertion>(ics_property(parts[1], prefix)?)? == ics_assertion("heat")
+    assert std.json.decode<StateAssertion>(ics_property(parts[2], prefix)?)? == ics_assertion("off")
+}
+
+test "calendar iCalendar materializes all overlapping instances as whole UTC intervals with stable UIDs" {
+    let start = query_local(2024, 1, 1, 9)
+    let event = query_event("heat", start, .Some("FREQ=DAILY;COUNT=3"), "+05:30")
+    event.state = .Some(ics_assertion("heat"))
+    event.exdates = [query_local(2024, 1, 2, 9)]
+    event.overrides = [Override {
+        recurrence_id: query_local(2024, 1, 3, 9), state: .Some(ics_assertion("off")),
+        replacement: .Some(Replacement { start: query_local(2024, 1, 1, 10), duration_ms: 1800000 })
+    }]
+    let other = query_event("free", query_local(2024, 1, 1, 5))
+    other.busy = false
+    let state = query_state([event, other])?
+    let rules = export_ics(state, .None)?
+    assert rules.contains("BEGIN:VTIMEZONE\r\nTZID:+05:30\r\nBEGIN:STANDARD")
+    assert rules.contains("TZOFFSETFROM:+0530\r\nTZOFFSETTO:+0530\r\n")
+    assert rules.contains("DTSTART;TZID=\"+05:30\":20240101T090000\r\n")
+    let window = Interval {
+        start_ms: local_millis(query_local(2024, 1, 1, 4))?, end_ms: local_millis(query_local(2024, 1, 1, 5, 30))?
+    }
+    let text = export_ics(state, .Some(window))?
+    for token in ["RRULE:", "RDATE", "EXDATE", "RECURRENCE-ID", "TZID", "DURATION:", "X-MAYOTRAY-SOLAR"] {
+        assert !text.contains(token)
+    }
+    let parts = text.split("BEGIN:VEVENT")
+    assert parts.len() == 4
+    assert parts[1].contains("UID:heat#20240101T090000\r\n")
+    assert parts[1].contains("DTSTART:20240101T033000Z\r\nDTEND:20240101T043000Z\r\n")
+    assert parts[2].contains("UID:heat#20240103T090000\r\n")
+    assert parts[2].contains("DTSTART:20240101T043000Z\r\nDTEND:20240101T050000Z\r\n")
+    let prefix = "X-MAYOTRAY-STATE;VALUE=TEXT:"
+    assert std.json.decode<StateAssertion>(ics_property(parts[2], prefix)?)? == ics_assertion("off")
+    assert parts[3].contains("DTSTART:20240101T050000Z\r\nDTEND:20240101T060000Z\r\n")
+    assert parts[3].contains("TRANSP:TRANSPARENT\r\n")
+}
+
+test "calendar iCalendar protects text, timezone parameters and physical line boundaries" {
+    let out = ""
+    let title = "one\r\nBEGIN:VEVENT\rtwo\nthree"
+    ics_line(mut out, "SUMMARY:${ics_text(title)}")?
+    assert out == "SUMMARY:one\\nBEGIN:VEVENT\\ntwo\\nthree\r\n"
+    assert (try ics_line(mut out, "one\r\nBEGIN:VEVENT")) is .Err(.InvalidEvent)
+    let assertion = ics_assertion("quoted \"light\"\r\nEND:VEVENT\u{7f}")
+    ics_json(mut out, "X-MAYOTRAY-STATE", assertion)?
+    assert !out.contains("\r\nEND:VEVENT")
+    assert std.json.decode<StateAssertion>(ics_property(out, "X-MAYOTRAY-STATE;VALUE=TEXT:")?)? == assertion
+    let zone = "A\";B:bad"
+    let event = query_event("a,b;c\\d", query_local(2024, 3, 1), .None, zone)
+    let text = export_ics(query_state([event], [store_test_zone(zone, "+05:30")])?, .None)?
+    assert text.contains("UID:a\\,b\\;c\\\\d\r\n")
+    assert text.contains("DTSTART;TZID=\"A^';B:bad\":20240301T000000\r\n")
+}
+
+test "calendar iCalendar refuses excess windows, frame growth and unrepresentable times" {
+    let state = query_state([query_event("a", query_local(1970, 1, 1))])?
+    let window = Interval { start_ms: 0, end_ms: 366 * DAY_MS }
+    assert export_ics(state, .Some(window))?.contains("DTSTART:19700101T000000Z")
+    window.end_ms += 1
+    assert (try export_ics(state, .Some(window))) is .Err(.LimitExceeded)
+    window.end_ms = 0
+    assert (try export_ics(state, .Some(window))) is .Err(.InvalidRequest)
+    state.events[0].start.millisecond = 1
+    assert (try export_ics(state, .None)) is .Err(.InvalidDate)
+    state.events[0].start.millisecond = 0
+    state.events[0].duration_ms = 1001
+    assert (try export_ics(state, .None)) is .Err(.InvalidEvent)
+    let full = std.text.repeat("x", mayotray.abi.FRAME_LIMIT - 1)
+    assert (try ics_line(mut full, "x")) is .Err(.LimitExceeded)
+}

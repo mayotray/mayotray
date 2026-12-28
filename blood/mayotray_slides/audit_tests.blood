@@ -1,0 +1,82 @@
+namespace mayotray.slides
+
+priv fn audit_tile(id: str, x: i64 = 0) -> Element {
+    Element { id: id.clone(), content: .Shape { shape: .Rect, paint: Paint {} },
+        bounds: Bounds { x, y: 0, width: 100, height: 100 } }
+}
+
+test "audit uses effective bounds and ignores edge contact, backgrounds and intentional overlays" {
+    let state = init()
+    state.deck.masters = [Master { id: "m", name: "" }]
+    state.deck.layouts = [Layout { id: "l", master_id: "m", name: "",
+        placeholders: [Placeholder { id: "p", bounds: audit_tile("t", 99).bounds }] }]
+    let overlay = audit_tile("decorative")
+    overlay.allow_overlap = true
+    let behind = audit_tile("back")
+    behind.background = true
+    let tile = audit_tile("b", 500)
+    tile.placeholder = "p"
+    state.slides = [Slide { id: "s", layout_id: "l",
+        elements: [behind, audit_tile("a"), overlay, tile, audit_tile("c", 199)] }]
+    assert audit(state)? == [Finding { code: "overlap", location: "slides/s/elements/b", detail: "a" }]
+    state.slides[0].elements[3].allow_overlap = true
+    assert audit(state)?.is_empty()
+    state.slides[0].elements[3].allow_overlap = false
+    state.slides[0].elements[3].placeholder = ""
+    assert audit(state)?.is_empty()
+}
+
+test "audit finds broken references and nonpositive dimensions without trusting malformed bounds" {
+    let state = init()
+    state.deck.layouts = [Layout { id: "known", master_id: "missing", name: "No master" }]
+    state.deck.theme = [Token { key: "face", kind: .Color, value: "#ff00aa" }]
+    let text = audit_tile("text")
+    text.placeholder = "wrong"
+    text.content = .TextBox { text_align: .Right, runs: [Run { text: "Wide", font: "@face", size: "@size" }] }
+    let bad = audit_tile("bad", -1)
+    bad.bounds.width = -5
+    bad.bounds.height = 0
+    state.slides = [Slide { id: "s", layout_id: "unknown", background: "@paper", elements: [text, bad] }]
+    let codes: Vec<str> = []
+    for f in audit(state)? { codes.push(f.code.clone()) }
+    assert codes == ["missing_master", "missing_theme_token", "missing_layout", "missing_placeholder",
+        "missing_theme_token", "missing_theme_token", "text_overflow", "invalid_dimensions", "off_canvas"]
+    state.slides[0].elements[0].bounds.x = std.i64.MAX
+    assert (try audit(state)) is .Err(.LimitExceeded)
+    assert (try render_slide_svg(state, "s")) is .Err(.LimitExceeded)
+}
+
+test "audit catches duplicate draft ids in every scope, including deck-wide element identity" {
+    let state = init()
+    state.deck.theme = Vec.filled(2, Token { key: "ink", kind: .Color, value: "#112233" })
+    state.deck.masters = Vec.filled(2, Master { id: "m", name: "" })
+    let layout = Layout { id: "l", name: "", master_id: "m",
+        placeholders: Vec.filled(2, Placeholder { id: "p", bounds: audit_tile("t").bounds }) }
+    state.deck.layouts = [layout, Layout { id: "l", name: "", master_id: "m" }]
+    state.slides = [Slide { id: "a", elements: [audit_tile("tile")] }, Slide { id: "a" },
+        Slide { id: "b", elements: [audit_tile("tile")] }]
+    let locations: Vec<str> = []
+    for f in audit(state)? {
+        assert f.code == "duplicate_id"
+        locations.push(f.location.clone())
+    }
+    assert locations == ["theme/ink", "masters/m", "layouts/l/placeholders/p", "layouts/l", "slides/a", "slides/b/elements/tile"]
+    assert (try render_deck_svg(state)) is .Err(.InvalidRequest)
+}
+
+test "audit estimates mixed-size lines in code points and caps quadratic overlap reports" {
+    let state = init()
+    let text = audit_tile("text")
+    text.bounds.width = 120
+    text.bounds.height = 220
+    text.content = .TextBox { text_align: .Left, runs: [
+        Run { text: "é", size: "100" }, Run { text: "π\nΔ", size: "100" }
+    ] }
+    state.slides = [Slide { id: "s", elements: [text] }]
+    assert audit(state)?.is_empty()
+    state.slides[0].elements[0].bounds.height = 219
+    assert audit(state)?[0].code == "text_overflow"
+    state.slides[0].elements = []
+    for i in 0..130 { state.slides[0].elements.push(audit_tile("tile$i")) }
+    assert (try audit(state)) is .Err(.LimitExceeded)
+}

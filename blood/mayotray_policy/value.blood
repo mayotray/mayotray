@@ -1,0 +1,41 @@
+namespace mayotray.policy
+
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case", deny_unknown_fields)
+priv enum Reference { EnumRef { value: str }, SecretRef { key: str, scope: str } }
+
+@derive(std.Json)
+priv struct Handle { key: str, kind: str = "secret_ref", scope: str }
+
+impl std.Json for Value {
+    fn to_json(item: Value, mut out: [u8], mut at: u64) {
+        match item {
+            .Scalar(v) => std.Json.to_json(v, mut out, mut at)
+            .EnumRef(value) => {
+                let reference: Reference = .EnumRef { value: value.clone() }
+                std.Json.to_json(reference, mut out, mut at)
+            }
+            .SecretRef { key, scope } => std.Json.to_json(Handle { key: key.clone(), scope: scope.clone() }, mut out, mut at)
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Value fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Value fails { std.json.Bad } {
+        let start = at
+        let scalar: Result<mayotray.link.Scalar, std.json.Bad> = try std.Json.from_json_at(bytes, mut at, depth)
+        if scalar is .Ok(v) { return .Scalar(v.clone()) }
+        at = start
+        let reference: Reference = std.Json.from_json_at(bytes, mut at, depth)?
+        match move reference {
+            .EnumRef { value } => .EnumRef(value)
+            .SecretRef { key, scope } => .SecretRef { key, scope }
+        }
+    }
+
+    fn absent() -> Value fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "Value", found: .Missing }
+    }
+}

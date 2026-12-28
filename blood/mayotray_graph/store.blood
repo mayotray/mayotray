@@ -1,0 +1,277 @@
+namespace mayotray.graph
+
+priv fn lower_bound<T>(items: Vec<T>, key: str, key_of: T -> view str) -> u64 {
+    let lo: u64 = 0
+    let hi = items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if std.text.cmp(key_of(items[mid]), key) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn node_key(node: Node) -> view str { node.id }
+priv fn edge_key(edge: Edge) -> view str { edge.id }
+priv fn constraint_key(constraint: EdgeConstraint) -> view str { constraint.kind }
+
+priv fn require_node(state: Snapshot, id: str) -> u64 fails { Refusal } {
+    check_id(id)?
+    let i = lower_bound(state.nodes, id, node_key)
+    if i == state.nodes.len() || state.nodes[i].id != id { fail .UnknownNode { id: id.clone() } }
+    i
+}
+
+priv fn check_id(id: str) fails { Refusal } {
+    if id.len() > MAX_ID_BYTES { fail .LimitExceeded }
+    if id.is_empty() { fail .InvalidRequest }
+    for i in 0..id.len() {
+        if id.byte(i) < 32 || id.byte(i) == 127 { fail .InvalidRequest }
+    }
+}
+
+priv fn check_context(ctx: Context) fails { Refusal } {
+    if ctx.clock_ms.len() > 20 || ctx.seed.len() > 20 { fail .InvalidContext }
+    let clock = std.num.parse_i64(ctx.clock_ms) catch { _ => fail .InvalidContext }
+    let seed = std.num.parse_u64(ctx.seed) catch { _ => fail .InvalidContext }
+    if "$clock" != ctx.clock_ms || "$seed" != ctx.seed || seed > std.i64.MAX.to_u64() ||
+        ctx.time_zone != "UTC" || ctx.tz_version != "2026e" { fail .InvalidContext }
+}
+
+priv fn check_properties(properties: Vec<Property>, id: str) fails { Refusal } {
+    if properties.len() > MAX_PROPERTIES { fail .LimitExceeded }
+    for i in 0..properties.len() {
+        let property = properties[i]
+        check_id(property.key)?
+        if i > 0 && !(std.text.cmp(properties[i - 1].key, property.key) is .Less) {
+            fail .ConstraintViolation { id: id.clone() }
+        }
+        match property.value {
+            .Text { value } => {
+                if value.len() > MAX_TEXT_BYTES { fail .LimitExceeded }
+            }
+            .Int { value } => {
+                if value < -MAX_SAFE_INTEGER || value > MAX_SAFE_INTEGER { fail .LimitExceeded }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn check_node(node: Node) fails { Refusal } {
+    check_id(node.id)?
+    check_id(node.kind)?
+    check_properties(node.properties, node.id)?
+}
+
+priv fn check_edge(edge: Edge) fails { Refusal } {
+    check_id(edge.id)?
+    check_id(edge.kind)?
+    check_id(edge.from)?
+    check_id(edge.to)?
+    if edge.weight is .Some(weight) {
+        if weight < 0 { fail .NegativeWeight { id: edge.id.clone() } }
+        if weight > MAX_WEIGHT { fail .LimitExceeded }
+    }
+    check_properties(edge.properties, edge.id)?
+}
+
+priv fn check_kinds(kinds: Vec<str>, id: str) fails { Refusal } {
+    if kinds.len() > MAX_KINDS { fail .LimitExceeded }
+    for i in 0..kinds.len() {
+        check_id(kinds[i])?
+        if i > 0 && !(std.text.cmp(kinds[i - 1], kinds[i]) is .Less) { fail .ConstraintViolation { id: id.clone() } }
+    }
+}
+
+priv fn check_constraint(constraint: EdgeConstraint) fails { Refusal } {
+    check_id(constraint.kind)?
+    check_kinds(constraint.source_kinds, constraint.kind)?
+    check_kinds(constraint.target_kinds, constraint.kind)?
+}
+
+priv fn check_constraints(state: Snapshot) fails { Refusal } {
+    let arcs: Vec<Vec<(graph.NodeId, graph.NodeId)>> = []
+    for _ in state.constraints { arcs.push([]) }
+    for edge in state.edges {
+        let from = require_node(state, edge.from)?
+        let to = require_node(state, edge.to)?
+        let i = lower_bound(state.constraints, edge.kind, constraint_key)
+        if i == state.constraints.len() || state.constraints[i].kind != edge.kind { continue }
+        let rule = state.constraints[i]
+        if (!rule.source_kinds.is_empty() && !rule.source_kinds.contains(state.nodes[from].kind)) ||
+            (!rule.target_kinds.is_empty() && !rule.target_kinds.contains(state.nodes[to].kind)) {
+            fail .ConstraintViolation { id: edge.id.clone() }
+        }
+        if rule.acyclic { arcs[i].push((graph_id(from), graph_id(to))) }
+    }
+    for row in arcs {
+        if row.is_empty() { continue }
+        let g = graph.CsrDiGraph.from_edges(state.nodes.len(), row) catch { _ => fail .LimitExceeded }
+        if g.is_cyclic() { fail .CycleDetected }
+    }
+}
+
+pub fn init(ctx: Context) -> Snapshot fails { Refusal } {
+    check_context(ctx)?
+    Snapshot { constraints: [], ctx: ctx.clone(), edges: [], engine: ENGINE, nodes: [], schema: SCHEMA, tx: 0 }
+}
+
+pub fn validate(state: Snapshot) -> u64 fails { Refusal } {
+    if state.schema != SCHEMA { fail .UnsupportedVersion }
+    if state.engine != ENGINE { fail .EngineMismatch }
+    check_context(state.ctx)?
+    if state.nodes.len() > MAX_NODES || state.edges.len() > MAX_EDGES ||
+        state.constraints.len() > MAX_KINDS { fail .LimitExceeded }
+    for i in 0..state.nodes.len() {
+        let node = state.nodes[i]
+        check_node(node)?
+        if i > 0 {
+            match std.text.cmp(state.nodes[i - 1].id, node.id) {
+                .Equal => fail .DuplicateNode { id: node.id.clone() }
+                .Greater => fail .InvalidRequest
+                .Less => {}
+            }
+        }
+    }
+    for i in 0..state.edges.len() {
+        let edge = state.edges[i]
+        check_edge(edge)?
+        if i > 0 {
+            match std.text.cmp(state.edges[i - 1].id, edge.id) {
+                .Equal => fail .DuplicateEdge { id: edge.id.clone() }
+                .Greater => fail .InvalidRequest
+                .Less => {}
+            }
+        }
+    }
+    for i in 0..state.constraints.len() {
+        let rule = state.constraints[i]
+        check_constraint(rule)?
+        if i > 0 && !(std.text.cmp(state.constraints[i - 1].kind, rule.kind) is .Less) {
+            fail .ConstraintViolation { id: rule.kind.clone() }
+        }
+    }
+    if snapshot_size(state) > SNAPSHOT_LIMIT { fail .LimitExceeded }
+    check_constraints(state)?
+    state.tx
+}
+
+pub fn fork(state: Snapshot) -> Snapshot fails { Refusal } {
+    let _ = validate(state)?
+    let next = state.clone()
+    next.tx = 0
+    next
+}
+
+priv fn write_node(mut state: Snapshot, move node: Node, update: bool) fails { Refusal } {
+    if node.properties.len() > MAX_PROPERTIES { fail .LimitExceeded }
+    node.properties.sort_by { a, b => std.text.cmp(a.key, b.key) }
+    check_node(node)?
+    let i = lower_bound(state.nodes, node.id, node_key)
+    let exists = i < state.nodes.len() && state.nodes[i].id == node.id
+    if update {
+        if !exists { fail .UnknownNode { id: node.id.clone() } }
+        let _ = state.nodes.replace(i, move node) catch { _ => fail .InvalidRequest }
+    } else {
+        if exists { fail .DuplicateNode { id: node.id.clone() } }
+        if state.nodes.len() == MAX_NODES { fail .LimitExceeded }
+        state.nodes.insert(i, move node) catch { _ => fail .InvalidRequest }
+    }
+}
+
+priv fn write_edge(mut state: Snapshot, move edge: Edge, update: bool) fails { Refusal } {
+    if edge.properties.len() > MAX_PROPERTIES { fail .LimitExceeded }
+    edge.properties.sort_by { a, b => std.text.cmp(a.key, b.key) }
+    check_edge(edge)?
+    let i = lower_bound(state.edges, edge.id, edge_key)
+    let exists = i < state.edges.len() && state.edges[i].id == edge.id
+    let _ = require_node(state, edge.from)?
+    let _ = require_node(state, edge.to)?
+    if update {
+        if !exists { fail .UnknownEdge { id: edge.id.clone() } }
+        let _ = state.edges.replace(i, move edge) catch { _ => fail .InvalidRequest }
+    } else {
+        if exists { fail .DuplicateEdge { id: edge.id.clone() } }
+        if state.edges.len() == MAX_EDGES { fail .LimitExceeded }
+        state.edges.insert(i, move edge) catch { _ => fail .InvalidRequest }
+    }
+}
+
+priv fn incident(edge: Edge, id: str) -> bool { edge.from == id || edge.to == id }
+
+priv fn stage(mut state: Snapshot, move edit: Edit) fails { Refusal } {
+    match move edit {
+        .AddNode { node } => write_node(mut state, move node, false)?
+        .UpdateNode { node } => write_node(mut state, move node, true)?
+        .DeleteNode { id, cascade } => {
+            let i = require_node(state, id)?
+            if cascade ?? false {
+                state.edges = state.edges.filter { edge => !incident(edge, id) }
+            } else {
+                for edge in state.edges {
+                    if incident(edge, id) { fail .ConstraintViolation { id: id.clone() } }
+                }
+            }
+            let _ = state.nodes.remove(i) catch { _ => fail .InvalidRequest }
+        }
+        .AddEdge { edge } => write_edge(mut state, move edge, false)?
+        .UpdateEdge { edge } => write_edge(mut state, move edge, true)?
+        .DeleteEdge { id } => {
+            check_id(id)?
+            let i = lower_bound(state.edges, id, edge_key)
+            if i == state.edges.len() || state.edges[i].id != id { fail .UnknownEdge { id } }
+            let _ = state.edges.remove(i) catch { _ => fail .InvalidRequest }
+        }
+        .SetConstraint { constraint } => {
+            let next = constraint
+            if next.source_kinds.len() > MAX_KINDS || next.target_kinds.len() > MAX_KINDS { fail .LimitExceeded }
+            next.source_kinds.sort()
+            next.target_kinds.sort()
+            check_constraint(next)?
+            let i = lower_bound(state.constraints, next.kind, constraint_key)
+            if i < state.constraints.len() && state.constraints[i].kind == next.kind {
+                let _ = state.constraints.replace(i, move next) catch { _ => fail .InvalidRequest }
+            } else {
+                if state.constraints.len() == MAX_KINDS { fail .LimitExceeded }
+                state.constraints.insert(i, move next) catch { _ => fail .InvalidRequest }
+            }
+        }
+        .DeleteConstraint { kind } => {
+            check_id(kind)?
+            let i = lower_bound(state.constraints, kind, constraint_key)
+            if i == state.constraints.len() || state.constraints[i].kind != kind { fail .ConstraintViolation { id: kind } }
+            let _ = state.constraints.remove(i) catch { _ => fail .InvalidRequest }
+        }
+    }
+}
+
+priv fn successor(state: Snapshot, base_tx: u64, ctx: Context) -> u64 fails { Refusal } {
+    if state.tx != base_tx { fail .Conflict { head_tx: state.tx } }
+    if base_tx == std.u64.MAX { fail .LimitExceeded }
+    check_context(ctx)?
+    let _ = validate(state)?
+    base_tx + 1
+}
+
+pub fn apply(state: Snapshot, base_tx: u64, ctx: Context, move edits: Vec<Edit>) -> Mutation fails { Refusal } {
+    if edits.len() > MAX_EDITS { fail .LimitExceeded }
+    let tx = successor(state, base_tx, ctx)?
+    let next = state.clone()
+    next.tx = tx
+    next.ctx = ctx.clone()
+    for edit in move edits { stage(mut next, move edit)? }
+    let _ = validate(next)?
+    let diff = mutation_diff(state, next)?
+    Mutation { diff, state: next }
+}
+
+pub fn transition(state: Snapshot, base_tx: u64, ctx: Context, target: Snapshot) -> Mutation fails { Refusal } {
+    let tx = successor(state, base_tx, ctx)?
+    let _ = validate(target)?
+    let next = target.clone()
+    next.tx = tx
+    next.ctx = ctx.clone()
+    if snapshot_size(next) > SNAPSHOT_LIMIT { fail .LimitExceeded }
+    let diff = mutation_diff(state, next)?
+    Mutation { diff, state: next }
+}

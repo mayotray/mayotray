@@ -1,0 +1,267 @@
+namespace mayotray.sheet
+
+@derive(Copy)
+priv enum HigherAction {
+    Intersect
+    ReadSingle
+    IfNa(u32)
+    FillNa
+    Pick { id: u32, pos: u64 }
+    StorePick(u64)
+    Test { switch: bool, yes: u32, stop: u64 }
+    NoMatch { switch: bool, fallback: Option<u32> }
+    Parity { stop: u64, last: bool }
+    ParityRange { cursor: ReadCursor, stop: u64, last: bool }
+    Input { kind: HigherInput, stop: u64, base: u64 }
+    Start { kind: HigherKind, base: u64 }
+    Next(HigherLoop)
+}
+
+priv fn higher_task(mut frame: EvalFrame, task: HigherAction) {
+    frame.tasks.push(.Finance(.Higher(task)))
+}
+
+priv fn schedule_higher(mut frame: EvalFrame, name: str, args: Vec<u32>) -> bool fails { Refusal } {
+    let n = args.len()
+    let valid = match name {
+        "TRUE" | "FALSE" => n == 0
+        "XOR" => n > 0
+        "IFS" => n >= 2 && n % 2 == 0
+        "SWITCH" => n >= 3
+        "CHOOSE" | "MAP" => n >= 2
+        "REDUCE" | "SCAN" => n == 2 || n == 3
+        "BYCOL" | "BYROW" | "IFNA" => n == 2
+        "MAKEARRAY" => n == 3
+        _ => return false
+    }
+    if !valid {
+        frame.data.push(scalar_arg(.Error("#ERROR!")))
+        return true
+    }
+    let stop = frame.tasks.len()
+    match name {
+        "TRUE" | "FALSE" => frame.data.push(scalar_arg(.Bool(name == "TRUE")))
+        "XOR" => {
+            frame.data.push(scalar_arg(.Blank))
+            for i in 0..n {
+                higher_task(mut frame, .Parity { stop, last: i == 0 })
+                frame.tasks.push(.Visit(args[n - i - 1]))
+            }
+        }
+        "IFS" | "SWITCH" => {
+            let switch = name == "SWITCH"
+            let start: u64 = if switch { 1 } else { 0 }
+            let fallback: Option<u32> = if switch && n % 2 == 0 { .Some(args[n - 1]) } else { .None }
+            higher_task(mut frame, .NoMatch { switch, fallback })
+            let pairs = (n - start) / 2
+            for i in 0..pairs {
+                let pos = start + (pairs - i - 1) * 2
+                higher_task(mut frame, .Test { switch, yes: args[pos + 1], stop })
+                if switch { higher_task(mut frame, .ReadSingle) }
+                else {
+                    frame.tasks.push(.Resolve)
+                    higher_task(mut frame, .Intersect)
+                }
+                frame.tasks.push(.Visit(args[pos]))
+            }
+            if switch { higher_input(mut frame, .Expression, args[0], stop, frame.data.len()) }
+        }
+        "IFNA" => {
+            higher_task(mut frame, .IfNa(args[1]))
+            schedule_value(mut frame.tasks, args[0])
+        }
+        "CHOOSE" => {
+            charge(mut frame.work, args.len())?
+            frame.tasks.push(.Finance(.ChooseIndex(args.clone())))
+            schedule_value(mut frame.tasks, args[0])
+        }
+        _ => schedule_iteration(mut frame, name, args)
+    }
+    true
+}
+
+priv fn step_higher(mut frame: EvalFrame, task: HigherAction) fails { Refusal } {
+    match task {
+        .Intersect => {
+            let arg = pop_arg(mut frame)?
+            if arg.ranged && arg.reference.is_some() {
+                frame.data.push(intersect_arg(arg, frame.addr))
+            } else {
+                frame.data.push(move arg)
+            }
+        }
+        .ReadSingle => {
+            let arg = frame.data[frame.data.len() - 1]
+            if arg.values.is_empty() && arg.height == 1 && arg.width == 1 {
+                frame.tasks.push(.Resolve)
+            }
+        }
+        .IfNa(id) => {
+            let arg = pop_arg(mut frame)?
+            if arg.ranged {
+                frame.data.push(move arg)
+                higher_task(mut frame, .FillNa)
+                schedule_value(mut frame.tasks, id)
+            } else if arg.values[0] is .Error("#N/A") {
+                frame.tasks.push(.Visit(id))
+            } else {
+                frame.data.push(move arg)
+            }
+        }
+        .FillNa => fill_na(mut frame)?
+        .Pick { id, pos } => {
+            higher_task(mut frame, .StorePick(pos))
+            frame.tasks.push(.Resolve)
+            higher_task(mut frame, .Intersect)
+            frame.tasks.push(.Visit(id))
+        }
+        .StorePick(pos) => {
+            let arg = pop_arg(mut frame)?
+            let value = if arg.ranged || arg.closure.is_some() { Value.Error("#VALUE!") } else {
+                arg.values.pop() catch { _ => fail .InvalidRequest }
+            }
+            let last = frame.data.len() - 1
+            frame.data[last].values[pos] = move value
+        }
+        .Test { switch, yes, stop } => test_branch(mut frame, switch, yes, stop)?
+        .NoMatch { switch, fallback } => {
+            if switch { let _ = pop_arg(mut frame)? }
+            if fallback is .Some(id) { frame.tasks.push(.Visit(id)) }
+            else { frame.data.push(scalar_arg(.Error("#N/A"))) }
+        }
+        .Parity { stop, last } => parity(mut frame, stop, last)?
+        .ParityRange { cursor, stop, last } => parity_range(mut frame, cursor, stop, last)?
+        .Input { kind, stop, base } => check_higher_input(mut frame, kind, stop, base)?
+        .Start { kind, base } => start_iteration(mut frame, kind, base)?
+        .Next(state) => next_iteration(mut frame, state)?
+    }
+}
+
+priv fn fill_na(mut frame: EvalFrame) fails { Refusal } {
+    let fallback = pop_arg(mut frame)?
+    let source = pop_arg(mut frame)?
+    let height = std.num.max(source.height, fallback.height)
+    let width = std.num.max(source.width, fallback.width)
+    reserve_elements(mut frame.elements, height * width)?
+    charge(mut frame.work, height * width)?
+    let values = Vec.with_capacity<Value>(height * width)
+    for r in 0..height {
+        for c in 0..width {
+            let value = selected_value(source, r, c, mut frame.work)?
+            if value is .Error("#N/A") {
+                if fallback.closure.is_some() { values.push(.Error("#VALUE!")) }
+                else { values.push(selected_value(fallback, r, c, mut frame.work)?) }
+            } else {
+                values.push(move value)
+            }
+        }
+    }
+    frame.data.push(Arg { height, width, values, ranged: true })
+}
+
+priv fn higher_number(value: Value) -> Value {
+    if value is .Text(s) { return text_value(s) }
+    to_number(value)
+}
+
+priv fn choose_index(mut frame: EvalFrame, args: Vec<u32>) fails { Refusal } {
+    let indices = pop_arg(mut frame)?
+    if indices.closure.is_some() {
+        frame.data.push(scalar_arg(.Error("#VALUE!")))
+        return
+    }
+    indices.reference = .None
+    charge(mut frame.work, indices.values.len())?
+    for i in 0..indices.values.len() {
+        let pos = indices.values.len() - i - 1
+        let index = higher_number(indices.values[pos])
+        if index is .Number(n) && n >= 1.0 && n < args.len().to_f64() {
+            let id = args[n.trunc().to_u64()]
+            if !indices.ranged {
+                frame.tasks.push(.Visit(id))
+                return
+            }
+            higher_task(mut frame, .Pick { id, pos })
+        } else {
+            indices.values[pos] = if index is .Error(_) { index.clone() } else { .Error("#VALUE!") }
+        }
+    }
+    frame.data.push(move indices)
+}
+
+priv fn switch_match(a: Arg, b: Arg, mut work: u64) -> bool fails { Refusal } {
+    if a.ranged || b.ranged || a.closure.is_some() || b.closure.is_some() { return false }
+    let x = a.values[0]
+    let y = b.values[0]
+    if x is .Text(s) { charge(mut work, s.len())? }
+    if x is .Blank && y is .Bool(false) || y is .Blank && x is .Bool(false) { return true }
+    if x is .Number(p) && y is .Number(q) {
+        let left = std.num.parse_f64(std.text.fmt_f64_sci(p, 14)) ?? p
+        let right = std.num.parse_f64(std.text.fmt_f64_sci(q, 14)) ?? q
+        return (left - right).abs() < std.f64.EPSILON
+    }
+    compare_operator("=", x, y) is .Bool(true)
+}
+
+priv fn higher_boolean(v: Value) -> Value {
+    if v is .Text(s) && s.trim_view().len() != s.len() { return .Error("#VALUE!") }
+    to_bool(v)
+}
+
+priv fn test_branch(mut frame: EvalFrame, switch: bool, yes: u32, stop: u64) fails { Refusal } {
+    let arg = pop_arg(mut frame)?
+    let condition: Value = if switch {
+        if !arg.ranged && arg.closure.is_none() && arg.values[0] is .Error(_) {
+            arg.values[0].clone()
+        } else {
+            .Bool(switch_match(frame.data[frame.data.len() - 1], arg, mut frame.work)?)
+        }
+    } else if arg.closure.is_some() || arg.values.len() != 1 {
+        .Error("#N/IMPL!")
+    } else {
+        higher_boolean(arg.values[0])
+    }
+    if condition is .Bool(false) { return }
+    frame.tasks.truncate(stop)
+    if switch { let _ = pop_arg(mut frame)? }
+    if condition is .Bool(true) { frame.tasks.push(.Visit(yes)) }
+    else { frame.data.push(scalar_arg(condition)) }
+}
+
+priv fn parity_range(mut frame: EvalFrame, cursor: ReadCursor, stop: u64, last: bool) fails { Refusal } {
+    let next = cursor
+    let empty: Vec<Addr> = []
+    let .Some(point) = demand(mut next, empty, false, mut frame.work)? else { fail .InvalidRequest }
+    let more = point != cursor.rect.last
+    if more { higher_task(mut frame, .ParityRange { cursor: next, stop, last }) }
+    higher_task(mut frame, .Parity { stop, last: last && !more })
+    frame.tasks.push(.Resolve)
+    frame.data.push(reference_arg(Mention { first: point, last: point }, false))
+}
+
+priv fn parity(mut frame: EvalFrame, stop: u64, last: bool) fails { Refusal } {
+    let arg = pop_arg(mut frame)?
+    if arg.values.is_empty() && arg.reference is .Some(rect) {
+        return parity_range(mut frame, ReadCursor { rect, aggregate: false }, stop, last)?
+    }
+    let acc = pop_arg(mut frame)?
+    let seen = acc.values[0] is .Bool(_)
+    let odd = acc.values[0] is .Bool(true)
+    let ignore_text = arg.ranged || arg.reference.is_some()
+    charge(mut frame.work, arg.values.len())?
+    for v in arg.values {
+        if v is .Error(_) {
+            frame.tasks.truncate(stop)
+            frame.data.push(scalar_arg(if arg.closure.is_some() { .Error("#N/IMPL!") } else { v.clone() }))
+            return
+        }
+        if ignore_text && v is .Text(_) | .Blank { continue }
+        if higher_boolean(v) is .Bool(b) {
+            seen = true
+            odd = odd != b
+        }
+    }
+    if seen { frame.data.push(scalar_arg(.Bool(odd))) }
+    else if last { frame.data.push(scalar_arg(.Error("#VALUE!"))) }
+    else { frame.data.push(move acc) }
+}

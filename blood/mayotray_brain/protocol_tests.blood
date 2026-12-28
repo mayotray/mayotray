@@ -1,0 +1,77 @@
+namespace mayotray.brain
+
+test "receipt reuse binds the requesting engine, receipt and destination" {
+    let request = Request {
+        engine: .Some("table"), method: .Create, head: .Some(Revision { tx: 4, digest: "b", engine: "table" }),
+        base_tx: .None, at: .None, source_head: .None, fingerprint: "a",
+        prior: .Some(Prior { engine: .Some("table"), fingerprint: "a", tx: 0 })
+    }
+    assert plan(request)? == .Reuse { tx: 0 }
+    request.engine = .Some("calendar")
+    assert (try plan(request)) is .Err(.EngineMismatch)
+    request.head = .None
+    assert (try plan(request)) is .Err(.EngineMismatch)
+    request.engine = .None
+    assert (try plan(request)) is .Err(.EngineMismatch)
+}
+
+test "receipt evidence wins before all destination and method checks" {
+    let request = Request {
+        method: .Apply, head: .None, base_tx: .Some(9007199254740993),
+        at: .Some(9), source_head: .None, fingerprint: "a",
+        prior: .Some(Prior { fingerprint: "a", tx: std.u64.MAX })
+    }
+    assert plan(request)? == .Reuse { tx: std.u64.MAX }
+    request.prior = .Some(Prior { fingerprint: "b", tx: 0 })
+    assert (try plan(request)) is .Err(.RequestMismatch)
+}
+
+test "genesis requires absent destination and pins fork at the supplied revision" {
+    let request = Request {
+        method: .Create, head: .None, base_tx: .None, at: .None,
+        source_head: .None, fingerprint: "a", prior: .None
+    }
+    assert plan(request)? == .Stage { base_tx: .None, tx: 0, at: .None, checkpoint: true }
+    request.base_tx = .Some(0)
+    assert (try plan(request)) is .Err(.InvalidRequest)
+    request.base_tx = .None
+    request.head = .Some(Revision { tx: 0, digest: "a", engine: "1" })
+    assert (try plan(request)) is .Err(.Conflict { head_tx: .Some(0) })
+    request.head = .None
+    request.method = .Fork
+    request.at = .Some(2)
+    assert (try plan(request)) is .Err(.InvalidRequest)
+    request.source_head = .Some(1)
+    assert (try plan(request)) is .Err(.InvalidRequest)
+    request.source_head = .Some(3)
+    assert plan(request)? == .Stage { base_tx: .None, tx: 0, at: .Some(2), checkpoint: true }
+}
+
+test "existing revisions require a matching base and a checked successor" {
+    let request = Request {
+        method: .Apply, head: .None, base_tx: .Some(63), at: .None,
+        source_head: .None, fingerprint: "a", prior: .None
+    }
+    assert (try plan(request)) is .Err(.Conflict { head_tx: .None })
+    request.head = .Some(Revision { tx: 63, digest: "a", engine: "1" })
+    assert plan(request)? == .Stage { base_tx: .Some(63), tx: 64, at: .None, checkpoint: true }
+    request.base_tx = .Some(64)
+    assert (try plan(request)) is .Err(.Conflict { head_tx: .Some(63) })
+    request.head = .Some(Revision { tx: 64, digest: "a", engine: "1" })
+    assert plan(request)? == .Stage { base_tx: .Some(64), tx: 65, at: .None, checkpoint: false }
+    request.base_tx = .Some(std.u64.MAX)
+    request.head = .Some(Revision { tx: std.u64.MAX, digest: "a", engine: "1" })
+    assert (try plan(request)) is .Err(.LimitExceeded)
+}
+
+test "revert only targets a revision at or before current head" {
+    let request = Request {
+        method: .RevertTo, head: .Some(Revision { tx: 1, digest: "a", engine: "1" }),
+        base_tx: .Some(1), at: .None, source_head: .None, fingerprint: "a", prior: .None
+    }
+    assert (try plan(request)) is .Err(.InvalidRequest)
+    request.at = .Some(2)
+    assert (try plan(request)) is .Err(.InvalidRequest)
+    request.at = .Some(0)
+    assert plan(request)? == .Stage { base_tx: .Some(1), tx: 2, at: .Some(0), checkpoint: false }
+}

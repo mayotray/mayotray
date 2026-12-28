@@ -1,0 +1,117 @@
+const positional = factory => (sdk, wasm, store) => sdk[factory](wasm, store);
+const options = (factory, extra) => (sdk, wasm, store) => sdk[factory]({ wasm, store, ...extra });
+
+export const durableFixtures = {
+  calendar: {
+    open: positional("createDurableCalendar"),
+    edits: () => [{ op: "createCalendar", calendar: { id: "team", name: "Team" } }],
+  },
+  config: {
+    wasm: "mayotray_config.wasm",
+    open: options("createDurableConfig"),
+    edits: () => [
+      { op: "setKey", schema: { key: "reports.enabled", type: "bool", flag: true } },
+      { op: "set", assignment: { layer: "org", key: "reports.enabled", value: { kind: "bool", value: true } } },
+    ],
+  },
+  doc: {
+    wasm: "mayotray_doc.wasm",
+    open: options("createDurableDoc"),
+    edits: () => [{
+      op: "setTemplate",
+      root: { kind: "deck", title: "Draft" },
+      nodes: [{ kind: "slide", id: "intro", title: "Introduction", blocks: [] }],
+    }],
+  },
+  emulate: {
+    wasm: "mayotray_emulate.wasm",
+    open: options("createDurableEmulate"),
+    init: ({ stripeBlueprint, stripeSeed }) => ({ names: [{ blueprint: stripeBlueprint, seed: stripeSeed }] }),
+    edits: () => [{ op: "bindInput", service: "stripe", name: "price", value: { kind: "i64Decimal", value: "5400" } }],
+  },
+  facts: {
+    open: positional("createDurableFacts"),
+    edits: ({ assertFact, fact }) => [assertFact(fact("member", "aster"))],
+  },
+  graph: {
+    open: options("createDurableGraph"),
+    edits: () => [{ op: "addNode", node: { id: "aster", kind: "asset" } }],
+  },
+  inventory: {
+    open: options("createDurableInventory"),
+    edits: () => [{
+      action: "receive", id: "lot", sku: "pin", location: "warehouse", currency: "USD", quantity: "5", unitCost: "23",
+    }],
+  },
+  ledger: {
+    open: options("createDurableLedger"),
+    edits: () => [{ op: "createAccount", id: "cash", kind: "asset", currency: "USD" }],
+  },
+  pipeline: {
+    wasm: "mayotray_pipeline.wasm",
+    open: options("createDurablePipeline"),
+    edits: () => [
+      { op: "setDefinition", definition: {
+        name: "Dispatch", version: 1,
+        nodes: [{ id: "start", kind: "trigger" }, { id: "send", kind: "action", target: "https://example.invalid/tasks", method: "POST" }],
+        edges: [{ from: "start", to: "send" }],
+      } },
+      { op: "startRun", runId: "dispatch", atUtc: 0, payload: [] },
+    ],
+  },
+  plan: {
+    open: options("createDurablePlan", { calendar: { start: { year: 2026, month: 3, day: 6 } } }),
+    edits: () => [{ op: "upsertTask", task: { id: "release", durationHours: 4 } }],
+  },
+  policy: {
+    wasm: "mayotray_policy.wasm",
+    open: options("createDurablePolicy"),
+    edits: () => [
+      { op: "setVocabulary", vocabulary: {
+        principal: "org.Role", action: "sales.Action", resource: "sales.Resource",
+        enums: [
+          { name: "org.Role", members: ["Rep", "VP_Sales"] },
+          { name: "sales.Action", members: ["approve_quote"] },
+          { name: "sales.Resource", members: ["Quote"] },
+        ],
+        attributes: [{ name: "sheet_margin", type: "i64" }],
+      } },
+      { op: "putRule", rule: {
+        id: "approve", effect: "permit", principalMatch: "org.Role::Rep", actionMatch: "sales.Action::approve_quote",
+        resourceMatch: { kind: "enum_ref", value: "sales.Resource::Quote" }, when: [],
+      } },
+    ],
+  },
+  search: {
+    wasm: "mayotray_search.wasm",
+    open: options("createDurableSearch"),
+    edits: () => [{ op: "upsert", document: { id: "aster", title: "Aster", body: "", tags: "", facets: [] } }],
+  },
+  sheet: {
+    wasm: "tier3_full.wasm",
+    open: (sdk, module, store) => sdk.createWorkbook({ module, ...store }),
+    edits: () => [{ op: "set", sheetId: 1, row: 1, col: 1, input: "42" }],
+  },
+  slides: {
+    wasm: "mayotray_slides.wasm",
+    open: options("createDurableSlides"),
+    edits: () => [{ op: "setDeck", deck: { title: "Forecast" }, slides: [{ id: "intro", notes: "Opening" }] }],
+  },
+  table: {
+    open: positional("createDurableTable"),
+    edits: () => [
+      { op: "createTable", name: "accounts", columns: [{ name: "name", kind: ["text"], required: true }] },
+      { op: "insertRow", table: "accounts", id: "aster", values: { name: ["text", "Aster"] } },
+    ],
+  },
+  workflow: {
+    open: options("createDurableWorkflow", {
+      blueprint: {
+        id: "purchase",
+        states: [{ id: "draft", kind: "initial" }, { id: "paid", kind: "terminal" }],
+        transitions: [{ id: "pay", from: "draft", to: "paid" }],
+      },
+    }),
+    edits: () => [{ op: "start", id: "purchase-1", atUtc: 0, requester: "buyer" }],
+  },
+};

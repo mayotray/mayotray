@@ -1,0 +1,174 @@
+namespace mayotray.facts
+
+priv const GRAPH_WORK: u64 = 2000000
+
+priv fn check_context(ctx: Ctx) fails { FactsRefusal } {
+    if ctx.time_zone != "UTC" || ctx.tz_version != TZ_VERSION || ctx.seed > std.i64.MAX.to_u64() {
+        fail .InvalidContext
+    }
+}
+
+pub fn init(ctx: Ctx) -> Snapshot fails { FactsRefusal } {
+    check_context(ctx)?
+    Snapshot { engine: ENGINE, schema: SCHEMA, tx: 0, facts: [], rules: [] }
+}
+
+priv struct Opened { db: Database, signatures: Map<str, Signature> }
+
+priv fn open_state(state: Snapshot, index: Option<u64> = .None) -> Opened fails { FactsRefusal } {
+    if state.schema != SCHEMA { fail .UnsupportedVersion }
+    if state.engine != ENGINE { fail .EngineMismatch }
+    if state.facts.len() > MAX_FACTS || state.rules.len() > MAX_RULES {
+        fail .LimitExceeded { edit_index: index }
+    }
+    let signatures: Map<str, Signature> = []
+    for i in 0..state.facts.len() {
+        let fact = state.facts[i]
+        check_fact(mut signatures, fact, index)?
+        if i > 0 && state.facts[i - 1] >= fact { fail .InvalidRequest }
+    }
+    for i in 0..state.rules.len() {
+        let rule = state.rules[i]
+        check_rule(mut signatures, rule, index)?
+        if i > 0 && state.rules[i - 1].id >= rule.id { fail .InvalidRequest }
+    }
+    if json_size(to_state(state)) > SNAPSHOT_LIMIT { fail .LimitExceeded { edit_index: index } }
+    let work = GRAPH_WORK
+    let strata = stratify(state.rules, index, mut work)?
+    Opened { db: evaluate(state, strata, index)?, signatures }
+}
+
+pub fn validate(state: Snapshot) -> u64 fails { FactsRefusal } {
+    let _ = open_state(state)?
+    state.tx
+}
+
+pub fn derived(state: Snapshot) -> Vec<Fact> fails { FactsRefusal } {
+    conclusions(open_state(state)?.db)
+}
+
+priv fn changes<T: Eq + Clone>(before: Vec<T>, after: Vec<T>, compare: (T, T) -> Ordering) -> Changes<T> {
+    let result = Changes<T> { added: [], removed: [] }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < before.len() && j < after.len() {
+        let ordering = compare(before[i], after[j])
+        let different = ordering != .Equal || before[i] != after[j]
+        if ordering != .Greater {
+            if different { result.removed.push(before[i].clone()) }
+            i += 1
+        }
+        if ordering != .Less {
+            if different { result.added.push(after[j].clone()) }
+            j += 1
+        }
+    }
+    for k in i..before.len() { result.removed.push(before[k].clone()) }
+    for k in j..after.len() { result.added.push(after[k].clone()) }
+    result
+}
+
+priv fn mutation(
+    before: Snapshot, old: Database, move state: Snapshot, current: Database, index: Option<u64>
+) -> Mutation fails { FactsRefusal } {
+    let diff = MutationDiff {
+        base_tx: before.tx, tx: state.tx, v: mayotray.abi.VERSION,
+        changed_assertions: changes(before.facts, state.facts, { a, b => Ord.cmp(a, b) }),
+        changed_derived: changes(conclusions(old), conclusions(current), { a, b => Ord.cmp(a, b) }),
+        changed_rules: changes(before.rules, state.rules, { a, b => std.text.cmp(a.id, b.id) })
+    }
+    let result = Mutation { diff, state }
+    if json_size(success(to_mutation(result))) > mayotray.abi.FRAME_LIMIT {
+        fail .LimitExceeded { edit_index: index }
+    }
+    result
+}
+
+priv fn successor(state: Snapshot, base_tx: u64, ctx: Ctx) -> u64 fails { FactsRefusal } {
+    if state.tx != base_tx { fail .Conflict { head_tx: state.tx } }
+    if base_tx == std.u64.MAX { fail .LimitExceeded { edit_index: .None } }
+    check_context(ctx)?
+    base_tx + 1
+}
+
+priv struct Stage {
+    facts: Set<Fact>
+    rules: Vec<Rule>
+    signatures: Map<str, Signature>
+    work: u64
+}
+
+priv fn rule_position(rules: Vec<Rule>, id: str) -> Option<u64> {
+    for i in 0..rules.len() {
+        if rules[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn stage_edit(mut stage: Stage, edit: Edit, edit_index: u64) fails { FactsRefusal } {
+    let index = Option.Some(edit_index)
+    match edit {
+        .Assert { fact } => {
+            if stage.facts.contains(fact) { return }
+            check_fact(mut stage.signatures, fact, index)?
+            if stage.facts.len() >= MAX_FACTS { fail .LimitExceeded { edit_index: index } }
+            let _ = stage.facts.insert(fact.clone())
+        }
+        .Retract { fact } => {
+            if !stage.facts.remove(fact) { check_fact(mut stage.signatures, fact, index)? }
+            release_signature(mut stage.signatures, fact.predicate)
+        }
+        .AddRule { rule } => {
+            if rule_position(stage.rules, rule.id).is_some() { fail .InvalidEdit { edit_index } }
+            if stage.rules.len() >= MAX_RULES { fail .LimitExceeded { edit_index: index } }
+            check_rule(mut stage.signatures, rule, index)?
+            stage.rules.push(rule.clone())
+            let _ = stratify(stage.rules, index, mut stage.work)?
+        }
+        .RemoveRule { id } => {
+            let .Some(i) = rule_position(stage.rules, id) else { fail .InvalidEdit { edit_index } }
+            let rule = stage.rules.swap_remove(i) catch { _ => fail .InvalidEdit { edit_index } }
+            release_signature(mut stage.signatures, rule.head.predicate)
+            for literal in rule.body { release_signature(mut stage.signatures, pattern_of(literal).predicate) }
+        }
+    }
+}
+
+priv fn apply_batch(
+    state: Snapshot, base_tx: u64, ctx: Ctx, count: u64, stage_one: (mut Stage, u64) -> Result<(), FactsRefusal>
+) -> Mutation fails { FactsRefusal } {
+    let tx = successor(state, base_tx, ctx)?
+    if count > EDIT_LIMIT { fail .LimitExceeded { edit_index: .None } }
+    let old = open_state(state)?
+    let stage = Stage { facts: [], rules: state.rules.clone(), signatures: old.signatures, work: GRAPH_WORK }
+    for fact in state.facts { let _ = stage.facts.insert(fact.clone()) }
+    for i in 0..count { stage_one(mut stage, i)? }
+    let facts = stage.facts.items()
+    facts.sort()
+    stage.rules.sort_by { a, b => std.text.cmp(a.id, b.id) }
+    let next = Snapshot { engine: ENGINE, schema: SCHEMA, tx, facts, rules: stage.rules }
+    let index: Option<u64> = if count == 0 { .None } else { .Some(count - 1) }
+    let current = open_state(next, index)?
+    mutation(state, old.db, move next, current.db, index)?
+}
+
+pub fn apply(state: Snapshot, base_tx: u64, ctx: Ctx, edits: Vec<Edit>) -> Mutation fails { FactsRefusal } {
+    apply_batch(state, base_tx, ctx, edits.len()) { mut stage, i => try stage_edit(mut stage, edits[i], i) }?
+}
+
+pub fn transition(state: Snapshot, base_tx: u64, ctx: Ctx, target: Snapshot) -> Mutation fails { FactsRefusal } {
+    let tx = successor(state, base_tx, ctx)?
+    let old = open_state(state)?
+    let current = open_state(target)?
+    let next = target.clone()
+    next.tx = tx
+    if json_size(to_state(next)) > SNAPSHOT_LIMIT { fail .LimitExceeded { edit_index: .None } }
+    mutation(state, old.db, move next, current.db, .None)?
+}
+
+pub fn fork(state: Snapshot) -> Snapshot fails { FactsRefusal } {
+    let _ = validate(state)?
+    let genesis = state.clone()
+    genesis.tx = 0
+    genesis
+}

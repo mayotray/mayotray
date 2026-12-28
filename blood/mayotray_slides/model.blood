@@ -1,0 +1,187 @@
+namespace mayotray.slides
+
+pub const ENGINE: str = "mayotray.slides/1"
+pub const SCHEMA: u32 = 1
+pub const EMU_PER_INCH: i64 = 914400
+pub const MAX_SLIDES: u64 = 256
+pub const MAX_ELEMENTS: u64 = 2048
+pub const MAX_TEXT: u64 = 32767
+
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Bounds { pub height: i64, pub width: i64, pub x: i64, pub y: i64 }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TokenKind { Color, Font, Size }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Token { pub key: str, pub kind: TokenKind, pub value: str }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Master { pub background: str = "#ffffff", pub id: str, pub name: str }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Placeholder { pub bounds: Bounds, pub id: str }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct Layout {
+    pub id: str
+    pub master_id: str
+    pub name: str
+    pub placeholders: Vec<Placeholder> = []
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Deck {
+    pub height: i64 = 6858000
+    pub layouts: Vec<Layout> = []
+    pub masters: Vec<Master> = []
+    pub theme: Vec<Token> = []
+    pub title: str = ""
+    pub width: i64 = 12192000
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Run {
+    pub bold: bool = false
+    pub color: str = "#000000"
+    pub font: str = "Arial"
+    pub italic: bool = false
+    pub size: str = "228600"
+    pub text: str
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Align { Left, Center, Right }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Shape { Rect, RoundRect, Ellipse, Line, Arrow }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct Paint {
+    pub fill: str = "#ffffff"
+    pub stroke: str = "#000000"
+    pub stroke_width: i64 = 12700
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Plot { Bar, Line, Pie }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Series { pub name: str, pub values: Vec<str> }
+
+@derive(Eq, std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case", rename_all_fields: "camelCase", deny_unknown_fields)
+pub enum Content {
+    TextBox { runs: Vec<Run>, text_align: Align }
+    Shape { paint: Paint, shape: Shape }
+    Table { rows: Vec<Vec<mayotray.link.Scalar>> }
+    ChartSpec { plot: Plot, series: Vec<Series> }
+    AssetSlot { slot_key: str }
+    LinkSlot { slot_key: str }
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct Element {
+    pub allow_overlap: bool = false
+    pub background: bool = false
+    pub bounds: Bounds
+    pub content: Content
+    pub id: str
+    pub placeholder: str = ""
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct Slide {
+    pub background: str = ""
+    pub elements: Vec<Element> = []
+    pub hidden: bool = false
+    pub id: str
+    pub layout_id: str = ""
+    pub notes: str = ""
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Revision { pub digest: str, pub engine: str, pub tx: str }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct Slot {
+    pub slot_key: str
+    pub source_doc: str
+    pub source_rev: Revision
+    pub value: mayotray.link.Scalar
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Snapshot {
+    pub deck: Deck
+    pub engine: str
+    pub schema: u32
+    pub slides: Vec<Slide>
+    pub slots: Vec<Slot>
+    pub tx: str
+}
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
+pub enum Edit {
+    SetDeck { deck: Deck, slides: Vec<Slide> }
+    SetSlide { slide: Slide }
+    RemoveSlide { slide_id: str }
+    Bind { slot: Slot }
+    Unbind { slot_key: str }
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MutationDiff {
+    pub base_tx: str
+    pub changed_inputs: Vec<mayotray.link.ChangedElement>
+    pub elements: Vec<str>
+    pub recomputed_dependents: Vec<mayotray.link.ChangedElement>
+    pub slides: Vec<str>
+    pub tx: str
+    pub v: u32 = 1
+}
+
+@derive(Eq, std.Json)
+pub struct Mutation { pub diff: MutationDiff, pub state: Snapshot }
+
+@derive(Eq, std.Json)
+pub struct Finding { pub code: str, pub detail: str, pub location: str }
+
+@derive(Eq, std.Json)
+pub struct Explanation { pub selectors: Vec<str>, pub target: str }
+
+pub enum Refusal {
+    InvalidRequest
+    UnsupportedVersion
+    InvalidContext
+    EngineMismatch
+    Conflict { head_tx: str }
+    StaleRevision { slot_key: str }
+    ErrorValueBlocked { slot_key: str, error_code: str }
+    UnboundSlot { slot_key: str }
+    LimitExceeded
+}
+
+pub fn init() -> Snapshot {
+    Snapshot { deck: Deck {}, slides: [], slots: [], engine: ENGINE, schema: SCHEMA, tx: "0" }
+}

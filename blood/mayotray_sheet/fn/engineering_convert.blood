@@ -1,0 +1,214 @@
+namespace mayotray.sheet
+
+@derive(Copy, Eq)
+priv enum EngDimension {
+    Weight, Distance, Time, Pressure, Force, Energy, Power, Magnetism, Volume, Area, Information,
+    Speed, Celsius, Fahrenheit, Kelvin, Rankine, Reaumur
+}
+
+@derive(Copy)
+priv struct EngUnit {
+    dimension: EngDimension
+    scale: f64
+    prefix_power: u64
+}
+
+priv fn eng_unit(dimension: EngDimension, scale: f64, prefix_power: u64) -> Option<EngUnit> {
+    .Some(EngUnit { dimension, scale, prefix_power })
+}
+
+priv fn eng_exact_unit(symbol: str) -> Option<EngUnit> {
+    match symbol {
+        "g" => eng_unit(.Weight, 1.0, 1)
+        "sg" => eng_unit(.Weight, 14593.9029372064, 0)
+        "lbm" => eng_unit(.Weight, 453.59237, 0)
+        "u" => eng_unit(.Weight, 1.660538782e-24, 1)
+        "ozm" => eng_unit(.Weight, 28.349523125, 0)
+        "grain" => eng_unit(.Weight, 0.06479891, 0)
+        "cwt" | "shweight" => eng_unit(.Weight, 45359.237, 0)
+        "uk_cwt" | "lcwt" => eng_unit(.Weight, 50802.34544, 0)
+        "stone" => eng_unit(.Weight, 6350.29318, 0)
+        "ton" => eng_unit(.Weight, 907184.74, 0)
+        "brton" | "LTON" | "uk_ton" => eng_unit(.Weight, 1016046.9088, 0)
+        "m" => eng_unit(.Distance, 1.0, 1)
+        "mi" => eng_unit(.Distance, 1609.344, 0)
+        "Nmi" => eng_unit(.Distance, 1852.0, 0)
+        "in" => eng_unit(.Distance, 0.0254, 0)
+        "ft" => eng_unit(.Distance, 0.3048, 0)
+        "yd" => eng_unit(.Distance, 0.9144, 0)
+        "ang" => eng_unit(.Distance, 0.0000000001, 1)
+        "ell" => eng_unit(.Distance, 1.143, 0)
+        "ly" => eng_unit(.Distance, 9460730472580800.0, 1)
+        "parsec" | "pc" => eng_unit(.Distance, 30856775812815500.0, 1)
+        "Picapt" | "Pica" => eng_unit(.Distance, 0.000352777777777778, 0)
+        "pica" => eng_unit(.Distance, 0.00423333333333333, 0)
+        "survey_mi" => eng_unit(.Distance, 1609.34721869444, 0)
+        "yr" => eng_unit(.Time, 31557600.0, 0)
+        "day" | "d" => eng_unit(.Time, 86400.0, 0)
+        "hr" => eng_unit(.Time, 3600.0, 0)
+        "mn" | "min" => eng_unit(.Time, 60.0, 0)
+        "sec" | "s" => eng_unit(.Time, 1.0, 0)
+        "Pa" | "p" => eng_unit(.Pressure, 1.0, 1)
+        "atm" | "at" => eng_unit(.Pressure, 101325.0, 1)
+        "mmHg" => eng_unit(.Pressure, 133.322, 1)
+        "psi" => eng_unit(.Pressure, 6894.75729316836, 0)
+        "Torr" => eng_unit(.Pressure, 133.322368421053, 0)
+        "N" => eng_unit(.Force, 1.0, 1)
+        "dyn" | "dy" => eng_unit(.Force, 0.00001, 1)
+        "lbf" => eng_unit(.Force, 4.4482216152605, 0)
+        "pond" => eng_unit(.Force, 0.00980665, 1)
+        "J" => eng_unit(.Energy, 1.0, 1)
+        "e" => eng_unit(.Energy, 0.0000001, 1)
+        "c" => eng_unit(.Energy, 4.184, 1)
+        "cal" => eng_unit(.Energy, 4.1868, 1)
+        "eV" | "ev" => eng_unit(.Energy, 1.602176487e-19, 1)
+        "HPh" | "hh" => eng_unit(.Energy, 2684519.53769617, 0)
+        "Wh" | "wh" => eng_unit(.Energy, 3600.0, 1)
+        "flb" => eng_unit(.Energy, 1.3558179483314, 0)
+        "BTU" | "btu" => eng_unit(.Energy, 1055.05585262, 0)
+        "HP" | "h" => eng_unit(.Power, 745.69987158227, 0)
+        "PS" => eng_unit(.Power, 735.49875, 0)
+        "W" | "w" => eng_unit(.Power, 1.0, 1)
+        "T" => eng_unit(.Magnetism, 1.0, 1)
+        "ga" => eng_unit(.Magnetism, 0.0001, 1)
+        "tsp" => eng_unit(.Volume, 0.00000492892159375, 0)
+        "tspm" => eng_unit(.Volume, 0.000005, 0)
+        "tbs" => eng_unit(.Volume, 0.00001478676478125, 0)
+        "oz" => eng_unit(.Volume, 0.0000295735295625, 0)
+        "cup" => eng_unit(.Volume, 0.0002365882365, 0)
+        "pt" | "us_pt" => eng_unit(.Volume, 0.000473176473, 0)
+        "uk_pt" => eng_unit(.Volume, 0.00056826125, 1)
+        "qt" => eng_unit(.Volume, 0.000946352946, 0)
+        "uk_qt" => eng_unit(.Volume, 0.0011365225, 0)
+        "gal" => eng_unit(.Volume, 0.003785411784, 0)
+        "uk_gal" => eng_unit(.Volume, 0.00454609, 0)
+        "l" | "L" | "lt" => eng_unit(.Volume, 0.001, 1)
+        "ang3" | "ang^3" => eng_unit(.Volume, 1e-30, 3)
+        "barrel" => eng_unit(.Volume, 0.158987294928, 0)
+        "bushel" => eng_unit(.Volume, 0.03523907016688, 0)
+        "ft3" | "ft^3" => eng_unit(.Volume, 0.028316846592, 0)
+        "in3" | "in^3" => eng_unit(.Volume, 0.000016387064, 0)
+        "ly3" | "ly^3" => eng_unit(.Volume, 8.46786664623715e+47, 0)
+        "m3" | "m^3" => eng_unit(.Volume, 1.0, 3)
+        "mi3" | "mi^3" => eng_unit(.Volume, 4168181825.44058, 0)
+        "yd3" | "yd^3" => eng_unit(.Volume, 0.764554857984, 0)
+        "Nmi3" | "Nmi^3" => eng_unit(.Volume, 6352182208.0, 0)
+        "Picapt3" | "Picapt^3" | "Pica3" | "Pica^3" => eng_unit(.Volume, 4.39039566186557e-11, 0)
+        "GRT" | "regton" => eng_unit(.Volume, 2.8316846592, 0)
+        "MTON" => eng_unit(.Volume, 1.13267386368, 0)
+        "uk_acre" => eng_unit(.Area, 4046.8564224, 0)
+        "us_acre" => eng_unit(.Area, 4046.87260987425, 0)
+        "ang2" | "ang^2" => eng_unit(.Area, 1e-20, 2)
+        "ar" => eng_unit(.Area, 100.0, 1)
+        "ft2" | "ft^2" => eng_unit(.Area, 0.09290304, 0)
+        "ha" => eng_unit(.Area, 10000.0, 0)
+        "in2" | "in^2" => eng_unit(.Area, 0.00064516, 0)
+        "ly2" | "ly^2" => eng_unit(.Area, 8.95054210748189e+31, 0)
+        "m2" | "m^2" => eng_unit(.Area, 1.0, 2)
+        "Morgen" => eng_unit(.Area, 2500.0, 0)
+        "mi2" | "mi^2" => eng_unit(.Area, 2589988.110336, 0)
+        "Nmi2" | "Nmi^2" => eng_unit(.Area, 3429904.0, 0)
+        "Picapt2" | "Pica2" | "Pica^2" | "Picapt^2" => eng_unit(.Area, 0.000000124452160493827, 0)
+        "yd2" | "yd^2" => eng_unit(.Area, 0.83612736, 0)
+        "bit" => eng_unit(.Information, 1.0, 1)
+        "byte" => eng_unit(.Information, 8.0, 1)
+        "admkn" => eng_unit(.Speed, 0.514773333333333, 0)
+        "kn" => eng_unit(.Speed, 0.514444444444444, 0)
+        "m/h" | "m/hr" => eng_unit(.Speed, 0.000277777777777778, 1)
+        "m/s" | "m/sec" => eng_unit(.Speed, 1.0, 1)
+        "mph" => eng_unit(.Speed, 0.44704, 1)
+        "C" | "cel" => eng_unit(.Celsius, 1.0, 0)
+        "F" | "fah" => eng_unit(.Fahrenheit, 1.0, 0)
+        "K" | "kel" => eng_unit(.Kelvin, 1.0, 1)
+        "Rank" => eng_unit(.Rankine, 1.0, 0)
+        "Reau" => eng_unit(.Reaumur, 1.0, 0)
+        _ => .None
+    }
+}
+
+priv fn eng_prefix(symbol: str) -> f64 {
+    match symbol {
+        "Y" => 1e24
+        "Z" => 1e21
+        "E" => 1e18
+        "P" => 1e15
+        "T" => 1e12
+        "G" => 1e9
+        "M" => 1e6
+        "k" => 1e3
+        "h" => 1e2
+        "da" | "e" => 10.0
+        "d" => 0.1
+        "c" => 0.01
+        "m" => 1e-3
+        "u" => 1e-6
+        "n" => 1e-9
+        "p" => 1e-12
+        "f" => 1e-15
+        "a" => 1e-18
+        "z" => 1e-21
+        "y" => 1e-24
+        "ki" => 1024.0
+        "Mi" => 1048576.0
+        "Gi" => 1073741824.0
+        "Ti" => 1099511627776.0
+        "Pi" => 1125899906842624.0
+        "Ei" => 1152921504606846976.0
+        "Zi" => 1180591620717411303424.0
+        "Yi" => 1208925819614629174706176.0
+        _ => 0.0
+    }
+}
+
+priv fn eng_parse_unit(symbol: str) -> Option<EngUnit> {
+    if eng_exact_unit(symbol) is .Some(unit) { return .Some(unit) }
+    for i in 1..=2 {
+        if i >= symbol.len() || !symbol.is_char_boundary(i) { continue }
+        let factor = eng_prefix(symbol[0..i])
+        if factor == 0.0 { continue }
+        let .Some(unit) = eng_exact_unit(symbol[i..]) else { continue }
+        let scale = match unit.prefix_power {
+            1 => factor
+            2 => factor * factor
+            3 => factor * factor * factor
+            _ => continue
+        }
+        return eng_unit(unit.dimension, scale * unit.scale, 0)
+    }
+    .None
+}
+
+priv fn eng_temperature(x: f64, src: EngDimension, dst: EngDimension) -> Value {
+    let absolute = src is .Kelvin | .Rankine || dst is .Kelvin | .Rankine
+    let offset = if absolute { 273.15 } else { 0.0 }
+    let t = match src {
+        .Kelvin => x
+        .Rankine => x * 5.0 / 9.0
+        .Celsius => x + offset
+        .Fahrenheit => (x - 32.0) * 5.0 / 9.0 + offset
+        .Reaumur => x * 5.0 / 4.0 + offset
+        _ => return .Error("#N/A")
+    }
+    finite_number(match dst {
+        .Kelvin => t
+        .Rankine => t * 9.0 / 5.0
+        .Celsius => t - offset
+        .Fahrenheit => (t - offset) * 9.0 / 5.0 + 32.0
+        .Reaumur => (t - offset) * 4.0 / 5.0
+        _ => return .Error("#N/A")
+    })
+}
+
+priv fn eng_convert(x: f64, args: Vec<Arg>) -> Value {
+    let first = to_text(finance_scalar(args[1]))
+    let .Text(a) = first else { return first }
+    let second = to_text(finance_scalar(args[2]))
+    let .Text(b) = second else { return second }
+    let .Some(src) = eng_parse_unit(a) else { return .Error("#N/A") }
+    let .Some(dst) = eng_parse_unit(b) else { return .Error("#N/A") }
+    let scaled = x * src.scale
+    if src.dimension == dst.dimension { return finite_number(scaled / dst.scale) }
+    let result = eng_temperature(scaled, src.dimension, dst.dimension)
+    let .Number(t) = result else { return result }
+    finite_number(t / dst.scale)
+}

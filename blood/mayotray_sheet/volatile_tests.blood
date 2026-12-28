@@ -1,0 +1,179 @@
+namespace mayotray.sheet
+
+priv fn random_test(name: str, args: Vec<Value>, mut draw: u64) -> Arg fails { Refusal } {
+    let inputs: Vec<Arg> = []
+    for arg in args { inputs.push(scalar_arg(arg)) }
+    let work: u64 = 0
+    let elements: u64 = 0
+    volatile_function(name, inputs, probe_ctx(), sample_addr(1, 1), 1, mut draw, mut work, mut elements)?
+}
+
+test "M5 draw stream folds the calculation tx, stable sheet ID, address and one-based ordinal" {
+    let draw: u64 = 0
+    let first = random_test("RAND", [], mut draw)?
+    check_scalar("first", first.values[0], .Number(std.f64.from_bits(0x3fc7acbcbcb2fa8c)))
+    let array = random_test("RANDARRAY", [.Number(2.9), .Number(2.1)], mut draw)?
+    assert array.ranged && array.height == 2 && array.width == 2 && draw == 5
+    let bits: [u64; 4] = [0x3fe9b7827562dca0, 0x3f9e48f49f010220, 0x3fd84ea8d892df94, 0x3fd91f46b51c604c]
+    for i in 0..4 { check_scalar("row major", array.values[i], .Number(std.f64.from_bits(bits[i]))) }
+    let last = random_test("RANDARRAY", [], mut draw)?
+    assert last.ranged && last.width == 1 && last.height == 1 && draw == 6
+    check_scalar("sixth", last.values[0], .Number(std.f64.from_bits(0x3fcab6315ee028d4)))
+    let addr = Addr { sheet_id: 3700400123, row: 1, col: 2 }
+    draw = 0
+    assert next_draw(draw_key(0x6fedcba987654321, 2, addr), mut draw).to_bits() == 0x3fd62dca5115433e
+    draw = 0
+    assert next_draw(draw_key(29, 1, sample_addr(1, 2)), mut draw).to_bits() == 0x3fe615bf0e669d57
+}
+
+test "random bounds round differently for RANDBETWEEN and whole-number RANDARRAY" {
+    let draw: u64 = 0
+    let value = random_test("RANDBETWEEN", [.Number(-1.1), .Number(3.1)], mut draw)?
+    check_scalar("inclusive ceil", value.values[0], .Number(-1.0))
+    let flat = random_test("RANDBETWEEN", [.Number(2.0), .Number(1.0)], mut draw)?
+    check_scalar("zero span", flat.values[0], .Number(2.0))
+    draw = 0
+    let array = random_test("RANDARRAY", [
+        .Blank, .Text("2"), .Number(-1.1), .Number(2.9), .Text("TRUE")
+    ], mut draw)?
+    assert array.ranged && array.height == 1 && array.width == 2
+    check_scalar("whole", array.values[0], .Number(-2.0))
+    check_scalar("whole", array.values[1], .Number(2.0))
+    let defaults = random_test("RANDARRAY", [.Blank, .Blank, .Number(1.0), .Blank, .Blank], mut draw)?
+    check_scalar("omitted", defaults.values[0], .Number(1.0))
+    assert draw == 3
+}
+
+test "RANDARRAY scales decimal values after taking the high 53 bits" {
+    let draw: u64 = 0
+    let array = random_test("RANDARRAY", [
+        .Number(2.0), .Number(2.0), .Number(-3.3), .Number(8.745), .Bool(false)
+    ], mut draw)?
+    let bits: [u64; 4] = [0xbff1279a3b91e29c, 0x40198518bddc0c7f, 0xc0078cd5b365c14f, 0x3ff4652eff5b8d68]
+    for i in 0..4 { check_scalar("decimal", array.values[i], .Number(std.f64.from_bits(bits[i]))) }
+    assert draw == 4
+}
+
+test "random dimensions distinguish omitted arguments from referenced blank cells" {
+    let ref = Arg {
+        reference: .Some(Mention { first: sample_addr(1, 1), last: sample_addr(2, 1) }),
+        height: 2, values: [.Blank, .Number(3.0)], ranged: true
+    }
+    let work: u64 = 0
+    let elements: u64 = 0
+    let draw: u64 = 0
+    let args: Vec<Arg> = [ref]
+    let result = volatile_function("RANDARRAY", args, probe_ctx(), sample_addr(1, 3), 1,
+        mut draw, mut work, mut elements)?
+    check_scalar("blank reference", result.values[0], .Error("#CALC!"))
+    assert draw == 0 && elements == 0
+    let second = volatile_function("RANDARRAY", args, probe_ctx(), sample_addr(2, 3), 1,
+        mut draw, mut work, mut elements)?
+    assert second.height == 3 && second.width == 1 && draw == 3 && elements == 3
+}
+
+test "invalid random calls and oversized spills never advance a stream" {
+    let draw: u64 = 0
+    let cases: Vec<(str, Vec<Value>, str)> = [
+        ("RAND", [.Number(-90.0)], "#ERROR!"),
+        ("RANDBETWEEN", [.Number(-90.0)], "#ERROR!"),
+        ("RANDBETWEEN", [.Number(4.0), .Number(1.0)], "#NUM!"),
+        ("RANDBETWEEN", [.Error("#N/A"), .Bool(true)], "#N/A"),
+        ("RANDARRAY", [.Blank, .Blank, .Blank, .Blank, .Blank, .Blank], "#ERROR!"),
+        ("RANDARRAY", [.Number(-90.0)], "#VALUE!"),
+        ("RANDARRAY", [.Number(0.9)], "#CALC!"),
+        ("RANDARRAY", [.Blank, .Number(-0.2)], "#VALUE!"),
+        ("RANDARRAY", [.Blank, .Number(0.0)], "#CALC!"),
+        ("RANDARRAY", [.Number(1048577.0)], "#VALUE!"),
+        ("RANDARRAY", [.Blank, .Number(16385.0)], "#VALUE!"),
+        ("RANDARRAY", [.Number(1001.0), .Number(1000.0)], "#ERROR!"),
+        ("RANDARRAY", [.Blank, .Blank, .Number(2.0)], "#VALUE!"),
+        ("RANDARRAY", [.Blank, .Blank, .Blank, .Error("#DIV/0!")], "#DIV/0!"),
+        ("RANDARRAY", [.Blank, .Blank, .Blank, .Blank, .Text("true ")], "#VALUE!"),
+    ]
+    for item in cases {
+        let (name, args, expected) = item
+        let result = random_test(name, args, mut draw)?
+        check_scalar(name, result.values[0], .Error(expected.clone()))
+    }
+    assert (try random_test("RANDARRAY", [.Number(100001.0)], mut draw)) is .Err(.LimitExceeded { .. })
+    assert draw == 0
+}
+
+priv fn check_clock(
+    name: str, clock_ms: i64, time_zone: str, args: Vec<Arg>, expected: Value
+) needs { std.r#test.Asserts } fails { Refusal } {
+    let ctx = Ctx { clock_ms, time_zone: time_zone.clone(), seed: 73, tz_version: TZ_VERSION }
+    let draw: u64 = 0
+    let work: u64 = 0
+    let elements: u64 = 0
+    let value = volatile_function(name, args, ctx, sample_addr(12, 5), 2, mut draw, mut work, mut elements)?
+    check_scalar(name, value.values[0], expected)
+    assert !value.ranged && draw == 0 && elements == 0
+}
+
+test "M5 clocks use the context unless an explicit zone overrides it" {
+    let ms: i64 = 1712345678987
+    check_clock("NOW", ms, "UTC", [], .Number(std.f64.from_bits(0x40e6297a1a5bc7df)))?
+    check_clock("NOW", ms, "UTC", [scalar_arg(.Text("Australia/Lord_Howe"))],
+        .Number(std.f64.from_bits(0x40e62988c5067289)))?
+    check_clock("TODAY", ms, "UTC", [scalar_arg(.Text("Asia/Kolkata"))], .Number(45388.0))?
+    check_clock("TODAY", ms, "IST", [scalar_arg(.Text("UTC"))], .Number(45387.0))?
+    check_clock("TODAY", ms, "IST", [], .Number(45388.0))?
+    check_clock("TODAY", 1796110200000, "america/vancouver", [], .Number(46357.0))?
+    check_clock("TODAY", 1796110200000, "pSt", [], .Number(46356.0))?
+    check_clock("TODAY", 4108768200000, "America/New_York", [], .Number(73124.0))?
+    check_clock("NOW", ms, "UTC", [scalar_arg(.Text("Bad/Zone"))], .Error("#VALUE!"))?
+    check_clock("TODAY", ms, "UTC", [scalar_arg(.Error("#REF!"))], .Error("#REF!"))?
+    check_clock("NOW", ms, "UTC", [scalar_arg(.Blank), scalar_arg(.Blank)], .Error("#ERROR!"))?
+    check_clock("NOW", std.i64.MAX, "UTC", [], .Error("#ERROR!"))?
+    check_clock("TODAY", std.i64.MIN, "UTC", [], .Error("#ERROR!"))?
+}
+
+test "native and Wasm clocks floor partial seconds and use AD era years" {
+    assert clock_seconds(0) == .Some(0)
+    assert clock_seconds(-1) == .Some(-1)
+    assert clock_seconds(-1001) == .Some(-2)
+    assert clock_seconds(-62167219200000) == .Some(-62135596800)
+    assert clock_seconds(AD_START_SECONDS * 1000) == .Some(AD_START_SECONDS)
+    assert clock_seconds((CHRONO_FIRST_SECOND - 1) * 1000).is_none()
+    assert clock_seconds(CHRONO_FIRST_SECOND * 1000).is_none()
+    assert clock_seconds(CHRONO_END_SECONDS * 1000).is_none()
+    assert clock_seconds(CHRONO_END_SECONDS * 1000 - 1) == .Some(CHRONO_END_SECONDS - 1)
+    check_clock("NOW", -1, "UTC", [], .Number(std.f64.from_bits(0x40d8f83fffcf746f)))?
+    check_clock("TODAY", -1000, "UTC", [], .Number(25568.0))?
+}
+
+test "fixed offsets and aliases follow the pinned ICU spellings" {
+    for name in ["+05:30", "+0530", "aSIa/kOLkata", "iSt"] {
+        assert known_zone(name)
+        check_clock("NOW", 1711846800000, name, [], .Number(std.f64.from_bits(0x40e628c8aaaaaaab)))?
+    }
+    for name in ["+05", "−05:00", "-00:00", "+23:59", "Canada/East-Saskatchewan", "US/Pacific-New"] {
+        assert known_zone(name)
+    }
+    for name in ["", "Z", " UTC", "UTC ", "Etc/Unknown", "GMT+5", "+24:00", "+1", "+05:60", "-1€", "−"] {
+        assert !known_zone(name)
+    }
+    let work: u64 = 0
+    let .Some(zone) = clock_zone("SystemV/EST5EDT", mut work)? else { fail Refusal.InvalidContext }
+    assert mayotray.calendar.offset_at(zone, 126687599) == -18000
+    assert mayotray.calendar.offset_at(zone, 126687600) == -14400
+    assert mayotray.calendar.offset_at(zone, 154504800) == -18000
+    let .Some(winnipeg) = clock_zone("America/Winnipeg", mut work)? else { fail Refusal.InvalidContext }
+    assert mayotray.calendar.offset_at(winnipeg, 1796110200) == -18000
+}
+
+test "every embedded zone parses with mayotray.calendar and only IANA variants appear in INFO" {
+    let names = zone_names()
+    assert names.len() == 597 && names.contains("UTC") && names.contains("US/Pacific")
+    assert !names.contains("PST") && !names.contains("SystemV/EST5EDT")
+    for i in 1..names.len() { assert std.text.cmp(names[i - 1], names[i]) is .Less }
+    for i in 0..VOLATILE_ZONE_INDEX.len() / ZONE_RECORD_SIZE {
+        let at = i * ZONE_RECORD_SIZE
+        let name = VOLATILE_ZONE_INDEX[at..at + 32].trim()
+        let work: u64 = 0
+        let zone = try clock_zone(name, mut work)
+        std.r#test.assert_eq(name, zone is .Ok(.Some(_)), true)
+    }
+}

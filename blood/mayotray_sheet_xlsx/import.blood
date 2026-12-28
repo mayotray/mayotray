@@ -1,0 +1,267 @@
+namespace mayotray.sheet.xlsx
+
+pub struct Import {
+    pub snapshot: mayotray.sheet.Snapshot
+    pub missing_caches: Vec<mayotray.sheet.Addr> = []
+    pub stale_caches: Vec<mayotray.sheet.Addr> = []
+}
+
+priv struct Workbook {
+    paths: Vec<str> = []
+    strings: Vec<str> = []
+    quoted: Vec<bool> = []
+    recalculate: bool = false
+}
+
+priv struct Budget {
+    seen: Set<mayotray.sheet.Addr>
+    text: u64 = 0
+}
+
+priv fn read_tables(parts: Parts, mut info: Workbook) fails { XlsxError } {
+    if parts.styles is .Some(path) {
+        let doc = read_part(parts, path, "styleSheet", MAIN)?
+        if child(doc, 0, "cellXfs")? is .Some(xfs) {
+            for i in children(doc, xfs, "xf") {
+                info.quoted.push(flag(doc, i, "quotePrefix", false)?)
+            }
+        }
+    }
+    if parts.strings is .Some(path) {
+        let doc = read_part(parts, path, "sst", MAIN)?
+        for i in children(doc, 0, "si") {
+            if info.strings.len() >= MAX_CELLS { fail .LimitExceeded }
+            info.strings.push(string_value(doc, i)?)
+        }
+    }
+}
+
+priv fn relationship_id(doc: Document, i: u64, parent: u64) -> str fails { XlsxError } {
+    let buf = doc.scan.buffer()
+    let tag = doc.nodes[i].tag
+    let .Some(a) = tag.attr(buf, "id") else { fail .InvalidSheet }
+    let prefix = std.text.from_utf8_lossy(a.prefix(buf))
+    if prefix.is_empty() { fail .InvalidSheet }
+    let key = "xmlns:$prefix"
+    let ns = attr(doc, i, key) ?? attr(doc, parent, key) ?? attr(doc, 0, key) ?? ""
+    if ns != REL { fail .InvalidSheet }
+    a.value(buf)
+}
+
+priv fn read_book(parts: Parts, mut book: mayotray.sheet.Snapshot) -> Workbook fails { XlsxError } {
+    let doc = read_part(parts, "xl/workbook.xml", "workbook", MAIN)?
+    let info = Workbook {}
+    book.tx = unsigned(extension(doc, 0, "tx") ?? "0")?
+    book.calc_tx = unsigned(extension(doc, 0, "calcTx") ?? "0")?
+    if child(doc, 0, "workbookPr")? is .Some(pr) && flag(doc, pr, "date1904", false)? { fail .Unsupported }
+    if child(doc, 0, "calcPr")? is .Some(pr) {
+        info.recalculate = flag(doc, pr, "fullCalcOnLoad", false)? || flag(doc, pr, "forceFullCalc", false)? ||
+            !flag(doc, pr, "calcCompleted", true)?
+    }
+    let .Some(tabs) = child(doc, 0, "sheets")? else { fail .InvalidSheet }
+    let seen: Set<str> = Set.new()
+    for i in children(doc, tabs, "sheet") {
+        if book.sheets.len() >= MAX_SHEETS { fail .LimitExceeded }
+        let id = unsigned(required(doc, i, "sheetId")?) catch { _ => fail .InvalidSheet }
+        if id == 0 || id > std.u32.MAX.to_u64() { fail .InvalidSheet }
+        let name = decode_string(required(doc, i, "name")?)?
+        let rel = relationship_id(doc, i, tabs)?
+        if !seen.insert(rel.clone()) { fail .InvalidSheet }
+        let .Some(path) = parts.sheets.lookup(rel) else { fail .MissingPart }
+        book.sheets.push(mayotray.sheet.Sheet { sheet_id: id.to_u32(), name })
+        info.paths.push(path)
+    }
+    if child(doc, 0, "definedNames")? is .Some(names) {
+        for i in children(doc, names, "definedName") {
+            if attr(doc, i, "localSheetId").is_some() { continue }
+            if book.names.len() >= MAX_CELLS { fail .LimitExceeded }
+            let name = decode_string(required(doc, i, "name")?)?
+            if name.len() > 1024 { fail .LimitExceeded }
+            let formula = read_formula(doc, i)?
+            book.names.push(mayotray.sheet.Name { name, formula })
+        }
+    }
+    book.names.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    check_catalog(book)?
+    read_tables(parts, mut info)?
+    info
+}
+
+priv fn array_ref(addr: mayotray.sheet.Addr, reference: str) -> mayotray.sheet.Spill fails { XlsxError } {
+    if reference.len() > 21 { fail .InvalidSpill }
+    let refs = reference.split(":")
+    if refs.len() < 1 || refs.len() > 2 || parse_ref(addr.sheet_id, refs[0])? != addr { fail .InvalidSpill }
+    let last = parse_ref(addr.sheet_id, refs[refs.len() - 1])?
+    if last.row < addr.row || last.col < addr.col { fail .InvalidSpill }
+    mayotray.sheet.Spill {
+        sheet_id: addr.sheet_id, row: addr.row, col: addr.col,
+        height: last.row - addr.row + 1, width: last.col - addr.col + 1
+    }
+}
+
+priv fn cached_value(doc: Document, i: u64, info: Workbook) -> mayotray.sheet.Value fails { XlsxError } {
+    let ty = attr(doc, i, "t") ?? "n"
+    let v = child(doc, i, "v")?
+    let inline = child(doc, i, "is")?
+    if ty == "inlineStr" {
+        if v.is_some() { fail .InvalidCell }
+        let .Some(node) = inline else { return .Blank }
+        return .Text(string_value(doc, node)?)
+    }
+    if inline.is_some() { fail .InvalidCell }
+    let .Some(node) = v else {
+        if ty == "s" && child(doc, i, "f")?.is_none() { fail .InvalidSharedString }
+        return .Blank
+    }
+    let raw = only_text(doc, node)?
+    if raw.is_empty() && ty != "str" && ty != "s" { return .Blank }
+    match ty {
+        "s" => {
+            let index = unsigned(raw.trim()) catch { _ => fail .InvalidSharedString }
+            if index >= info.strings.len() { fail .InvalidSharedString }
+            .Text(info.strings[index].clone())
+        }
+        "str" => .Text(decode_string(raw)?)
+        "b" => .Bool(boolean(raw.trim())?)
+        "n" => .Number(number(raw.trim())?)
+        "e" => {
+            if !raw.starts_with("#") || raw.len() > 128 { fail .InvalidCell }
+            .Error(move raw)
+        }
+        _ => fail .Unsupported
+    }
+}
+
+priv fn literal_input(doc: Document, i: u64, value: mayotray.sheet.Value, info: Workbook) -> str fails { XlsxError } {
+    let spelling = extension(doc, i, "input")
+    if spelling is .Some(raw) {
+        let s = decode_string(raw)?
+        check_spelling(s, value)?
+        return s
+    }
+    match value {
+        .Text(text) => {
+            let style = unsigned(attr(doc, i, "s") ?? "0")?
+            if style != 0 && style >= info.quoted.len() { fail .InvalidCell }
+            if needs_quote(text) || (style < info.quoted.len() && info.quoted[style]) { "'$text" } else { text.clone() }
+        }
+        .Bool(b) => if b { "TRUE" } else { "FALSE" }
+        .Number(n) => decimal(n)?
+        .Error(code) => code.clone()
+        .Blank => fail .InvalidCell
+    }
+}
+
+priv fn read_cell(doc: Document, i: u64, addr: mayotray.sheet.Addr, info: Workbook,
+    mut result: Import, mut budget: Budget) fails { XlsxError } {
+    if budget.seen.len() >= MAX_CELLS { fail .LimitExceeded }
+    if !budget.seen.insert(addr) { fail .InvalidCell }
+    let value = cached_value(doc, i, info)?
+    if value is .Text(text) {
+        if std.text.char_count(text) > MAX_TEXT { fail .LimitExceeded }
+        budget.text += text.len()
+        if budget.text > MAX_TOTAL { fail .LimitExceeded }
+    }
+    let f = child(doc, i, "f")?
+    let input = if f is .Some(node) {
+        let kind = attr(doc, node, "t") ?? "normal"
+        if kind == "array" {
+            result.snapshot.spills.push(array_ref(addr, required(doc, node, "ref")?)?)
+        } else if kind != "normal" { fail .Unsupported }
+        if value is .Blank {
+            if extension(doc, i, "blank") != .Some("1") { result.missing_caches.push(addr) }
+        } else if info.recalculate || flag(doc, node, "ca", false)? || flag(doc, node, "aca", false)? {
+            result.stale_caches.push(addr)
+            value = .Blank
+        }
+        let formula = read_formula(doc, node)?
+        if !formula.starts_with("=") && !formula.starts_with("+") && !formula.starts_with("-") { fail .InvalidCell }
+        formula
+    } else {
+        if value is .Blank { return }
+        literal_input(doc, i, value, info)?
+    }
+    budget.text += input.len()
+    if budget.text > MAX_TOTAL { fail .LimitExceeded }
+    result.snapshot.cells.push(mayotray.sheet.Cell {
+        sheet_id: addr.sheet_id, row: addr.row, col: addr.col, input: .Some(move input),
+        kind: if f.is_some() { .Formula } else { .Literal }, value, anchor: .None
+    })
+}
+
+priv fn read_sheet(doc: Document, id: u32, info: Workbook, mut result: Import, mut budget: Budget) fails { XlsxError } {
+    let .Some(data) = child(doc, 0, "sheetData")? else { fail .InvalidSheet }
+    let row: u32 = 0
+    for r in children(doc, data, "row") {
+        let cells = children(doc, r, "c")
+        if attr(doc, r, "r") is .Some(index) {
+            let n = unsigned(index) catch { _ => fail .InvalidReference }
+            if n == 0 || n > MAX_ROWS.to_u64() { fail .InvalidReference }
+            row = n.to_u32()
+        } else if !cells.is_empty() && attr(doc, cells[0], "r") is .Some(first) {
+            row = parse_ref(id, first)?.row
+        } else {
+            if row == MAX_ROWS { fail .InvalidReference }
+            row += 1
+        }
+        let col: u32 = 0
+        for c in cells {
+            let addr = if attr(doc, c, "r") is .Some(reference) {
+                parse_ref(id, reference)?
+            } else { address(id, row, col + 1)? }
+            if addr.row != row { fail .InvalidReference }
+            col = addr.col
+            read_cell(doc, c, addr, info, mut result, mut budget)?
+        }
+    }
+}
+
+priv fn restore_spills(mut book: mayotray.sheet.Snapshot) fails { XlsxError } {
+    let occupied = footprints(book.spills)?
+    for c in mut book.cells {
+        let key = cell_addr(c)
+        if occupied.remove(key) is .Some(anchor) {
+            if key == anchor { continue }
+            if c.kind is .Formula { fail .InvalidSpill }
+            c.kind = .Spill
+            c.input = .None
+            c.anchor = .Some(anchor)
+        }
+    }
+    if occupied.len() + book.cells.len() > MAX_CELLS { fail .LimitExceeded }
+    for key in occupied.keys_view() {
+        book.cells.push(mayotray.sheet.Cell {
+            sheet_id: key.sheet_id, row: key.row, col: key.col, input: .None, kind: .Spill,
+            value: .Blank, anchor: occupied.lookup(key)
+        })
+    }
+    book.cells.sort_by { a, b => Ord.cmp(cell_addr(a), cell_addr(b)) }
+    book.spills.sort_by { a, b => Ord.cmp(origin(a), origin(b)) }
+}
+
+pub fn import_xlsx_with_status(bytes: [u8], ctx: mayotray.sheet.Ctx) -> Import fails { XlsxError } {
+    let parts = read_package(bytes)?
+    let result = Import { snapshot: mayotray.sheet.Snapshot {
+        schema: mayotray.sheet.SCHEMA, engine: mayotray.sheet.ENGINE, tx: 0, calc_tx: 0,
+        ctx: ctx.clone(), locale: "en", date_system: "1900", sheets: [], names: [], cells: [], spills: []
+    } }
+    let info = read_book(parts, mut result.snapshot)?
+    let budget = Budget { seen: Set.new() }
+    for i in 0..info.paths.len() {
+        let doc = read_part(parts, info.paths[i], "worksheet", MAIN)?
+        let id = result.snapshot.sheets[i].sheet_id
+        read_sheet(doc, id, info, mut result, mut budget)?
+    }
+    restore_spills(mut result.snapshot)?
+    let _ = mayotray.sheet.validate(result.snapshot, "tier3_xlsx") catch {
+        mayotray.sheet.Refusal.LimitExceeded { .. } | mayotray.sheet.Refusal.FormulaNestingExceeded { .. } => fail .LimitExceeded
+        mayotray.sheet.Refusal.CapabilityNotInstalled { .. } => fail .Unsupported
+        _ => fail .InvalidWorkbook
+    }
+    result
+}
+
+pub fn import_xlsx(bytes: [u8], ctx: mayotray.sheet.Ctx) -> mayotray.sheet.Snapshot fails { XlsxError } {
+    let result = import_xlsx_with_status(bytes, ctx)?
+    result.snapshot
+}

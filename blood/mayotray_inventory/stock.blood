@@ -1,0 +1,209 @@
+namespace mayotray.inventory
+
+priv struct Bin {
+    sku: str
+    location: str
+    on_hand: i64 = 0
+    reserved: i64 = 0
+    quantities: Map<u64, i64> = []
+    holds: Vec<Reservation> = []
+}
+
+priv struct Book {
+    bins: Vec<Bin> = []
+    positions: Map<str, u64> = []
+    layers: Vec<Lot> = []
+    origins: Map<str, (u64, u64)> = []
+    serials: Set<str> = []
+    currencies: Map<str, str> = []
+    orders: Map<str, u64> = []
+    policies: Map<str, Policy> = []
+    recipes: Map<str, Vec<Component>> = []
+    recipe_edges: u64 = 0
+    ids: Map<str, u64> = []
+}
+
+priv fn add(a: i64, b: i64) -> i64 fails { Refusal } {
+    a.checked_add(b) ?? fail .Overflow
+}
+
+priv fn multiply(a: i64, b: i64) -> i64 fails { Refusal } {
+    a.checked_mul(b) ?? fail .Overflow
+}
+
+priv fn positive(q: i64) fails { Refusal } {
+    if q <= 0 { fail .InvalidQuantity }
+}
+
+priv fn identify(id: str) fails { Refusal } {
+    if id.is_empty() || id.len() > 64 || id.starts_with(".") || id.ends_with(".") || id.contains("..") {
+        fail .InvalidRequest
+    }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c is '.' | '-' | '_') {
+            fail .InvalidRequest
+        }
+    }
+}
+
+priv fn bin_index(mut book: Book, sku: str, location: str) -> u64 fails { Refusal } {
+    identify(sku)?
+    identify(location)?
+    let key = "$sku/$location"
+    if book.positions.lookup(key) is .Some(i) { return i }
+    let i = book.bins.len()
+    book.positions.insert(move key, i)
+    book.bins.push(Bin { sku: sku.clone(), location: location.clone() })
+    i
+}
+
+priv fn available(book: Book, sku: str, location: str) -> i64 {
+    let .Some(i) = book.positions.lookup("$sku/$location") else { return 0 }
+    book.bins[i].on_hand - book.bins[i].reserved
+}
+
+priv fn require_stock(bin: Bin, requested: i64, count: i64, mut details: Details) fails { Refusal } {
+    if requested <= count { return }
+    details.shortage = .Some(Shortage {
+        available: exact(count), location: bin.location.clone(), missing: exact(requested - std.num.max(0, count)),
+        requested: exact(requested), sku: bin.sku.clone()
+    })
+    fail .Shortage
+}
+
+priv fn change(mut bin: Bin, layer: u64, delta: i64) fails { Refusal } {
+    let count = bin.quantities.lookup(layer) ?? 0
+    let next = add(count, delta)?
+    if next < 0 { fail .InvalidQuantity }
+    bin.on_hand = add(bin.on_hand, delta)?
+    if next == 0 { let _ = bin.quantities.remove(layer) }
+    else { bin.quantities.insert(layer, next) }
+}
+
+priv fn receive(mut book: Book, i: u64, move lot: Lot) fails { Refusal } {
+    positive(lot.quantity.value)?
+    if lot.unit_cost.value < 0 { fail .InvalidQuantity }
+    if lot.currency.len() != 3 { fail .CurrencyMismatch }
+    for j in 0..3 {
+        if lot.currency.byte(j) < 'A' || lot.currency.byte(j) > 'Z' { fail .CurrencyMismatch }
+    }
+    let sku = book.bins[i].sku.clone()
+    if book.currencies.get_view(sku) is .Some(currency) && currency != lot.currency { fail .CurrencyMismatch }
+    book.currencies.insert(move sku, lot.currency.clone())
+    if lot.serial is .Some(serial) {
+        identify(serial)?
+        if lot.quantity.value != 1 { fail .InvalidQuantity }
+        if !book.serials.insert(serial.clone()) { fail .DuplicateSerial }
+    }
+    let layer = book.layers.len()
+    book.origins.insert(lot.lot_id.clone(), (i, layer))
+    change(mut book.bins[i], layer, lot.quantity.value)?
+    book.layers.push(move lot)
+}
+
+priv fn remove_free(mut bin: Bin, layer: u64, quantity: i64, mut details: Details) fails { Refusal } {
+    let count = bin.quantities.lookup(layer) ?? 0
+    require_stock(bin, quantity, std.num.min(count, bin.on_hand - bin.reserved), mut details)?
+    change(mut bin, layer, -quantity)?
+}
+
+priv fn reserve(mut bin: Bin, id: str, quantity: i64, backorder: bool, mut details: Details) fails { Refusal } {
+    positive(quantity)?
+    if !backorder { require_stock(bin, quantity, bin.on_hand - bin.reserved, mut details)? }
+    bin.reserved = add(bin.reserved, quantity)?
+    bin.holds.push(Reservation { id: id.clone(), quantity: exact(quantity) })
+}
+
+priv fn draw(mut bin: Bin, id: str, quantity: i64, shipping: bool, mut details: Details) fails { Refusal } {
+    positive(quantity)?
+    let prior: i64 = 0
+    for j in 0..bin.holds.len() {
+        let held = bin.holds[j].quantity.value
+        if bin.holds[j].id == id {
+            if quantity > held { fail .InvalidQuantity }
+            if shipping { require_stock(bin, quantity, bin.on_hand - prior, mut details)? }
+            bin.holds[j].quantity = exact(held - quantity)
+            bin.reserved -= quantity
+            return
+        }
+        prior += held
+    }
+    fail .UnknownReservation
+}
+
+priv fn ordered_layers(bin: Bin, layers: Vec<Lot>, method: Method) -> Vec<u64> {
+    let indices = bin.quantities.keys()
+    indices.sort_by { a, b =>
+        if method == .Fefo {
+            let left = layers[a].expires_utc
+            let right = layers[b].expires_utc
+            if left is .Some(x) && right is .Some(y) {
+                if x.value < y.value { return .Less }
+                if x.value > y.value { return .Greater }
+            } else if left.is_some() { return .Less }
+            else if right.is_some() { return .Greater }
+        }
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    indices
+}
+
+priv fn ship(
+    mut bin: Bin, layers: Vec<Lot>, id: str, quantity: i64, reservation: Option<str>,
+    method: Method, at: Exact, debit: str, credit: str, mut details: Details
+) -> Shipment fails { Refusal } {
+    identify(debit)?
+    identify(credit)?
+    if debit == credit { fail .InvalidRequest }
+    positive(quantity)?
+    if reservation is .Some(order) {
+        draw(mut bin, order, quantity, true, mut details)?
+    } else {
+        require_stock(bin, quantity, bin.on_hand - bin.reserved, mut details)?
+    }
+    let remaining = quantity
+    let total: i64 = 0
+    let valuation: Vec<Valuation> = []
+    for i in ordered_layers(bin, layers, method) {
+        if layers[i].expires_utc is .Some(expiry) && expiry.value <= at.value { continue }
+        let taken = std.num.min(remaining, bin.quantities.lookup(i) ?? 0)
+        let amount = multiply(taken, layers[i].unit_cost.value)?
+        total = add(total, amount)?
+        change(mut bin, i, -taken)?
+        let lot = layers[i].clone()
+        lot.quantity = exact(taken)
+        valuation.push(Valuation { amount: exact(amount), lot })
+        remaining -= taken
+        if remaining == 0 { break }
+    }
+    require_stock(bin, quantity, quantity - remaining, mut details)?
+    let lines: Vec<Line> = []
+    if total > 0 {
+        let currency = valuation[0].lot.currency.clone()
+        lines.push(Line { account_id: debit.clone(), amount: exact(total), currency: currency.clone(), side: "debit" })
+        lines.push(Line { account_id: credit.clone(), amount: exact(total), currency, side: "credit" })
+    }
+    Shipment { id: id.clone(), lines, total: exact(total), valuation }
+}
+
+pub fn stock(state: Snapshot, sku: str, location: str) -> Stock fails { Refusal } {
+    let book = open_state(state)?
+    let i = bin_index(mut book, sku, location)?
+    let bin = book.bins[i]
+    let lots: Vec<Lot> = []
+    for j in ordered_layers(bin, book.layers, .Fifo) {
+        let lot = book.layers[j].clone()
+        lot.quantity = exact(bin.quantities.lookup(j) ?? 0)
+        lots.push(move lot)
+    }
+    let holds: Vec<Reservation> = []
+    for hold in bin.holds {
+        if hold.quantity.value > 0 { holds.push(hold.clone()) }
+    }
+    Stock {
+        available: exact(bin.on_hand - bin.reserved), location: location.clone(),
+        lots, on_hand: exact(bin.on_hand),
+        reservations: holds, reserved: exact(bin.reserved), sku: sku.clone()
+    }
+}

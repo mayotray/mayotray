@@ -1,0 +1,67 @@
+import { createDurableHost } from "@mayotray/host";
+import type { Ctx, DurableHostOptions, Tx } from "@mayotray/host";
+import { SlidesError } from "./engine.js";
+import { engineId, mutationDiff, tx } from "./protocol.js";
+import { fromRows, toRows } from "./rows.js";
+import { createSlides } from "./slides.js";
+import type { Edit, MutationDiff, SlidesOptions, SlidesSelectorKey, Snapshot } from "./types.js";
+
+type HostOptions = DurableHostOptions<Snapshot, Edit, MutationDiff, never>;
+export type DurableKitOptions = Omit<HostOptions, "kit" | "engine" | "tier" | "build"> & { build?: string };
+export type DurableSlidesOptions = SlidesOptions & { store: DurableKitOptions };
+type Read = { at?: Tx };
+
+export function createSlidesKit(options: SlidesOptions) {
+  const slides = createSlides(options);
+  return {
+    ...slides,
+    init({ ctx, names = [] }: { ctx: Ctx; names?: never[] }) {
+      if (!Array.isArray(names) || names.length !== 0) throw new SlidesError("InvalidRequest");
+      return slides.init({ ctx });
+    },
+    toRows,
+    fromRows,
+    validateDiff: mutationDiff,
+  };
+}
+
+export function createDurableSlides({ wasm, store }: DurableSlidesOptions) {
+  const kit = createSlidesKit({ wasm });
+  const { build = "@mayotray/slides@0.1.0", ...config } = store;
+  const host = createDurableHost<Snapshot, Edit, MutationDiff, never>({ ...config, engine: engineId, tier: "full", build, kit });
+  const stateAt = async (input: Read) => (await host.read(input)).state;
+  return {
+    ...host,
+    kit,
+    info: kit.info,
+    snapshot: host.read,
+    async renderSlideSvg(input: Read & { slideId: string }) {
+      return kit.renderSlideSvg({ state: await stateAt(input), slideId: input.slideId });
+    },
+    async renderDeckSvg(input: Read = {}) {
+      return kit.renderDeckSvg({ state: await stateAt(input) });
+    },
+    async diffRevisions({ before, after }: { before: Tx; after: Tx }) {
+      if (!tx(before) || !tx(after)) throw new SlidesError("InvalidRequest");
+      const [left, right] = await Promise.all([stateAt({ at: before }), stateAt({ at: after })]);
+      return kit.diffRevisions({ before: left, after: right });
+    },
+    async inspect(input: Read = {}) {
+      return kit.inspect({ state: await stateAt(input) });
+    },
+    async audit(input: Read = {}) {
+      return kit.audit({ state: await stateAt(input) });
+    },
+    async trace(input: Read & { target: SlidesSelectorKey }) {
+      return kit.trace({ state: await stateAt(input), target: input.target });
+    },
+    async impact(input: Read & { target: SlidesSelectorKey }) {
+      return kit.impact({ state: await stateAt(input), target: input.target });
+    },
+    async preview(input: Read & { ctx: Ctx; edits: readonly Edit[] }) {
+      return kit.preview({ state: await stateAt(input), ctx: input.ctx, edits: input.edits });
+    },
+  };
+}
+
+export type DurableSlides = ReturnType<typeof createDurableSlides>;

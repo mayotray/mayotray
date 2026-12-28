@@ -1,0 +1,1649 @@
+[
+  {
+    "name": "mayotray.search.inspect",
+    "description": "Summarize configuration and documents from the resolved search snapshot. Page document IDs and facet counts without returning document text.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source","limit","skip"],
+      "properties": {
+        "source": {"$ref": "#/$defs/Source"},
+        "limit": {"type": "integer","minimum": 1,"maximum": 256},
+        "skip": {"type": "integer","minimum": 0,"maximum": 9007199254740991}
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "I64": {"type": "string","pattern": "^(0|-?[1-9][0-9]{0,18})$"},
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","snapshot"],
+              "properties": {"kind": {"const": "snapshot"},"snapshot": {"$ref": "#/$defs/Snapshot"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","document","at","proofRef"],
+              "properties": {
+                "kind": {"const": "history"},
+                "document": {"type": "string","minLength": 1,"maxLength": 256},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind","id"],
+                  "properties": {
+                    "kind": {"enum": ["revision","cut","tag"]},
+                    "id": {"type": "string","minLength": 1,"maxLength": 256}
+                  }
+                },
+                "proofRef": {"type": "string","minLength": 1,"maxLength": 1024}
+              }
+            }
+          ]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["engine","schema","tx","search_config","search_documents"],
+          "properties": {
+            "engine": {"const": "mayotray.search/1"},
+            "schema": {"const": 1},
+            "tx": {"$ref": "#/$defs/Tx"},
+            "search_config": {"$ref": "#/$defs/Config"},
+            "search_documents": {"type": "array","items": {"$ref": "#/$defs/Document"},"maxItems": 4096}
+          }
+        },
+        "Config": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["weights","stopWords"],
+          "properties": {
+            "weights": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["title","body","tags"],
+              "properties": {
+                "title": {"type": "integer","minimum": 1,"maximum": 32},
+                "body": {"type": "integer","minimum": 1,"maximum": 32},
+                "tags": {"type": "integer","minimum": 1,"maximum": 32}
+              }
+            },
+            "stopWords": {"type": "array","items": {"type": "string","minLength": 1,"maxLength": 128},"maxItems": 128}
+          }
+        },
+        "Document": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id","title","body","tags","facets"],
+          "properties": {
+            "id": {"type": "string","minLength": 1,"maxLength": 128},
+            "title": {"type": "string","minLength": 0,"maxLength": 8192},
+            "body": {"type": "string","minLength": 0,"maxLength": 8192},
+            "tags": {"type": "string","minLength": 0,"maxLength": 8192},
+            "facets": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name","value"],
+                "properties": {
+                  "name": {"type": "string","minLength": 1,"maxLength": 128},
+                  "value": {"$ref": "#/$defs/FacetValue"}
+                }
+              },
+              "maxItems": 16
+            }
+          }
+        },
+        "FacetValue": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {
+                "kind": {"enum": ["string","keyword"]},
+                "value": {"type": "string","minLength": 0,"maxLength": 512}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "i64"},"value": {"$ref": "#/$defs/I64"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "bool"},"value": {"type": "boolean"}}
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tx","config","documentCount","total","omitted","rows"],
+      "properties": {
+        "tx": {"$ref": "#/$defs/Tx"},
+        "config": {"$ref": "#/$defs/Config"},
+        "documentCount": {"type": "integer","minimum": 0,"maximum": 4096},
+        "total": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "omitted": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id","facetCount"],
+            "properties": {
+              "id": {"type": "string","minLength": 1,"maxLength": 128},
+              "facetCount": {"type": "integer","minimum": 0,"maximum": 16}
+            }
+          },
+          "maxItems": 256
+        }
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "Config": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["weights","stopWords"],
+          "properties": {
+            "weights": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["title","body","tags"],
+              "properties": {
+                "title": {"type": "integer","minimum": 1,"maximum": 32},
+                "body": {"type": "integer","minimum": 1,"maximum": 32},
+                "tags": {"type": "integer","minimum": 1,"maximum": 32}
+              }
+            },
+            "stopWords": {"type": "array","items": {"type": "string","minLength": 1,"maxLength": 128},"maxItems": 128}
+          }
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.search.audit",
+    "description": "Run search.validate and optionally check supplied queries via search.query. Report typed refusals; a valid query with zero hits is not a finding. Clean considers all checks.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source","limit","skip"],
+      "properties": {
+        "source": {"$ref": "#/$defs/Source"},
+        "limit": {"type": "integer","minimum": 1,"maximum": 256},
+        "skip": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "queries": {"type": "array","items": {"$ref": "#/$defs/Query"},"maxItems": 16}
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "I64": {"type": "string","pattern": "^(0|-?[1-9][0-9]{0,18})$"},
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","snapshot"],
+              "properties": {"kind": {"const": "snapshot"},"snapshot": {"$ref": "#/$defs/Snapshot"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","document","at","proofRef"],
+              "properties": {
+                "kind": {"const": "history"},
+                "document": {"type": "string","minLength": 1,"maxLength": 256},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind","id"],
+                  "properties": {
+                    "kind": {"enum": ["revision","cut","tag"]},
+                    "id": {"type": "string","minLength": 1,"maxLength": 256}
+                  }
+                },
+                "proofRef": {"type": "string","minLength": 1,"maxLength": 1024}
+              }
+            }
+          ]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["engine","schema","tx","search_config","search_documents"],
+          "properties": {
+            "engine": {"const": "mayotray.search/1"},
+            "schema": {"const": 1},
+            "tx": {"$ref": "#/$defs/Tx"},
+            "search_config": {"$ref": "#/$defs/Config"},
+            "search_documents": {"type": "array","items": {"$ref": "#/$defs/Document"},"maxItems": 4096}
+          }
+        },
+        "Config": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["weights","stopWords"],
+          "properties": {
+            "weights": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["title","body","tags"],
+              "properties": {
+                "title": {"type": "integer","minimum": 1,"maximum": 32},
+                "body": {"type": "integer","minimum": 1,"maximum": 32},
+                "tags": {"type": "integer","minimum": 1,"maximum": 32}
+              }
+            },
+            "stopWords": {"type": "array","items": {"type": "string","minLength": 1,"maxLength": 128},"maxItems": 128}
+          }
+        },
+        "Document": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id","title","body","tags","facets"],
+          "properties": {
+            "id": {"type": "string","minLength": 1,"maxLength": 128},
+            "title": {"type": "string","minLength": 0,"maxLength": 8192},
+            "body": {"type": "string","minLength": 0,"maxLength": 8192},
+            "tags": {"type": "string","minLength": 0,"maxLength": 8192},
+            "facets": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name","value"],
+                "properties": {
+                  "name": {"type": "string","minLength": 1,"maxLength": 128},
+                  "value": {"$ref": "#/$defs/FacetValue"}
+                }
+              },
+              "maxItems": 16
+            }
+          }
+        },
+        "FacetValue": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {
+                "kind": {"enum": ["string","keyword"]},
+                "value": {"type": "string","minLength": 0,"maxLength": 512}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "i64"},"value": {"$ref": "#/$defs/I64"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "bool"},"value": {"type": "boolean"}}
+            }
+          ]
+        },
+        "Filter": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","name","value"],
+              "properties": {
+                "op": {"const": "eq"},
+                "name": {"type": "string","minLength": 1,"maxLength": 128},
+                "value": {"$ref": "#/$defs/FacetValue"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","name","values"],
+              "properties": {
+                "op": {"const": "in"},
+                "name": {"type": "string","minLength": 1,"maxLength": 128},
+                "values": {"type": "array","items": {"$ref": "#/$defs/FacetValue"},"maxItems": 64}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","name"],
+              "properties": {
+                "op": {"const": "range"},
+                "name": {"type": "string","minLength": 1,"maxLength": 128},
+                "min": {"$ref": "#/$defs/I64"},
+                "max": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","filters"],
+              "properties": {
+                "op": {"enum": ["and","or"]},
+                "filters": {"type": "array","items": {"$ref": "#/$defs/Filter"},"maxItems": 64}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","filter"],
+              "properties": {"op": {"const": "not"},"filter": {"$ref": "#/$defs/Filter"}}
+            }
+          ]
+        },
+        "Query": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["text"],
+          "properties": {
+            "text": {"type": "string","minLength": 0,"maxLength": 1024},
+            "mode": {"enum": ["exact","prefix"]},
+            "filter": {"$ref": "#/$defs/Filter"},
+            "facets": {
+              "type": "array",
+              "items": {"type": "string","minLength": 1,"maxLength": 128},
+              "maxItems": 16,
+              "uniqueItems": true
+            }
+          }
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "$ref": "#/$defs/Audit",
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "Audit": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tx","clean","total","omitted","rows"],
+          "properties": {
+            "tx": {"$ref": "#/$defs/Tx"},
+            "clean": {"type": "boolean"},
+            "total": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+            "omitted": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+            "rows": {
+              "type": "array",
+              "items": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind","operation","code"],
+                    "properties": {
+                      "kind": {"const": "refusal"},
+                      "operation": {"const": "validate"},
+                      "code": {"type": "string","minLength": 1,"maxLength": 64}
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind","operation","code","queryIndex"],
+                    "properties": {
+                      "kind": {"const": "refusal"},
+                      "operation": {"const": "query"},
+                      "code": {"type": "string","minLength": 1,"maxLength": 64},
+                      "queryIndex": {"type": "integer","minimum": 0,"maximum": 15}
+                    }
+                  }
+                ]
+              },
+              "maxItems": 256
+            }
+          }
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.search.trace",
+    "description": "Use search.query to look for the selected document within the requested hit window. Return its native hit and highlights if present; notInWindow does not explain absence elsewhere or expose score attribution.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source","limit","skip","query","documentId"],
+      "properties": {
+        "source": {"$ref": "#/$defs/Source"},
+        "limit": {"type": "integer","minimum": 1,"maximum": 256},
+        "skip": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "query": {"$ref": "#/$defs/Query"},
+        "documentId": {"type": "string","minLength": 1,"maxLength": 128}
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "I64": {"type": "string","pattern": "^(0|-?[1-9][0-9]{0,18})$"},
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","snapshot"],
+              "properties": {"kind": {"const": "snapshot"},"snapshot": {"$ref": "#/$defs/Snapshot"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","document","at","proofRef"],
+              "properties": {
+                "kind": {"const": "history"},
+                "document": {"type": "string","minLength": 1,"maxLength": 256},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind","id"],
+                  "properties": {
+                    "kind": {"enum": ["revision","cut","tag"]},
+                    "id": {"type": "string","minLength": 1,"maxLength": 256}
+                  }
+                },
+                "proofRef": {"type": "string","minLength": 1,"maxLength": 1024}
+              }
+            }
+          ]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["engine","schema","tx","search_config","search_documents"],
+          "properties": {
+            "engine": {"const": "mayotray.search/1"},
+            "schema": {"const": 1},
+            "tx": {"$ref": "#/$defs/Tx"},
+            "search_config": {"$ref": "#/$defs/Config"},
+            "search_documents": {"type": "array","items": {"$ref": "#/$defs/Document"},"maxItems": 4096}
+          }
+        },
+        "Config": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["weights","stopWords"],
+          "properties": {
+            "weights": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["title","body","tags"],
+              "properties": {
+                "title": {"type": "integer","minimum": 1,"maximum": 32},
+                "body": {"type": "integer","minimum": 1,"maximum": 32},
+                "tags": {"type": "integer","minimum": 1,"maximum": 32}
+              }
+            },
+            "stopWords": {"type": "array","items": {"type": "string","minLength": 1,"maxLength": 128},"maxItems": 128}
+          }
+        },
+        "Document": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id","title","body","tags","facets"],
+          "properties": {
+            "id": {"type": "string","minLength": 1,"maxLength": 128},
+            "title": {"type": "string","minLength": 0,"maxLength": 8192},
+            "body": {"type": "string","minLength": 0,"maxLength": 8192},
+            "tags": {"type": "string","minLength": 0,"maxLength": 8192},
+            "facets": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name","value"],
+                "properties": {
+                  "name": {"type": "string","minLength": 1,"maxLength": 128},
+                  "value": {"$ref": "#/$defs/FacetValue"}
+                }
+              },
+              "maxItems": 16
+            }
+          }
+        },
+        "FacetValue": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {
+                "kind": {"enum": ["string","keyword"]},
+                "value": {"type": "string","minLength": 0,"maxLength": 512}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "i64"},"value": {"$ref": "#/$defs/I64"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "bool"},"value": {"type": "boolean"}}
+            }
+          ]
+        },
+        "Filter": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","name","value"],
+              "properties": {
+                "op": {"const": "eq"},
+                "name": {"type": "string","minLength": 1,"maxLength": 128},
+                "value": {"$ref": "#/$defs/FacetValue"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","name","values"],
+              "properties": {
+                "op": {"const": "in"},
+                "name": {"type": "string","minLength": 1,"maxLength": 128},
+                "values": {"type": "array","items": {"$ref": "#/$defs/FacetValue"},"maxItems": 64}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","name"],
+              "properties": {
+                "op": {"const": "range"},
+                "name": {"type": "string","minLength": 1,"maxLength": 128},
+                "min": {"$ref": "#/$defs/I64"},
+                "max": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","filters"],
+              "properties": {
+                "op": {"enum": ["and","or"]},
+                "filters": {"type": "array","items": {"$ref": "#/$defs/Filter"},"maxItems": 64}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","filter"],
+              "properties": {"op": {"const": "not"},"filter": {"$ref": "#/$defs/Filter"}}
+            }
+          ]
+        },
+        "Query": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["text"],
+          "properties": {
+            "text": {"type": "string","minLength": 0,"maxLength": 1024},
+            "mode": {"enum": ["exact","prefix"]},
+            "filter": {"$ref": "#/$defs/Filter"},
+            "facets": {
+              "type": "array",
+              "items": {"type": "string","minLength": 1,"maxLength": 128},
+              "maxItems": 16,
+              "uniqueItems": true
+            }
+          }
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tx","documentId","total","omitted","match"],
+      "properties": {
+        "tx": {"$ref": "#/$defs/Tx"},
+        "documentId": {"type": "string","minLength": 1,"maxLength": 128},
+        "total": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "omitted": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "match": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","hit"],
+              "properties": {"kind": {"const": "observed"},"hit": {"$ref": "#/$defs/Hit"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind"],
+              "properties": {"kind": {"const": "notInWindow"}}
+            }
+          ]
+        }
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "Highlight": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["field","byteStart","byteEnd","charStart","charEnd"],
+          "properties": {
+            "field": {"enum": ["title","body","tags"]},
+            "byteStart": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+            "byteEnd": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+            "charStart": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+            "charEnd": {"type": "integer","minimum": 0,"maximum": 9007199254740991}
+          }
+        },
+        "Hit": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id","score","highlights"],
+          "properties": {
+            "id": {"type": "string","minLength": 1,"maxLength": 128},
+            "score": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+            "highlights": {"type": "array","items": {"$ref": "#/$defs/Highlight"},"maxItems": 16384}
+          }
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.search.impact",
+    "description": "Use detached search.apply for the supplied config or document edit and search.query before and after. Page changed hits and facet buckets for only the explicit queries and result windows; no query-universe claim.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source","limit","skip","ctx","change","queries"],
+      "properties": {
+        "source": {"$ref": "#/$defs/Source"},
+        "limit": {"type": "integer","minimum": 1,"maximum": 256},
+        "skip": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "ctx": {"$ref": "#/$defs/Ctx"},
+        "change": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","edit"],
+              "properties": {
+                "kind": {"const": "config"},
+                "edit": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["op","config"],
+                  "properties": {"op": {"const": "configure"},"config": {"$ref": "#/$defs/Config"}}
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","edit"],
+              "properties": {
+                "kind": {"const": "document"},
+                "edit": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["op","document"],
+                      "properties": {"op": {"const": "upsert"},"document": {"$ref": "#/$defs/Document"}}
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["op","id"],
+                      "properties": {"op": {"const": "delete"},"id": {"type": "string","minLength": 1,"maxLength": 128}}
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "queries": {"type": "array","items": {"$ref": "#/$defs/WindowQuery"},"maxItems": 16,"minItems": 1}
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "I64": {"type": "string","pattern": "^(0|-?[1-9][0-9]{0,18})$"},
+        "Ctx": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["clockMs","seed","timeZone","tzVersion"],
+          "properties": {
+            "clockMs": {"$ref": "#/$defs/I64"},
+            "seed": {"type": "string","pattern": "^(0|[1-9][0-9]{0,18})$"},
+            "timeZone": {"const": "UTC"},
+            "tzVersion": {"const": "2026e"}
+          }
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","snapshot"],
+              "properties": {"kind": {"const": "snapshot"},"snapshot": {"$ref": "#/$defs/Snapshot"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","document","at","proofRef"],
+              "properties": {
+                "kind": {"const": "history"},
+                "document": {"type": "string","minLength": 1,"maxLength": 256},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind","id"],
+                  "properties": {
+                    "kind": {"enum": ["revision","cut","tag"]},
+                    "id": {"type": "string","minLength": 1,"maxLength": 256}
+                  }
+                },
+                "proofRef": {"type": "string","minLength": 1,"maxLength": 1024}
+              }
+            }
+          ]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["engine","schema","tx","search_config","search_documents"],
+          "properties": {
+            "engine": {"const": "mayotray.search/1"},
+            "schema": {"const": 1},
+            "tx": {"$ref": "#/$defs/Tx"},
+            "search_config": {"$ref": "#/$defs/Config"},
+            "search_documents": {"type": "array","items": {"$ref": "#/$defs/Document"},"maxItems": 4096}
+          }
+        },
+        "Config": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["weights","stopWords"],
+          "properties": {
+            "weights": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["title","body","tags"],
+              "properties": {
+                "title": {"type": "integer","minimum": 1,"maximum": 32},
+                "body": {"type": "integer","minimum": 1,"maximum": 32},
+                "tags": {"type": "integer","minimum": 1,"maximum": 32}
+              }
+            },
+            "stopWords": {"type": "array","items": {"type": "string","minLength": 1,"maxLength": 128},"maxItems": 128}
+          }
+        },
+        "Document": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id","title","body","tags","facets"],
+          "properties": {
+            "id": {"type": "string","minLength": 1,"maxLength": 128},
+            "title": {"type": "string","minLength": 0,"maxLength": 8192},
+            "body": {"type": "string","minLength": 0,"maxLength": 8192},
+            "tags": {"type": "string","minLength": 0,"maxLength": 8192},
+            "facets": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name","value"],
+                "properties": {
+                  "name": {"type": "string","minLength": 1,"maxLength": 128},
+                  "value": {"$ref": "#/$defs/FacetValue"}
+                }
+              },
+              "maxItems": 16
+            }
+          }
+        },
+        "FacetValue": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {
+                "kind": {"enum": ["string","keyword"]},
+                "value": {"type": "string","minLength": 0,"maxLength": 512}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "i64"},"value": {"$ref": "#/$defs/I64"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "bool"},"value": {"type": "boolean"}}
+            }
+          ]
+        },
+        "Filter": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","name","value"],
+              "properties": {
+                "op": {"const": "eq"},
+                "name": {"type": "string","minLength": 1,"maxLength": 128},
+                "value": {"$ref": "#/$defs/FacetValue"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","name","values"],
+              "properties": {
+                "op": {"const": "in"},
+                "name": {"type": "string","minLength": 1,"maxLength": 128},
+                "values": {"type": "array","items": {"$ref": "#/$defs/FacetValue"},"maxItems": 64}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","name"],
+              "properties": {
+                "op": {"const": "range"},
+                "name": {"type": "string","minLength": 1,"maxLength": 128},
+                "min": {"$ref": "#/$defs/I64"},
+                "max": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","filters"],
+              "properties": {
+                "op": {"enum": ["and","or"]},
+                "filters": {"type": "array","items": {"$ref": "#/$defs/Filter"},"maxItems": 64}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","filter"],
+              "properties": {"op": {"const": "not"},"filter": {"$ref": "#/$defs/Filter"}}
+            }
+          ]
+        },
+        "WindowQuery": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["text"],
+          "properties": {
+            "text": {"type": "string","minLength": 0,"maxLength": 1024},
+            "mode": {"enum": ["exact","prefix"]},
+            "filter": {"$ref": "#/$defs/Filter"},
+            "facets": {
+              "type": "array",
+              "items": {"type": "string","minLength": 1,"maxLength": 128},
+              "maxItems": 16,
+              "uniqueItems": true
+            },
+            "limit": {"type": "integer","minimum": 0,"maximum": 100},
+            "offset": {"type": "integer","minimum": 0,"maximum": 4294967295}
+          }
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tx","queryTotals","total","omitted","rows"],
+      "properties": {
+        "tx": {"$ref": "#/$defs/Tx"},
+        "queryTotals": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["before","after"],
+            "properties": {
+              "before": {"type": "integer","minimum": 0,"maximum": 4096},
+              "after": {"type": "integer","minimum": 0,"maximum": 4096}
+            }
+          },
+          "maxItems": 16,
+          "minItems": 1
+        },
+        "total": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "omitted": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "rows": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind","queryIndex","id","before","after"],
+                "properties": {
+                  "kind": {"const": "hit"},
+                  "queryIndex": {"type": "integer","minimum": 0,"maximum": 15},
+                  "id": {"type": "string","minLength": 1,"maxLength": 128},
+                  "before": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["rank","hit"],
+                        "properties": {
+                          "rank": {"type": "integer","minimum": 0,"maximum": 4095},
+                          "hit": {"$ref": "#/$defs/Hit"}
+                        }
+                      },
+                      {"type": "null"}
+                    ]
+                  },
+                  "after": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["rank","hit"],
+                        "properties": {
+                          "rank": {"type": "integer","minimum": 0,"maximum": 4095},
+                          "hit": {"$ref": "#/$defs/Hit"}
+                        }
+                      },
+                      {"type": "null"}
+                    ]
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind","queryIndex","name","value","before","after"],
+                "properties": {
+                  "kind": {"const": "facetBucket"},
+                  "queryIndex": {"type": "integer","minimum": 0,"maximum": 15},
+                  "name": {"type": "string","minLength": 1,"maxLength": 128},
+                  "value": {"$ref": "#/$defs/FacetValue"},
+                  "before": {"type": "integer","minimum": 0,"maximum": 4096},
+                  "after": {"type": "integer","minimum": 0,"maximum": 4096}
+                }
+              }
+            ]
+          },
+          "maxItems": 256
+        }
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "I64": {"type": "string","pattern": "^(0|-?[1-9][0-9]{0,18})$"},
+        "FacetValue": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {
+                "kind": {"enum": ["string","keyword"]},
+                "value": {"type": "string","minLength": 0,"maxLength": 512}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "i64"},"value": {"$ref": "#/$defs/I64"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "bool"},"value": {"type": "boolean"}}
+            }
+          ]
+        },
+        "Highlight": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["field","byteStart","byteEnd","charStart","charEnd"],
+          "properties": {
+            "field": {"enum": ["title","body","tags"]},
+            "byteStart": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+            "byteEnd": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+            "charStart": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+            "charEnd": {"type": "integer","minimum": 0,"maximum": 9007199254740991}
+          }
+        },
+        "Hit": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id","score","highlights"],
+          "properties": {
+            "id": {"type": "string","minLength": 1,"maxLength": 128},
+            "score": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+            "highlights": {"type": "array","items": {"$ref": "#/$defs/Highlight"},"maxItems": 16384}
+          }
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.search.preview",
+    "description": "Use search.apply against the resolved snapshot and explicit context without committing. Return the complete native MutationDiff and the resulting state’s search.audit projection.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source","limit","skip","ctx","edits"],
+      "properties": {
+        "source": {"$ref": "#/$defs/Source"},
+        "limit": {"type": "integer","minimum": 1,"maximum": 256},
+        "skip": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "ctx": {"$ref": "#/$defs/Ctx"},
+        "edits": {"$ref": "#/$defs/Edits"},
+        "queries": {"type": "array","items": {"$ref": "#/$defs/Query"},"maxItems": 16}
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "I64": {"type": "string","pattern": "^(0|-?[1-9][0-9]{0,18})$"},
+        "Ctx": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["clockMs","seed","timeZone","tzVersion"],
+          "properties": {
+            "clockMs": {"$ref": "#/$defs/I64"},
+            "seed": {"type": "string","pattern": "^(0|[1-9][0-9]{0,18})$"},
+            "timeZone": {"const": "UTC"},
+            "tzVersion": {"const": "2026e"}
+          }
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","snapshot"],
+              "properties": {"kind": {"const": "snapshot"},"snapshot": {"$ref": "#/$defs/Snapshot"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","document","at","proofRef"],
+              "properties": {
+                "kind": {"const": "history"},
+                "document": {"type": "string","minLength": 1,"maxLength": 256},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind","id"],
+                  "properties": {
+                    "kind": {"enum": ["revision","cut","tag"]},
+                    "id": {"type": "string","minLength": 1,"maxLength": 256}
+                  }
+                },
+                "proofRef": {"type": "string","minLength": 1,"maxLength": 1024}
+              }
+            }
+          ]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["engine","schema","tx","search_config","search_documents"],
+          "properties": {
+            "engine": {"const": "mayotray.search/1"},
+            "schema": {"const": 1},
+            "tx": {"$ref": "#/$defs/Tx"},
+            "search_config": {"$ref": "#/$defs/Config"},
+            "search_documents": {"type": "array","items": {"$ref": "#/$defs/Document"},"maxItems": 4096}
+          }
+        },
+        "Config": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["weights","stopWords"],
+          "properties": {
+            "weights": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["title","body","tags"],
+              "properties": {
+                "title": {"type": "integer","minimum": 1,"maximum": 32},
+                "body": {"type": "integer","minimum": 1,"maximum": 32},
+                "tags": {"type": "integer","minimum": 1,"maximum": 32}
+              }
+            },
+            "stopWords": {"type": "array","items": {"type": "string","minLength": 1,"maxLength": 128},"maxItems": 128}
+          }
+        },
+        "Document": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id","title","body","tags","facets"],
+          "properties": {
+            "id": {"type": "string","minLength": 1,"maxLength": 128},
+            "title": {"type": "string","minLength": 0,"maxLength": 8192},
+            "body": {"type": "string","minLength": 0,"maxLength": 8192},
+            "tags": {"type": "string","minLength": 0,"maxLength": 8192},
+            "facets": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name","value"],
+                "properties": {
+                  "name": {"type": "string","minLength": 1,"maxLength": 128},
+                  "value": {"$ref": "#/$defs/FacetValue"}
+                }
+              },
+              "maxItems": 16
+            }
+          }
+        },
+        "FacetValue": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {
+                "kind": {"enum": ["string","keyword"]},
+                "value": {"type": "string","minLength": 0,"maxLength": 512}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "i64"},"value": {"$ref": "#/$defs/I64"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "bool"},"value": {"type": "boolean"}}
+            }
+          ]
+        },
+        "Edit": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","document"],
+              "properties": {"op": {"const": "upsert"},"document": {"$ref": "#/$defs/Document"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","id"],
+              "properties": {"op": {"const": "delete"},"id": {"type": "string","minLength": 1,"maxLength": 128}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","config"],
+              "properties": {"op": {"const": "configure"},"config": {"$ref": "#/$defs/Config"}}
+            }
+          ]
+        },
+        "Edits": {"type": "array","items": {"$ref": "#/$defs/Edit"},"maxItems": 4096},
+        "Filter": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","name","value"],
+              "properties": {
+                "op": {"const": "eq"},
+                "name": {"type": "string","minLength": 1,"maxLength": 128},
+                "value": {"$ref": "#/$defs/FacetValue"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","name","values"],
+              "properties": {
+                "op": {"const": "in"},
+                "name": {"type": "string","minLength": 1,"maxLength": 128},
+                "values": {"type": "array","items": {"$ref": "#/$defs/FacetValue"},"maxItems": 64}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","name"],
+              "properties": {
+                "op": {"const": "range"},
+                "name": {"type": "string","minLength": 1,"maxLength": 128},
+                "min": {"$ref": "#/$defs/I64"},
+                "max": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","filters"],
+              "properties": {
+                "op": {"enum": ["and","or"]},
+                "filters": {"type": "array","items": {"$ref": "#/$defs/Filter"},"maxItems": 64}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","filter"],
+              "properties": {"op": {"const": "not"},"filter": {"$ref": "#/$defs/Filter"}}
+            }
+          ]
+        },
+        "Query": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["text"],
+          "properties": {
+            "text": {"type": "string","minLength": 0,"maxLength": 1024},
+            "mode": {"enum": ["exact","prefix"]},
+            "filter": {"$ref": "#/$defs/Filter"},
+            "facets": {
+              "type": "array",
+              "items": {"type": "string","minLength": 1,"maxLength": 128},
+              "maxItems": 16,
+              "uniqueItems": true
+            }
+          }
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tx","diff","audit"],
+      "properties": {"tx": {"$ref": "#/$defs/Tx"},"diff": {"$ref": "#/$defs/MutationDiff"},"audit": {"$ref": "#/$defs/Audit"}},
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "MutationDiff": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["v","baseTx","tx","changedInputs","recomputedDependents"],
+          "properties": {
+            "v": {"const": 1},
+            "baseTx": {"$ref": "#/$defs/Tx"},
+            "tx": {"$ref": "#/$defs/Tx"},
+            "changedInputs": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["element"],
+                "properties": {
+                  "element": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["named"],
+                    "properties": {
+                      "named": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["namespace","key"],
+                        "properties": {
+                          "namespace": {"const": "mayotray.search"},
+                          "key": {"oneOf": [{"const": "config"},{"type": "string","pattern": "^document/.+$"}]}
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "maxItems": 4097
+            },
+            "recomputedDependents": {"type": "array","items": false,"maxItems": 0}
+          }
+        },
+        "Audit": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tx","clean","total","omitted","rows"],
+          "properties": {
+            "tx": {"$ref": "#/$defs/Tx"},
+            "clean": {"type": "boolean"},
+            "total": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+            "omitted": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+            "rows": {
+              "type": "array",
+              "items": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind","operation","code"],
+                    "properties": {
+                      "kind": {"const": "refusal"},
+                      "operation": {"const": "validate"},
+                      "code": {"type": "string","minLength": 1,"maxLength": 64}
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind","operation","code","queryIndex"],
+                    "properties": {
+                      "kind": {"const": "refusal"},
+                      "operation": {"const": "query"},
+                      "code": {"type": "string","minLength": 1,"maxLength": 64},
+                      "queryIndex": {"type": "integer","minimum": 0,"maximum": 15}
+                    }
+                  }
+                ]
+              },
+              "maxItems": 256
+            }
+          }
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.search.query",
+    "description": "Use search.query with top-level skip and limit, splitting the requested hit page into native calls of at most 100 hits. Return native hits and facet bucket counts across all matches, paging each facet’s buckets with the same window.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source","limit","skip","query"],
+      "properties": {
+        "source": {"$ref": "#/$defs/Source"},
+        "limit": {"type": "integer","minimum": 1,"maximum": 256},
+        "skip": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "query": {"$ref": "#/$defs/Query"}
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "I64": {"type": "string","pattern": "^(0|-?[1-9][0-9]{0,18})$"},
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","snapshot"],
+              "properties": {"kind": {"const": "snapshot"},"snapshot": {"$ref": "#/$defs/Snapshot"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","document","at","proofRef"],
+              "properties": {
+                "kind": {"const": "history"},
+                "document": {"type": "string","minLength": 1,"maxLength": 256},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind","id"],
+                  "properties": {
+                    "kind": {"enum": ["revision","cut","tag"]},
+                    "id": {"type": "string","minLength": 1,"maxLength": 256}
+                  }
+                },
+                "proofRef": {"type": "string","minLength": 1,"maxLength": 1024}
+              }
+            }
+          ]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["engine","schema","tx","search_config","search_documents"],
+          "properties": {
+            "engine": {"const": "mayotray.search/1"},
+            "schema": {"const": 1},
+            "tx": {"$ref": "#/$defs/Tx"},
+            "search_config": {"$ref": "#/$defs/Config"},
+            "search_documents": {"type": "array","items": {"$ref": "#/$defs/Document"},"maxItems": 4096}
+          }
+        },
+        "Config": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["weights","stopWords"],
+          "properties": {
+            "weights": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["title","body","tags"],
+              "properties": {
+                "title": {"type": "integer","minimum": 1,"maximum": 32},
+                "body": {"type": "integer","minimum": 1,"maximum": 32},
+                "tags": {"type": "integer","minimum": 1,"maximum": 32}
+              }
+            },
+            "stopWords": {"type": "array","items": {"type": "string","minLength": 1,"maxLength": 128},"maxItems": 128}
+          }
+        },
+        "Document": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id","title","body","tags","facets"],
+          "properties": {
+            "id": {"type": "string","minLength": 1,"maxLength": 128},
+            "title": {"type": "string","minLength": 0,"maxLength": 8192},
+            "body": {"type": "string","minLength": 0,"maxLength": 8192},
+            "tags": {"type": "string","minLength": 0,"maxLength": 8192},
+            "facets": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name","value"],
+                "properties": {
+                  "name": {"type": "string","minLength": 1,"maxLength": 128},
+                  "value": {"$ref": "#/$defs/FacetValue"}
+                }
+              },
+              "maxItems": 16
+            }
+          }
+        },
+        "FacetValue": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {
+                "kind": {"enum": ["string","keyword"]},
+                "value": {"type": "string","minLength": 0,"maxLength": 512}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "i64"},"value": {"$ref": "#/$defs/I64"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "bool"},"value": {"type": "boolean"}}
+            }
+          ]
+        },
+        "Filter": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","name","value"],
+              "properties": {
+                "op": {"const": "eq"},
+                "name": {"type": "string","minLength": 1,"maxLength": 128},
+                "value": {"$ref": "#/$defs/FacetValue"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","name","values"],
+              "properties": {
+                "op": {"const": "in"},
+                "name": {"type": "string","minLength": 1,"maxLength": 128},
+                "values": {"type": "array","items": {"$ref": "#/$defs/FacetValue"},"maxItems": 64}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","name"],
+              "properties": {
+                "op": {"const": "range"},
+                "name": {"type": "string","minLength": 1,"maxLength": 128},
+                "min": {"$ref": "#/$defs/I64"},
+                "max": {"$ref": "#/$defs/I64"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","filters"],
+              "properties": {
+                "op": {"enum": ["and","or"]},
+                "filters": {"type": "array","items": {"$ref": "#/$defs/Filter"},"maxItems": 64}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","filter"],
+              "properties": {"op": {"const": "not"},"filter": {"$ref": "#/$defs/Filter"}}
+            }
+          ]
+        },
+        "Query": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["text"],
+          "properties": {
+            "text": {"type": "string","minLength": 0,"maxLength": 1024},
+            "mode": {"enum": ["exact","prefix"]},
+            "filter": {"$ref": "#/$defs/Filter"},
+            "facets": {
+              "type": "array",
+              "items": {"type": "string","minLength": 1,"maxLength": 128},
+              "maxItems": 16,
+              "uniqueItems": true
+            }
+          }
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tx","total","omitted","hits","facets"],
+      "properties": {
+        "tx": {"$ref": "#/$defs/Tx"},
+        "total": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "omitted": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "hits": {"type": "array","items": {"$ref": "#/$defs/Hit"},"maxItems": 256},
+        "facets": {"type": "array","items": {"$ref": "#/$defs/FacetPage"},"maxItems": 16}
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "I64": {"type": "string","pattern": "^(0|-?[1-9][0-9]{0,18})$"},
+        "FacetValue": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {
+                "kind": {"enum": ["string","keyword"]},
+                "value": {"type": "string","minLength": 0,"maxLength": 512}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "i64"},"value": {"$ref": "#/$defs/I64"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "bool"},"value": {"type": "boolean"}}
+            }
+          ]
+        },
+        "Highlight": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["field","byteStart","byteEnd","charStart","charEnd"],
+          "properties": {
+            "field": {"enum": ["title","body","tags"]},
+            "byteStart": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+            "byteEnd": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+            "charStart": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+            "charEnd": {"type": "integer","minimum": 0,"maximum": 9007199254740991}
+          }
+        },
+        "Hit": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id","score","highlights"],
+          "properties": {
+            "id": {"type": "string","minLength": 1,"maxLength": 128},
+            "score": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+            "highlights": {"type": "array","items": {"$ref": "#/$defs/Highlight"},"maxItems": 16384}
+          }
+        },
+        "FacetBucket": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["value","count"],
+          "properties": {"value": {"$ref": "#/$defs/FacetValue"},"count": {"type": "integer","minimum": 1,"maximum": 4096}}
+        },
+        "FacetPage": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name","total","omitted","buckets"],
+          "properties": {
+            "name": {"type": "string","minLength": 1,"maxLength": 128},
+            "total": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+            "omitted": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+            "buckets": {"type": "array","items": {"$ref": "#/$defs/FacetBucket"},"maxItems": 256}
+          }
+        }
+      }
+    },
+    "mode": "read"
+  }
+]

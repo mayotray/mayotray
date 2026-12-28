@@ -1,0 +1,122 @@
+namespace mayotray.inventory
+
+priv fn receipt(id: str, qty: i64, cost: i64 = 5, expiry: Option<Exact> = .None) -> Edit {
+    .Receive {
+        currency: "USD", expires_utc: expiry, id: id.clone(), location: "A",
+        quantity: exact(qty), serial: .None, sku: "bolt", unit_cost: exact(cost)
+    }
+}
+
+priv fn hold(id: str, qty: i64, backorder: bool = false) -> Edit {
+    .Reserve {
+        allow_backorder: .Some(backorder), id: id.clone(), location: "A", quantity: exact(qty), sku: "bolt"
+    }
+}
+
+priv fn shipment(qty: i64, method: Method, reservation: Option<str> = .None) -> Edit {
+    .Ship {
+        at_utc: exact(20), cogs_account: "cogs", id: "sale", inventory_account: "stock", location: "A",
+        method, quantity: exact(qty), reservation_id: reservation.clone(), sku: "bolt"
+    }
+}
+
+test "hard reservations protect stock across transfers, adjustments, releases and competing orders" {
+    let d = Details {}
+    let state = apply(init(), 0, [receipt("lot", 7), hold("first", 6)], mut d)?.state
+    let edits: Vec<Edit> = [
+        hold("next", 2), .Transfer { from: "A", to: "B", id: "move", lot_id: "lot", quantity: exact(2) },
+        .Adjust { delta: exact(-2), id: "loss", location: "A", lot_id: "lot" }, shipment(2, .Fifo)
+    ]
+    for edit in edits {
+        assert (try apply(state, 1, [edit.clone()], mut d)).err() is .Some(.Shortage)
+        assert d.shortage is .Some(s) && s.available.value == 1 && s.missing.value == 1
+    }
+    assert (try apply(state, 0, [], mut d)).err() is .Some(.Conflict)
+    assert d.head_tx is .Some("1")
+    let result = apply(state, 1, [
+        .Release { id: "release", reservation_id: "first", quantity: exact(2) }, edits[1].clone(),
+        shipment(4, .Fifo, .Some("first"))
+    ], mut d)?
+    assert stock(result.state, "bolt", "A")?.available.value == 1
+    assert stock(result.state, "bolt", "B")?.lots[0].quantity.value == 2
+    assert stock(state, "bolt", "A")?.reserved.value == 6
+    assert result.diff.shipments[0].total.value == 20
+}
+
+test "backorders cannot steal an earlier hold and never drive physical stock negative" {
+    let d = Details {}
+    let state = apply(init(), 0, [receipt("lot", 3), hold("one", 2), hold("two", 4, true)], mut d)?.state
+    assert stock(state, "bolt", "A")?.available.value == -3
+    let sale = shipment(4, .Fifo, .Some("two"))
+    assert (try apply(state, 1, [sale.clone()], mut d)).err() is .Some(.Shortage)
+    let done = apply(state, 1, [receipt("more", 3), sale], mut d)?
+    assert stock(done.state, "bolt", "A")?.reserved.value == 2
+    assert stock(done.state, "bolt", "A")?.on_hand.value == 2
+}
+
+test "expiry boundary, nonexpiring stock and receipt-order ties are deterministic" {
+    let d = Details {}
+    let state = apply(init(), 0, [
+        receipt("old", 2, 10), receipt("expired", 8, 1, .Some(exact(20))),
+        receipt("z", 1, 9, .Some(exact(21))), receipt("a", 1, 11, .Some(exact(21)))
+    ], mut d)?.state
+    let result = apply(state, 1, [shipment(3, .Fefo)], mut d)?
+    let sale = result.diff.shipments[0]
+    assert sale.total.value == 30 && sale.valuation.len() == 3
+    assert sale.valuation[0].lot.lot_id == "z" && sale.valuation[2].lot.lot_id == "old"
+    assert (try apply(state, 1, [shipment(5, .Fefo)], mut d)).err() is .Some(.Shortage)
+    assert d.shortage is .Some(s) && s.available.value == 4
+    let fifo = apply(state, 1, [shipment(3, .Fifo)], mut d)?
+    assert fifo.diff.shipments[0].total.value == 29
+    let retry = apply(fifo.state, 2, [shipment(3, .Fifo)], mut d)?
+    assert retry.diff.shipments.is_empty() && retry.state.events == fifo.state.events
+    assert (try apply(fifo.state, 2, [shipment(2, .Fifo)], mut d)).err() is .Some(.IdMismatch)
+}
+
+test "checked i64 arithmetic and canonical strings survive wire round trips" {
+    let d = Details {}
+    let state = apply(init(), 0, [receipt("large", std.i64.MAX, 2)], mut d)?.state
+    assert std.json.decode<Snapshot>(std.json.encode(state))? == state
+    assert (try apply(state, 1, [receipt("more", 1)], mut d)).err() is .Some(.Overflow)
+    assert (try apply(state, 1, [shipment(std.i64.MAX, .Fifo)], mut d)).err() is .Some(.Overflow)
+    assert (try std.json.decode<Exact>("1")).is_err()
+    assert (try std.json.decode<Exact>("\"01\"")).is_err()
+    assert (try std.json.decode<Exact>("\"9223372036854775808\"")).is_err()
+    assert dispatch(std.bytes.of_str(r#"{"op":"info","v":1,"v":1}"#)).contains("InvalidRequest")
+}
+
+priv fn recipe(sku: str, part: str, count: i64) -> Edit {
+    .SetRecipe {
+        id: "recipe-$sku", sku: sku.clone(), components: [Component { quantity: exact(count), sku: part.clone() }]
+    }
+}
+
+test "topological explosion combines shared paths and reports a closed cycle" {
+    let d = Details {}
+    let state = apply(init(), 0, [
+        receipt("lot", 23), hold("order", 4),
+        recipe("left", "bolt", 2), recipe("right", "bolt", 3),
+        .SetRecipe { id: "join", sku: "kit", components: [
+            Component { sku: "left", quantity: exact(2) }, Component { sku: "right", quantity: exact(1) }
+        ] }
+    ], mut d)?.state
+    let result = explode(state, "kit", "A", exact(3))?
+    assert result.max_buildable.value == 2 && result.requirements.len() == 1
+    assert result.shortages[0].required.value == 21 && result.shortages[0].shortage.value == 2
+    assert (try apply(state, 1, [recipe("bolt", "kit", 1)], mut d)).err() is .Some(.CycleDetected)
+    assert d.cycle is .Some(path) && path == ["bolt", "kit", "left", "bolt"]
+    assert (try explode(state, "kit", "A", exact(std.i64.MAX))).err() is .Some(.Overflow)
+}
+
+test "reorder points account for outstanding supply and safety stock" {
+    let d = Details {}
+    let policy = Policy {
+        sku: "bolt", location: "A", safety_stock: exact(8), reorder_point: exact(6),
+        on_order: exact(4), reorder_quantity: exact(50)
+    }
+    let state = apply(init(), 0, [receipt("lot", 5), .SetReorder { id: "setup", policy }], mut d)?.state
+    assert check_reorders(state)?.is_empty()
+    let next = apply(state, 1, [hold("order", 1)], mut d)?
+    let orders = check_reorders(next.state)?
+    assert orders[0].quantity.value == 50 && orders[0].projected.value == 8
+}

@@ -1,0 +1,230 @@
+namespace mayotray.emulate
+
+priv fn counter(w: World, service: str, name: str) -> str {
+    for seq in w.sequences {
+        if seq.service == service && seq.name == name { return seq.value.clone() }
+    }
+    "0"
+}
+
+priv fn increment(mut w: World, service: str, name: str) fails { Reject } {
+    for seq in mut w.sequences {
+        if seq.service != service || seq.name != name { continue }
+        let n = integer(seq.value) ?? std.i64.MAX
+        if n == std.i64.MAX { fail Reject { code: "SequenceOverflow" } }
+        seq.value = "${n + 1}"
+        return
+    }
+    w.sequences.push(Counter { service: service.clone(), name: name.clone(), value: "1" })
+}
+
+priv fn bound(bindings: Vec<Binding>, service: str, name: str) -> mayotray.link.Scalar fails { Reject } {
+    for b in bindings {
+        if b.service == service && b.name == name {
+            if b.value is .ErrorCode { .. } { fail Reject { code: "InputError" } }
+            return b.value.clone()
+        }
+    }
+    fail Reject { code: "MissingInput" }
+}
+
+priv fn resolve(w: World, req: HttpRequest, call: Call, now: str, source: str) -> mayotray.link.Scalar fails { Reject } {
+    if source == "now" { return .I64Decimal { value: now.clone() } }
+    let parts = source.split(".")
+    if parts.len() != 2 { fail Reject { code: "InvalidBinding" } }
+    let name = parts[1]
+    match parts[0] {
+        "input" => bound(w.inputs, req.service, name)?
+        "singleton" => bound(w.singletons, req.service, name)?
+        "seq" => .I64Decimal { value: counter(w, req.service, name) }
+        "body" => value_of(req.body, name)
+        "row" => value_of(call.row, name)
+        "const" => .Text { value: name.clone() }
+        "params" => .Text { value: pair_value(call.params, name) }
+        "headers" => .Text { value: pair_value(req.headers, name) }
+        "query" => .Text { value: pair_value(req.query, name) }
+        _ => fail Reject { code: "InvalidBinding" }
+    }
+}
+
+priv fn render(w: World, req: HttpRequest, call: Call, now: str, terms: Vec<Term>) -> Vec<Field> fails { Reject } {
+    let fields: Vec<Field> = []
+    for term in terms {
+        let v = if term.value is .Some(value) { value.clone() } else { resolve(w, req, call, now, term.source)? }
+        if !term.prefix.is_empty() {
+            if !(v is .Text { .. } | .I64Decimal { .. }) { fail Reject { code: "InvalidPrefix" } }
+            let text = "${term.prefix}${string_value(v)}"
+            if text.len() > 4096 { fail Reject { code: "ValueLimit" } }
+            v = .Text { value: text }
+        }
+        fields.push(Field { key: term.key.clone(), value: v })
+    }
+    if !fields_ok(fields, [], false) { fail Reject { code: "InvalidFields" } }
+    sort_fields(mut fields)
+    fields
+}
+
+priv fn compare_values(a: mayotray.link.Scalar, b: mayotray.link.Scalar) -> Ordering {
+    if a is .I64Decimal { value: x } && b is .I64Decimal { value: y } {
+        return Ord.cmp(integer(x) ?? 0, integer(y) ?? 0)
+    }
+    std.text.cmp(string_value(a), string_value(b))
+}
+
+priv fn page(w: World, req: HttpRequest, step: Step, mut response: Response) fails { Reject } {
+    let rows: Vec<Row> = []
+    let filter = pair_value(req.query, step.filter)
+    for row in w.collections {
+        if row.service != req.service || row.collection != step.collection { continue }
+        if !filter.is_empty() && string_value(value_of(row.fields, step.filter)) != filter { continue }
+        rows.push(row.clone())
+    }
+    rows.sort_by { a, b =>
+        let order = compare_values(value_of(a.fields, step.sort), value_of(b.fields, step.sort))
+        if order == .Equal { std.text.cmp(a.key, b.key) } else { order }
+    }
+    let cursor = pair_value(req.query, "cursor")
+    let size = pair_value(req.query, "limit")
+    let limit: u64 = if size.is_empty() { 20 } else { unsigned(size) ?? 0 }
+    if limit == 0 || limit > 64 { fail Reject { status: 400, code: "InvalidLimit" } }
+    let start: u64 = 0
+    if !cursor.is_empty() {
+        while start < rows.len() && rows[start].key != cursor { start += 1 }
+        if start == rows.len() { fail Reject { status: 400, code: "InvalidCursor" } }
+        start += 1
+    }
+    response.rows = []
+    response.cursor = ""
+    for i in start..std.num.min(rows.len(), start + limit) {
+        response.rows.push(rows[i].fields.clone())
+        if i + 1 == start + limit && i + 1 < rows.len() { response.cursor = rows[i].key.clone() }
+    }
+}
+
+priv fn write_row(mut w: World, c: Collection, service: str, op: str, key: str, move fields: Vec<Field>) -> Vec<Field> fails { Reject } {
+    let id = if op is "insert" | "upsert" { string_value(value_of(fields, c.primary_key)) } else { key.clone() }
+    if !valid_id(id) { fail Reject { code: "InvalidKey" } }
+    let index = w.collections.len()
+    for i in 0..w.collections.len() {
+        let row = w.collections[i]
+        if row.service == service && row.collection == c.id && row.key == id {
+            index = i
+            break
+        }
+    }
+    if index == w.collections.len() {
+        if !(op is "insert" | "upsert") { fail Reject { status: 404, code: "NotFound" } }
+    } else {
+        if op == "insert" { fail Reject { status: 409, code: "DuplicateKey" } }
+        if op == "lookup" { return w.collections[index].fields.clone() }
+        if op == "remove" {
+            let old = w.collections.remove(index) catch { _ => fail Reject { code: "InvalidKey" } }
+            return old.fields
+        }
+        if op == "patch" {
+            for field in w.collections[index].fields {
+                let found = false
+                for change in fields { if change.key == field.key { found = true } }
+                if !found { fields.push(field.clone()) }
+            }
+            sort_fields(mut fields)
+        }
+    }
+    if !fields_ok(fields, c.fields) || string_value(value_of(fields, c.primary_key)) != id {
+        fail Reject { code: "InvalidRow" }
+    }
+    let row = Row { service: service.clone(), collection: c.id.clone(), key: id, fields: fields.clone() }
+    if index == w.collections.len() { w.collections.push(move row) } else { w.collections[index] = move row }
+    fields
+}
+
+priv fn advance(mut w: World, s: Service, step: Step, key: str) fails { Reject } {
+    if !valid_id(key) { fail Reject { code: "InvalidKey" } }
+    for m in s.state_machines {
+        if m.id != step.machine { continue }
+        let index = w.state_machines.len()
+        let from = m.initial.clone()
+        for i in 0..index {
+            let x = w.state_machines[i]
+            if x.service == s.id && x.machine == m.id && x.id == key {
+                from = x.state.clone()
+                index = i
+                break
+            }
+        }
+        for edge in m.edges {
+            if edge.from != from || edge.to != step.to { continue }
+            if index == w.state_machines.len() {
+                w.state_machines.push(Instance { service: s.id.clone(), machine: m.id.clone(), id: key.clone(), state: step.to.clone() })
+            } else { w.state_machines[index].state = step.to.clone() }
+            return
+        }
+    }
+    fail Reject { status: 409, code: "InvalidTransition" }
+}
+
+priv fn emit(mut w: World, s: Service, step: Step, now: str, move payload: Vec<Field>, mut call: Call) fails { Reject } {
+    let number: u64 = 1
+    for e in w.outbox { if e.service == s.id { number += 1 } }
+    if number > s.max_events.to_u64() { fail Reject { code: "EventLimit" } }
+    let event = Event { id: "evt_$number", service: s.id.clone(), r#type: step.event.clone(), payload, created_at_utc: now.clone() }
+    for sub in s.subscriptions {
+        if !sub.events.contains(step.event) { continue }
+        let id = "${event.id}_${sub.id}"
+        event.deliveries.push(id.clone())
+        call.trace.push("subscription ${sub.id}")
+        w.deliveries.push(Delivery {
+            service: s.id.clone(), id, event_id: event.id.clone(), subscription_id: sub.id.clone(),
+            target: sub.target.clone(), signing: sub.signing.clone()
+        })
+    }
+    call.events.push(event.clone())
+    w.outbox.push(move event)
+    if std.json.encode(w).len() > MAX_SNAPSHOT { fail Reject { code: "EventLimit" } }
+}
+
+priv fn execute(mut w: World, s: Service, req: HttpRequest, step: Step, now: str, mut call: Call) fails { Reject } {
+    let key = if step.key.is_empty() { "" } else { string_value(resolve(w, req, call, now, step.key)?) }
+    match step.op {
+        "guard" => {
+            let a = resolve(w, req, call, now, step.left)?
+            let b = resolve(w, req, call, now, step.right)?
+            let pass = match step.compare {
+                "eq" => a == b
+                "ne" => a != b
+                "lt" => compare_values(a, b) == .Less
+                _ => compare_values(a, b) == .Greater
+            }
+            if !pass {
+                fail Reject {
+                    code: if step.error.is_empty() { "GuardRejected" } else { step.error.clone() },
+                    status: if step.status == 0 { 409 } else { step.status }
+                }
+            }
+        }
+        "increment" => increment(mut w, s.id, step.sequence)?
+        "transition" => advance(mut w, s, step, key)?
+        "list" => {
+            page(w, req, step, mut call.response)?
+            call.row.clear()
+        }
+        "emit" | "respond" => {
+            let body = if step.fields.is_empty() { call.row.clone() } else { render(w, req, call, now, step.fields)? }
+            if step.op == "emit" { emit(mut w, s, step, now, move body, mut call)? }
+            else {
+                let headers = render(w, req, call, now, step.headers)?
+                for header in headers {
+                    call.response.headers.push(Pair { key: header.key.clone(), value: string_value(header.value) })
+                }
+                normalize_pairs(mut call.response.headers, true)?
+                call.response.status = if step.status == 0 { 200 } else { step.status }
+                call.response.body = move body
+            }
+        }
+        _ => {
+            let fields = render(w, req, call, now, step.fields)?
+            let i = collection_index(s, step.collection) catch { _ => fail Reject { code: "MissingCollection" } }
+            call.row = write_row(mut w, s.collections[i], s.id, step.op, key, move fields)?
+        }
+    }
+}

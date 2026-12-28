@@ -1,0 +1,121 @@
+namespace mayotray.doc.docx
+
+priv fn unsupported(doc: mayotray.ooxml.Document, i: u64, mut policy: ImportPolicy) fails { DocxError } {
+    let tag = doc.nodes[i].name
+    let code = match tag {
+        "w:ins" | "w:del" | "w:moveFrom" | "w:moveTo" | "w:rPrChange" | "w:pPrChange" => "Revisions"
+        "w:commentRangeStart" | "w:commentRangeEnd" | "w:commentReference" => "Comments"
+        "w:footnoteReference" | "w:endnoteReference" => "Notes"
+        "w:drawing" | "w:object" | "w:pict" | "w:txbxContent" => "EmbeddedObject"
+        "w:vanish" | "w:webHidden" => "HiddenText"
+        _ => "UnsupportedMarkup"
+    }
+    dropped(mut policy, code, "${doc.path}#$i", "Unmapped Word element $tag")?
+}
+
+priv fn allowed(parent: str, tag: str) -> bool {
+    match parent {
+        "w:document" => tag == "w:body"
+        "w:body" => tag is "w:p" | "w:tbl" | "w:sectPr"
+        "w:p" => tag is "w:pPr" | "w:r"
+        "w:r" => tag is "w:rPr" | "w:t"
+        "w:pPr" => tag is "w:pStyle" | "w:numPr" | "w:spacing" | "w:ind" | "w:jc" | "w:keepNext" |
+            "w:keepLines" | "w:widowControl" | "w:outlineLvl" | "w:rPr" | "w:contextualSpacing"
+        "w:rPr" => tag is "w:b" | "w:i" | "w:u" | "w:lang" | "w:rFonts" | "w:sz" | "w:szCs" | "w:color" | "w:noProof"
+        "w:numPr" => tag is "w:ilvl" | "w:numId"
+        "w:sectPr" => tag is "w:pgSz" | "w:pgMar" | "w:cols" | "w:docGrid" | "w:pgNumType" | "w:type"
+        "w:tbl" => tag is "w:tblPr" | "w:tblGrid" | "w:tr"
+        "w:tblPr" => tag is "w:tblW" | "w:tblLook" | "w:tblBorders" | "w:tblStyle" | "w:tblLayout" | "w:jc" | "w:tblInd"
+        "w:tblBorders" | "w:tcBorders" => tag is "w:top" | "w:bottom" | "w:left" | "w:right" | "w:insideH" | "w:insideV"
+        "w:tblGrid" => tag == "w:gridCol"
+        "w:tr" => tag is "w:trPr" | "w:tc"
+        "w:trPr" => tag is "w:tblHeader" | "w:trHeight" | "w:cantSplit"
+        "w:tc" => tag is "w:tcPr" | "w:p"
+        "w:tcPr" => tag is "w:tcW" | "w:shd" | "w:vAlign" | "w:tcBorders"
+        _ => false
+    }
+}
+
+priv fn inspect_markup(doc: mayotray.ooxml.Document, mut policy: ImportPolicy) fails { DocxError } {
+    let stack: Vec<u64> = []
+    let i: u64 = 0
+    while i < doc.nodes.len() {
+        while !stack.is_empty() && doc.nodes[stack[stack.len() - 1]].after <= i {
+            let _ = stack.pop() catch { _ => fail .InvalidXml }
+        }
+        let node = doc.nodes[i]
+        if !stack.is_empty() && !allowed(doc.nodes[stack[stack.len() - 1]].name, node.name) {
+            unsupported(doc, i, mut policy)?
+            i = node.after
+            continue
+        }
+        if node.name != "w:t" && !node.text.trim().is_empty() { fail .InvalidDocument }
+        stack.push(i)
+        i += 1
+    }
+}
+
+priv fn value(doc: mayotray.ooxml.Document, parent: u64, tag: str, fallback: str = "") -> str fails { DocxError } {
+    let .Some(i) = child(doc, parent, tag)? else { return fallback.clone() }
+    required(doc, i, "w:val")?
+}
+
+priv fn toggle(doc: mayotray.ooxml.Document, parent: u64, tag: str) -> bool fails { DocxError } {
+    let .Some(i) = child(doc, parent, tag)? else { return false }
+    let raw = doc.nodes[i].attrs.lookup("w:val") ?? "true"
+    match raw {
+        "true" | "1" | "on" => true
+        "false" | "0" | "off" => false
+        _ => fail .InvalidDocument
+    }
+}
+
+priv fn marks(doc: mayotray.ooxml.Document, run: u64, mut policy: ImportPolicy) -> str fails { DocxError } {
+    let .Some(props) = child(doc, run, "w:rPr")? else { return "" }
+    let result: Vec<str> = []
+    if toggle(doc, props, "w:b")? { result.push("bold") }
+    if toggle(doc, props, "w:i")? { result.push("italic") }
+    if child(doc, props, "w:u")? is .Some(u) {
+        let style = doc.nodes[u].attrs.lookup("w:val") ?? "single"
+        if style != "none" {
+            if style != "single" { unsupported(doc, u, mut policy)? }
+            result.push("underline")
+        }
+    }
+    std.text.join(result, " ")
+}
+
+priv fn run_content(doc: mayotray.ooxml.Document, run: u64, mut policy: ImportPolicy) -> str fails { DocxError } {
+    let text = ""
+    for i in children(doc, run, "") {
+        let node = doc.nodes[i]
+        if node.name == "w:t" {
+            if node.text.contains("\n") || node.text.contains("\r") || node.text.contains("\t") {
+                dropped(mut policy, "Whitespace", "${doc.path}#$i", "Normalized line breaks and tabs to spaces")?
+                text.push(node.text.replace("\n", " ").replace("\r", " ").replace("\t", " "))
+            } else { text.push(node.text) }
+        } else if node.name is "w:br" | "w:cr" | "w:tab" { text.push(" ") }
+        if text.len() > mayotray.doc.MAX_TEXT { fail .LimitExceeded }
+    }
+    text
+}
+
+priv fn runs(doc: mayotray.ooxml.Document, paragraph: u64) -> Vec<u64> {
+    let result: Vec<u64> = []
+    for i in children(doc, paragraph, "") {
+        if doc.nodes[i].name == "w:r" { result.push(i) }
+        if doc.nodes[i].name is "w:ins" | "w:moveTo" | "w:hyperlink" | "w:fldSimple" {
+            for r in children(doc, i, "w:r") { result.push(r) }
+        }
+    }
+    result
+}
+
+priv fn plain(doc: mayotray.ooxml.Document, paragraph: u64, mut policy: ImportPolicy) -> str fails { DocxError } {
+    let text = ""
+    for run in runs(doc, paragraph) {
+        text.push(run_content(doc, run, mut policy)?)
+        if text.len() > mayotray.doc.MAX_TEXT { fail .LimitExceeded }
+    }
+    text
+}

@@ -1,0 +1,1215 @@
+[
+  {
+    "name": "mayotray.table.csv.importCsv",
+    "description": "Resolve bytesRef to UTF-8 CSV (up to 1 MiB) and call TableCsvCodec.import(bytes, options) from @mayotray/table/csv. Table defaults to a unique, nonempty header and text columns. Store the detached native snapshot under snapshotRef. Page only the losses. Partial mode discloses BOM removal and ragged-row corrections; malformed quoting and limit violations still refuse.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bytesRef",
+        "limit",
+        "skip"
+      ],
+      "properties": {
+        "bytesRef": {
+          "$ref": "#/$defs/Handle"
+        },
+        "ctx": {
+          "$ref": "#/$defs/Ctx"
+        },
+        "tableName": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        },
+        "header": {
+          "type": "boolean"
+        },
+        "columns": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "$ref": "#/$defs/CsvColumn"
+          }
+        },
+        "delimiter": {
+          "enum": [
+            ",",
+            ";",
+            "\t"
+          ]
+        },
+        "partial": {
+          "type": "boolean"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256
+        },
+        "skip": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "$defs": {
+        "Handle": {
+          "type": "string",
+          "maxLength": 512,
+          "minLength": 1
+        },
+        "Ctx": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "clockMs",
+            "seed",
+            "timeZone",
+            "tzVersion"
+          ],
+          "properties": {
+            "clockMs": {
+              "$ref": "#/$defs/ClockMs"
+            },
+            "seed": {
+              "$ref": "#/$defs/Seed"
+            },
+            "timeZone": {
+              "const": "UTC"
+            },
+            "tzVersion": {
+              "const": "2026e"
+            }
+          }
+        },
+        "ClockMs": {
+          "description": "Signed 64-bit Unix milliseconds, -9223372036854775808 through 9223372036854775807.",
+          "type": "string",
+          "pattern": "^(0|-9223372036854775808|-?([1-9][0-9]{0,17}|[1-8][0-9]{18}|9[0-1][0-9]{17}|92[0-1][0-9]{16}|922[0-2][0-9]{15}|9223[0-2][0-9]{14}|92233[0-6][0-9]{13}|922337[0-1][0-9]{12}|92233720[0-2][0-9]{10}|922337203[0-5][0-9]{9}|9223372036[0-7][0-9]{8}|92233720368[0-4][0-9]{7}|922337203685[0-3][0-9]{6}|9223372036854[0-6][0-9]{5}|92233720368547[0-6][0-9]{4}|922337203685477[0-4][0-9]{3}|9223372036854775[0-7][0-9]{2}|922337203685477580[0-7]))$"
+        },
+        "Seed": {
+          "description": "Nonnegative signed 64-bit integer.",
+          "allOf": [
+            {
+              "$ref": "#/$defs/ClockMs"
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9]"
+            }
+          ]
+        },
+        "CsvColumn": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "kind"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            },
+            "kind": {
+              "enum": [
+                "text",
+                "int64",
+                "decimal",
+                "bool",
+                "date",
+                "timestamp"
+              ]
+            },
+            "scale": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 28
+            }
+          },
+          "if": {
+            "properties": {
+              "kind": {
+                "not": {
+                  "const": "decimal"
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "scale": {
+                "const": 0
+              }
+            }
+          }
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "snapshotRef",
+        "losses",
+        "total",
+        "omitted"
+      ],
+      "properties": {
+        "snapshotRef": {
+          "$ref": "#/$defs/Handle"
+        },
+        "losses": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "$ref": "#/$defs/Loss"
+          }
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "omitted": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000
+        }
+      },
+      "$defs": {
+        "Handle": {
+          "type": "string",
+          "maxLength": 512,
+          "minLength": 1
+        },
+        "Loss": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "code",
+            "location",
+            "detail"
+          ],
+          "properties": {
+            "code": {
+              "type": "string",
+              "pattern": "^[A-Za-z][A-Za-z0-9]{0,63}$"
+            },
+            "location": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "detail": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            }
+          }
+        }
+      }
+    },
+    "mode": "read"
+  },
+  {
+    "name": "mayotray.table.csv.exportCsv",
+    "description": "Resolve source to a detached Table snapshot and call TableCsvCodec.export(snapshot, options) from @mayotray/table/csv. Store the CSV bytes under bytesRef and page the losses. Strict mode refuses lossy projections and formula injection risks. Partial mode reports each supported conversion; malformed or oversized inputs still refuse.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "limit",
+        "skip"
+      ],
+      "properties": {
+        "source": {
+          "$ref": "#/$defs/Source"
+        },
+        "tableName": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        },
+        "header": {
+          "type": "boolean"
+        },
+        "columns": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "$ref": "#/$defs/CsvColumn"
+          }
+        },
+        "delimiter": {
+          "enum": [
+            ",",
+            ";",
+            "\t"
+          ]
+        },
+        "partial": {
+          "type": "boolean"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256
+        },
+        "skip": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "$defs": {
+        "Handle": {
+          "type": "string",
+          "maxLength": 512,
+          "minLength": 1
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "snapshot"
+                },
+                "snapshot": {
+                  "$ref": "#/$defs/Snapshot"
+                }
+              },
+              "required": [
+                "kind",
+                "snapshot"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "history"
+                },
+                "document": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "at": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "enum": [
+                        "revision",
+                        "cut",
+                        "tag"
+                      ]
+                    },
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 1024
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "id"
+                  ],
+                  "additionalProperties": false
+                },
+                "proofRef": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1024
+                }
+              },
+              "required": [
+                "kind",
+                "document",
+                "at",
+                "proofRef"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Context": {
+          "type": "object",
+          "properties": {
+            "clockMs": {
+              "type": "string",
+              "pattern": "^(0|-?[1-9][0-9]{0,18})$"
+            },
+            "seed": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]{0,18})$"
+            },
+            "timeZone": {
+              "const": "UTC"
+            },
+            "tzVersion": {
+              "const": "2026e"
+            }
+          },
+          "required": [
+            "clockMs",
+            "seed",
+            "timeZone",
+            "tzVersion"
+          ],
+          "additionalProperties": false
+        },
+        "CellValue": {
+          "oneOf": [
+            {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "const": "text"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "const": "int64"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^(0|-?[1-9][0-9]{0,18})$"
+                }
+              ],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "const": "float64"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{16}$"
+                }
+              ],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "const": "date"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+                }
+              ],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "const": "select"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "const": "ref"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                }
+              ],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "const": "bool"
+                },
+                {
+                  "type": "boolean"
+                }
+              ],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "ColumnKind": {
+          "oneOf": [
+            {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "enum": [
+                    "text",
+                    "int64",
+                    "float64",
+                    "bool",
+                    "date"
+                  ]
+                }
+              ],
+              "items": false,
+              "minItems": 1,
+              "maxItems": 1
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "const": "select"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "maxItems": 256,
+                  "minItems": 1
+                }
+              ],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "const": "ref"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                }
+              ],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "Column": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            },
+            "kind": {
+              "$ref": "#/$defs/ColumnKind"
+            },
+            "default": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/CellValue"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "onDelete": {
+              "enum": [
+                "restrict",
+                "setNull"
+              ]
+            },
+            "required": {
+              "type": "boolean"
+            },
+            "unique": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "name",
+            "kind",
+            "default",
+            "onDelete",
+            "required",
+            "unique"
+          ],
+          "additionalProperties": false
+        },
+        "Cell": {
+          "type": "object",
+          "properties": {
+            "column": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            },
+            "value": {
+              "$ref": "#/$defs/CellValue"
+            }
+          },
+          "required": [
+            "column",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        "TableRow": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            },
+            "cells": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Cell"
+              },
+              "maxItems": 256
+            }
+          },
+          "required": [
+            "id",
+            "cells"
+          ],
+          "additionalProperties": false
+        },
+        "Predicate": {
+          "oneOf": [
+            {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "enum": [
+                    "eq",
+                    "ne",
+                    "lt",
+                    "lte",
+                    "gt",
+                    "gte"
+                  ]
+                },
+                {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                },
+                {
+                  "$ref": "#/$defs/CellValue"
+                }
+              ],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "const": "contains"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "const": "in"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/CellValue"
+                  }
+                }
+              ],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "enum": [
+                    "isNull",
+                    "isNotNull"
+                  ]
+                },
+                {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                }
+              ],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "enum": [
+                    "and",
+                    "or"
+                  ]
+                }
+              ],
+              "items": {
+                "$ref": "#/$defs/Predicate"
+              },
+              "minItems": 1
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "const": "not"
+                },
+                {
+                  "$ref": "#/$defs/Predicate"
+                }
+              ],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "Aggregate": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "op": {
+                  "const": "count"
+                },
+                "name": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                },
+                "column": {
+                  "oneOf": [
+                    {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "op",
+                "name",
+                "column"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "op": {
+                  "enum": [
+                    "sum",
+                    "min",
+                    "max",
+                    "avg"
+                  ]
+                },
+                "name": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                },
+                "column": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                }
+              },
+              "required": [
+                "op",
+                "name",
+                "column"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "ViewSpec": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            },
+            "filter": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/Predicate"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "sort": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "column": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                  },
+                  "direction": {
+                    "enum": [
+                      "asc",
+                      "desc"
+                    ]
+                  },
+                  "nulls": {
+                    "enum": [
+                      "first",
+                      "last"
+                    ]
+                  }
+                },
+                "required": [
+                  "column",
+                  "direction",
+                  "nulls"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "select": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,64}$"
+              },
+              "maxItems": 256
+            },
+            "groupBy": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,64}$"
+              },
+              "maxItems": 256
+            },
+            "aggregates": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Aggregate"
+              }
+            },
+            "limit": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 10000
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "offset": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            }
+          },
+          "required": [
+            "name",
+            "filter",
+            "sort",
+            "select",
+            "groupBy",
+            "aggregates",
+            "limit",
+            "offset"
+          ],
+          "additionalProperties": false
+        },
+        "Table": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            },
+            "columns": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Column"
+              },
+              "maxItems": 256
+            },
+            "rows": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/TableRow"
+              },
+              "maxItems": 10000
+            },
+            "views": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ViewSpec"
+              },
+              "maxItems": 256
+            }
+          },
+          "required": [
+            "name",
+            "columns",
+            "rows",
+            "views"
+          ],
+          "additionalProperties": false
+        },
+        "Snapshot": {
+          "type": "object",
+          "properties": {
+            "schema": {
+              "const": 1
+            },
+            "engine": {
+              "const": "mayotray.table/1"
+            },
+            "tx": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]{0,19})$"
+            },
+            "ctx": {
+              "$ref": "#/$defs/Context"
+            },
+            "tables": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Table"
+              },
+              "maxItems": 256
+            }
+          },
+          "required": [
+            "schema",
+            "engine",
+            "tx",
+            "ctx",
+            "tables"
+          ],
+          "additionalProperties": false
+        },
+        "CsvColumn": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "kind"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            },
+            "kind": {
+              "enum": [
+                "text",
+                "int64",
+                "decimal",
+                "bool",
+                "date",
+                "timestamp"
+              ]
+            },
+            "scale": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 28
+            }
+          },
+          "if": {
+            "properties": {
+              "kind": {
+                "not": {
+                  "const": "decimal"
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "scale": {
+                "const": 0
+              }
+            }
+          }
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bytesRef",
+        "losses",
+        "total",
+        "omitted"
+      ],
+      "properties": {
+        "bytesRef": {
+          "$ref": "#/$defs/Handle"
+        },
+        "losses": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "$ref": "#/$defs/Loss"
+          }
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "omitted": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000
+        }
+      },
+      "$defs": {
+        "Handle": {
+          "type": "string",
+          "maxLength": 512,
+          "minLength": 1
+        },
+        "Loss": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "code",
+            "location",
+            "detail"
+          ],
+          "properties": {
+            "code": {
+              "type": "string",
+              "pattern": "^[A-Za-z][A-Za-z0-9]{0,63}$"
+            },
+            "location": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "detail": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            }
+          }
+        }
+      }
+    },
+    "mode": "export"
+  },
+  {
+    "name": "mayotray.table.csv.scanCsv",
+    "description": "Resolve bytesRef to UTF-8 CSV and call TableCsvCodec.scan(bytes, options) from @mayotray/table/csv. Validate the whole input, including off-page rows. Use skip as the data offset (excluding the optional header), capped at 10000, and limit as the page size. Apply skip and limit separately to losses. Return total and omitted row counts and separate loss counts. Partial mode permits disclosed corrections only.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bytesRef",
+        "limit",
+        "skip"
+      ],
+      "properties": {
+        "bytesRef": {
+          "$ref": "#/$defs/Handle"
+        },
+        "header": {
+          "type": "boolean"
+        },
+        "delimiter": {
+          "enum": [
+            ",",
+            ";",
+            "\t"
+          ]
+        },
+        "partial": {
+          "type": "boolean"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256
+        },
+        "skip": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "$defs": {
+        "Handle": {
+          "type": "string",
+          "maxLength": 512,
+          "minLength": 1
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "header",
+        "rows",
+        "total",
+        "omitted",
+        "width",
+        "losses",
+        "lossesTotal",
+        "lossesOmitted"
+      ],
+      "properties": {
+        "header": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "$ref": "#/$defs/Field"
+          }
+        },
+        "rows": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "type": "array",
+            "maxItems": 256,
+            "items": {
+              "$ref": "#/$defs/Field"
+            }
+          }
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000
+        },
+        "omitted": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 256
+        },
+        "losses": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "$ref": "#/$defs/Loss"
+          }
+        },
+        "lossesTotal": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "lossesOmitted": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000
+        }
+      },
+      "$defs": {
+        "Field": {
+          "type": "string",
+          "maxLength": 32767
+        },
+        "Loss": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "code",
+            "location",
+            "detail"
+          ],
+          "properties": {
+            "code": {
+              "type": "string",
+              "pattern": "^[A-Za-z][A-Za-z0-9]{0,63}$"
+            },
+            "location": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "detail": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            }
+          }
+        }
+      }
+    },
+    "mode": "read"
+  }
+]

@@ -1,0 +1,116 @@
+namespace mayotray.doc.docx
+
+priv fn foreign(body: str) -> zip.Archive fails { zip.Error } {
+    let archive = zip.Archive.new()
+    archive.put("[Content_Types].xml", """
+        <Types xmlns="$CONTENT_TYPES">
+          <Default Extension="rels" ContentType="$PACKAGE_MIME.relationships+xml"/>
+          <Override PartName="/word/document.xml" ContentType="$OFFICE_MIME.wordprocessingml.document.main+xml"/>
+        </Types>
+    """, .Stored)?
+    archive.put("_rels/.rels", """
+        <Relationships xmlns="$PACKAGE_REL">
+          <Relationship Id="doc" Type="$OFFICE_REL/officeDocument" Target="/word/document.xml"/>
+        </Relationships>
+    """, .Stored)?
+    archive.put("word/document.xml", "<w:document xmlns:w=\"$WML\"><w:body>$body</w:body></w:document>", .Deflated)?
+    archive
+}
+
+test "foreign Word body imports title, sections, headings, runs, lists and rectangular tables" {
+    let archive = foreign("""
+        <w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Report</w:t></w:r></w:p>
+        <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Sales</w:t></w:r></w:p>
+        <w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Total</w:t></w:r></w:p>
+        <p xmlns="$WML"><r><t xml:space="preserve">Hello &amp; </t></r><r><rPr><b/><i/></rPr><t>&#x1F600;</t></r></p>
+        <w:p><w:pPr><w:pStyle w:val="ListBullet"/></w:pPr><w:r><w:t>One</w:t></w:r></w:p>
+        <w:p><w:pPr><w:pStyle w:val="ListBullet"/></w:pPr><w:r><w:t>Two</w:t></w:r></w:p>
+        <w:p><w:pPr><w:pStyle w:val="ListNumber"/></w:pPr><w:r><w:t>Three</w:t></w:r></w:p>
+        <w:tbl><w:tr><w:tc><w:p/></w:tc><w:tc><w:p><w:r><w:t><![CDATA[<tag>]]></w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+    """)?
+    let result = import_docx(archive.to_bytes())?
+    let state = result.snapshot
+    assert result.losses.is_empty() && state.tx == "0" && state.doc_slots.is_empty()
+    assert state.doc_root.title == "Report" && state.doc_nodes[0].title == "Sales"
+    let blocks = state.doc_nodes[0].blocks
+    assert blocks[0].kind is .Heading && blocks[1].rows[0].len() == 2
+    assert blocks[1].rows[0][0] == .Literal { text: "Hello & " } && blocks[1].rows[0][1] == .Literal { text: "😀" }
+    assert blocks[2].kind is .Bullets && blocks[2].rows.len() == 2 && blocks[3].kind is .Bullets
+    assert state.doc_root.theme[0].value == "decimal" && state.doc_root.theme[1].value == "bold italic"
+    assert blocks[4].kind is .Table && blocks[4].rows[0][1] == .Literal { text: "<tag>" }
+    assert import_docx(export_docx(state)?.bytes)?.snapshot == state
+}
+
+test "strict mode rejects revision, note, dropdown, object and page-content markup; partial keeps supported runs" {
+    for extra in [
+        "<w:ins><w:r><w:t>inserted</w:t></w:r></w:ins>", "<w:del><w:r><w:delText>deleted</w:delText></w:r></w:del>",
+        "<w:commentRangeStart/>", "<w:r><w:commentReference/></w:r>", "<w:r><w:footnoteReference/></w:r>",
+        "<w:r><w:endnoteReference/></w:r>", "<w:r><w:drawing/></w:r>", "<w:r><w:object/></w:r>",
+        "<w:r><w:pict><w:txbxContent/></w:pict></w:r>", "<w:sdt/>", "<w:unknown/>", "<w:r><w:rPr><w:vanish/></w:rPr></w:r>"
+    ] {
+        let archive = foreign("<w:p><w:r><w:t>Body</w:t></w:r>$extra</w:p>")?
+        let bytes = archive.to_bytes()
+        assert (try import_docx(bytes)) is .Err(.Unsupported)
+        let result = import_docx(bytes, true)?
+        assert result.losses.len() == 1 && result.losses[0].location.starts_with("word/document.xml#")
+        assert result.losses == import_docx(bytes, true)?.losses
+        let text = mayotray.doc.render_markdown(result.snapshot)?
+        assert text.contains("Body") && !text.contains("deleted")
+        if extra.starts_with("<w:ins>") { assert text.contains("inserted") }
+    }
+}
+
+test "unmapped Word parts and relationships are disclosed even without body references" {
+    for path in ["word/vbaProject.bin", "word/embeddings/ole.bin", "word/media/image.png", "word/diagrams/data1.xml",
+        "word/header1.xml", "word/footer1.xml", "word/comments.xml", "word/footnotes.xml", "word/endnotes.xml"] {
+        let archive = foreign("<w:p/>")?
+        archive.put(path, "<unknown/>", .Stored)?
+        let bytes = archive.to_bytes()
+        assert (try import_docx(bytes)) is .Err(.Unsupported)
+        let result = import_docx(bytes, true)?
+        assert result.losses.len() == 1 && result.losses[0].location == path
+    }
+    let archive = foreign("<w:p/>")?
+    let edge = "<Relationship Id=\"u\" Type=\"$OFFICE_REL/hyperlink\" Target=\"https://example.test\" TargetMode=\"External\"/>"
+    archive.put("word/_rels/document.xml.rels", "<Relationships xmlns=\"$PACKAGE_REL\">$edge</Relationships>", .Stored)?
+    assert (try import_docx(archive.to_bytes())) is .Err(.Unsupported)
+    assert import_docx(archive.to_bytes(), true)?.losses[0].code == "ExternalRelationship"
+}
+
+test "archive and XML limits apply before partial recovery" {
+    let archive = foreign("")?
+    for path in ["../x", "word/../x", "WORD/Document.xml", "w//x", "w%2Fx", "w\\x", "C:/x", "word/x."] {
+        archive.put(path, b"data", .Stored)?
+        assert (try import_docx(archive.to_bytes(), true)) is .Err(.InvalidPath)
+        assert archive.remove(path)
+    }
+    archive.put_entry(zip.Entry { path: "crc.bin", method: .Stored, crc32: 0, uncompressed_size: 1, raw_compressed: [1] })?
+    assert (try import_docx(archive.to_bytes(), true)) is .Err(.InvalidZip)
+    assert archive.remove("crc.bin")
+    let large: Vec<u8> = Vec.filled(MAX_XML_BYTES + 1, 0)
+    archive.put("large", large, .Deflated)?
+    assert (try import_docx(archive.to_bytes(), true)) is .Err(.LimitExceeded)
+    assert archive.remove("large")
+    let aggregate = zip.Archive.new()
+    for i in 0..5 { aggregate.put("part$i", large[0..MAX_XML_BYTES], .Deflated)? }
+    assert (try import_docx(aggregate.to_bytes(), true)) is .Err(.LimitExceeded)
+    for text in [
+        "<!DOCTYPE document><document/>", "<w:document xmlns:w=\"wrong\"/>", "<w:document xmlns:w=\"$WML\"><w:body></w:document>",
+        "<document xmlns=\"$WML\" x:y=\"1\"/>", "<document xmlns=\"$WML\" xmlns:q=\"$WML\" xmlns:z=\"$WML\" q:x=\"1\" z:x=\"2\"/>",
+        "<document xmlns=\"$WML\">&unknown;</document>", "<document xmlns=\"$WML\">&#0;</document>",
+        "<document xmlns=\"$WML\">&#xD800;</document>", "<?xml bad?><document/>"
+    ] {
+        archive.put("word/document.xml", text, .Stored)?
+        assert (try import_docx(archive.to_bytes(), true)) is .Err(.InvalidXml)
+    }
+    let deep = std.text.repeat("<node>", 64)
+    let attrs = ""
+    for i in 0..129 { attrs.push(" a$i=\"\"") }
+    let namespaces = "<document xmlns=\"$WML\">"
+    for i in 0..257 { namespaces.push("<node xmlns:q=\"urn:$i\"/>") }
+    for text in ["<document xmlns=\"$WML\">$deep", "<document xmlns=\"$WML\"$attrs/>",
+        "<document xmlns=\"$WML\">&#000000000000000000000000000000065;</document>", namespaces] {
+        archive.put("word/document.xml", text, .Stored)?
+        assert (try import_docx(archive.to_bytes(), true)) is .Err(.LimitExceeded)
+    }
+}

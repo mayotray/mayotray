@@ -1,0 +1,109 @@
+namespace mayotray.search
+
+priv fn facet_at(facets: Vec<Facet>, name: str) -> Option<view Facet> {
+    let low: u64 = 0
+    let high = facets.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if std.text.cmp(facets[mid].name, name) is .Less { low = mid + 1 } else { high = mid }
+    }
+    if low < facets.len() && facets[low].name == name { facets.get_view(low) } else { .None }
+}
+
+priv fn check_filter(predicate: Filter, depth: u64, mut nodes: u64) fails { Refusal } {
+    if depth > MAX_FILTER_DEPTH || nodes >= MAX_FILTER_NODES { fail .LimitExceeded }
+    nodes += 1
+    match predicate {
+        .Eq { name, value } => {
+            check_key(name)?
+            let _ = check_value(value)?
+        }
+        .In { name, values } => {
+            check_key(name)?
+            if values.len() > MAX_FILTER_NODES { fail .LimitExceeded }
+            for value in values { let _ = check_value(value)? }
+        }
+        .Range { name, min, max } => {
+            check_key(name)?
+            let lower = if min is .Some(text) { signed(text)? } else { std.i64.MIN }
+            let upper = if max is .Some(text) { signed(text)? } else { std.i64.MAX }
+            if lower > upper { fail .InvalidRequest }
+        }
+        .And { filters } | .Or { filters } => {
+            for child in filters { check_filter(child, depth + 1, mut nodes)? }
+        }
+        .Not { filter } => check_filter(filter.view(), depth + 1, mut nodes)?
+    }
+}
+
+priv fn matches_filter(facets: Vec<Facet>, predicate: Filter) -> bool {
+    match predicate {
+        .Eq { name, value } => {
+            let .Some(facet) = facet_at(facets, name) else { return false }
+            facet.value == value
+        }
+        .In { name, values } => {
+            let .Some(facet) = facet_at(facets, name) else { return false }
+            values.contains(facet.value)
+        }
+        .Range { name, min, max } => {
+            let .Some(facet) = facet_at(facets, name) else { return false }
+            let .I64 { value } = facet.value else { return false }
+            let number = signed(value) ?? 0
+            !(min is .Some(lo) && number < (signed(lo) ?? 0)) &&
+                !(max is .Some(hi) && number > (signed(hi) ?? 0))
+        }
+        .And { filters } => {
+            for child in filters { if !matches_filter(facets, child) { return false } }
+            true
+        }
+        .Or { filters } => {
+            for child in filters { if matches_filter(facets, child) { return true } }
+            false
+        }
+        .Not { filter } => !matches_filter(facets, filter.view())
+    }
+}
+
+priv fn value_kind(value: FacetValue) -> u64 {
+    match value {
+        .String { .. } => 0
+        .Keyword { .. } => 1
+        .I64 { .. } => 2
+        .Bool { .. } => 3
+    }
+}
+
+priv fn compare_values(left: FacetValue, right: FacetValue) -> Ordering {
+    match (left, right) {
+        (.String { value: a }, .String { value: b }) | (.Keyword { value: a }, .Keyword { value: b }) =>
+            std.text.cmp(a, b)
+        (.I64 { value: a }, .I64 { value: b }) => {
+            let x = signed(a) ?? 0
+            let y = signed(b) ?? 0
+            if x < y { .Less } else if x > y { .Greater } else { .Equal }
+        }
+        (.Bool { value: a }, .Bool { value: b }) =>
+            if a == b { .Equal } else if a { .Greater } else { .Less }
+        _ => if value_kind(left) < value_kind(right) { .Less } else { .Greater }
+    }
+}
+
+priv fn facet_buckets(documents: Vec<Document>, positions: Vec<Ranked>, name: str) -> Vec<Bucket> {
+    let values: Vec<FacetValue> = []
+    for hit in positions {
+        if facet_at(documents[hit.at].facets, name) is .Some(facet) {
+            values.push(facet.value.clone())
+        }
+    }
+    values.sort_by(compare_values)
+    let buckets: Vec<Bucket> = []
+    for value in move values {
+        if !buckets.is_empty() && buckets[buckets.len() - 1].value == value {
+            buckets[buckets.len() - 1].count += 1
+        } else {
+            buckets.push(Bucket { count: 1, value })
+        }
+    }
+    buckets
+}

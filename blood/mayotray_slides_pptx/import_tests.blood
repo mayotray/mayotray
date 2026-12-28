@@ -1,0 +1,169 @@
+namespace mayotray.slides.pptx
+
+priv const TEST_TRANSFORM: str = "<a:xfrm><a:off x=\"-700\" y=\"40\"/><a:ext cx=\"5000\" cy=\"6700\"/></a:xfrm>"
+
+priv fn foreign_archive(objects: str, extras: str) -> zip.Archive fails { zip.Error } {
+    let archive = zip.Archive.new()
+    archive.put("[Content_Types].xml", """
+        <Types xmlns="$CONTENT_TYPES">
+          <Default Extension="rels" ContentType="$PACKAGE_MIME.relationships+xml"/>
+          <Override PartName="/ppt/presentation.xml" ContentType="$OFFICE_MIME.presentationml.presentation.main+xml"/>
+          <Override PartName="/ppt/slides/custom.xml" ContentType="$OFFICE_MIME.presentationml.slide+xml"/>
+          <Override PartName="/ppt/notesSlides/notes.xml" ContentType="$OFFICE_MIME.presentationml.notesSlide+xml"/>
+        </Types>
+    """, .Deflated)?
+    archive.put("_rels/.rels", "<Relationships xmlns=\"$PACKAGE_REL\"><Relationship Id=\"deck\" Type=\"$OFFICE_REL/officeDocument\" Target=\"/ppt/presentation.xml\"/></Relationships>", .Stored)?
+    archive.put("ppt/presentation.xml", """
+        <presentation xmlns="$PML"><sldIdLst>
+          <sldId id="256" xmlns:ref="$OFFICE_REL" ref:id="second"/>
+        </sldIdLst><sldSz cx="9144000" cy="6858000"/></presentation>
+    """, .Deflated)?
+    archive.put("ppt/_rels/presentation.xml.rels", "<Relationships xmlns=\"$PACKAGE_REL\"><Relationship Id=\"second\" Type=\"$OFFICE_REL/slide\" Target=\"slides/custom.xml\"/></Relationships>", .Stored)?
+    archive.put("ppt/slides/custom.xml", """
+        <p:sld xmlns:p="$PML" xmlns:a="$DML" show="0">
+          <p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val="ABCD09"/></a:solidFill></p:bgPr></p:bg>
+          <p:spTree>$objects</p:spTree></p:cSld>$extras
+        </p:sld>
+    """, .Deflated)?
+    archive.put("ppt/slides/_rels/custom.xml.rels", "<Relationships xmlns=\"$PACKAGE_REL\"><Relationship Id=\"n\" Type=\"$OFFICE_REL/notesSlide\" Target=\"../notesSlides/notes.xml\"/></Relationships>", .Stored)?
+    archive.put("ppt/notesSlides/notes.xml", """
+        <p:notes xmlns:p="$PML" xmlns:a="$DML"><p:cSld><p:spTree>
+          <p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>
+          <p:txBody><a:p><a:r><a:t>one</a:t></a:r></a:p><a:p><a:r><a:t>two</a:t></a:r></a:p></p:txBody></p:sp>
+        </p:spTree></p:cSld></p:notes>
+    """, .Deflated)?
+    archive
+}
+
+priv fn foreign_result(archive: zip.Archive, partial: bool) -> ImportResult fails { PptxError } {
+    import_parts(open_parts(archive.to_bytes())?, partial)?
+}
+
+test "foreign PPTX resolves slide order by r:id, preserves rich text, geometry, paint and speaker notes" {
+    let objects = """
+        <p:sp><p:nvSpPr><p:cNvSpPr txBox="true"/></p:nvSpPr><p:spPr>$TEST_TRANSFORM</p:spPr>
+          <p:txBody><a:p><a:pPr algn="ctr"/><a:r><a:rPr b="true" i="1" sz="1400"><a:latin typeface="Aptos"/>
+          <a:solidFill><a:srgbClr val="9900FF"/></a:solidFill></a:rPr><a:t xml:space="preserve"> Hello &amp; &#x1F600; </a:t></a:r></a:p>
+          <a:p><a:pPr algn="ctr"/><a:r><a:t><![CDATA[<tag>]]></a:t></a:r></a:p></p:txBody></p:sp>
+        <p:sp><p:spPr>$TEST_TRANSFORM<a:prstGeom prst="ellipse"/><a:solidFill><a:srgbClr val="10AB07"/></a:solidFill>
+        <a:ln w="3175"><a:solidFill><a:srgbClr val="1943CE"/></a:solidFill></a:ln></p:spPr></p:sp>
+    """
+    let result = foreign_result(foreign_archive(objects, "")?, false)?
+    assert result.losses.is_empty() && result.snapshot.deck.width == 9144000
+    let slide = result.snapshot.slides[0]
+    assert slide.hidden && slide.background == "#abcd09" && slide.notes == "one\ntwo"
+    assert slide.elements.len() == 2 && slide.elements[0].bounds.x == -700
+    let .TextBox { runs, text_align } = slide.elements[0].content else { fail PptxError.InvalidPresentation }
+    assert text_align is .Center && runs.len() == 2
+    assert runs[0].bold && runs[0].italic && runs[0].font == "Aptos" && runs[0].size == "177800"
+    assert runs[0].text == " Hello & 😀 \n" && runs[0].color == "#9900ff" && runs[1].text == "<tag>"
+    let .Shape { paint, shape } = slide.elements[1].content else { fail PptxError.InvalidPresentation }
+    assert shape is .Ellipse && paint.fill == "#10ab07" && paint.stroke == "#1943ce" && paint.stroke_width == 3175
+}
+
+test "foreign tables preserve rectangular blanks and literal scalar text" {
+    let frame = """
+        <p:graphicFrame><p:xfrm><a:off x="0" y="0"/><a:ext cx="40000" cy="20000"/></p:xfrm>
+        <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table">
+          <a:tbl><a:tblGrid><a:gridCol w="20000"/><a:gridCol w="20000"/></a:tblGrid>
+          <a:tr h="20000"><a:tc><a:txBody><a:p/></a:txBody></a:tc>
+          <a:tc><a:txBody><a:p><a:r><a:t>=1+2</a:t></a:r></a:p></a:txBody></a:tc></a:tr>
+          </a:tbl></a:graphicData></a:graphic></p:graphicFrame>
+    """
+    let result = foreign_result(foreign_archive(frame, "")?, false)?
+    let .Table { rows } = result.snapshot.slides[0].elements[0].content else { fail PptxError.InvalidPresentation }
+    assert rows[0][0] is .Blank && rows[0][1] == .Text { value: "=1+2" }
+    let ragged = foreign_archive(frame.replace("<a:gridCol w=\"20000\"/>", ""), "")?
+    assert (try foreign_result(ragged, true)) is .Err(.InvalidPresentation)
+}
+
+test "unsupported slide content is refused or dropped with exact locations and remaining shapes" {
+    let supported = "<p:sp><p:spPr>$TEST_TRANSFORM<a:prstGeom prst=\"rect\"/></p:spPr></p:sp>"
+    let unsupported = ["<p:transition/>", "<p:timing/>", "<p:unknown/>", "<p:oleObj/>", "<p:pic/>", "<p:grpSp/>", "<a:videoFile/>"]
+    for extra in unsupported {
+        let archive = foreign_archive(supported, extra)?
+        assert (try foreign_result(archive, false)) is .Err(.Unsupported)
+        let partial = foreign_result(archive, true)?
+        assert partial.snapshot.slides[0].elements.len() == 1
+        assert partial.losses.len() == 1 && partial.losses[0].location.starts_with("ppt/slides/custom.xml#")
+        assert partial.losses[0].code == "UnsupportedMarkup"
+    }
+    let media = foreign_archive(supported, "")?
+    media.put("ppt/vbaProject.bin", b"binary", .Stored)?
+    assert (try foreign_result(media, false)) is .Err(.Unsupported)
+    assert foreign_result(media, true)?.losses[0].code == "UnsupportedPart"
+}
+
+test "all archive paths, member CRCs, length bounds and relationship targets are checked before use" {
+    let archive = foreign_archive("", "")?
+    let bytes = archive.to_bytes()
+    assert (try open_parts(b"")) is .Err(.InvalidZip)
+    assert (try open_parts(bytes[0..bytes.len() - 1])) is .Err(.InvalidZip)
+    for path in ["../etc", "ppt/../../foo", "x//y", "a\\b", "/foo", "a%2fb", "C:/x", "PPT/presentation.xml"] {
+        archive.put(path, b"data", .Stored)?
+        assert (try open_parts(archive.to_bytes())) is .Err(.InvalidPath)
+        assert archive.remove(path)
+    }
+    archive.put_entry(zip.Entry { path: "unknown.bin", method: .Stored, crc32: 0, uncompressed_size: 1, raw_compressed: [1] })?
+    assert (try open_parts(archive.to_bytes())) is .Err(.InvalidZip)
+    assert archive.remove("unknown.bin")
+    let large: Vec<u8> = Vec.filled(MAX_XML_BYTES + 1, 0)
+    archive.put("large", large, .Deflated)?
+    assert (try open_parts(archive.to_bytes())) is .Err(.LimitExceeded)
+    assert archive.remove("large")
+    archive.put("ppt/slides/_rels/custom.xml.rels", "<Relationships xmlns=\"$PACKAGE_REL\"><Relationship Id=\"n\" Type=\"$OFFICE_REL/notesSlide\" Target=\"../../../notes.xml\"/></Relationships>", .Stored)?
+    assert (try foreign_result(archive, true)) is .Err(.InvalidPath)
+}
+
+test "strict XML bounds and namespace resolution also apply in partial mode" {
+    let archive = foreign_archive("", "")?
+    let bad = [
+        "<p:sld xmlns:p=\"$PML\"><p:cSld></p:sld>",
+        "<sld xmlns=\"$PML\"/><sld xmlns=\"$PML\"/>",
+        "<!DOCTYPE sld><sld xmlns=\"$PML\"/>",
+        "<p:sld xmlns:p=\"wrong\"/>",
+        "<p:sld xmlns:p=\"$PML\" show=\"0\" show=\"1\"/>",
+        "<p:sld xmlns:p=\"$PML\" x:z=\"0\"/>",
+        "<sld xmlns=\"$PML\" xmlns:x=\"$DML\" xmlns:y=\"$DML\" x:foo=\"1\" y:foo=\"2\"/>",
+        "<sld xmlns=\"$PML\">&unresolved;</sld>",
+        "<sld xmlns=\"$PML\">&#0;</sld>",
+        "<sld xmlns=\"$PML\">&#xD800;</sld>",
+        "<?xml bad?><sld xmlns=\"$PML\"/>",
+        "<?xml version=\"1.0\" encoding=\"UTF-&#56;\"?><sld xmlns=\"$PML\"/>"
+    ]
+    for xml_text in bad {
+        archive.put("ppt/slides/custom.xml", xml_text, .Stored)?
+        assert (try foreign_result(archive, true)) is .Err(.InvalidXml)
+    }
+    let deep = "<sld xmlns=\"$PML\">"
+    for _ in 0..64 { deep.push("<node>") }
+    archive.put("ppt/slides/custom.xml", deep, .Stored)?
+    assert (try foreign_result(archive, true)) is .Err(.LimitExceeded)
+}
+
+test "XML declaration, reference, token and aggregate decoded text limits precede content selection" {
+    let parts: Map<str, Vec<u8>> = Map.new()
+    let spaces = ""
+    for _ in 0..1024 { spaces.push(" ") }
+    parts.insert("doc", std.bytes.of_str("<?xml version=\"1.0\"$spaces?><root/>"))
+    assert (try document(parts, "doc", "root")) is .Err(.LimitExceeded)
+    parts.insert("doc", std.bytes.of_str("<root>&#000000000000000000000000000000065;</root>"))
+    assert (try document(parts, "doc", "root")) is .Err(.LimitExceeded)
+    let text = "<root>"
+    for _ in 0..1024 { text.push(spaces) }
+    text.push("<![CDATA[x]]></root>")
+    parts.insert("doc", std.bytes.of_str(text))
+    assert (try document(parts, "doc", "root")) is .Err(.LimitExceeded)
+}
+
+test "invalid numeric and boolean fields never become default values" {
+    let shape = "<p:sp><p:spPr>$TEST_TRANSFORM<a:prstGeom prst=\"rect\"/></p:spPr></p:sp>"
+    for value in ["1.5", "NaN", "9223372036854775808"] {
+        let invalid = foreign_archive(shape.replace("-700", value), "")?
+        assert (try foreign_result(invalid, true)) is .Err(.InvalidPresentation)
+    }
+    let oversized = foreign_archive(shape.replace("-700", "-1000000001"), "")?
+    assert (try foreign_result(oversized, true)) is .Err(.LimitExceeded)
+    let invalid = foreign_archive(shape.replace("<p:sp>", "<p:sp><p:nvSpPr><p:cNvSpPr txBox=\"yes\"/></p:nvSpPr>"), "")?
+    assert (try foreign_result(invalid, true)) is .Err(.InvalidXml)
+}

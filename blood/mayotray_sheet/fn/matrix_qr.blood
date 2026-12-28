@@ -1,0 +1,188 @@
+namespace mayotray.sheet
+
+priv struct MatrixQr {
+    n: u64
+    k: u64
+    columns: Vec<f64>
+    weights: Vec<f64>
+    order: Vec<u64>
+    pivots: Vec<u64>
+    beta: Vec<f64>
+}
+
+priv fn matrix_norm(values: Vec<f64>, start: u64, end: u64) -> f64 {
+    let sum = 0.0
+    for i in start..end { sum += values[i] * values[i] }
+    sum.sqrt()
+}
+
+priv fn matrix_reflect(mut qr: MatrixQr, row: u64, next: u64, size: f64) {
+    let n = qr.n
+    let v = qr.columns.slice(next * n + row, (next + 1) * n)
+    v[0] += if v[0] > 0.0 { size } else { -size }
+    let vv = 0.0
+    for x in v { vv += x * x }
+    for j in 0..=qr.k {
+        let start = j * n + row
+        let dot = 0.0
+        for i in 0..v.len() { dot += v[i] * qr.columns[start + i] }
+        let factor = 2.0 * dot / vv
+        for i in 0..v.len() { qr.columns[start + i] -= factor * v[i] }
+    }
+}
+
+priv fn matrix_factor(mut qr: MatrixQr, intercept: bool, mut work: u64) fails { Refusal } {
+    let n = qr.n
+    let k = qr.k
+    let available = Vec.filled(k, true)
+    let sizes = Vec.with_capacity<f64>(k)
+    for j in 0..k { sizes.push(matrix_norm(qr.columns, j * n, (j + 1) * n)) }
+    for row in 0..std.num.min(n, k) {
+        charge(mut work, (n - row) * (k + 1) * 3)?
+        let next = k
+        let size = 0.0
+        for j in 0..k {
+            if !available[j] { continue }
+            let left = matrix_norm(qr.columns, j * n + row, (j + 1) * n)
+            if sizes[j] > 0.0 && left <= 5e-7 * sizes[j] {
+                available[j] = false
+            } else if next == k || left > size {
+                next = j
+                size = left
+            }
+            if intercept && row == 0 { break }
+        }
+        if next == k { break }
+        available[next] = false
+        qr.order.push(next)
+        if size > 0.0 { matrix_reflect(mut qr, row, next, size) }
+        if qr.columns[next * n + row] != 0.0 { qr.pivots.push(row) }
+    }
+    let m = qr.pivots.len()
+    charge(mut work, m * m)?
+    for i in 0..m {
+        let t = qr.pivots[m - i - 1]
+        let column = qr.order[t]
+        let rest = 0.0
+        for j in m - i..m {
+            let other = qr.order[qr.pivots[j]]
+            rest += qr.columns[other * n + t] * qr.beta[other]
+        }
+        qr.beta[column] = (qr.columns[k * n + t] - rest) / qr.columns[column * n + t]
+    }
+    if intercept {
+        for j in 1..k {
+            let correction = qr.weights[j] * qr.beta[j]
+            qr.beta[0] += correction
+        }
+    }
+}
+
+priv fn matrix_fit(data: MatrixData, offset: u64, mut work: u64) -> MatrixQr fails { Refusal } {
+    let n = data.y.len()
+    let k = data.p + offset
+    charge(mut work, (k + 1) * n * 2)?
+    let columns = Vec.with_capacity<f64>((k + 1) * n)
+    let weights = Vec.filled<f64>(k, 0.0)
+    if offset != 0 {
+        weights[0] = 1.0
+        for _ in 0..n { columns.push(1.0) }
+    }
+    for j in 0..data.p {
+        let start = columns.len()
+        let constant = true
+        let sum = 0.0
+        for r in 0..n {
+            let value = data.x[matrix_index(data.rows, n, data.p, r, j)]
+            if r > 0 && value != columns[start] { constant = false }
+            columns.push(value)
+            sum += value
+        }
+        if offset != 0 {
+            let mean = sum / n.to_f64()
+            weights[j + 1] = -mean
+            for i in start..start + n {
+                if constant { columns[i] = 0.0 } else { columns[i] -= mean }
+            }
+        }
+    }
+    for yi in data.y { columns.push(yi) }
+    let qr = MatrixQr { n, k, columns, weights, order: [], pivots: [], beta: Vec.filled(k, 0.0) }
+    matrix_factor(mut qr, offset != 0, mut work)?
+    qr
+}
+
+priv fn matrix_standard_errors(qr: MatrixQr, variance: f64, intercept: bool, mut work: u64) -> Vec<f64> fails { Refusal } {
+    let m = qr.pivots.len()
+    charge(mut work, 2 * m * m * m + qr.k)?
+    let inverse = Vec.filled<f64>(m * m, 0.0)
+    let positions = Vec.filled(qr.k, m)
+    for step in 0..m {
+        let i = m - step - 1
+        let row = qr.pivots[i]
+        let j = qr.order[row]
+        positions[j] = i
+        let diagonal = qr.columns[j * qr.n + row]
+        inverse[i * m + i] = 1.0 / diagonal
+        for c in i + 1..m {
+            let sum = 0.0
+            for u in i + 1..=c {
+                let other = qr.order[qr.pivots[u]]
+                sum += qr.columns[other * qr.n + row] * inverse[u * m + c]
+            }
+            inverse[i * m + c] = -sum / diagonal
+        }
+    }
+    let active = Vec.with_capacity<u64>(m)
+    for j in 0..qr.k {
+        if positions[j] != m { active.push(j) }
+    }
+    let errors = Vec.filled<f64>(qr.k, 0.0)
+    let quadratic = 0.0
+    for j in active {
+        let a = positions[j] * m
+        let weighted = 0.0
+        for other in active {
+            let b = positions[other] * m
+            let covariance = 0.0
+            for c in 0..m { covariance += inverse[a + c] * inverse[b + c] }
+            if j == other { errors[j] = (variance * covariance).sqrt() }
+            weighted += covariance * qr.weights[other]
+        }
+        quadratic += qr.weights[j] * weighted
+    }
+    if intercept { errors[0] = (variance * quadratic.max(0.0)).sqrt() }
+    errors
+}
+
+priv fn matrix_statistics(qr: MatrixQr, data: MatrixData, offset: u64, mut values: Vec<Value>, mut work: u64) fails { Refusal } {
+    let width = data.p + 1
+    let kept = qr.order.len()
+    let df = (qr.n - kept).to_f64()
+    let model = (kept - offset).to_f64()
+    let res = 0.0
+    for i in kept..qr.n {
+        let value = qr.columns[qr.k * qr.n + i]
+        res += value * value
+    }
+    let mean = 0.0
+    if offset != 0 {
+        for yi in data.y { mean += yi }
+        mean /= qr.n.to_f64()
+    }
+    let total = 0.0
+    for yi in data.y { total += (yi - mean) * (yi - mean) }
+    let reg = total - res
+    let variance = if df > 0.0 { res / df } else { 0.0 }
+    let errors = matrix_standard_errors(qr, variance, offset != 0, mut work)?
+    for j in 0..qr.k { values[width + qr.k - 1 - j] = finite_number(errors[j]) }
+    let r2 = if total > 0.0 { (1.0 - res / total).max(0.0).min(1.0) } else { 1.0 }
+    values[2 * width] = finite_number(r2)
+    values[2 * width + 1] = finite_number(variance.sqrt())
+    values[3 * width] = if df > 0.0 && model > 0.0 && variance > 0.0 {
+        finite_number((reg / model) / variance)
+    } else { .Error("#NUM!") }
+    values[3 * width + 1] = .Number(df)
+    values[4 * width] = finite_number(reg)
+    values[4 * width + 1] = finite_number(res)
+}

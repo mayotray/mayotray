@@ -1,0 +1,200 @@
+namespace mayotray.calendar
+
+@derive(Copy)
+priv struct WeekOffsets {
+    prior: i64
+    previous: i64
+    current: i64
+    next: i64
+    later: i64
+}
+
+priv fn week_offsets(zone: TimeZone, start: i64) -> WeekOffsets {
+    let at = millis_to_seconds(start)
+    let week = 7 * DAY_SECONDS
+    WeekOffsets {
+        prior: offset_at(zone, at - 4 * week).to_i64(), previous: offset_at(zone, at - week).to_i64(),
+        current: offset_at(zone, at).to_i64(), next: offset_at(zone, at + week).to_i64(),
+        later: offset_at(zone, at + 4 * week).to_i64()
+    }
+}
+
+priv fn relative_change(a: WeekOffsets, b: WeekOffsets) -> Option<i64> {
+    let now = a.current - b.current
+    let previous = a.previous - b.previous
+    let next = a.next - b.next
+    if previous != now { return .Some(previous) }
+    if next != now { return .Some(next) }
+    let prior = a.prior - b.prior
+    if prior != now && prior == a.later - b.later { return .Some(prior) }
+    .None
+}
+
+priv struct MeetingLoad {
+    busy: Option<ProposalHold> = .None
+    tentative: Option<ProposalHold> = .None
+    nearest: i64 = DAY_MS
+    chain: i64 = 0
+}
+
+priv fn meeting_load(holds: Vec<ProposalHold>, slot: Interval, mut work: u64) -> MeetingLoad fails { CalendarError } {
+    let load = MeetingLoad {}
+    let chain_gap = 5 * PROPOSAL_MINUTE
+    let before = slot.start_ms
+    let last = std.i64.MIN
+    let after = slot.end_ms
+    for hold in holds {
+        spend(mut work)?
+        if hold.end <= slot.start_ms {
+            if hold.start > last + chain_gap || before == slot.start_ms { before = hold.start }
+            last = std.num.max(last, hold.end)
+            load.nearest = std.num.min(load.nearest, slot.start_ms - last)
+        } else if hold.start >= slot.end_ms {
+            load.nearest = std.num.min(load.nearest, hold.start - slot.end_ms)
+            if hold.start > after + chain_gap { break }
+            after = std.num.max(after, hold.end)
+        } else if hold.tentative {
+            load.tentative = .Some(hold)
+        } else {
+            load.busy = .Some(hold)
+        }
+    }
+    if last < slot.start_ms - chain_gap { before = slot.start_ms }
+    if before != slot.start_ms || after != slot.end_ms { load.chain = after - before }
+    load
+}
+
+priv struct Risk {
+    factors: Vec<i64>
+    reasons: Vec<ProposalReason> = []
+    burden: bool = false
+}
+
+priv fn risk_factor(mut risk: Risk, factor: i64, feature: str, move detail: str) {
+    risk.factors.push(factor)
+    if !detail.is_empty() { risk.reasons.push(ProposalReason { detail, factor_ppm: factor, feature: feature.clone() }) }
+}
+
+priv fn hours_risk(mut risk: Risk, hours: ProposalHours, multipliers: ProposalMultipliers,
+    start: i64, end: i64, explain: bool) {
+    let early = start - hours.start_minute.to_i64() * PROPOSAL_MINUTE
+    let late = hours.end_minute.to_i64() * PROPOSAL_MINUTE - end
+    if early < 0 || late < 0 {
+        risk.burden = true
+        risk_factor(mut risk, multipliers.outside_hours, "outsideHours", if explain {
+            "Outside local working minutes [${hours.start_minute}, ${hours.end_minute})"
+        } else { "" })
+        return
+    }
+    if early < 60 * PROPOSAL_MINUTE {
+        risk.burden = true
+        risk_factor(mut risk, multipliers.early_edge, "earlyEdge", if explain {
+            "Starts $early ms after local opening"
+        } else { "" })
+    }
+    if late < 60 * PROPOSAL_MINUTE {
+        risk.burden = true
+        risk_factor(mut risk, multipliers.late_edge, "lateEdge", if explain {
+            "Ends $late ms before local closing"
+        } else { "" })
+    }
+}
+
+priv fn local_slot_bounds(zone: TimeZone, slot: Interval, opening_offset: i64) -> (i64, i64) {
+    let low = millis_to_seconds(slot.start_ms)
+    let high = millis_to_seconds(slot.end_ms - 1)
+    let closing_offset = offset_at(zone, high).to_i64()
+    let start = slot.start_ms + opening_offset * 1000
+    let end = slot.end_ms + closing_offset * 1000
+    if closing_offset >= opening_offset { return (start, end) }
+    while high - low > 1 {
+        let mid = low + (high - low) / 2
+        if offset_at(zone, mid).to_i64() == opening_offset { low = mid } else { high = mid }
+    }
+    (std.num.min(start, (high + closing_offset) * 1000), std.num.max(end, (high + opening_offset) * 1000))
+}
+
+priv fn person_risk(query: ProposeSlotsQuery, profile: ProposalProfile, index: u64, slot: Interval,
+    offsets: Vec<WeekOffsets>, explain: bool, mut work: u64) -> Option<Risk> fails { CalendarError } {
+    let person = query.participants[index]
+    let m = person.multipliers
+    let load = meeting_load(profile.holds, slot, mut work)?
+    let risk = Risk { factors: [person.base_ppm] }
+    if load.busy is .Some(hold) {
+        if !person.optional { return .None }
+        risk_factor(mut risk, m.busy, "busy", if explain { "Busy [${hold.start}, ${hold.end}) ms UTC" } else { "" })
+    } else if load.tentative is .Some(hold) {
+        if !person.optional && !query.allow_tentative { return .None }
+        let neutral = if query.allow_tentative { PPM } else { 0 }
+        risk_factor(mut risk, m.tentative ?? neutral, "tentative", if explain {
+            "Tentative hold [${hold.start}, ${hold.end}) ms UTC"
+        } else { "" })
+    }
+    let (start, end) = local_slot_bounds(profile.zone, slot, offsets[index].current)
+    let day = floor_div(start, DAY_MS)
+    let last = floor_div(end - 1, DAY_MS)
+    let first = std.slice.partition_point<i64>(profile.closed) { closed => closed < std.num.min(day, last) }
+    if first < profile.closed.len() && profile.closed[first] <= std.num.max(day, last) {
+        if !person.optional && !query.score_closures { return .None }
+        risk.burden = true
+        risk_factor(mut risk, m.closed, "closed", if explain {
+            let date = civil_from_days(profile.closed[first])?
+            "Closed on local date ${date.year}-${date.month}-${date.day}"
+        } else { "" })
+    }
+    if person.hours is .Some(hours) {
+        hours_risk(mut risk, hours, m, start - day * DAY_MS, end - day * DAY_MS, explain)
+    }
+    if load.nearest < 10 * PROPOSAL_MINUTE {
+        risk_factor(mut risk, m.near_buffer, "nearBuffer", if explain {
+            "${load.nearest} ms gap to nearest meeting"
+        } else { "" })
+    }
+    if load.chain > 120 * PROPOSAL_MINUTE {
+        risk_factor(mut risk, m.back_to_back, "backToBack", if explain {
+            "${load.chain} ms run with gaps of at most 5 minutes"
+        } else { "" })
+    }
+    for j in 0..offsets.len() {
+        if j == index { continue }
+        if relative_change(offsets[index], offsets[j]) is .Some(other) {
+            risk_factor(mut risk, m.dst_week, "dstWeek", if explain {
+                let now = offsets[index].current - offsets[j].current
+                "Offset vs ${query.participants[j].calendar_id} is $now s, compared with $other s in nearby weeks"
+            } else { "" })
+            break
+        }
+    }
+    .Some(risk)
+}
+
+priv fn score_slot(query: ProposeSlotsQuery, profiles: Vec<ProposalProfile>, slot: Interval, room: Option<u64>,
+    explain: bool, mut work: u64) -> (Option<SlotScore>, Vec<ProposalPerson>, Vec<str>) fails { CalendarError } {
+    let people: Vec<ProposalPerson> = []
+    let burden: Vec<str> = []
+    let score = SlotScore { slot, room, required: PPM, optional: 0, burden: 0 }
+    let required: Vec<i64> = []
+    let offsets: Vec<WeekOffsets> = []
+    spend(mut work, query.participants.len() * 4)?
+    for i in 0..query.participants.len() { offsets.push(week_offsets(profiles[i].zone, slot.start_ms)) }
+    for i in 0..query.participants.len() {
+        let person = query.participants[i]
+        let .Some(risk) = person_risk(query, profiles[i], i, slot, offsets, explain, mut work)? else {
+            return (.None, [], [])
+        }
+        let ppm = ppm_product(risk.factors)
+        if person.optional { score.optional += ppm } else { required.push(ppm) }
+        if risk.burden {
+            score.burden += person.burden_ppm
+            if explain { burden.push(person.calendar_id.clone()) }
+        }
+        if explain {
+            people.push(ProposalPerson {
+                base_ppm: person.base_ppm, calendar_id: person.calendar_id.clone(), optional: person.optional,
+                ppm, reasons: risk.reasons, zone: person.zone.clone()
+            })
+        }
+    }
+    score.required = ppm_product(required)
+    (.Some(score), people, burden)
+}

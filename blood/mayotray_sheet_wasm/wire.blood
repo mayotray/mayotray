@@ -1,0 +1,372 @@
+namespace mayotray.sheet_wasm
+
+@derive(std.Json)
+priv struct Info {
+    abi: u32
+    engine: str
+    schema: u32
+    tier: str
+    @std.Json(rename: "tzVersion") tz_version: str
+}
+
+@derive(Copy, std.Json)
+priv struct Success<T> { ok: bool, v: u32, value: T }
+
+priv fn success<T: std.Json>(move value: T) -> str {
+    std.json.encode(Success { ok: true, v: mayotray.abi.VERSION, value })
+}
+
+@derive(std.Json)
+priv struct ReadResult { rows: Vec<Vec<mayotray.sheet.JsonValue>>, tx: str }
+
+@derive(std.Json)
+priv struct Failure { code: str, details: Details, ok: bool, v: u32 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Details {
+    @std.Json(omit_empty) floor: Option<str> = .None
+    @std.Json(omit_empty) head_tx: Option<Option<str>> = .None
+    @std.Json(omit_empty) reason: Option<str> = .None
+}
+
+priv fn refuse(code: str) -> str {
+    refusal(code, Details {})
+}
+
+priv fn refusal(code: str, move details: Details) -> str {
+    std.json.encode(Failure { code: code.clone(), details, ok: false, v: mayotray.abi.VERSION })
+}
+
+@derive(Copy)
+priv enum Invalid { Frame, Context, Limit, Version, Engine }
+
+priv fn array_limit(key: str, _depth: u64) -> u64 {
+    if key == "edits" { mayotray.sheet.EDIT_LIMIT } else { 100000 }
+}
+
+priv fn frame_kind(key: str, _depth: u64, kind: std.json.Kind) -> Option<mayotray.abi.FrameError> {
+    if (key is "clockMs" | "seed") && !(kind is .Str) { return .Some(.InvalidContext) }
+    .None
+}
+
+priv fn unsigned(text: str) -> u64 fails { Invalid } {
+    let value = std.num.parse_u64(text) catch { _ => fail .Frame }
+    if "$value" != text { fail .Frame }
+    value
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+priv struct WireCell {
+    sheet_id: u32
+    row: u32
+    col: u32
+    @std.Json(raw) input: str
+    kind: mayotray.sheet.Kind
+    @std.Json(raw) value: str
+    @std.Json(raw) anchor: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+priv struct State {
+    schema: u32
+    engine: str
+    tx: str
+    calc_tx: str
+    ctx: mayotray.sheet.JsonContext
+    locale: str
+    date_system: str
+    sheets: Vec<mayotray.sheet.Sheet>
+    names: Vec<mayotray.sheet.Name>
+    cells: Vec<WireCell>
+    spills: Vec<mayotray.sheet.Spill>
+}
+
+priv fn hex(text: str, length: u64) -> bool {
+    text.len() == length && std.enc.is_lower_hex(text)
+}
+
+priv fn value(raw: str) -> mayotray.sheet.Value fails { Invalid, std.json.Bad } {
+    let p = std.json.Pull.new(raw)
+    p.enter_array()?
+    if p.next_elem_kind()?.is_none() { fail .Frame }
+    let tag = p.read_str()?
+    let payload = p.next_elem_kind()?
+    if tag == "blank" && payload.is_none() { return .Blank }
+    if payload.is_none() { fail .Frame }
+    let result: mayotray.sheet.Value = match tag {
+        "boolean" => .Bool(p.read_bool()?)
+        "text" => {
+            let text = p.read_str()?
+            let length: u64 = 0
+            for _ in text.chars() {
+                length += 1
+                if length > 32767 { fail .Limit }
+            }
+            .Text(move text)
+        }
+        "error" => {
+            let code = p.read_str()?
+            match code {
+                "#REF!" | "#NAME?" | "#VALUE!" | "#DIV/0!" | "#N/A" | "#NUM!" | "#ERROR!" |
+                "#N/IMPL!" | "#SPILL!" | "#CALC!" | "#CIRC!" | "#NULL!" => .Error(move code)
+                _ => fail .Frame
+            }
+        }
+        "number" => {
+            let bits = p.read_str()?
+            if !hex(bits, 16) { fail .Frame }
+            let bytes = std.enc.hex_decode_vec(bits) catch { _ => fail .Frame }
+            .Number(std.f64.from_bits(std.bytes.load_u64_be(bytes, 0)))
+        }
+        _ => fail .Frame
+    }
+    if p.next_elem_kind()?.is_some() { fail .Frame }
+    result
+}
+
+priv fn valid_addr(sheet_id: u32, row: u32, col: u32) -> bool {
+    sheet_id > 0 && row > 0 && row <= 1048576 && col > 0 && col <= 16384
+}
+
+priv fn address(sheet_id: u32, row: u32, col: u32) -> mayotray.sheet.Addr fails { Invalid } {
+    if !valid_addr(sheet_id, row, col) { fail .Frame }
+    mayotray.sheet.Addr { sheet_id, row, col }
+}
+
+priv fn snapshot(wire: State) -> mayotray.sheet.Snapshot fails { Invalid, std.json.Bad, mayotray.sheet.Refusal } {
+    if wire.schema != mayotray.sheet.SCHEMA { fail .Version }
+    if wire.engine != mayotray.sheet.ENGINE { fail .Engine }
+    if wire.locale != "en" || wire.date_system != "1900" { fail .Frame }
+    let tx = unsigned(wire.tx)?
+    let calc_tx = unsigned(wire.calc_tx)?
+    let ctx = wire.ctx.decode()?
+    let cells: Vec<mayotray.sheet.Cell> = []
+    for cell in wire.cells {
+        let addr = address(cell.sheet_id, cell.row, cell.col)?
+        let input = std.json.decode<Option<str>>(cell.input)?
+        if input is .Some(s) && s.is_empty() { fail .Frame }
+        let anchor = std.json.decode<Option<mayotray.sheet.Addr>>(cell.anchor)?
+        if anchor is .Some(a) { let _ = address(a.sheet_id, a.row, a.col)? }
+        if (cell.kind is .Spill) != input.is_none() || input.is_none() != anchor.is_some() {
+            fail .Frame
+        }
+        cells.push(mayotray.sheet.Cell {
+            sheet_id: addr.sheet_id, row: addr.row, col: addr.col,
+            input, kind: cell.kind, value: value(cell.value)?, anchor
+        })
+    }
+    mayotray.sheet.Snapshot {
+        schema: wire.schema, engine: wire.engine.clone(), tx, calc_tx, ctx,
+        locale: wire.locale.clone(), date_system: wire.date_system.clone(),
+        sheets: wire.sheets.clone(), names: wire.names.clone(), cells, spills: wire.spills.clone()
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Revision { tx: str, digest: str, engine: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Link { base: Revision, revision: Revision }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+priv struct HistoryEntry {
+    @std.Json(raw) base: str
+    revision: Revision
+    receipt_id: Option<str> = .None
+    actor: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Prior { engine: Option<str> = .None, fingerprint: str, tx: str }
+
+priv fn revision(wire: Revision) -> mayotray.brain.Revision fails { Invalid } {
+    if !hex(wire.digest, 64) || wire.engine.is_empty() { fail .Frame }
+    mayotray.brain.Revision { tx: unsigned(wire.tx)?, digest: wire.digest.clone(), engine: wire.engine.clone() }
+}
+
+priv fn optional_tx(raw: str) -> Option<u64> fails { Invalid, std.json.Bad } {
+    if raw == "null" { return .None }
+    .Some(unsigned(std.json.decode<str>(raw)?)?)
+}
+
+@derive(std.Json)
+priv struct PlanReuse { action: str, tx: str }
+
+@derive(std.Json)
+priv struct PlanStage {
+    action: str
+    at: Option<str>
+    @std.Json(rename: "baseTx") base_tx: Option<str>
+    checkpoint: bool
+    tx: str
+}
+
+@derive(std.Json)
+priv struct ChangeWindow { after: str, count: u32, through: str }
+
+@derive(std.Json)
+priv struct Verified { tx: str }
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
+priv enum Request {
+    Info { v: u32 }
+    Init { v: u32, names: Vec<mayotray.sheet.Name>, ctx: mayotray.sheet.JsonContext }
+    Validate { v: u32, state: State }
+    Integrity { v: u32, state: State }
+    Read { v: u32, state: State, sheet_id: u32, row: u32, col: u32, height: u32, width: u32 }
+    Apply { v: u32, state: State, base_tx: str, ctx: mayotray.sheet.JsonContext, edits: Vec<mayotray.sheet.Edit> }
+    Transition { v: u32, state: State, base_tx: str, ctx: mayotray.sheet.JsonContext, target: State }
+    Fork { v: u32, state: State }
+    @std.Json(rename: "brain.plan")
+    Plan {
+        v: u32, engine: Option<str>, method: mayotray.brain.Method, @std.Json(raw) head: str,
+        @std.Json(raw) base_tx: str, @std.Json(raw) at: str, @std.Json(raw) source_head: str,
+        fingerprint: str, @std.Json(raw) prior: str
+    }
+    @std.Json(rename: "brain.window")
+    Window { v: u32, after: str, through: str }
+    @std.Json(rename: "brain.verify")
+    Verify { v: u32, start: Revision, links: Vec<Link>, end: Revision }
+    @std.Json(rename: "brain.checkRead")
+    CheckRead { v: u32, floor: str, at: str, head: str }
+    @std.Json(rename: "brain.verifyRetained")
+    VerifyRetained { v: u32, anchor: Revision, entries: Vec<HistoryEntry>, end: Revision }
+}
+
+priv fn route(input: [u8]) -> str fails {
+    Invalid, std.json.Bad, mayotray.sheet.Refusal, mayotray.brain.Refusal, mayotray.brain.ReadRefusal
+} {
+    mayotray.abi.preflight(input, mayotray.abi.Limits {
+        depth: .InvalidContainers, snapshot: .Objects, max_snapshot: mayotray.sheet.SNAPSHOT_LIMIT,
+        array_limit, check_kind: .Some(frame_kind)
+    }) catch {
+        mayotray.abi.FrameError.LimitExceeded { .. } => fail .Limit
+        mayotray.abi.FrameError.InvalidContext => fail .Context
+        _ => fail .Frame
+    }
+    if std.json.Cursor.new(input).field("v")?.as_u64()? != mayotray.abi.VERSION.to_u64() { fail .Version }
+    let request = std.json.decode_bytes<Request>(input)?
+    match move request {
+        .Info { .. } => {
+            let value = Info {
+                abi: mayotray.abi.VERSION, schema: mayotray.sheet.SCHEMA, engine: mayotray.sheet.ENGINE,
+                tier: mayotray.sheet.TIER, tz_version: mayotray.sheet.TZ_VERSION
+            }
+            success(move value)
+        }
+        .Init { names, ctx, .. } => success(mayotray.sheet.json_state(mayotray.sheet.init(names, ctx.decode()?)?))
+        .Validate { state, .. } => {
+            let tx = mayotray.sheet.validate(snapshot(state)?)?
+            success(Verified { tx: "$tx" })
+        }
+        .Integrity { state, .. } => success(mayotray.sheet.json_integrity(mayotray.sheet.integrity(snapshot(state)?)?))
+        .Fork { state, .. } => success(mayotray.sheet.json_state(mayotray.sheet.fork(snapshot(state)?)?))
+        .Read { state, sheet_id, row, col, height, width, .. } => {
+            let addr = address(sheet_id, row, col)?
+            if height == 0 || width == 0 { fail .Frame }
+            if height.to_u64() * width.to_u64() > mayotray.sheet.READ_LIMIT { fail .Limit }
+            let book = snapshot(state)?
+            let values = mayotray.sheet.read(book, addr, height, width)?
+            let rows = values.map { row => row.map(mayotray.sheet.json_value) }
+            success(ReadResult { rows, tx: "${book.tx}" })
+        }
+        .Apply { state, base_tx, ctx, edits, .. } => {
+            let base = unsigned(base_tx)?
+            let supplied = ctx.decode()?
+            let prior = snapshot(state)?
+            success(mayotray.sheet.json_mutation(mayotray.sheet.apply(prior, base, supplied, edits)?))
+        }
+        .Transition { state, base_tx, ctx, target, .. } => {
+            let result = mayotray.sheet.transition(snapshot(state)?, unsigned(base_tx)?, ctx.decode()?, snapshot(target)?)?
+            success(mayotray.sheet.json_mutation(result))
+        }
+        .Plan { engine, method, head, base_tx, at, source_head, fingerprint, prior, .. } => {
+            if !hex(fingerprint, 64) { fail .Frame }
+            let destination: Option<mayotray.brain.Revision> = match std.json.decode<Option<Revision>>(head)? {
+                .None => .None
+                .Some(r) => .Some(revision(r)?)
+            }
+            let receipt: Option<mayotray.brain.Prior> = match std.json.decode<Option<Prior>>(prior)? {
+                .None => .None
+                .Some(r) => {
+                    if !hex(r.fingerprint, 64) { fail .Frame }
+                    .Some(mayotray.brain.Prior { engine: r.engine, fingerprint: r.fingerprint, tx: unsigned(r.tx)? })
+                }
+            }
+            let plan = mayotray.brain.plan(mayotray.brain.Request {
+                engine, method, head: destination, base_tx: optional_tx(base_tx)?, at: optional_tx(at)?,
+                source_head: optional_tx(source_head)?, fingerprint, prior: receipt
+            })?
+            match plan {
+                .Reuse { tx } => success(PlanReuse { action: "reuse", tx: "$tx" })
+                .Stage { base_tx, tx, at, checkpoint } => success(PlanStage {
+                    action: "stage", at: at.map { move n => "$n" },
+                    base_tx: base_tx.map { move n => "$n" }, checkpoint, tx: "$tx"
+                })
+            }
+        }
+        .Window { after, through, .. } => {
+            let window = mayotray.brain.window(unsigned(after)?, unsigned(through)?)?
+            success(ChangeWindow {
+                after: "${window.after}", count: window.count, through: "${window.through}"
+            })
+        }
+        .Verify { start, links, end, .. } => {
+            let evidence: Vec<mayotray.brain.Link> = []
+            for link in links {
+                evidence.push(mayotray.brain.Link { base: revision(link.base)?, revision: revision(link.revision)? })
+            }
+            let tx = mayotray.brain.verify(revision(start)?, evidence, revision(end)?)?
+            success(Verified { tx: "$tx" })
+        }
+        .CheckRead { floor, at, head, .. } => {
+            mayotray.brain.check_read(unsigned(floor)?, unsigned(at)?, unsigned(head)?)?
+            success(Verified { tx: at })
+        }
+        .VerifyRetained { anchor, entries, end, .. } => {
+            if entries.len() > mayotray.brain.VERIFY_LIMIT + 1 { fail .Limit }
+            let evidence: Vec<mayotray.brain.HistoryEntry> = []
+            for entry in entries {
+                let base: Option<mayotray.brain.Revision> = match std.json.decode<Option<Revision>>(entry.base)? {
+                    .None => .None
+                    .Some(r) => .Some(revision(r)?)
+                }
+                evidence.push(mayotray.brain.HistoryEntry {
+                    base, revision: revision(entry.revision)?, actor: entry.actor.clone(), receipt_id: entry.receipt_id.clone()
+                })
+            }
+            let _ = mayotray.brain.verify_retained(revision(anchor)?, move evidence, revision(end)?)?
+            success(Verified { tx: end.tx })
+        }
+    }
+}
+
+priv fn dispatch(input: [u8]) -> str {
+    route(input) catch {
+        Invalid.Context => refuse("InvalidContext")
+        Invalid.Limit => refuse("LimitExceeded")
+        Invalid.Version => refuse("UnsupportedVersion")
+        Invalid.Engine => refuse("EngineMismatch")
+        Invalid.Frame | std.json.Bad { .. } | mayotray.brain.Refusal.InvalidRequest |
+            mayotray.brain.ReadRefusal.InvalidRequest => refuse("InvalidRequest")
+        mayotray.brain.ReadRefusal.BelowFloor { floor } => refusal("BelowFloor", floor: .Some("$floor"))
+        mayotray.brain.Refusal.EngineMismatch => refuse("EngineMismatch")
+        mayotray.brain.Refusal.Conflict { head_tx } => {
+            let tx = head_tx.map { move n => "$n" }
+            refusal("Conflict", head_tx: .Some(tx))
+        }
+        mayotray.brain.Refusal.LimitExceeded => refuse("LimitExceeded")
+        mayotray.brain.Refusal.RequestMismatch => refuse("RequestMismatch")
+        mayotray.brain.Refusal.ChangesUnavailable { reason } => refusal("ChangesUnavailable", reason: .Some(reason))
+        mayotray.brain.Refusal.CorruptHistory | mayotray.brain.ReadRefusal.CorruptHistory => refuse("CorruptHistory")
+        reason => mayotray.sheet.encode_refusal(reason, mayotray.abi.VERSION)
+    }
+}

@@ -1,0 +1,258 @@
+namespace mayotray.sheet
+
+priv fn math_arity(name: str) -> (u64, u64) {
+    match name {
+        "PI" => (0, 0)
+        "ACOS" | "ACOSH" | "ASIN" | "ASINH" | "ATAN" | "ATANH" | "COS" | "COSH" |
+        "LOG10" | "LN" | "SIN" | "SINH" | "SQRT" | "SQRTPI" | "TAN" | "TANH" |
+        "ACOT" | "ACOTH" | "COT" | "COTH" | "CSC" | "CSCH" | "SEC" | "SECH" | "EXP" |
+        "FACT" | "FACTDOUBLE" | "SIGN" | "RADIANS" | "DEGREES" | "INT" | "EVEN" | "ODD" |
+        "ARABIC" => (1, 1)
+        "LOG" | "ROMAN" | "TRUNC" | "ISO.CEILING" | "CEILING.PRECISE" | "FLOOR.PRECISE" => (1, 2)
+        "CEILING.MATH" | "FLOOR.MATH" => (1, 3)
+        "BASE" => (2, 3)
+        "ATAN2" | "POWER" | "ROUNDDOWN" | "ROUNDUP" | "CEILING" | "ECMA.CEILING" |
+        "FLOOR" | "MOD" | "QUOTIENT" | "MROUND" | "DECIMAL" | "COMBIN" | "COMBINA" |
+        "SUMX2MY2" | "SUMX2PY2" | "SUMXMY2" | "PERCENTOF" => (2, 2)
+        "SERIESSUM" => (4, 4)
+        "PRODUCT" | "SUMSQ" | "GCD" | "LCM" | "MULTINOMIAL" | "SUMPRODUCT" => (1, std.u64.MAX)
+        "SUBTOTAL" => (2, std.u64.MAX)
+        _ => (1, 0)
+    }
+}
+
+priv fn is_math(name: str) -> bool {
+    let (low, high) = math_arity(name)
+    low <= high
+}
+
+priv fn map_math(name: str) -> bool {
+    let (_, high) = math_arity(name)
+    high == 1 && name != "ARABIC" || name == "POWER"
+}
+
+priv fn full_math(name: str, args: Vec<Arg>, mut work: u64, mut _elements: u64) -> Arg fails { Refusal } {
+    let (low, high) = math_arity(name)
+    if low > high { return scalar_arg(.Error("#NAME?")) }
+    if args.len() < low || args.len() > high { return scalar_arg(.Error("#ERROR!")) }
+    scalar_arg(match name {
+        "PI" => .Number(std.f64.PI)
+        "ARABIC" | "ROMAN" | "BASE" | "DECIMAL" => math_convert(name, args, mut work)?
+        "PRODUCT" | "SUMSQ" | "PERCENTOF" => math_fold(name, args, mut work)?
+        "SUMX2MY2" | "SUMX2PY2" | "SUMXMY2" | "SUMPRODUCT" => math_pairs(name, args, mut work)?
+        "GCD" | "LCM" => math_divisors(name, args, mut work)?
+        "MULTINOMIAL" => math_multinomial(args, mut work)?
+        "SERIESSUM" => math_series(args, mut work)?
+        "SUBTOTAL" => math_subtotal(args, mut work)?
+        _ => math_scalar(name, args, mut work)?
+    })
+}
+
+priv fn math_scalar(name: str, args: Vec<Arg>, mut work: u64) -> Value fails { Refusal } {
+    let strict = name == "QUOTIENT" || name == "MROUND"
+    if name == "MROUND" {
+        for arg in args {
+            if arg.reference.is_none() && !arg.ranged && arg.values[0] is .Blank { return .Error("#N/A") }
+        }
+    }
+    let first = finance_number(args[0], strict, false)
+    let .Number(x) = first else { return first }
+    if name == "FACT" || name == "FACTDOUBLE" {
+        return math_factorial(x.floor(), name == "FACTDOUBLE", mut work)?
+    }
+    let (_, high) = math_arity(name)
+    if high == 1 { return math_unary(name, x) }
+    let y = if name == "LOG" { 10.0 } else if name == "TRUNC" { 0.0 } else { 1.0 }
+    if args.len() > 1 {
+        let second = finance_number(args[1], strict, false)
+        let .Number(n) = second else { return second }
+        y = n
+    }
+    match name {
+        "COMBIN" | "COMBINA" => math_choose(x.floor(), y.floor(), name == "COMBINA", mut work)?
+        "ATAN2" => if x == 0.0 && y == 0.0 { .Error("#DIV/0!") } else { finite_number(y.atan2(x)) }
+        "POWER" => math_power(x, y)
+        "LOG" => {
+            if x <= 0.0 || y <= 0.0 { return .Error("#NUM!") }
+            if y == 1.0 { return .Error("#DIV/0!") }
+            finite_number(x.ln() / y.ln())
+        }
+        "MOD" | "QUOTIENT" => {
+            if y == 0.0 { return .Error("#DIV/0!") }
+            finite_number(if name == "MOD" { x - y * (x / y).floor() } else { (x / y).trunc() })
+        }
+        "ROUNDUP" | "ROUNDDOWN" | "TRUNC" => math_round(x, y.trunc(), name == "ROUNDUP")
+        _ => math_multiple(name, x, y, args)
+    }
+}
+
+priv fn math_unary(name: str, x: f64) -> Value {
+    let a = x.abs()
+    if x == 0.0 && (name == "COT" || name == "COTH" || name == "CSC" || name == "CSCH") {
+        return .Error("#DIV/0!")
+    }
+    finite_number(match name {
+        "ACOS" => x.acos()
+        "ASIN" => x.asin()
+        "ATAN" => x.atan()
+        "ACOSH" => if x < 1.0 { return .Error("#NUM!") } else if x > 1e154 {
+            x.ln() + 0.6931471805599453
+        } else { (x + ((x - 1.0) * (x + 1.0)).sqrt()).ln() }
+        "ASINH" => {
+            let result = if a > 1e154 { a.ln() + 0.6931471805599453 }
+                else { (a + a * a / (1.0 + (1.0 + a * a).sqrt())).log1p() }
+            result.copysign(x)
+        }
+        "ATANH" => if a >= 1.0 { return .Error("#NUM!") }
+            else { (0.5 * (2.0 * a / (1.0 - a)).log1p()).copysign(x) }
+        "COS" => math_cos(x)
+        "SIN" => x.sin()
+        "TAN" => x.tan()
+        "COSH" => x.cosh()
+        "SINH" => x.sinh()
+        "TANH" => x.tanh()
+        "ACOT" => if x == 0.0 { std.f64.HALF_PI.copysign(x) } else {
+            (1.0 / x).atan() + if x < 0.0 { std.f64.PI } else { 0.0 }
+        }
+        "ACOTH" => if a <= 1.0 { return .Error("#NUM!") } else { 0.5 * ((x + 1.0) / (x - 1.0)).ln() }
+        "COT" => math_cos(x) / x.sin()
+        "COTH" => if a > 20.0 { x.signum() } else { x.cosh() / x.sinh() }
+        "CSC" => 1.0 / x.sin()
+        "CSCH" => 1.0 / x.sinh()
+        "SEC" => 1.0 / math_cos(x)
+        "SECH" => 1.0 / x.cosh()
+        "LOG10" => x.log10()
+        "LN" => x.ln()
+        "EXP" => if std.os.target() is .Wasm { math_wasm_exp(x) } else { x.exp() }
+        "SQRT" => x.sqrt()
+        "SQRTPI" => (x * std.f64.PI).sqrt()
+        "RADIANS" => x * (std.f64.PI / 180.0)
+        "DEGREES" => x * (180.0 / std.f64.PI)
+        "SIGN" => if x == 0.0 { 0.0 } else { x.signum() }
+        "INT" => x.floor()
+        "EVEN" => x.signum() * (a / 2.0).ceil() * 2.0
+        "ODD" => x.signum() * (((a - 1.0) / 2.0).ceil() * 2.0 + 1.0)
+        _ => return .Error("#NAME?")
+    })
+}
+
+priv fn math_cos(x: f64) -> f64 {
+    if std.os.target() is .Wasm || x.abs() > 262144.0 { return x.cos() }
+    let q = (x.abs() / std.f64.HALF_PI).round()
+    if q.to_u64() % 2 == 0 { return x.cos() }
+    let hi = x.abs() - q * 1.5707963267341256
+    let lo = q * 6.077100506506192e-11
+    let r = hi - lo
+    if r.abs() < 0.001 { return x.cos() }
+    let tail = (hi - r) - lo
+    let z = r * r
+    let cube = r * z
+    let residual = r * std.f64.fma(r, r, -z) + std.f64.fma(r, z, -cube)
+    let p = z * (1.0 / 120.0 + z * (-1.0 / 5040.0 + z * (1.0 / 362880.0 +
+        z * (-1.0 / 39916800.0 + z * (1.0 / 6227020800.0 +
+        z * (-1.0 / 1307674368000.0 + z / 355687428096000.0))))))
+    let term = -cube * (1.0 / 6.0)
+    let error = std.f64.fma(cube, -1.0 / 6.0, -term) + cube * (p - 9.25185853854297e-18) +
+        residual * (p - 1.0 / 6.0) + tail * r.cos()
+    let main = r + term
+    let sine = main + (((r - main) + term) + error)
+    if q.to_u64() % 4 == 1 { -sine } else { sine }
+}
+
+priv fn math_wasm_exp(x: f64) -> f64 {
+    if x.abs() > 700.0 { return x.exp() }
+    let k = (x * 1.4426950408889634).round()
+    let hi = x - k * 0.6931471803691238
+    let lo = k * 1.9082149292705877e-10
+    let r = hi - lo
+    let t = r * r
+    let p = 1.0 / 6.0 + t * (-1.0 / 360.0 + t * (1.0 / 15120.0 + t * (-1.0 / 604800.0 +
+        t * (1.0 / 23950080.0 + t * (-691.0 / 653837184000.0 + t / 37362124800.0)))))
+    let c = r - t * p
+    let scale = std.f64.from_bits((k + 1023.0).to_u64() << 52)
+    scale * (1.0 - ((lo - r * c / (2.0 - c)) - hi))
+}
+
+priv fn math_power(x: f64, y: f64) -> Value {
+    if y == 0.0 { return if x == 0.0 { .Error("#NUM!") } else { .Number(1.0) } }
+    if x < 0.0 {
+        let inverse = 1.0 / y
+        let n = inverse.round().abs()
+        if n < 9007199254740992.0 && (inverse.abs() - n).abs() <= n / 281474976710656.0 && n.to_u64() % 2 == 1 {
+            let root = finance_pow(-x, y)
+            if root.is_infinite() && y < 0.0 { return .Error("#DIV/0!") }
+            return finite_number(-root)
+        }
+    }
+    let result = finance_pow(x, y)
+    if result.is_infinite() && y < 0.0 { return .Error("#DIV/0!") }
+    finite_number(result)
+}
+
+priv fn math_precision(x: f64) -> f64 {
+    if !x.is_finite() || x == 0.0 || x.abs() < 1e15 && x.trunc() == x { return x }
+    std.num.parse_f64(std.text.fmt_f64_sci(x, 14)) ?? x
+}
+
+priv fn math_round(x: f64, places: f64, away: bool) -> Value {
+    let scale = finance_pow(10.0, places)
+    if scale == 0.0 { return if away && x != 0.0 { .Error("#NUM!") } else { .Number(0.0) } }
+    let value = math_precision(x)
+    let shifted = value * scale
+    if !shifted.is_finite() { return finite_number(value) }
+    let n = math_precision(shifted)
+    let rounded = if away { n.abs().ceil().copysign(value) } else { n.trunc() }
+    finite_number(rounded / scale)
+}
+
+priv fn math_multiple(name: str, x: f64, y: f64, args: Vec<Arg>) -> Value {
+    let reverse = false
+    if args.len() == 3 {
+        let mode = finance_number(args[2], false, false)
+        let .Number(n) = mode else { return mode }
+        reverse = x < 0.0 && n != 0.0
+    }
+    if y == 0.0 {
+        return if name == "FLOOR" && x != 0.0 { .Error("#DIV/0!") } else { .Number(0.0) }
+    }
+    if name == "MROUND" {
+        if x != 0.0 && (x < 0.0) != (y < 0.0) { return .Error("#NUM!") }
+        return finite_number((x / y).round() * y)
+    }
+    let legacy = name == "CEILING" || name == "ECMA.CEILING" || name == "FLOOR"
+    if legacy && x > 0.0 && y < 0.0 { return .Error("#NUM!") }
+    let step = if legacy { y } else { y.abs() }
+    let quotient = math_precision(x / step)
+    let down = name.starts_with("FLOOR") != reverse
+    finite_number(if down { quotient.floor() * step } else { quotient.ceil() * step })
+}
+
+priv fn math_factorial(n: f64, double: bool, mut work: u64) -> Value fails { Refusal } {
+    if double && (n < -1.0 || n > 300.0) || !double && (n < 0.0 || n > 170.0) { return .Error("#NUM!") }
+    if n < 2.0 { return .Number(1.0) }
+    let last = n.to_u64()
+    let step: u64 = if double { 2 } else { 1 }
+    let i: u64 = if double && last % 2 == 1 { 3 } else { 2 }
+    charge(mut work, last / step)?
+    let result = 1.0
+    while i <= last {
+        result *= i.to_f64()
+        i += step
+    }
+    finite_number(result)
+}
+
+priv fn math_choose(n: f64, k: f64, repeat: bool, mut work: u64) -> Value fails { Refusal } {
+    if n < 0.0 || k < 0.0 || !repeat && k > n || repeat && n == 0.0 && k > 0.0 { return .Error("#NUM!") }
+    if k == 0.0 || repeat && n == 1.0 || !repeat && n == k { return .Number(1.0) }
+    let terms = if k <= 1024.0 { k } else if repeat { k.min(n - 1.0) } else { k.min(n - k) }
+    if terms > 1024.0 { return .Error("#NUM!") }
+    charge(mut work, terms.to_u64())?
+    let value = 1.0
+    for i in 0..terms.to_u64() {
+        let t = i.to_f64()
+        let factor = if !repeat { n - t } else if terms == k { n + t } else { k + 1.0 + t }
+        value *= factor / (t + 1.0)
+    }
+    finite_number(value)
+}

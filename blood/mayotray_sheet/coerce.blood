@@ -1,0 +1,194 @@
+namespace mayotray.sheet
+
+priv const SCALAR_OP_LIMIT: u64 = 1_000_000
+priv const ARRAY_ELEMENT_LIMIT: u64 = 100_000
+priv const TEXT_SCALAR_LIMIT: u64 = 32_767
+
+priv struct Arg {
+    height: u64 = 1
+    width: u64 = 1
+    values: Vec<Value>
+    ranged: bool = false
+    reference: Option<Mention> = .None
+    closure: Option<u64> = .None
+}
+
+priv fn scalar_arg(x: Value) -> Arg {
+    Arg { values: [x.clone()] }
+}
+
+priv fn charge(mut work: u64, n: u64) fails { Refusal } {
+    if work > SCALAR_OP_LIMIT || n > SCALAR_OP_LIMIT - work { fail .LimitExceeded(.None) }
+    work += n
+}
+
+priv fn reserve_elements(mut count: u64, n: u64) fails { Refusal } {
+    if n > ARRAY_ELEMENT_LIMIT - count { fail .LimitExceeded(.None) }
+    count += n
+}
+
+priv fn check_text(value: Value) fails { Refusal } {
+    if value is .Text(s) && s.len() > TEXT_SCALAR_LIMIT && s.char_count() > TEXT_SCALAR_LIMIT {
+        fail .LimitExceeded(.None)
+    }
+}
+
+priv fn finite_number(x: f64) -> Value {
+    if x.is_finite() { .Number(x) } else { .Error("#NUM!") }
+}
+
+priv fn to_number(x: Value) -> Value {
+    match x {
+        .Blank => .Number(0.0)
+        .Number(n) => finite_number(n)
+        .Bool(b) => .Number(if b { 1.0 } else { 0.0 })
+        .Text(s) => {
+            let text = s.trim()
+            let percent = text.ends_with("%")
+            let end = if percent { text.len() - 1 } else { text.len() }
+            let n = std.num.parse_f64(text[0..end]) catch { std.Malformed { .. } => return .Error("#VALUE!") }
+            finite_number(if percent { n / 100.0 } else { n })
+        }
+        .Error(_) => x.clone()
+    }
+}
+
+priv fn to_bool(x: Value) -> Value {
+    match x {
+        .Blank => .Bool(false)
+        .Number(n) => .Bool(n != 0.0)
+        .Text(s) => match std.text.ascii_upper_str(s.trim()) {
+            "TRUE" => .Bool(true)
+            "FALSE" => .Bool(false)
+            _ => .Error("#VALUE!")
+        }
+        _ => x.clone()
+    }
+}
+
+priv fn general_text(n: f64) -> str {
+    if n == 0.0 { return "0" }
+    let exponent = n.abs().log10().floor()
+    if exponent >= -4.0 && exponent <= 14.0 {
+        let out = ""
+        std.text.push_f64_trimmed(mut out, n, (14.0 - exponent).to_u8())
+        return out
+    }
+    let sci = std.text.fmt_f64_sci(n, 14)
+    let sep = sci.find("e") catch { NotFound { .. } => return sci.clone() }
+    let end = sep
+    while end > 0 && sci.byte(end - 1) == '0' { end -= 1 }
+    if end > 0 && sci.byte(end - 1) == '.' { end -= 1 }
+    "${sci[0..end]}E${sci[sep + 1..]}"
+}
+
+priv fn to_text(x: Value) -> Value {
+    match x {
+        .Blank => .Text("")
+        .Bool(b) => .Text(if b { "TRUE" } else { "FALSE" })
+        .Number(n) => .Text(general_text(n))
+        _ => x.clone()
+    }
+}
+
+priv fn value_rank(x: Value) -> u8 {
+    match x {
+        .Blank | .Number(_) => 0
+        .Text(_) => 1
+        .Bool(_) => 2
+        .Error(_) => 3
+    }
+}
+
+priv fn value_cmp(a: Value, b: Value) -> Ordering {
+    if a is .Text(x) && b is .Text(y) {
+        return std.text.cmp(std.text.upper(x), std.text.upper(y))
+    }
+    if a is .Bool(x) && b is .Bool(y) {
+        return if x == y { .Equal } else if x { .Greater } else { .Less }
+    }
+    if a is .Error(x) && b is .Error(y) { return std.text.cmp(x, y) }
+    if a is .Blank && b is .Text(y) { return std.text.cmp("", y) }
+    if b is .Blank && a is .Text(x) { return std.text.cmp(x, "") }
+    let ra = value_rank(a)
+    let rb = value_rank(b)
+    if ra < rb { return .Less }
+    if ra > rb { return .Greater }
+    let x = if a is .Number(n) { n } else { 0.0 }
+    let y = if b is .Number(n) { n } else { 0.0 }
+    if x < y { .Less } else if x > y { .Greater } else { .Equal }
+}
+
+priv fn compare_operator(op: str, a: Value, b: Value) -> Value {
+    let order = value_cmp(a, b)
+    if a is .Number(x) && b is .Number(y) && (x - y).abs() < std.f64.EPSILON {
+        order = .Equal
+    }
+    .Bool(match op {
+        "=" => order is .Equal
+        "<>" => !(order is .Equal)
+        "<" => order is .Less
+        ">" => order is .Greater
+        "<=" => !(order is .Greater)
+        _ => !(order is .Less)
+    })
+}
+
+priv fn cancel_residual(a: f64, b: f64, residual: f64) -> f64 {
+    if a == 0.0 || b == 0.0 || (a < 0.0) != (b < 0.0) { return residual }
+    if a == b { return 0.0 }
+    let x = a.abs()
+    let y = b.abs()
+    if x < 9007199254740992.0 && y < 9007199254740992.0 && x.trunc() == x && y.trunc() == y {
+        return residual
+    }
+    let m = x.min(y)
+    let binary = m / 281474976710656.0
+    if residual.abs() < binary { return 0.0 }
+    if residual.abs() >= m * 5e-15 { return residual }
+    let decimal = std.f64.pow(10.0, m.log10().floor()) * 5e-15
+    if residual.abs() < decimal { 0.0 } else { residual }
+}
+
+priv fn unary_value(op: str, input: Value) -> Value {
+    let number = to_number(input)
+    let .Number(x) = number else { return number }
+    match op {
+        "+" => .Number(x)
+        "-" => .Number(std.f64.from_bits(x.to_bits() ^ std.f64.SIGN))
+        "%" => .Number(x / 100.0)
+        _ => .Error("#ERROR!")
+    }
+}
+
+priv fn binary_value(op: str, a: Value, b: Value, snap: bool) -> Value fails { Refusal } {
+    if a is .Error(_) { return a.clone() }
+    if b is .Error(_) { return b.clone() }
+    if op == "&" {
+        let .Text(x) = to_text(a) else { return .Error("#VALUE!") }
+        let .Text(y) = to_text(b) else { return .Error("#VALUE!") }
+        if x.len() + y.len() > TEXT_SCALAR_LIMIT && x.char_count() + y.char_count() > TEXT_SCALAR_LIMIT {
+            fail .LimitExceeded(.None)
+        }
+        return .Text("$x$y")
+    }
+    if op == "=" || op == "<>" || op == "<" || op == ">" || op == "<=" || op == ">=" {
+        return compare_operator(op, a, b)
+    }
+    let left = to_number(a)
+    let .Number(x) = left else { return left }
+    let right = to_number(b)
+    let .Number(y) = right else { return right }
+    match op {
+        "+" => finite_number(if snap { cancel_residual(x, -y, x + y) } else { x + y })
+        "-" => finite_number(if snap { cancel_residual(x, y, x - y) } else { x - y })
+        "*" => finite_number(x * y)
+        "/" => if y == 0.0 { .Error("#DIV/0!") } else { finite_number(x / y) }
+        "^" => {
+            if x == 0.0 && y == 0.0 { return .Error("#NUM!") }
+            if x == 0.0 && y < 0.0 { return .Error("#DIV/0!") }
+            finite_number(x.pow(y))
+        }
+        _ => .Error("#ERROR!")
+    }
+}

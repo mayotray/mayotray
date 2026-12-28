@@ -1,0 +1,428 @@
+namespace mayotray.table
+
+priv const VIEW_WORK_LIMIT: u64 = SNAPSHOT_LIMIT
+priv const QUERY_WORK_LIMIT: u64 = SNAPSHOT_LIMIT * 16
+priv const QUERY_GROUP_FIELD_BYTES: u64 = 32
+
+priv fn query_grouped(spec: ViewSpec) -> bool {
+    !spec.group_by.is_empty() || !spec.aggregates.is_empty()
+}
+
+priv fn query_column(table: Table, name: str, mut work: u64) -> u64 fails { Refusal } {
+    charge(mut work, table.columns.len() + 1)?
+    let .Some(index) = column_index(table, name) else { fail .InvalidView { edit_index: .None } }
+    index
+}
+
+priv fn query_literal(kind: ColumnType, value: CellValue, mut work: u64) fails { Refusal } {
+    let size = query_value_size(value)
+    if kind is .Select { options } {
+        charge(mut work, size.saturating_mul(options.len() + 1))?
+    } else {
+        charge(mut work, size)?
+    }
+    if !valid_value(kind, value) { fail .InvalidView { edit_index: .None } }
+}
+
+priv fn check_predicate(table: Table, predicate: Predicate, depth: u64, mut work: u64) fails { Refusal } {
+    if depth > PREDICATE_DEPTH { fail .LimitExceeded { edit_index: .None } }
+    charge(mut work, 1)?
+    match predicate {
+        .Eq { column, value } | .Ne { column, value } |
+        .Lt { column, value } | .Lte { column, value } |
+        .Gt { column, value } | .Gte { column, value } => {
+            let index = query_column(table, column, mut work)?
+            query_literal(table.columns[index].kind, value, mut work)?
+        }
+        .Contains { column, value } => {
+            let index = query_column(table, column, mut work)?
+            if !(table.columns[index].kind is .Text) { fail .InvalidView { edit_index: .None } }
+            charge(mut work, value.len())?
+        }
+        .In { column, values } => {
+            let index = query_column(table, column, mut work)?
+            for value in values { query_literal(table.columns[index].kind, value, mut work)? }
+        }
+        .IsNull { column } | .IsNotNull { column } => {
+            let _ = query_column(table, column, mut work)?
+        }
+        .And(items) | .Or(items) => {
+            for item in items { check_predicate(table, item, depth + 1, mut work)? }
+        }
+        .Not(item) => check_predicate(table, item.view(), depth + 1, mut work)?
+    }
+}
+
+priv fn check_query_name(mut names: Vec<str>, name: str, mut work: u64) fails { Refusal } {
+    charge(mut work, (names.len() + 1).saturating_mul(name.len() + 1))?
+    if names.contains(name) { fail .InvalidView { edit_index: .None } }
+    names.push(name.clone())
+}
+
+priv fn check_view(table: Table, spec: ViewSpec) fails { Refusal } {
+    if !valid_id(spec.name) { fail .InvalidView { edit_index: .None } }
+    if spec.limit is .Some(limit) && limit.to_u64() > READ_LIMIT { fail .LimitExceeded { edit_index: .None } }
+    let grouped = query_grouped(spec)
+    if grouped && !spec.select.is_empty() { fail .InvalidView { edit_index: .None } }
+    let work = VIEW_WORK_LIMIT
+    if spec.filter is .Some(predicate) { check_predicate(table, predicate, 1, mut work)? }
+    let selected: Vec<str> = []
+    for column in spec.select {
+        let _ = query_column(table, column, mut work)?
+        check_query_name(mut selected, column, mut work)?
+    }
+    let outputs: Vec<str> = []
+    for column in spec.group_by {
+        let _ = query_column(table, column, mut work)?
+        check_query_name(mut outputs, column, mut work)?
+    }
+    for aggregate in spec.aggregates {
+        if !valid_id(aggregate.name) { fail .InvalidView { edit_index: .None } }
+        check_query_name(mut outputs, aggregate.name, mut work)?
+        if aggregate.column is .Some(column) {
+            let index = query_column(table, column, mut work)?
+            if aggregate.op is .Sum | .Avg {
+                if !(table.columns[index].kind is .Int64 | .Float64) { fail .InvalidView { edit_index: .None } }
+            }
+        } else if aggregate.op != .Count {
+            fail .InvalidView { edit_index: .None }
+        }
+    }
+    let sorted: Vec<str> = []
+    for key in spec.sort {
+        if grouped {
+            charge(mut work, (outputs.len() + 1).saturating_mul(key.column.len() + 1))?
+            if !outputs.contains(key.column) { fail .InvalidView { edit_index: .None } }
+        } else {
+            let _ = query_column(table, key.column, mut work)?
+        }
+        check_query_name(mut sorted, key.column, mut work)?
+    }
+}
+
+priv fn query_value_size(value: CellValue) -> u64 {
+    match value {
+        .Text(s) | .Date(s) | .Select(s) | .Ref(s) => s.len() + 1
+        _ => 1
+    }
+}
+
+priv fn query_compare(a: CellValue, b: CellValue, mut work: u64) -> Ordering fails { Refusal } {
+    charge(mut work, query_value_size(a) + query_value_size(b))?
+    same_type_order(a, b)
+}
+
+priv fn query_cell(row: Row, column: str, mut work: u64) -> Option<view Cell> fails { Refusal } {
+    charge(mut work, row.cells.len() + 1)?
+    let .Some(index) = cell_index(row, column) else { return .None }
+    row.cells.get_view(index)
+}
+
+priv fn row_literal_order(row: Row, column: str, value: CellValue, mut work: u64) -> Option<Ordering> fails { Refusal } {
+    if query_cell(row, column, mut work)? is .Some(cell) {
+        return .Some(query_compare(cell.value, value, mut work)?)
+    }
+    .None
+}
+
+priv fn query_predicate(row: Row, predicate: Predicate, mut work: u64) -> bool fails { Refusal } {
+    charge(mut work, 1)?
+    match predicate {
+        .Eq { column, value } => row_literal_order(row, column, value, mut work)? is .Some(.Equal)
+        .Ne { column, value } => row_literal_order(row, column, value, mut work)? is .Some(.Less | .Greater)
+        .Lt { column, value } => row_literal_order(row, column, value, mut work)? is .Some(.Less)
+        .Lte { column, value } => row_literal_order(row, column, value, mut work)? is .Some(.Less | .Equal)
+        .Gt { column, value } => row_literal_order(row, column, value, mut work)? is .Some(.Greater)
+        .Gte { column, value } => row_literal_order(row, column, value, mut work)? is .Some(.Greater | .Equal)
+        .Contains { column, value } => {
+            if query_cell(row, column, mut work)? is .Some(cell) && cell.value is .Text(text) {
+                charge(mut work, text.len().saturating_mul(std.num.max(value.len(), 1)))?
+                text.contains(value)
+            } else { false }
+        }
+        .In { column, values } => {
+            if query_cell(row, column, mut work)? is .Some(cell) {
+                for value in values {
+                    if query_compare(cell.value, value, mut work)? is .Equal { return true }
+                }
+            }
+            false
+        }
+        .IsNull { column } => query_cell(row, column, mut work)?.is_none()
+        .IsNotNull { column } => query_cell(row, column, mut work)?.is_some()
+        .And(items) => {
+            for item in items { if !query_predicate(row, item, mut work)? { return false } }
+            true
+        }
+        .Or(items) => {
+            for item in items { if query_predicate(row, item, mut work)? { return true } }
+            false
+        }
+        .Not(item) => !query_predicate(row, item.view(), mut work)?
+    }
+}
+
+priv fn query_nullable_order(
+    a: Option<view CellValue>, b: Option<view CellValue>, direction: Direction, nulls: Nulls, mut work: u64,
+) -> Ordering fails { Refusal } {
+    charge(mut work, 1)?
+    let .Some(left) = a else {
+        return if b.is_none() { .Equal } else if nulls is .First { .Less } else { .Greater }
+    }
+    let .Some(right) = b else { return if nulls is .First { .Greater } else { .Less } }
+    let order = query_compare(left, right, mut work)?
+    if direction is .Desc { order.reverse() } else { order }
+}
+
+priv fn query_cell_value(cell: Option<view Cell>) -> Option<view CellValue> {
+    if cell is .Some(found) { .Some(found.value) } else { .None }
+}
+
+priv fn query_value_view(value: Option<CellValue>) -> Option<view CellValue> {
+    if value is .Some(found) { .Some(found) } else { .None }
+}
+
+priv fn query_row_order(table: Table, sorts: Vec<SortKey>, a: u64, b: u64, mut work: u64) -> Ordering fails { Refusal } {
+    for key in sorts {
+        let left = query_cell_value(query_cell(table.rows[a], key.column, mut work)?)
+        let right = query_cell_value(query_cell(table.rows[b], key.column, mut work)?)
+        let order = query_nullable_order(left, right, key.direction, key.nulls, mut work)?
+        if order != .Equal { return order }
+    }
+    Ord.cmp(a, b)
+}
+
+priv fn query_page(size: u64, spec: ViewSpec) -> (u64, u64) fails { Refusal } {
+    let start = std.num.min(size, spec.offset.to_u64())
+    let count = if spec.limit is .Some(limit) { std.num.min(size - start, limit.to_u64()) } else { size - start }
+    if count > READ_LIMIT { fail .LimitExceeded { edit_index: .None } }
+    (start, start + count)
+}
+
+priv fn query_project(row: Row, columns: Vec<str>, mut work: u64) -> Row fails { Refusal } {
+    charge(mut work, row.id.len() + 1)?
+    if columns.is_empty() {
+        for cell in row.cells { charge(mut work, cell.column.len() + query_value_size(cell.value))? }
+        return row.clone()
+    }
+    let cells: Vec<Cell> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < row.cells.len() && j < columns.len() {
+        charge(mut work, 1)?
+        match std.text.cmp(row.cells[i].column, columns[j]) {
+            .Less => i += 1
+            .Greater => j += 1
+            .Equal => {
+                charge(mut work, row.cells[i].column.len() + query_value_size(row.cells[i].value))?
+                cells.push(row.cells[i].clone())
+                i += 1
+                j += 1
+            }
+        }
+    }
+    Row { id: row.id.clone(), cells }
+}
+
+priv fn query_rows(table: Table, spec: ViewSpec, mut rows: Vec<u64>, mut work: u64) -> QueryData fails { Refusal } {
+    if !spec.sort.is_empty() {
+        rows.sort_by { a, b => query_row_order(table, spec.sort, a, b, mut work)? }?
+    }
+    let (start, end) = query_page(rows.len(), spec)?
+    let selected = spec.select.clone()
+    selected.sort_by { a, b => std.text.cmp(a, b) }
+    let result = Vec.with_capacity<Row>(end - start)
+    for i in start..end { result.push(query_project(table.rows[rows[i]], selected, mut work)?) }
+    .Rows(result)
+}
+
+priv fn query_key_order(a: Row, b: Row, columns: Vec<str>, mut work: u64) -> Ordering fails { Refusal } {
+    for column in columns {
+        let left = query_cell_value(query_cell(a, column, mut work)?)
+        let right = query_cell_value(query_cell(b, column, mut work)?)
+        let order = query_nullable_order(left, right, .Asc, .Last, mut work)?
+        if order != .Equal { return order }
+    }
+    .Equal
+}
+
+priv fn query_sum(prior: CellValue, next: CellValue) -> CellValue fails { Refusal } {
+    if prior is .Int64(a) && next is .Int64(b) {
+        let sum = std.i64.checked_add(a, b) catch { std.Overflow { .. } => fail .AggregateOverflow }
+        return .Int64(sum)
+    }
+    if prior is .Float64(a) && next is .Float64(b) {
+        let sum = std.f64.from_bits(a) + std.f64.from_bits(b)
+        if !sum.is_finite() { fail .AggregateOverflow }
+        return .Float64(sum.to_bits())
+    }
+    fail .AggregateOverflow
+}
+
+priv fn query_group_value(value: CellValue, mut storage: u64, mut work: u64) -> CellValue fails { Refusal } {
+    let size = query_value_size(value)
+    charge(mut storage, size)?
+    charge(mut work, size)?
+    value.clone()
+}
+
+priv fn query_extreme(
+    table: Table, rows: Vec<u64>, members: [u64], column: str, op: AggregateOp, mut storage: u64, mut work: u64,
+) -> Option<CellValue> fails { Refusal } {
+    let best: Option<view Cell> = .None
+    let desired = if op is .Min { Ordering.Less } else { Ordering.Greater }
+    for index in members {
+        let cell = query_cell(table.rows[rows[index]], column, mut work)?
+        let .Some(found) = cell else { continue }
+        if best is .Some(prior) && query_compare(found.value, prior.value, mut work)? != desired { continue }
+        best = cell
+    }
+    if best is .Some(cell) { .Some(query_group_value(cell.value, mut storage, mut work)?) } else { .None }
+}
+
+priv fn query_aggregate(
+    table: Table, rows: Vec<u64>, members: [u64], aggregate: Aggregate, mut storage: u64, mut work: u64,
+) -> Option<CellValue> fails { Refusal } {
+    charge(mut work, 1)?
+    let .Some(column) = aggregate.column else { return .Some(.Int64(members.len().to_i64())) }
+    if aggregate.op is .Min | .Max {
+        return query_extreme(table, rows, members, column, aggregate.op, mut storage, mut work)?
+    }
+    let count: i64 = 0
+    let result: Option<CellValue> = .None
+    for index in members {
+        let .Some(cell) = query_cell(table.rows[rows[index]], column, mut work)? else { continue }
+        count += 1
+        if aggregate.op is .Count { continue }
+        if cell.value is .Float64(bits) && !std.f64.from_bits(bits).is_finite() { fail .AggregateOverflow }
+        result = .Some(if result is .Some(prior) { query_sum(prior, cell.value)? } else { cell.value.clone() })
+    }
+    if aggregate.op is .Count { return .Some(.Int64(count)) }
+    if aggregate.op is .Avg && result is .Some(value) {
+        let total = if value is .Int64(n) { n.to_f64() }
+            else if value is .Float64(bits) { std.f64.from_bits(bits) }
+            else { fail .AggregateOverflow }
+        return .Some(.Float64((total / count.to_f64()).to_bits()))
+    }
+    result
+}
+
+priv fn query_make_group(
+    table: Table, rows: Vec<u64>, members: [u64], spec: ViewSpec, mut storage: u64, mut work: u64,
+) -> Group fails { Refusal } {
+    let fields = spec.group_by.len() + spec.aggregates.len()
+    charge(mut storage, (fields + 1).saturating_mul(QUERY_GROUP_FIELD_BYTES))?
+    let keys = Vec.with_capacity<Option<CellValue>>(spec.group_by.len())
+    for column in spec.group_by {
+        let cell = query_cell(table.rows[rows[members[0]]], column, mut work)?
+        if cell is .Some(found) { keys.push(.Some(query_group_value(found.value, mut storage, mut work)?)) }
+        else { keys.push(.None) }
+    }
+    let values = Vec.with_capacity<Option<CellValue>>(spec.aggregates.len())
+    for aggregate in spec.aggregates {
+        values.push(query_aggregate(table, rows, members, aggregate, mut storage, mut work)?)
+    }
+    Group { keys, values }
+}
+
+priv fn query_groups(table: Table, spec: ViewSpec, rows: Vec<u64>, mut work: u64) -> QueryData fails { Refusal } {
+    let groups: Vec<Group> = []
+    let storage = SNAPSHOT_LIMIT
+    let members = Vec.with_capacity<u64>(rows.len())
+    for i in 0..rows.len() { members.push(i) }
+    if spec.group_by.is_empty() {
+        groups.push(query_make_group(table, rows, members, spec, mut storage, mut work)?)
+    } else {
+        members.sort_by { a, b =>
+            let order = query_key_order(table.rows[rows[a]], table.rows[rows[b]], spec.group_by, mut work)?
+            if order is .Equal { Ord.cmp(a, b) } else { order }
+        }?
+        let start: u64 = 0
+        let entries = members.view_of()
+        while start < members.len() {
+            let row = table.rows[rows[members[start]]]
+            let end = start + 1
+            while end < members.len() &&
+                query_key_order(row, table.rows[rows[members[end]]], spec.group_by, mut work)? is .Equal {
+                end += 1
+            }
+            groups.push(query_make_group(table, rows, entries[start..end], spec, mut storage, mut work)?)
+            start = end
+        }
+    }
+    query_group_page(move groups, spec, mut work)?
+}
+
+priv fn query_group_field(group: Group, index: u64) -> Option<view CellValue> {
+    if index < group.keys.len() { query_value_view(group.keys[index]) }
+    else { query_value_view(group.values[index - group.keys.len()]) }
+}
+
+priv fn query_group_page(move groups: Vec<Group>, spec: ViewSpec, mut work: u64) -> QueryData fails { Refusal } {
+    let (start, end) = query_page(groups.len(), spec)?
+    if spec.sort.is_empty() && start == 0 && end == groups.len() { return .Groups(move groups) }
+    let fields = Vec.with_capacity<u64>(spec.sort.len())
+    for key in spec.sort {
+        for i in 0..spec.group_by.len() {
+            if spec.group_by[i] == key.column { fields.push(i) }
+        }
+        for i in 0..spec.aggregates.len() {
+            if spec.aggregates[i].name == key.column { fields.push(spec.group_by.len() + i) }
+        }
+    }
+    let order = Vec.with_capacity<u64>(groups.len())
+    if !spec.sort.is_empty() {
+        for i in 0..groups.len() { order.push(i) }
+        order.sort_by { a, b =>
+            for i in 0..fields.len() {
+                let key = spec.sort[i]
+                let left = query_group_field(groups[a], fields[i])
+                let right = query_group_field(groups[b], fields[i])
+                let comparison = query_nullable_order(left, right, key.direction, key.nulls, mut work)?
+                if comparison != .Equal { return comparison }
+            }
+            Ord.cmp(a, b)
+        }?
+    }
+    let result = Vec.with_capacity<Group>(end - start)
+    for i in start..end {
+        let index = if spec.sort.is_empty() { i } else { order[i] }
+        let group = groups.replace(index, Group { keys: [], values: [] }) catch {
+            std.NotFound { .. } => fail .InvalidRequest
+        }
+        result.push(move group)
+    }
+    .Groups(result)
+}
+
+priv fn execute_query(table: Table, spec: ViewSpec, tx: u64) -> QueryResult fails { Refusal } {
+    let work = QUERY_WORK_LIMIT
+    let matched: Vec<u64> = []
+    charge(mut work, table.rows.len())?
+    if spec.filter is .Some(predicate) {
+        for i in 0..table.rows.len() {
+            if query_predicate(table.rows[i], predicate, mut work)? { matched.push(i) }
+        }
+    } else {
+        for i in 0..table.rows.len() { matched.push(i) }
+    }
+    let data = if query_grouped(spec) { query_groups(table, spec, matched, mut work)? }
+        else { query_rows(table, spec, mut matched, mut work)? }
+    QueryResult { tx, data }
+}
+
+/// Integer Sum and Avg share a checked i64 sum. Avg converts the sum to f64 before dividing.
+pub fn query(state: Snapshot, table: str, spec: ViewSpec) -> QueryResult fails { Refusal } {
+    let tx = validate(state)?
+    let .Some(index) = table_index(state, table) else { fail .InvalidRequest }
+    check_view(state.tables[index], spec)?
+    execute_query(state.tables[index], spec, tx)?
+}
+
+pub fn query_view(state: Snapshot, table: str, view_name: str) -> QueryResult fails { Refusal } {
+    let tx = validate(state)?
+    let .Some(index) = table_index(state, table) else { fail .InvalidRequest }
+    let source = state.tables[index]
+    let .Some(saved) = view_index(source, view_name) else { fail .InvalidView { edit_index: .None } }
+    execute_query(source, source.views[saved], tx)?
+}

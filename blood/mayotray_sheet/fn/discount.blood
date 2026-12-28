@@ -1,0 +1,205 @@
+namespace mayotray.sheet
+
+priv fn discount_date(x: f64) -> Option<std.time.Date> {
+    let serial = x.floor()
+    if serial < (std.time.CIVIL_MIN_DAY + UNIX_EPOCH_SERIAL).to_f64() || serial > LAST_DATE_SERIAL.to_f64() {
+        return .None
+    }
+    if serial < 0.0 { return .Some(std.time.civil_from_days(serial.to_i64() - UNIX_EPOCH_SERIAL)) }
+    serial_date(serial.to_i64())
+}
+
+priv fn discount_month_end(d: std.time.Date) -> bool {
+    d.day == std.time.days_in_month(d.year, d.month)
+}
+
+priv fn discount_elapsed(start: std.time.Date, end: std.time.Date) -> f64 {
+    (std.time.days_from_civil(end) - std.time.days_from_civil(start)).to_f64()
+}
+
+priv fn discount_days(start: std.time.Date, end: std.time.Date, basis: i64, full_period: bool) -> f64 {
+    if basis != 0 && basis != 4 { return discount_elapsed(start, end) }
+    let months = (end.year.to_i64() - start.year.to_i64()) * 12 + end.month.to_i64() - start.month.to_i64()
+    let first = std.num.min(start.day.to_i64(), 30)
+    let last = std.num.min(end.day.to_i64(), 30)
+    if basis == 0 {
+        let february_end = start.month == 2 && discount_month_end(start)
+        if february_end { first = 30 }
+        if !full_period && start.day < 30 { last = end.day.to_i64() }
+        if (full_period || february_end) && end.month == 2 && discount_month_end(end) { last = 30 }
+    }
+    (months * 30 + last - first).to_f64()
+}
+
+priv fn discount_actual_year(start: std.time.Date, end: std.time.Date) -> f64 {
+    let years = end.year.to_i64() - start.year.to_i64()
+    let past_anniversary = end.month > start.month || (end.month == start.month && end.day > start.day)
+    if years > 1 || (years == 1 && past_anniversary) {
+        let jan = std.time.Date { year: start.year, month: std.time.Month(1), day: std.time.Day(1) }
+        let next = std.time.Date { year: end.year + 1, ..jan }
+        return discount_elapsed(jan, next) / (years + 1).to_f64()
+    }
+    if std.time.is_leap(start.year) && (years == 0 || start.month <= 2) { return 366.0 }
+    if std.time.is_leap(end.year) && (end.month > 2 || (end.month == 2 && end.day == 29)) { return 366.0 }
+    365.0
+}
+
+priv fn discount_fraction(start: std.time.Date, end: std.time.Date, basis: i64) -> f64 {
+    let year = match basis {
+        1 => discount_actual_year(start, end)
+        3 => 365.0
+        _ => 360.0
+    }
+    discount_days(start, end, basis, false) / year
+}
+
+priv fn discount_shift(date: std.time.Date, months: i64, month_end: bool) -> Option<std.time.Date> {
+    let shifted = std.time.add_months_checked(date, months)?
+    if !month_end { return .Some(shifted) }
+    let last = std.time.days_in_month(shifted.year, shifted.month)
+    .Some(std.time.Date { day: std.time.Day(last), ..shifted })
+}
+
+priv fn discount_accrued(issue: std.time.Date, first: std.time.Date, settlement: std.time.Date,
+                         rate: f64, par: f64, frequency: f64, basis: i64, from_issue: bool, mut work: u64) -> Value fails { Refusal } {
+    if issue >= settlement || rate <= 0.0 || par <= 0.0 { return .Error("#NUM!") }
+    if frequency != 1.0 && frequency != 2.0 && frequency != 4.0 { return .Error("#NUM!") }
+    let months = 12 / frequency.to_i64()
+    let month_end = discount_month_end(first)
+    let .Some(prior) = discount_shift(first, -months, month_end) else { return .Error("#NUM!") }
+    let span = match basis {
+        1 => discount_elapsed(prior, first)
+        3 => 365.0 / frequency
+        _ => 360.0 / frequency
+    }
+    let coupon = prior
+    if from_issue && first < settlement {
+        coupon = first
+        loop {
+            charge(mut work, 1)?
+            let .Some(next) = discount_shift(coupon, months, month_end) else { return .Error("#NUM!") }
+            if next >= settlement { break }
+            coupon = next
+        }
+    }
+    let periods = discount_days(std.num.max(issue, coupon), settlement, basis, false) / span
+    while coupon > issue {
+        charge(mut work, 1)?
+        let .Some(previous) = discount_shift(coupon, -months, month_end) else { return .Error("#NUM!") }
+        if previous < issue {
+            let length = if basis == 2 || basis == 3 { span } else { discount_days(previous, coupon, basis, true) }
+            periods += discount_days(issue, coupon, basis, false) / length
+        } else if from_issue { periods += 1.0 }
+        coupon = previous
+    }
+    finite_number(par * rate / frequency * periods)
+}
+
+priv fn discount_bill(name: str, settlement: std.time.Date, maturity: std.time.Date, days: f64, quote: f64) -> Value {
+    let .Some(limit) = std.time.add_months_checked(settlement, 12) else { return .Error("#NUM!") }
+    if days < 0.0 || maturity > limit || quote <= 0.0 { return .Error("#NUM!") }
+    if name == "TBILLYIELD" {
+        if days == 0.0 { return .Error("#NUM!") }
+        return finite_number((100.0 - quote) * 360.0 / (quote * days))
+    }
+    let price = 1.0 - quote * days / 360.0
+    if name == "TBILLPRICE" {
+        if price < 0.0 { return .Error("#NUM!") }
+        return finite_number(100.0 * price)
+    }
+    if days < 183.0 {
+        let divisor = 360.0 - quote * days
+        if divisor == 0.0 { return .Error("#DIV/0!") }
+        return finite_number(365.0 * quote / divisor)
+    }
+    let year = if days == 366.0 { 366.0 } else { 365.0 }
+    let excess = 2.0 * days - year
+    let a = excess * price / year
+    let b = (1.0 + excess / year) * price
+    let discriminant = b * b - 4.0 * a * (price - 1.0)
+    if a == 0.0 || discriminant < 0.0 { return .Error("#NUM!") }
+    finite_number((discriminant.sqrt() - b) / a)
+}
+
+priv fn discount_maturity(name: str, settlement: std.time.Date, maturity: std.time.Date, issue: std.time.Date,
+                          rate: f64, quote: f64, basis: f64) -> Value {
+    if issue >= settlement || rate < 0.0 || quote < 0.0 || (name == "YIELDMAT" && quote == 0.0) { return .Error("#NUM!") }
+    let elapsed = discount_fraction(issue, settlement, basis.to_i64())
+    let term = if basis == 1.0 {
+        discount_elapsed(issue, maturity) * elapsed / discount_elapsed(issue, settlement)
+    } else {
+        discount_fraction(issue, maturity, basis.to_i64())
+    }
+    let remaining = term - elapsed
+    let redemption = 1.0 + rate * term
+    let accrued = rate * elapsed
+    if name == "PRICEMAT" { return finite_number((redemption / (1.0 + quote * remaining) - accrued) * 100.0) }
+    if remaining == 0.0 { return .Error("#DIV/0!") }
+    finite_number((redemption / (quote / 100.0 + accrued) - 1.0) / remaining)
+}
+
+priv fn discount_simple(name: str, x: f64, y: f64, fraction: f64) -> Value {
+    if x <= 0.0 || y <= 0.0 { return .Error("#NUM!") }
+    match name {
+        "ACCRINTM" => finite_number(x * y * fraction)
+        "PRICEDISC" => finite_number(y * (1.0 - x * fraction))
+        "RECEIVED" => {
+            let divisor = 1.0 - y * fraction
+            if divisor <= 0.0 { return .Error("#NUM!") }
+            finite_number(x / divisor)
+        }
+        _ => {
+            if fraction == 0.0 { return .Error("#DIV/0!") }
+            let gain = if name == "DISC" { 1.0 - x / y } else { y / x - 1.0 }
+            finite_number(gain / fraction)
+        }
+    }
+}
+
+priv fn discount_function(name: str, args: Vec<Arg>, mut work: u64) -> Arg fails { Refusal } {
+    let n = args.len()
+    let valid = match name {
+        "ACCRINT" => n >= 6 && n <= 8
+        "ACCRINTM" => n >= 3 && n <= 5
+        "PRICEMAT" | "YIELDMAT" => n == 5 || n == 6
+        "DISC" | "INTRATE" | "PRICEDISC" | "RECEIVED" | "YIELDDISC" => n == 4 || n == 5
+        "TBILLEQ" | "TBILLPRICE" | "TBILLYIELD" => n == 3
+        _ => false
+    }
+    if !valid { return scalar_arg(.Error("#ERROR!")) }
+    charge(mut work, n)?
+    let parts: [f64; 7] = [0.0, 0.0, 0.0, 1000.0, 0.0, 0.0, 0.0]
+    let from_issue = true
+    for i in 0..n {
+        if args[i].values.len() == 1 && args[i].values[0] is .Text(s) { charge(mut work, s.len())? }
+        if i == 7 {
+            let method = to_bool(finance_scalar(args[i]))
+            let .Bool(flag) = method else { return scalar_arg(method) }
+            from_issue = flag
+            continue
+        }
+        let strict = name != "ACCRINT" && !(name == "ACCRINTM" && i < 4)
+        let value = finance_number(args[i], strict, true)
+        let .Number(x) = value else { return scalar_arg(value) }
+        parts[i] = x
+    }
+    let .Some(start) = discount_date(parts[0]) else { return scalar_arg(.Error("#NUM!")) }
+    let .Some(end) = discount_date(parts[1]) else { return scalar_arg(.Error("#NUM!")) }
+    if name.starts_with("TBILL") {
+        return scalar_arg(discount_bill(name, start, end, parts[1] - parts[0], parts[2]))
+    }
+    if name == "ACCRINT" {
+        let .Some(settlement) = discount_date(parts[2]) else { return scalar_arg(.Error("#NUM!")) }
+        if parts[6] < 0.0 || parts[6] >= 5.0 { return scalar_arg(.Error("#NUM!")) }
+        return scalar_arg(discount_accrued(start, end, settlement, parts[3], parts[4], parts[5].floor(),
+                                           parts[6].to_i64(), from_issue, mut work)?)
+    }
+    let at_maturity = name == "PRICEMAT" || name == "YIELDMAT"
+    let basis = if at_maturity { parts[5] } else { parts[4] }
+    if start >= end || basis <= -1.0 || basis >= 5.0 { return scalar_arg(.Error("#NUM!")) }
+    if at_maturity {
+        let .Some(issue) = discount_date(parts[2]) else { return scalar_arg(.Error("#NUM!")) }
+        return scalar_arg(discount_maturity(name, start, end, issue, parts[3], parts[4], basis))
+    }
+    scalar_arg(discount_simple(name, parts[2], parts[3], discount_fraction(start, end, basis.to_i64())))
+}

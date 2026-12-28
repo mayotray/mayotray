@@ -1,0 +1,304 @@
+namespace mayotray.sheet
+
+priv const BOND_FIRST_SERIAL: i64 = -96439718
+
+@derive(Copy)
+priv struct BondWindow {
+    before: std.time.Date
+    after: std.time.Date
+    count: u64
+}
+
+@derive(Copy)
+priv struct BondTerms {
+    frequency: f64
+    basis: u64
+    months: i64
+    coupon: f64
+    redemption: f64
+}
+
+@derive(Copy)
+priv struct BondFlows {
+    count: u64
+    offset: f64
+    deferred: u64 = 0
+    accrued: f64
+    first: Option<f64> = .None
+}
+
+priv fn bond_shift(date: std.time.Date, months: i64) -> std.time.Date {
+    let shifted = std.time.add_months(date, months)
+    if !discount_month_end(date) { return shifted }
+    let last = std.time.days_in_month(shifted.year, shifted.month)
+    std.time.Date { day: std.time.Day(last), ..shifted }
+}
+
+priv fn bond_days(start: std.time.Date, end: std.time.Date, basis: u64) -> f64 {
+    discount_days(start, end, basis.to_i64(), false)
+}
+
+priv fn bond_window(settled: std.time.Date, maturity: std.time.Date, months: i64) -> BondWindow {
+    let span = (maturity.year - settled.year).to_i64() * 12 + maturity.month.to_i64() - settled.month.to_i64()
+    let count = span / months
+    let candidate = bond_shift(maturity, -count * months)
+    if candidate > settled {
+        let before = bond_shift(maturity, -(count + 1) * months)
+        return BondWindow { before, after: candidate, count: (count + 1).to_u64() }
+    }
+    BondWindow { before: candidate, after: bond_shift(maturity, (1 - count) * months), count: count.to_u64() }
+}
+
+priv fn bond_period(start: std.time.Date, end: std.time.Date, terms: BondTerms) -> f64 {
+    match terms.basis {
+        1 => bond_days(start, end, 1)
+        3 => 365.0 / terms.frequency
+        _ => 360.0 / terms.frequency
+    }
+}
+
+priv fn bond_coupon(name: str, settled: std.time.Date, maturity: std.time.Date, terms: BondTerms, mut work: u64) -> Value fails { Refusal } {
+    let anchor = maturity
+    if name == "COUPDAYS" && terms.basis == 1 {
+        loop {
+            charge(mut work, 1)?
+            let prior = std.time.add_months(anchor, -terms.months)
+            if prior <= settled { break }
+            anchor = prior
+        }
+    }
+    let window = bond_window(settled, anchor, terms.months)
+    let result = match name {
+        "COUPPCD" => (std.time.days_from_civil(window.before) + UNIX_EPOCH_SERIAL).to_f64()
+        "COUPNCD" => (std.time.days_from_civil(window.after) + UNIX_EPOCH_SERIAL).to_f64()
+        "COUPNUM" => window.count.to_f64()
+        "COUPDAYS" => bond_period(window.before, window.after, terms)
+        "COUPDAYBS" => bond_days(window.before, settled, terms.basis)
+        _ if terms.basis == 0 => 360.0 / terms.frequency - bond_days(window.before, settled, 0)
+        _ => bond_days(settled, window.after, terms.basis)
+    }
+    .Number(result)
+}
+
+priv fn bond_regular(settled: std.time.Date, maturity: std.time.Date, terms: BondTerms) -> BondFlows {
+    let window = bond_window(settled, maturity, terms.months)
+    let days = bond_period(window.before, window.after, terms)
+    let elapsed = bond_days(window.before, settled, terms.basis)
+    BondFlows {
+        count: window.count,
+        offset: (days - elapsed) / days,
+        accrued: terms.coupon * (elapsed / days)
+    }
+}
+
+priv fn bond_first_offset(settled: std.time.Date, first: std.time.Date, terms: BondTerms, long: bool, mut work: u64) -> (u64, f64) fails { Refusal } {
+    let window = bond_window(settled, first, terms.months)
+    let days = bond_period(window.before, window.after, terms)
+    let remaining = if long && (terms.basis == 0 || terms.basis == 4) {
+        days - bond_days(window.before, settled, terms.basis)
+    } else { bond_days(settled, window.after, terms.basis) }
+    let periods = window.count - 1
+    if long && !discount_month_end(settled) {
+        let span = (first.year - settled.year).to_i64() * 12 + first.month.to_i64() - settled.month.to_i64()
+        if span == 0 || span % terms.months != 0 {
+            if discount_month_end(first) { periods += 1 }
+        } else if window.before.month == settled.month && settled.day >= 29 {
+            charge(mut work, window.count)?
+            let rolled = settled
+            for _ in 0..window.count { rolled = std.time.add_months(rolled, terms.months) }
+            if rolled < first { periods += 1 }
+        }
+    }
+    (periods, remaining / days)
+}
+
+priv fn bond_odd_first(settled: std.time.Date, maturity: std.time.Date, issued: std.time.Date, first: std.time.Date, terms: BondTerms, mut work: u64) -> Option<BondFlows> fails { Refusal } {
+    if issued >= first || first > maturity { return .None }
+    let regular = bond_window(first, maturity, terms.months)
+    if regular.before != first { return .None }
+    let count = std.num.max(1, regular.count)
+    let prior = bond_shift(first, -terms.months)
+    let long = bond_days(issued, first, terms.basis) >= bond_period(prior, first, terms)
+    let periods = bond_window(issued, first, terms.months).count
+    let offset: f64 = 0.0
+    let deferred: u64 = 0
+    let initial: f64 = 0.0
+    let accrued: f64 = 0.0
+    let end = first
+    charge(mut work, periods)?
+    for i in 1..=periods {
+        let start = if long { std.time.add_months(end, -terms.months) } else { bond_shift(first, -i.to_i64() * terms.months) }
+        let days = bond_period(start, end, terms)
+        if i < periods {
+            initial += 1.0
+        } else if issued < end {
+            initial += bond_days(issued, end, terms.basis) / days
+        }
+        let left = std.num.max(issued, start)
+        let right = std.num.min(settled, end)
+        if right > left { accrued += bond_days(left, right, terms.basis) / days }
+        end = start
+    }
+    if settled < first {
+        let (whole, fraction) = bond_first_offset(settled, first, terms, long, mut work)?
+        deferred = whole
+        offset = fraction
+    } else {
+        if terms.basis == 1 { return .None }
+        if periods == 1 {
+            let remaining = bond_window(settled, maturity, terms.months)
+            count = remaining.count - 1
+            accrued = bond_days(issued, settled, terms.basis) / bond_period(end, first, terms)
+        } else if terms.basis == 0 || terms.basis == 4 {
+            offset = 1.0 - bond_days(first, settled, terms.basis) / (360.0 / terms.frequency)
+        }
+    }
+    .Some(BondFlows { count, offset, deferred, first: .Some(terms.coupon * initial), accrued: terms.coupon * accrued })
+}
+
+priv fn bond_odd_last(settled: std.time.Date, maturity: std.time.Date, last: std.time.Date, terms: BondTerms, quote: f64, inverse: bool, mut work: u64) -> Value fails { Refusal } {
+    if last >= maturity { return .Error("#NUM!") }
+    let window = bond_window(last, maturity, terms.months)
+    charge(mut work, window.count)?
+    let start = last
+    let periods: f64 = 0.0
+    let accrued: f64 = 0.0
+    let remaining: f64 = 0.0
+    for i in 1..=window.count {
+        let end = std.time.add_months(start, terms.months)
+        let right = std.num.min(end, maturity)
+        let days = discount_days(start, end, terms.basis.to_i64(), true)
+        periods += if i < window.count { 1.0 } else { discount_days(start, maturity, terms.basis.to_i64(), true) / days }
+        if settled > end {
+            accrued += 1.0
+        } else if settled > start {
+            accrued += bond_days(start, settled, terms.basis) / days
+        }
+        if right > settled {
+            remaining += bond_days(std.num.max(start, settled), right, terms.basis) / days
+        }
+        start = end
+    }
+    let payment = terms.redemption + terms.coupon * periods
+    let interest = terms.coupon * accrued
+    if inverse {
+        let cost = quote + interest
+        return finite_number((payment - cost) / cost * (terms.frequency / remaining))
+    }
+    finite_number(payment / (1.0 + quote * remaining / terms.frequency) - interest)
+}
+
+priv fn bond_quote(terms: BondTerms, flows: BondFlows, rate: f64, duration: bool, mut work: u64) -> f64 fails { Refusal } {
+    charge(mut work, flows.count + 1)?
+    let per_period = rate / terms.frequency
+    if !duration && flows.first.is_none() && flows.count == 1 {
+        return (terms.redemption + terms.coupon) / (1.0 + per_period * flows.offset) - flows.accrued
+    }
+    let base = 1.0 + per_period
+    let adjust = if flows.first.is_some() { 0.0 } else { 1.0 }
+    let first_time = flows.deferred.to_f64() + flows.offset
+    let final_time = flows.count.to_f64() + first_time - adjust
+    let principal = terms.redemption / finance_pow(base, final_time)
+    let coupons = 0.0
+    let weighted = 0.0
+    for i in 1..=flows.count {
+        let time = (i + flows.deferred).to_f64() + flows.offset - adjust
+        let payment = terms.coupon / finance_pow(base, time)
+        coupons += payment
+        if duration { weighted += time * payment }
+    }
+    if duration {
+        return (weighted + final_time * principal) / (coupons + principal) / terms.frequency
+    }
+    if flows.first is .Some(initial) {
+        return principal + initial / finance_pow(base, first_time) + coupons - flows.accrued
+    }
+    principal + coupons - flows.accrued
+}
+
+priv fn bond_yield(terms: BondTerms, flows: BondFlows, rate: f64, price: f64, mut work: u64) -> Value fails { Refusal } {
+    let guess = rate
+    for _ in 0..100 {
+        let value = bond_quote(terms, flows, guess, false, mut work)?
+        let high = bond_quote(terms, flows, guess + 1e-5, false, mut work)?
+        let low = bond_quote(terms, flows, guess - 1e-5, false, mut work)?
+        let slope = (high - low) / 2e-5
+        if slope == 0.0 || !slope.is_finite() { break }
+        let step = (value - price) / slope
+        guess -= step
+        if guess <= -1.0 || !guess.is_finite() { break }
+        if step.abs() < 1e-8 { return .Number(guess) }
+    }
+    let lower: f64 = -0.9999
+    let upper: f64 = 100.0
+    for _ in 0..100 {
+        let mid = (lower + upper) / 2.0
+        if mid == lower || mid == upper { break }
+        let residual = bond_quote(terms, flows, mid, false, mut work)? - price
+        if residual.abs() < 1e-8 { return .Number(mid) }
+        if residual > 0.0 { lower = mid } else { upper = mid }
+    }
+    .Error("#NUM!")
+}
+
+priv fn bond_date(serial: f64) -> Option<std.time.Date> {
+    let day = serial.floor().to_i64()
+    if day < BOND_FIRST_SERIAL || day > LAST_DATE_SERIAL { return .None }
+    .Some(std.time.civil_from_days(day - UNIX_EPOCH_SERIAL))
+}
+
+priv fn bond_function(name: str, args: Vec<Arg>, mut work: u64) -> Arg fails { Refusal } {
+    let required: u64 = match name {
+        "COUPDAYBS" | "COUPDAYS" | "COUPDAYSNC" | "COUPNCD" | "COUPNUM" | "COUPPCD" => 3
+        "DURATION" | "MDURATION" => 5
+        "PRICE" | "YIELD" => 6
+        "ODDLPRICE" | "ODDLYIELD" => 7
+        "ODDFPRICE" | "ODDFYIELD" => 8
+        _ => return scalar_arg(.Error("#ERROR!"))
+    }
+    if args.len() < required || args.len() > required + 1 { return scalar_arg(.Error("#ERROR!")) }
+    charge(mut work, args.len())?
+    let input: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..args.len() {
+        let value = finance_number(args[i], true, true)
+        let .Number(x) = value else { return scalar_arg(value) }
+        input[i] = x
+    }
+    let frequency = input[required - 1].trunc()
+    let basis = input[required].to_u64()
+    if (frequency != 1.0 && frequency != 2.0 && frequency != 4.0) || basis > 4 || input[0].floor() >= input[1].floor() {
+        return scalar_arg(.Error("#NUM!"))
+    }
+    if name == "COUPDAYS" && basis != 1 {
+        return scalar_arg(.Number((if basis == 3 { 365.0 } else { 360.0 }) / frequency))
+    }
+    let .Some(settled) = bond_date(input[0]) else { return scalar_arg(.Error("#NUM!")) }
+    let .Some(maturity) = bond_date(input[1]) else { return scalar_arg(.Error("#NUM!")) }
+    let index = if required > 6 { required - 4 } else { 2 }
+    let rate = input[index]
+    let quote = input[index + 1]
+    let redemption = if required < 6 { 100.0 } else { input[index + 2] }
+    let terms = BondTerms { frequency, basis, months: 12 / frequency.to_i64(), coupon: 100.0 * rate / frequency, redemption }
+    if required == 3 { return scalar_arg(bond_coupon(name, settled, maturity, terms, mut work)?) }
+    let inverse = name.ends_with("YIELD")
+    if rate < 0.0 || quote < 0.0 || (inverse && quote == 0.0) || redemption <= 0.0 {
+        return scalar_arg(.Error("#NUM!"))
+    }
+    let flows = if required >= 7 {
+        let .Some(odd) = bond_date(input[2]) else { return scalar_arg(.Error("#NUM!")) }
+        if required == 7 {
+            return scalar_arg(bond_odd_last(settled, maturity, odd, terms, quote, inverse, mut work)?)
+        }
+        let .Some(first) = bond_date(input[3]) else { return scalar_arg(.Error("#NUM!")) }
+        let .Some(schedule) = bond_odd_first(settled, maturity, odd, first, terms, mut work)? else {
+            return scalar_arg(.Error("#NUM!"))
+        }
+        schedule
+    } else {
+        bond_regular(settled, maturity, terms)
+    }
+    if inverse { return scalar_arg(bond_yield(terms, flows, rate, quote, mut work)?) }
+    let value = bond_quote(terms, flows, quote, required == 5, mut work)?
+    if name == "MDURATION" { value /= 1.0 + quote / frequency }
+    scalar_arg(finite_number(value))
+}

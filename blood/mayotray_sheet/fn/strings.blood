@@ -1,0 +1,222 @@
+namespace mayotray.sheet
+
+priv fn strings_append(mut out: TextOutput, piece: str) fails { Refusal } {
+    out.length += piece.char_count()
+    if out.length > TEXT_SCALAR_LIMIT { fail .LimitExceeded(.None) }
+    out.text.push(piece)
+}
+
+priv fn strings_arity(name: str) -> (u64, u64) {
+    match name {
+        "CHAR" | "CODE" | "UNICHAR" | "UNICODE" | "ASC" | "CLEAN" | "PROPER" |
+        "T" | "VALUETOTEXT" | "LENB" | "ENCODEURL" => (1, 1)
+        "LEFTB" | "RIGHTB" | "ARRAYTOTEXT" | "DOLLAR" => (1, 2)
+        "FIXED" | "NUMBERVALUE" => (1, 3)
+        "EXACT" | "REPT" | "REGEXTEST" => (2, 2)
+        "FINDB" | "SEARCHB" | "REGEXEXTRACT" => (2, 3)
+        "MIDB" | "REGEXREPLACE" => (3, 3)
+        "REPLACE" | "REPLACEB" => (4, 4)
+        "TEXTBEFORE" | "TEXTAFTER" | "TEXTSPLIT" => (2, 6)
+        "TEXTJOIN" => (3, std.u64.MAX)
+        _ => (0, 0)
+    }
+}
+
+priv fn is_strings(name: str) -> bool {
+    let (min, _) = strings_arity(name)
+    min > 0
+}
+
+priv fn map_strings(name: str) -> bool {
+    name is "CHAR" | "CODE" | "UNICHAR" | "UNICODE" | "CLEAN" | "PROPER" | "ENCODEURL" |
+        "EXACT" | "REPT" | "REPLACE" | "REPLACEB" | "FINDB" | "SEARCHB" | "LEFTB" | "LENB" | "MIDB" | "RIGHTB"
+}
+
+priv fn strings_scalar(arg: Arg) -> view Value fails { TextError } {
+    if arg.values.len() != 1 { fail TextError { code: if arg.reference.is_some() { "#VALUE!" } else { "#N/IMPL!" } } }
+    arg.values[0]
+}
+
+priv fn strings_number(arg: Arg) -> f64 fails { TextError } {
+    let value = strings_scalar(arg)?
+    if value is .Text(s) {
+        if text_value(s) is .Number(n) { return n }
+        fail TextError { code: "#VALUE!" }
+    }
+    text_number(value)?
+}
+
+priv fn strings_bool(arg: Arg) -> bool fails { TextError } {
+    match to_bool(strings_scalar(arg)?) {
+        .Bool(flag) => flag
+        .Error(code) => fail TextError { code }
+        _ => fail TextError { code: "#VALUE!" }
+    }
+}
+
+priv fn strings_input(value: Value, mut work: u64) -> str fails { Refusal, TextError } {
+    if value is .Number(n) {
+        let s = strings_general(n)
+        charge(mut work, s.len())?
+        return s
+    }
+    text_input(value, mut work)?
+}
+
+priv fn strings_read(arg: Arg, mut work: u64) -> str fails { Refusal, TextError } {
+    strings_input(strings_scalar(arg)?, mut work)?
+}
+
+priv fn strings_character(n: f64, unicode: bool) -> Value {
+    let code = n.floor()
+    if code < 1.0 || code > 1114111.0 || (code >= 55296.0 && code <= 57343.0) { return .Error("#VALUE!") }
+    if unicode { return .Text(std.text.from_scalar(code.to_u32())) }
+    if code > 255.0 { return .Error("#VALUE!") }
+    .Text(std.text.from_scalar(std.text.windows_1252_char(code.to_u8())))
+}
+
+priv fn strings_code(s: str, unicode: bool) -> Value {
+    if s.is_empty() { return .Error("#VALUE!") }
+    let c = std.text.decode_char(s, 0).c
+    if unicode || (c > 0 && c < 128) || (c >= 160 && c <= 255) { return .Number(c.to_f64()) }
+    for n in 128..160 {
+        if std.text.windows_1252_char(n.to_u8()) == c { return .Number(n.to_f64()) }
+    }
+    .Error("#VALUE!")
+}
+
+priv fn strings_transform(name: str, s: str) -> Value {
+    let out = ""
+    let first = true
+    for c in s.chars() {
+        if name == "PROPER" {
+            if !std.text.is_alphabetic(c) {
+                out.push_scalar(c)
+                first = true
+            } else {
+                out.push_scalar(if first { std.text.upper_char(c) } else { std.text.lower_char(c) })
+                first = false
+            }
+        } else if name == "ASC" {
+            if c == 0x3000 { out.push(" ") }
+            else if c >= 0xff01 && c <= 0xff5e { out.push_scalar(c - 0xfee0) }
+            else { out.push_scalar(c) }
+        } else if c >= 32 { out.push_scalar(c) }
+    }
+    .Text(out)
+}
+
+priv fn strings_url(s: str) -> Value {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_alnum(b) || b is '-' | '.' | '_' | '~' {
+            out.push_scalar(b.to_u32())
+        } else {
+            out.push("%")
+            std.text.push_hex_u64_upper(mut out, b.to_u64(), 2)
+        }
+        if out.len() >= TEXT_SCALAR_LIMIT { return .Error("#VALUE!") }
+    }
+    .Text(out)
+}
+
+priv fn strings_replace(s: str, args: Vec<Arg>, mut work: u64) -> Value fails { TextError, Refusal } {
+    let start = strings_number(args[1])?.floor()
+    if start < 1.0 { return .Error("#VALUE!") }
+    let count = strings_number(args[2])?.floor()
+    if count < 0.0 { return .Error("#VALUE!") }
+    let replacement = strings_read(args[3], mut work)?
+    let first = scalar_boundary(s, (start - 1.0).min(s.len().to_f64()).to_u64())
+    let end = first + scalar_boundary(s[first..], count.min(s.len().to_f64()).to_u64())
+    let out = TextOutput {}
+    strings_append(mut out, s[0..first])?
+    strings_append(mut out, replacement)?
+    strings_append(mut out, s[end..])?
+    .Text(out.text)
+}
+
+priv fn strings_repeat(s: str, times: f64, mut work: u64) -> Value fails { Refusal } {
+    let count = times.floor()
+    if count < 0.0 || s.len().to_f64() * count > TEXT_SCALAR_LIMIT.to_f64() { return .Error("#VALUE!") }
+    if s.is_empty() { return .Text("") }
+    charge(mut work, s.len() * count.to_u64())?
+    .Text(std.text.repeat(s, count.to_u64()))
+}
+
+priv fn strings_find(name: str, needle: str, args: Vec<Arg>, mut work: u64) -> Value fails { TextError, Refusal } {
+    let s = strings_read(args[1], mut work)?
+    let start = if args.len() == 3 { strings_number(args[2])?.floor() } else { 1.0 }
+    let length = s.char_count().to_f64()
+    if name == "FINDB" && needle.is_empty() && start == length + 1.0 { return .Number(start) }
+    if start < 1.0 || start > length { return .Error("#VALUE!") }
+    let from = scalar_boundary(s, start.to_u64() - 1)
+    let .Some(hit) = text_find(needle, s, from, name == "SEARCHB", mut work)? else { return .Error("#VALUE!") }
+    .Number((s[0..hit].char_count() + 1).to_f64())
+}
+
+priv fn strings_value(name: str, args: Vec<Arg>, mut work: u64) -> Value fails { TextError, Refusal } {
+    match name {
+        "DOLLAR" | "FIXED" => return strings_fixed(name, args, mut work)?
+        "ARRAYTOTEXT" => return strings_array(args, mut work)?
+        "TEXTJOIN" => return strings_join(args, mut work)?
+        "CHAR" | "UNICHAR" => return strings_character(strings_number(args[0])?, name == "UNICHAR")
+        "T" => {
+            if args[0].ranged { return .Text("") }
+            let v = strings_scalar(args[0])?
+            return if v is .Text(_) | .Error(_) { v.to_owned() } else { .Text("") }
+        }
+        "VALUETOTEXT" => {
+            let text = strings_read(args[0], mut work) catch {
+                TextError { code } => code
+                _ => ?
+            }
+            return .Text(text)
+        }
+        _ => {}
+    }
+    let s = strings_read(args[0], mut work)?
+    match name {
+        "REPT" => strings_repeat(s, strings_number(args[1])?, mut work)?
+        "ENCODEURL" => strings_url(s)
+        "PROPER" | "ASC" | "CLEAN" => strings_transform(name, s)
+        "CODE" | "UNICODE" => strings_code(s, name == "UNICODE")
+        "EXACT" => .Bool(s == strings_read(args[1], mut work)?)
+        "REPLACE" | "REPLACEB" => strings_replace(s, args, mut work)?
+        "NUMBERVALUE" => strings_numbervalue(s, args, mut work)?
+        "LENB" => .Number(s.char_count().to_f64())
+        "LEFTB" | "RIGHTB" | "MIDB" => {
+            for i in 1..args.len() {
+                let v = strings_scalar(args[i])?
+                if v is .Bool(_) || (v is .Text(t) && t.trim().ends_with("%")) { return .Error("#VALUE!") }
+            }
+            text_slice(name[0..name.len() - 1], s, args)?
+        }
+        "FINDB" | "SEARCHB" => strings_find(name, s, args, mut work)?
+        _ => .Error("#NAME?")
+    }
+}
+
+priv fn strings_call(name: str, args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { TextError, Refusal } {
+    match name {
+        "TEXTBEFORE" | "TEXTAFTER" => strings_part(name, args, mut work, mut elements)?
+        "TEXTSPLIT" => strings_split(args, mut work, mut elements)?
+        "REGEXTEST" | "REGEXEXTRACT" | "REGEXREPLACE" => strings_regex(name, args, mut work, mut elements)?
+        _ => {
+            let value = strings_value(name, args, mut work)?
+            check_text(value)?
+            scalar_arg(value)
+        }
+    }
+}
+
+priv fn full_strings(name: str, args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    let (min, max) = strings_arity(name)
+    if min == 0 { return scalar_arg(.Error("#NAME?")) }
+    if args.len() < min || args.len() > max { return scalar_arg(.Error("#ERROR!")) }
+    if !table_shapes(args, mut work)? { return scalar_arg(.Error("#VALUE!")) }
+    strings_call(name, args, mut work, mut elements) catch {
+        TextError { code } => scalar_arg(.Error(code))
+        _ => ?
+    }
+}

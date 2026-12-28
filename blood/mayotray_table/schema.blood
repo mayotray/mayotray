@@ -1,0 +1,219 @@
+namespace mayotray.table
+
+priv const TABLE_LIMIT: u64 = 256
+priv const COLUMN_LIMIT: u64 = 256
+priv const OPTION_LIMIT: u64 = 256
+priv const ROW_LIMIT: u64 = 10000
+priv const VIEW_LIMIT: u64 = 256
+priv const WRITE_WORK_LIMIT: u64 = 32000000
+
+priv fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+            c >= '0' && c <= '9' || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+priv fn find_key<T>(items: Vec<T>, key: str, compare: (T, str) -> Ordering) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match compare(items[mid], key) {
+            .Less => { lo = mid + 1 }
+            .Greater => { hi = mid }
+            .Equal => { return .Some(mid) }
+        }
+    }
+    .None
+}
+
+priv fn table_index(state: Snapshot, name: str) -> Option<u64> {
+    find_key(state.tables, name) { t, key => std.text.cmp(t.name, key) }
+}
+
+priv fn column_index(table: Table, name: str) -> Option<u64> {
+    find_key(table.columns, name) { c, key => std.text.cmp(c.name, key) }
+}
+
+priv fn row_index(table: Table, id: str) -> Option<u64> {
+    find_key(table.rows, id) { r, key => std.text.cmp(r.id, key) }
+}
+
+priv fn view_index(table: Table, name: str) -> Option<u64> {
+    find_key(table.views, name) { v, key => std.text.cmp(v.name, key) }
+}
+
+priv fn cell_index(row: Row, name: str) -> Option<u64> {
+    find_key(row.cells, name) { c, key => std.text.cmp(c.column, key) }
+}
+
+priv fn valid_date(value: str) -> bool {
+    (try std.time.parse_date(value)).is_ok()
+}
+
+priv fn valid_value(kind: ColumnType, value: CellValue) -> bool {
+    match (kind, value) {
+        (.Text, .Text(_)) | (.Int64, .Int64(_)) | (.Float64, .Float64(_)) | (.Bool, .Bool(_)) => true
+        (.Date, .Date(date)) => valid_date(date)
+        (.Select(options), .Select(option)) => options.contains(option)
+        (.Ref(_), .Ref(id)) => valid_id(id)
+        _ => false
+    }
+}
+
+priv fn float_sort_key(bits: u64) -> u64 {
+    let sign: u64 = 0x8000000000000000
+    if bits & sign == 0 { bits ^ sign } else { bits ^ std.u64.MAX }
+}
+
+priv fn same_type_order(a: CellValue, b: CellValue) -> Ordering {
+    match (a, b) {
+        (.Text(x), .Text(y)) | (.Date(x), .Date(y)) |
+        (.Select(x), .Select(y)) | (.Ref(x), .Ref(y)) => std.text.cmp(x, y)
+        (.Int64(x), .Int64(y)) => Ord.cmp(x, y)
+        (.Float64(x), .Float64(y)) => Ord.cmp(float_sort_key(x), float_sort_key(y))
+        (.Bool(x), .Bool(y)) => if x == y { .Equal } else if x { .Greater } else { .Less }
+        _ => .Equal
+    }
+}
+
+priv fn raw_value_size(value: CellValue) -> u64 {
+    match value {
+        .Text(s) | .Date(s) | .Select(s) | .Ref(s) => s.len()
+        .Int64(_) | .Float64(_) => 8
+        .Bool(_) => 1
+    }
+}
+
+priv fn charge(mut remaining: u64, amount: u64) fails { Refusal } {
+    if amount > remaining { fail .LimitExceeded { edit_index: .None } }
+    remaining -= amount
+}
+
+priv fn check_schema(state: Snapshot, column: Column, mut bytes: u64) fails { Refusal } {
+    if column.on_delete is .SetNull && (column.required || !(column.kind is .Ref(_))) {
+        fail .InvalidRequest
+    }
+    if column.kind is .Ref(target) && (!valid_id(target) || table_index(state, target).is_none()) {
+        fail .ReferentialIntegrityViolation { edit_index: .None }
+    }
+    if column.kind is .Select(options) {
+        if options.is_empty() { fail .InvalidRequest }
+        if options.len() > OPTION_LIMIT { fail .LimitExceeded { edit_index: .None } }
+        for name in options { charge(mut bytes, name.len() + 1)? }
+        let names = options.clone()
+        names.sort_by { a, b => std.text.cmp(a, b) }
+        for i in 1..names.len() {
+            if names[i - 1] == names[i] { fail .InvalidRequest }
+        }
+    }
+    if column.default is .Some(value) {
+        charge(mut bytes, raw_value_size(value))?
+        check_cell(state, column, value)?
+    }
+}
+
+priv fn check_cell(state: Snapshot, column: Column, value: CellValue) fails { Refusal } {
+    if !valid_value(column.kind, value) { fail .TypeMismatch { edit_index: .None } }
+    if column.kind is .Ref(target) && value is .Ref(id) {
+        let .Some(t) = table_index(state, target) else {
+            fail .ReferentialIntegrityViolation { edit_index: .None }
+        }
+        if row_index(state.tables[t], id).is_none() {
+            fail .ReferentialIntegrityViolation { edit_index: .None }
+        }
+    }
+}
+
+priv fn check_order<T>(items: Vec<T>, key_of: (T) -> view str, mut bytes: u64) fails { Refusal } {
+    for i in 0..items.len() {
+        let name = key_of(items[i])
+        if !valid_id(name) || (i > 0 && std.text.cmp(key_of(items[i - 1]), name) != .Less) {
+            fail .InvalidRequest
+        }
+        charge(mut bytes, name.len() + 1)?
+    }
+}
+
+@derive(Copy)
+priv struct CellIndex { row: u64, cell: u64 }
+
+priv fn check_unique(table: Table, column: Column, mut work: u64) fails { Refusal } {
+    let present: Vec<CellIndex> = []
+    let weight: u64 = 0
+    for i in 0..table.rows.len() {
+        if cell_index(table.rows[i], column.name) is .Some(cell) {
+            present.push(CellIndex { row: i, cell })
+            weight += 1 + raw_value_size(table.rows[i].cells[cell].value) / 16
+        }
+    }
+    if present.len() < 2 { return }
+    let rounds: u64 = 1
+    let n = present.len()
+    while n > 1 {
+        rounds += 1
+        n /= 2
+    }
+    charge(mut work, weight * rounds)?
+    present.sort_by { a, b =>
+        same_type_order(table.rows[a.row].cells[a.cell].value, table.rows[b.row].cells[b.cell].value)
+    }
+    for i in 1..present.len() {
+        let a = present[i - 1]
+        let b = present[i]
+        if table.rows[a.row].cells[a.cell].value == table.rows[b.row].cells[b.cell].value {
+            fail .UniqueViolation { edit_index: .None }
+        }
+    }
+}
+
+priv fn check_content(state: Snapshot, mut work: u64) fails { Refusal } {
+    let bytes = SNAPSHOT_LIMIT
+    let view_bytes = std.bytes.Bytes.new()
+    if state.tables.len() > TABLE_LIMIT { fail .LimitExceeded { edit_index: .None } }
+    check_order(state.tables, { t => t.name }, mut bytes)?
+    for table in state.tables {
+        if table.columns.len() > COLUMN_LIMIT || table.rows.len() > ROW_LIMIT || table.views.len() > VIEW_LIMIT {
+            fail .LimitExceeded { edit_index: .None }
+        }
+        charge(mut work, 1 + table.columns.len() + table.rows.len() * (1 + table.columns.len()) + table.views.len())?
+        check_order(table.columns, { c => c.name }, mut bytes)?
+        check_order(table.rows, { r => r.id }, mut bytes)?
+        check_order(table.views, { v => v.name }, mut bytes)?
+        for column in table.columns {
+            let previous = bytes
+            check_schema(state, column, mut bytes)?
+            charge(mut work, (previous - bytes) / 8)?
+        }
+        for row in table.rows {
+            if row.cells.len() > table.columns.len() { fail .InvalidRequest }
+            check_order(row.cells, { c => c.column }, mut bytes)?
+            for cell in row.cells {
+                let size = raw_value_size(cell.value)
+                charge(mut bytes, size)?
+                charge(mut work, 1 + size / 16)?
+                let .Some(i) = column_index(table, cell.column) else { fail .InvalidRequest }
+                check_cell(state, table.columns[i], cell.value)?
+            }
+            for column in table.columns {
+                if column.required && cell_index(row, column.name).is_none() {
+                    fail .RequiredViolation { edit_index: .None }
+                }
+            }
+        }
+        for column in table.columns {
+            if column.unique { check_unique(table, column, mut work)? }
+        }
+        for view in table.views {
+            check_view(table, view)?
+            view_bytes.clear()
+            json_view(mut view_bytes, view)
+            charge(mut bytes, view_bytes.len())?
+            charge(mut work, 1 + view_bytes.len() / 8)?
+        }
+    }
+}

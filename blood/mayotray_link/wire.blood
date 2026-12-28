@@ -1,0 +1,336 @@
+namespace mayotray.link
+
+@derive(Copy, std.Json)
+priv struct Success<T> { ok: bool, v: u32, value: T }
+
+@derive(std.Json)
+priv struct Failure { code: str, details: Details, ok: bool, v: u32 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Details {
+    @std.Json(omit_empty) link_id: Option<str> = .None
+    @std.Json(omit_empty) path: Option<Vec<str>> = .None
+    @std.Json(omit_empty) tx: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct Info { abi: u32, engine: str, schema: u32 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireRevision { digest: str, engine: str, tx: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+priv struct WireApplied {
+    @std.Json(omit_empty) mapping_version: Option<str> = .None
+    @std.Json(omit_empty) request_id: Option<str> = .None
+    source_rev: WireRevision
+    @std.Json(omit_empty) target_rev: Option<WireRevision> = .None
+    target_tx: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+priv struct WireRetry { attempts: u32, dead_letter: bool, reason: str, source_rev: WireRevision }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct WireCursor {
+    @std.Json(raw) last_applied: str
+    pub link_id: str
+    @std.Json(omit_empty) observed_through: Option<WireRevision> = .None
+    @std.Json(raw) retry: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct WireRegistry { pub cursors: Vec<WireCursor>, pub links: Vec<LinkSpec>, pub schema: u32 }
+
+@derive(Copy, std.Json)
+priv struct Valid { schema: u32 }
+
+@derive(Copy, std.Json)
+priv struct Overlap { overlaps: bool }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WirePlan { deliveries: Vec<Delivery>, source_doc: str, source_rev: WireRevision }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, tag: "kind", rename_all: "camelCase", rename_all_fields: "camelCase")
+priv enum WireOutcome {
+    Applied { target_tx: str, target_rev: Option<WireRevision>, request_id: Option<str>, mapping_version: Option<str> }
+    Deferred { reason: str }
+    DeadLetter { reason: str }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireHead { doc: str, revision: WireRevision }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireMember { digest: str, doc: str, tx: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WireStale {
+    lag: str
+    last_applied: Option<WireApplied>
+    link: LinkSpec
+    retry: Option<WireRetry>
+    source_head: WireRevision
+}
+
+@derive(std.Json)
+priv struct WireSearch { endpoint: Endpoint, revision: WireRevision }
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all_fields: "camelCase", deny_unknown_fields)
+priv enum Request {
+    @std.Json(rename: "info")
+    Info { v: u32 }
+    @std.Json(rename: "link.init")
+    Init { v: u32 }
+    @std.Json(rename: "link.validate")
+    Validate { v: u32, state: WireRegistry, dependencies: Option<Vec<Dependency>> }
+    @std.Json(rename: "link.add")
+    Add {
+        v: u32, state: WireRegistry, link: Option<LinkSpec>, links: Option<Vec<LinkSpec>>,
+        dependencies: Option<Vec<Dependency>>
+    }
+    @std.Json(rename: "link.validateScalar")
+    ValidateScalar { v: u32, scalar: Scalar }
+    @std.Json(rename: "link.remove")
+    Remove { v: u32, state: WireRegistry, link_id: str }
+    @std.Json(rename: "link.setEnabled")
+    SetEnabled { v: u32, state: WireRegistry, link_id: str, enabled: bool, dependencies: Option<Vec<Dependency>> }
+    @std.Json(rename: "link.linksFrom")
+    LinksFrom { v: u32, state: WireRegistry, doc: str }
+    @std.Json(rename: "link.linksTo")
+    LinksTo { v: u32, state: WireRegistry, doc: str }
+    @std.Json(rename: "link.selectorOverlaps")
+    SelectorOverlaps { v: u32, subscription: ElementRef, changed: ElementRef }
+    @std.Json(rename: "link.plan")
+    Plan { v: u32, state: WireRegistry, source_doc: str, source_rev: WireRevision, changes: Vec<ChangedElement>, gap: bool }
+    @std.Json(rename: "link.recordDelivery")
+    RecordDelivery { v: u32, state: WireRegistry, link_id: str, source_rev: WireRevision, outcome: WireOutcome }
+    @std.Json(rename: "link.ackObserved")
+    AckObserved { v: u32, state: WireRegistry, link_id: str, source_rev: WireRevision, changes: Vec<ChangedElement>, gap: bool }
+    @std.Json(rename: "link.checkCut")
+    CheckCut { v: u32, state: WireRegistry, members: Vec<WireMember> }
+    @std.Json(rename: "link.staleTargets")
+    StaleTargets { v: u32, state: WireRegistry, source_heads: Vec<WireHead> }
+    @std.Json(rename: "link.projectSearchEvents")
+    ProjectSearchEvents { v: u32, source_doc: str, source_rev: WireRevision, changes: Vec<ChangedElement> }
+}
+
+priv fn unsigned(text: str) -> u64 fails { LinkRefusal } {
+    let value = std.num.parse_u64(text) catch { _ => fail .InvalidRequest }
+    if "$value" != text { fail .InvalidRequest }
+    value
+}
+
+priv fn from_revision(wire: WireRevision) -> Revision fails { LinkRefusal } {
+    Revision { digest: wire.digest.clone(), engine: wire.engine.clone(), tx: unsigned(wire.tx)? }
+}
+
+priv fn to_revision(revision: Revision) -> WireRevision {
+    WireRevision { digest: revision.digest.clone(), engine: revision.engine.clone(), tx: "${revision.tx}" }
+}
+
+priv fn to_applied(applied: AppliedDelivery) -> WireApplied {
+    WireApplied {
+        source_rev: to_revision(applied.source_rev), target_tx: "${applied.target_tx}",
+        target_rev: applied.target_rev.clone().map { move rev => to_revision(rev) },
+        request_id: applied.request_id.clone(), mapping_version: applied.mapping_version.clone()
+    }
+}
+
+priv fn optional_revision(wire: Option<WireRevision>) -> Option<Revision> fails { LinkRefusal } {
+    if wire is .Some(rev) { return .Some(from_revision(rev)?) }
+    .None
+}
+
+priv fn to_retry(retry: RetryState) -> WireRetry {
+    WireRetry {
+        attempts: retry.attempts, dead_letter: retry.dead_letter,
+        reason: retry.reason.clone(), source_rev: to_revision(retry.source_rev)
+    }
+}
+
+pub fn from_registry(wire: WireRegistry) -> LinkRegistry fails { LinkRefusal, std.json.Bad } {
+    let cursors: Vec<LinkCursor> = []
+    for cursor in wire.cursors {
+        let last_applied: Option<AppliedDelivery> = match std.json.decode<Option<WireApplied>>(cursor.last_applied)? {
+            .None => .None
+            .Some(last) => .Some(AppliedDelivery {
+                source_rev: from_revision(last.source_rev)?, target_tx: unsigned(last.target_tx)?,
+                target_rev: optional_revision(last.target_rev)?, request_id: last.request_id.clone(),
+                mapping_version: last.mapping_version.clone()
+            })
+        }
+        let retry: Option<RetryState> = match std.json.decode<Option<WireRetry>>(cursor.retry)? {
+            .None => .None
+            .Some(failure) => .Some(RetryState {
+                attempts: failure.attempts, dead_letter: failure.dead_letter,
+                reason: failure.reason.clone(), source_rev: from_revision(failure.source_rev)?
+            })
+        }
+        cursors.push(LinkCursor {
+            last_applied, link_id: cursor.link_id.clone(), observed_through: optional_revision(cursor.observed_through)?, retry
+        })
+    }
+    LinkRegistry { cursors, links: wire.links.clone(), schema: wire.schema }
+}
+
+pub fn to_registry(registry: LinkRegistry) -> WireRegistry {
+    let cursors: Vec<WireCursor> = []
+    for cursor in registry.cursors {
+        let last_applied = cursor.last_applied.clone().map { move last => to_applied(last) }
+        let retry = cursor.retry.clone().map { move failure => to_retry(failure) }
+        cursors.push(WireCursor {
+            last_applied: std.json.encode(last_applied), link_id: cursor.link_id.clone(),
+            observed_through: cursor.observed_through.clone().map { move rev => to_revision(rev) }, retry: std.json.encode(retry)
+        })
+    }
+    WireRegistry { cursors, links: registry.links.clone(), schema: registry.schema }
+}
+
+priv fn record(registry: LinkRegistry, id: str, rev: Revision, wire: WireOutcome) -> LinkRegistry fails { LinkRefusal } {
+    match wire {
+        .Applied { target_tx, target_rev, request_id, mapping_version } => {
+            record_delivery(registry, id, rev, .Applied { target_tx: unsigned(target_tx)? },
+                optional_revision(target_rev)?, request_id, mapping_version)?
+        }
+        .Deferred { reason } => record_delivery(registry, id, rev, .Deferred { reason: reason.clone() })?
+        .DeadLetter { reason } => record_delivery(registry, id, rev, .DeadLetter { reason: reason.clone() })?
+    }
+}
+
+priv fn success<T: std.Json>(move value: T) -> str {
+    std.json.encode(Success { ok: true, v: mayotray.abi.VERSION, value })
+}
+
+priv fn refusal(code: str, move details: Details = Details {}) -> str {
+    std.json.encode(Failure { code: code.clone(), details, ok: false, v: mayotray.abi.VERSION })
+}
+
+priv fn array_limit(key: str, _depth: u64) -> u64 {
+    match key {
+        "links" | "cursors" | "dependencies" => LINK_LIMIT
+        "sourceHeads" | "members" => HEAD_LIMIT
+        _ => CHANGE_LIMIT
+    }
+}
+
+priv fn frame_kind(key: str, _depth: u64, kind: std.json.Kind) -> Option<mayotray.abi.FrameError> {
+    if (key is "mode") && !(kind is .Str) { return .Some(.InvalidRequest) }
+    .None
+}
+
+priv fn route(input: [u8]) -> str fails { LinkRefusal, std.json.Bad } {
+    mayotray.abi.preflight(input, mayotray.abi.Limits {
+        depth: .InvalidContainers,
+        array_limit, check_kind: .Some(frame_kind)
+    }) catch {
+        mayotray.abi.FrameError.LimitExceeded { .. } => fail .LimitExceeded
+        _ => fail .InvalidRequest
+    }
+    if std.json.Cursor.new(input).field("v")?.as_u64()? != mayotray.abi.VERSION.to_u64() {
+        fail .UnsupportedVersion
+    }
+    let request = std.json.decode_bytes<Request>(input)?
+    match move request {
+        .Info { .. } => success(Info { abi: mayotray.abi.VERSION, engine: ENGINE, schema: SCHEMA })
+        .Init { .. } => success(to_registry(empty_registry()))
+        .Validate { state, dependencies, .. } => {
+            let registry = from_registry(state)?
+            validate_registry(registry, dependencies ?? [])?
+            success(Valid { schema: registry.schema })
+        }
+        .Add { state, link, links, dependencies, .. } => {
+            let registry = from_registry(state)?
+            let deps: Vec<Dependency> = dependencies ?? []
+            if link is .Some(spec) && links.is_none() {
+                success(to_registry(add_link(registry, spec, deps)?))
+            } else if links is .Some(batch) && link.is_none() {
+                success(to_registry(add_links(registry, batch, deps)?))
+            } else { fail .InvalidRequest }
+        }
+        .ValidateScalar { scalar, .. } => {
+            validate_scalar(scalar)?
+            success(scalar)
+        }
+        .Remove { state, link_id, .. } => success(to_registry(remove_link(from_registry(state)?, link_id)?))
+        .SetEnabled { state, link_id, enabled, dependencies, .. } => {
+            success(to_registry(set_enabled(from_registry(state)?, link_id, enabled, dependencies ?? [])?))
+        }
+        .LinksFrom { state, doc, .. } => success(links_from(from_registry(state)?, doc)?)
+        .LinksTo { state, doc, .. } => success(links_to(from_registry(state)?, doc)?)
+        .SelectorOverlaps { subscription, changed, .. } => {
+            if !valid_element(subscription) || !valid_element(changed) { fail .InvalidRequest }
+            success(Overlap { overlaps: selector_overlaps(subscription, changed) })
+        }
+        .Plan { state, source_doc, source_rev, changes, gap, .. } => {
+            let plan = plan_propagation(from_registry(state)?, source_doc, from_revision(source_rev)?, changes, gap)?
+            success(WirePlan { deliveries: plan.deliveries, source_doc: plan.source_doc, source_rev: to_revision(plan.source_rev) })
+        }
+        .RecordDelivery { state, link_id, source_rev, outcome, .. } => {
+            success(to_registry(record(from_registry(state)?, link_id, from_revision(source_rev)?, outcome)?))
+        }
+        .AckObserved { state, link_id, source_rev, changes, gap, .. } => {
+            success(to_registry(ack_observed(from_registry(state)?, link_id, from_revision(source_rev)?, changes, gap)?))
+        }
+        .CheckCut { state, members, .. } => {
+            let pins: Vec<CutMember> = []
+            for member in move members {
+                pins.push(CutMember { digest: member.digest, doc: member.doc, tx: unsigned(member.tx)? })
+            }
+            success(check_cut(from_registry(state)?, pins)?)
+        }
+        .StaleTargets { state, source_heads, .. } => {
+            let heads: Vec<DocHead> = []
+            for item in source_heads {
+                heads.push(DocHead { doc: item.doc.clone(), revision: from_revision(item.revision)? })
+            }
+            let stale = stale_targets(from_registry(state)?, heads)?
+            let result: Vec<WireStale> = []
+            for item in move stale {
+                result.push(WireStale {
+                    lag: "${item.lag}", last_applied: item.last_applied.map { move last => to_applied(last) },
+                    link: item.link.clone(), retry: item.retry.map { move failure => to_retry(failure) },
+                    source_head: to_revision(item.source_head)
+                })
+            }
+            success(result)
+        }
+        .ProjectSearchEvents { source_doc, source_rev, changes, .. } => {
+            let events = project_search_events(source_doc, from_revision(source_rev)?, changes)?
+            let result: Vec<WireSearch> = []
+            for event in events {
+                result.push(WireSearch { endpoint: event.endpoint.clone(), revision: to_revision(event.revision) })
+            }
+            success(result)
+        }
+    }
+}
+
+pub fn dispatch(input: [u8]) -> str {
+    let frame = route(input) catch {
+        std.json.Bad { .. } | LinkRefusal.InvalidRequest => refusal("InvalidRequest")
+        LinkRefusal.UnsupportedVersion => refusal("UnsupportedVersion")
+        LinkRefusal.LimitExceeded => refusal("LimitExceeded")
+        LinkRefusal.InvalidRegistry => refusal("InvalidRegistry")
+        LinkRefusal.InvalidLink { link_id } => refusal("InvalidLink", link_id: if link_id.is_empty() { .None } else { .Some(link_id) })
+        LinkRefusal.DuplicateLink { link_id } => refusal("DuplicateLink", link_id: .Some(link_id))
+        LinkRefusal.UnknownLink { link_id } => refusal("UnknownLink", link_id: .Some(link_id))
+        LinkRefusal.CycleDetected { path } => refusal("CycleDetected", path: .Some(path))
+        LinkRefusal.RevisionMismatch { tx } => refusal("RevisionMismatch", tx: .Some("$tx"))
+        LinkRefusal.RegressiveDelivery { link_id } => refusal("RegressiveDelivery", link_id: .Some(link_id))
+    }
+    if frame.len() > mayotray.abi.FRAME_LIMIT { return refusal("LimitExceeded") }
+    frame
+}

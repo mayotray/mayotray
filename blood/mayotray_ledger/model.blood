@@ -1,0 +1,139 @@
+namespace mayotray.ledger
+
+pub const ENGINE: str = "mayotray.ledger/1"
+pub const SCHEMA: u32 = 1
+pub const MAX_ACCOUNTS: u64 = 1024
+pub const MAX_ENTRIES: u64 = 4096
+pub const MAX_LINES: u64 = 64
+pub const MAX_CLOSES: u64 = 1024
+pub const MAX_EDITS: u64 = 256
+pub const SNAPSHOT_LIMIT: u64 = 2097152
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Refusal {
+    InvalidRequest
+    UnsupportedVersion
+    EngineMismatch
+    InvalidContext
+    Conflict
+    LimitExceeded
+    InvalidDate
+    InvalidAccount
+    DuplicateAccount
+    UnknownAccount
+    ArchivedAccount
+    InvalidAmount
+    CurrencyMismatch
+    InvalidRate
+    UnbalancedEntry
+    DuplicateEntry
+    UnknownEntry
+    InvalidReversal
+    AlreadyReversed
+    PeriodClosed
+    AppendOnly
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Kind { Asset, Liability, Equity, Income, Expense }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Side { Debit, Credit }
+
+pub fn normal(kind: Kind) -> Side {
+    match kind {
+        .Asset | .Expense => .Debit
+        .Liability | .Equity | .Income => .Credit
+    }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Account {
+    @std.Json(omit_empty) pub archived_at: Option<u64> = .None
+    pub currency: str
+    pub id: str
+    pub kind: Kind
+}
+
+@derive(Copy, Eq, Show)
+pub struct Minor { pub value: i64 }
+
+pub fn minor(value: i64) -> Minor { Minor { value } }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Line {
+    pub account_id: str
+    pub amount: Minor
+    pub currency: str
+    pub side: Side
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Rate {
+    pub base: str
+    pub denominator: Minor
+    pub numerator: Minor
+    pub quote: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Entry {
+    pub date: str
+    pub id: str
+    pub lines: Vec<Line>
+    @std.Json(omit_empty) pub rate: Option<Rate> = .None
+    @std.Json(omit_empty) pub reverses: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Close { pub position: u64, pub through: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Snapshot {
+    pub accounts: Vec<Account>
+    pub closes: Vec<Close>
+    pub engine: str
+    pub entries: Vec<Entry>
+    pub schema: u32
+    pub tx: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "op", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
+pub enum Edit {
+    CreateAccount { id: str, kind: Kind, currency: str }
+    ArchiveAccount { account_id: str }
+    Post { id: str, date: str, lines: Vec<Line>, rate: Option<Rate> }
+    Reverse { id: str, date: str, entry_id: str }
+    ClosePeriod { through: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Named { pub key: str, pub r#namespace: str }
+
+@derive(Eq, Show, std.Json)
+pub struct Element { pub named: Named }
+
+@derive(Eq, Show, std.Json)
+pub struct Change { pub element: Element }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MutationDiff {
+    pub base_tx: str
+    pub changed_inputs: Vec<Change>
+    pub recomputed_dependents: Vec<Change>
+    pub tx: str
+    pub v: u32
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Mutation { pub diff: MutationDiff, pub state: Snapshot }

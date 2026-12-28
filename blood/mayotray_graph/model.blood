@@ -1,0 +1,151 @@
+namespace mayotray.graph
+
+pub const SCHEMA: u32 = 1
+pub const ENGINE: str = "mayotray.graph/1"
+pub const MAX_NODES: u64 = 1024
+pub const MAX_EDGES: u64 = 4096
+pub const MAX_KINDS: u64 = 64
+pub const MAX_EDITS: u64 = 4096
+pub const MAX_DEPTH: u64 = 1024
+pub const MAX_PROPERTIES: u64 = 32
+pub const MAX_ID_BYTES: u64 = 96
+pub const MAX_TEXT_BYTES: u64 = 4096
+pub const MAX_WEIGHT: i64 = 2147483647
+pub const SNAPSHOT_LIMIT: u64 = 2097152
+priv const MAX_SAFE_INTEGER: i64 = 9007199254740991
+priv const PATH_ITEM_LIMIT: u64 = 24000
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Context {
+    pub clock_ms: str
+    pub seed: str
+    pub time_zone: str
+    pub tz_version: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(tag: "kind", rename_all: "camelCase", deny_unknown_fields)
+pub enum PropertyValue {
+    Text { value: str }
+    Int { value: i64 }
+    Bool { value: bool }
+    Null
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Property { pub key: str, pub value: PropertyValue }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Node {
+    pub id: str
+    pub kind: str
+    pub properties: Vec<Property> = []
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Edge {
+    pub from: str
+    pub id: str
+    pub kind: str
+    pub properties: Vec<Property> = []
+    pub to: str
+    pub weight: Option<i64> = .None
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct EdgeConstraint {
+    pub acyclic: bool = false
+    pub kind: str
+    pub source_kinds: Vec<str> = []
+    pub target_kinds: Vec<str> = []
+}
+
+@derive(Eq)
+pub struct Snapshot {
+    pub constraints: Vec<EdgeConstraint>
+    pub ctx: Context
+    pub edges: Vec<Edge>
+    pub engine: str
+    pub nodes: Vec<Node>
+    pub schema: u32
+    pub tx: u64
+}
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "camelCase", deny_unknown_fields)
+pub enum Edit {
+    AddNode { node: Node }
+    UpdateNode { node: Node }
+    DeleteNode { id: str, cascade: Option<bool> }
+    AddEdge { edge: Edge }
+    UpdateEdge { edge: Edge }
+    DeleteEdge { id: str }
+    SetConstraint { constraint: EdgeConstraint }
+    DeleteConstraint { kind: str }
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Change<T> { pub after: Option<T>, pub before: Option<T>, pub id: str }
+
+@derive(Eq, std.Json)
+pub struct Named { pub key: str, pub r#namespace: str }
+
+@derive(Eq, std.Json)
+pub struct Element { pub named: Named }
+
+@derive(Eq, std.Json)
+pub struct Invalidation { pub element: Element }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MutationDiff {
+    pub base_tx: str
+    pub changed_inputs: Vec<Invalidation>
+    pub constraints: Vec<Change<EdgeConstraint>>
+    pub edges: Vec<Change<Edge>>
+    pub nodes: Vec<Change<Node>>
+    pub recomputed_dependents: Vec<Invalidation>
+    pub tx: str
+    pub v: u32
+}
+
+pub struct Mutation { pub diff: MutationDiff, pub state: Snapshot }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Direction { Downstream, Upstream, Both }
+
+@derive(Eq, std.Json)
+pub struct Path { pub edges: Vec<str>, pub nodes: Vec<str> }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Visit { pub distance: u64, pub node_id: str, pub path: Path }
+
+@derive(Eq, std.Json)
+pub struct WeightedPath { pub cost: u64, pub path: Path }
+
+@derive(Eq, std.Json)
+pub struct Lineage { pub ancestors: Vec<Visit>, pub roots: Vec<Visit> }
+
+pub enum Refusal {
+    InvalidRequest
+    InvalidContext
+    UnsupportedVersion
+    EngineMismatch
+    Conflict { head_tx: u64 }
+    UnknownNode { id: str }
+    DuplicateNode { id: str }
+    UnknownEdge { id: str }
+    DuplicateEdge { id: str }
+    ConstraintViolation { id: str }
+    CycleDetected
+    NegativeWeight { id: str }
+    LimitExceeded
+}

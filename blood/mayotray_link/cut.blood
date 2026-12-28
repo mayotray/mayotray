@@ -1,0 +1,54 @@
+namespace mayotray.link
+
+priv fn conflicts(pin: CutMember, revision: Revision) -> bool {
+    pin.tx == revision.tx && pin.digest != revision.digest
+}
+
+priv fn cut_reason(cursor: LinkCursor, source: CutMember, target: CutMember) -> Option<CutReason> {
+    if cursor.observed_through is .Some(observed) && conflicts(source, observed) { return .Some(.DigestMismatch) }
+    if cursor.retry is .Some(retry) && conflicts(source, retry.source_rev) { return .Some(.DigestMismatch) }
+    if cursor.last_applied is .Some(last) {
+        if conflicts(source, last.source_rev) { return .Some(.DigestMismatch) }
+        if last.target_rev is .Some(revision) && conflicts(target, revision) { return .Some(.DigestMismatch) }
+        if source.tx < last.source_rev.tx {
+            if target.tx < last.target_tx { return .Some(.UnknownHistory) }
+            return .Some(.SourceBehind)
+        }
+        if target.tx < last.target_tx { return .Some(.TargetBehind) }
+    }
+    if cursor.retry is .Some(retry) && source.tx >= retry.source_rev.tx {
+        if retry.dead_letter { return .Some(.DeadLetter) }
+        return .Some(.Pending)
+    }
+    if coverage(cursor) is .Some(tx) && source.tx <= tx { return .None }
+    .Some(.Unobserved)
+}
+
+pub fn check_cut(registry: LinkRegistry, members: Vec<CutMember>) -> CutCheck fails { LinkRefusal } {
+    validate_registry(registry)?
+    if members.len() > HEAD_LIMIT { fail .LimitExceeded }
+    let index: Map<str, u64> = Map.new()
+    for i in 0..members.len() {
+        let pin = members[i]
+        if !valid_doc(pin.doc) || !valid_digest(pin.digest) || index.contains(pin.doc) { fail .InvalidRequest }
+        index.insert(pin.doc.clone(), i)
+    }
+    let blockers: Vec<CutBlocker> = []
+    let consistent = true
+    for link in registry.links {
+        if !link.enabled { continue }
+        let source = index.lookup(link.source.doc)
+        let target = index.lookup(link.target.doc)
+        if source.is_none() { blockers.push(CutBlocker { link_id: link.id.clone(), reason: .MissingSource }) }
+        if target.is_none() { blockers.push(CutBlocker { link_id: link.id.clone(), reason: .MissingTarget }) }
+        if source is .Some(s) && target is .Some(t) {
+            let cursor = cursor_for(registry, link.id)
+            if cut_reason(cursor, members[s], members[t]) is .Some(reason) {
+                if reason is .SourceBehind | .UnknownHistory | .DigestMismatch { consistent = false }
+                blockers.push(CutBlocker { link_id: link.id.clone(), reason })
+            }
+        } else { consistent = false }
+    }
+    let settled = blockers.is_empty()
+    CutCheck { blockers, consistent, settled }
+}

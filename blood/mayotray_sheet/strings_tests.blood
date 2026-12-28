@@ -1,0 +1,126 @@
+namespace mayotray.sheet
+
+priv fn strings_expect(name: str, values: Vec<Value>, expected: Value) needs { std.r#test.Asserts } fails { Refusal } {
+    let args: Vec<Arg> = []
+    for value in values { args.push(scalar_arg(value)) }
+    let work: u64 = 0
+    let elements: u64 = 0
+    assert is_strings(name)
+    let result = full_strings(name, args, mut work, mut elements)?
+    assert !result.ranged && result.values.len() == 1
+    check_scalar(name, result.values[0], expected)
+}
+
+test "tier three text registration at the pinned referee input" {
+    for name in ["TEXTSPLIT", "EXACT", "REPT", "REGEXEXTRACT", "REGEXREPLACE", "REGEXTEST", "TEXTAFTER",
+                 "TEXTBEFORE", "TEXTJOIN", "FINDB", "MIDB", "REPLACE", "REPLACEB", "SEARCHB"] {
+        strings_expect(name, [.Number(-90.0)], .Error("#ERROR!"))?
+    }
+    for name in ["ASC", "ARRAYTOTEXT", "CLEAN", "ENCODEURL", "PROPER", "VALUETOTEXT"] {
+        strings_expect(name, [.Number(-90.0)], .Text("-90"))?
+    }
+    for name in ["CHAR", "UNICHAR"] {
+        strings_expect(name, [.Number(-90.0)], .Error("#VALUE!"))?
+    }
+    for name in ["CODE", "UNICODE"] {
+        strings_expect(name, [.Number(-90.0)], .Number(45.0))?
+    }
+    strings_expect("T", [.Number(-90.0)], .Text(""))?
+    strings_expect("NUMBERVALUE", [.Number(-90.0)], .Number(-90.0))?
+    strings_expect("FIXED", [.Number(-90.0)], .Text("-90.00"))?
+    strings_expect("DOLLAR", [.Number(-90.0)], .Text(r"($90.00)"))?
+    strings_expect("LENB", [.Number(-90.0)], .Number(3.0))?
+    strings_expect("LEFTB", [.Number(-90.0)], .Text("-"))?
+    strings_expect("RIGHTB", [.Number(-90.0)], .Text("0"))?
+    assert !is_strings("LEN") && !is_strings("ECMA.CEILING")
+    assert map_strings("REPLACEB") && !map_strings("TEXTSPLIT")
+}
+
+test "legacy and Unicode code points preserve the UTF-8 scalar boundary" {
+    for n in 1..256 {
+        let value = strings_character(n.to_f64(), false)
+        let .Text(s) = value else { fail Refusal.InvalidRequest }
+        check_scalar("CODE(CHAR(n))", strings_code(s, false), .Number(n.to_f64()))
+    }
+    strings_expect("CHAR", [.Number(128.7)], .Text("€"))?
+    strings_expect("CODE", [.Text("€ and more")], .Number(128.0))?
+    strings_expect("UNICHAR", [.Number(128512.0)], .Text("😀"))?
+    strings_expect("UNICODE", [.Text("😀 and more")], .Number(128512.0))?
+    strings_expect("CODE", [.Text("😀")], .Error("#VALUE!"))?
+    strings_expect("UNICODE", [.Text("")], .Error("#VALUE!"))?
+    let invalid_codes: Vec<f64> = [0.0, 55296.0, 57343.0, 1114112.0, 1e99]
+    for n in invalid_codes {
+        strings_expect("UNICHAR", [.Number(n)], .Error("#VALUE!"))?
+    }
+    strings_expect("CLEAN", [.Text("\rhé\tllo\n")], .Text("héllo"))?
+    strings_expect("ASC", [.Text("ＡＺ　１２３！ひ")], .Text("AZ 123!ひ"))?
+    strings_expect("PROPER", [.Text("élÈVE2BOB's ßETA")], .Text("Élève2Bob'S ßeta"))?
+    strings_expect("ENCODEURL", [.Text("a-._~ /é😀")], .Text("a-._~%20%2F%C3%A9%F0%9F%98%80"))?
+    strings_expect("ENCODEURL", [.Text(std.text.repeat(" ", 10923))], .Error("#VALUE!"))?
+}
+
+test "byte aliases follow the non-DBCS locale and text functions propagate errors" {
+    strings_expect("LEFTB", [.Text("é😀a"), .Number(2.0)], .Text("é😀"))?
+    strings_expect("RIGHTB", [.Text("é😀a"), .Number(2.0)], .Text("😀a"))?
+    strings_expect("MIDB", [.Text("é😀a"), .Number(2.0), .Number(1.0)], .Text("😀"))?
+    strings_expect("MIDB", [.Text("x"), .Bool(true), .Number(1.0)], .Error("#VALUE!"))?
+    strings_expect("FINDB", [.Text("a"), .Text("é😀a")], .Number(3.0))?
+    strings_expect("FINDB", [.Text(""), .Text("ab"), .Number(3.0)], .Number(3.0))?
+    strings_expect("SEARCHB", [.Text(""), .Text("ab"), .Number(3.0)], .Error("#VALUE!"))?
+    strings_expect("SEARCHB", [.Text("a~*?"), .Text("😀A*b")], .Number(2.0))?
+    strings_expect("REPLACE", [.Text("é😀a"), .Number(2.0), .Number(1.0), .Text("Χ")], .Text("éΧa"))?
+    strings_expect("REPLACEB", [.Text("abc"), .Number(100.0), .Number(1e80), .Text("Z")], .Text("abcZ"))?
+    strings_expect("REPT", [.Text("é"), .Number(2.5)], .Text("éé"))?
+    strings_expect("REPT", [.Text("é"), .Number(16384.0)], .Error("#VALUE!"))?
+    strings_expect("REPT", [.Text(""), .Number(1e99)], .Text(""))?
+    strings_expect("EXACT", [.Text("abc"), .Text("Abc")], .Bool(false))?
+    strings_expect("EXACT", [.Number(0.1 + 0.2), .Number(0.3)], .Bool(true))?
+    strings_expect("T", [.Error("#REF!")], .Error("#REF!"))?
+    strings_expect("VALUETOTEXT", [.Error("#REF!")], .Text("#REF!"))?
+    strings_expect("VALUETOTEXT", [.Number(1e-7)], .Text("0.0000001"))?
+    strings_expect("VALUETOTEXT", [.Number(1e20)], .Text("1E+20"))?
+    strings_expect("VALUETOTEXT", [.Number(1e-19)], .Text("1E-19"))?
+}
+
+test "number formatting, configurable parsing and strict array serialization" {
+    strings_expect("DOLLAR", [.Number(-1234.567)], .Text(r"($1,234.57)"))?
+    strings_expect("DOLLAR", [.Number(1234.0), .Number(-2.0)], .Text(r"$1,200"))?
+    strings_expect("FIXED", [.Number(1234.567), .Number(2.0), .Bool(true)], .Text("1234.57"))?
+    strings_expect("FIXED", [.Number(1250.0), .Number(-2.0)], .Text("1,300"))?
+    strings_expect("NUMBERVALUE", [.Text(" 1.234,56 %"), .Text(","), .Text(".")], .Number(12.3456))?
+    strings_expect("NUMBERVALUE", [.Text("50%%")], .Number(0.005))?
+    strings_expect("NUMBERVALUE", [.Text("50,1"), .Text(",")], .Error("#VALUE!"))?
+    strings_expect("NUMBERVALUE", [.Text("1.234,5")], .Error("#VALUE!"))?
+    strings_expect("NUMBERVALUE", [.Text("1 2"), .Text("."), .Text("")], .Error("#VALUE!"))?
+    strings_expect("NUMBERVALUE", [.Text("1.2e999")], .Error("#VALUE!"))?
+    strings_expect("ARRAYTOTEXT", [.Text("a\"b"), .Number(1.0)], .Text("\"a\"\"b\""))?
+    let matrix = Arg { height: 2, width: 2, ranged: true, values: [.Number(1.0), .Text("x"), .Bool(false), .Error("#REF!")] }
+    let work: u64 = 0
+    let elements: u64 = 0
+    let invalid = full_strings("FIXED", [matrix.clone()], mut work, mut elements)?
+    check_scalar("array numeric input", invalid.values[0], .Error("#N/IMPL!"))
+    let strict = full_strings("ARRAYTOTEXT", [matrix.clone(), scalar_arg(.Number(1.0))], mut work, mut elements)?
+    check_scalar("strict", strict.values[0], .Text("{1,\"x\";FALSE,#REF!}"))
+    let concise = full_strings("ARRAYTOTEXT", [matrix], mut work, mut elements)?
+    check_scalar("concise", concise.values[0], .Text("1, x, FALSE, #REF!"))
+}
+
+test "delimiter instance direction, end matches, typed fallback, and array splitting" {
+    strings_expect("TEXTAFTER", [.Text("a-X-b-x-c"), .Text("X"), .Number(-1.0), .Number(1.0)], .Text("-c"))?
+    strings_expect("TEXTBEFORE", [.Text("aaaa"), .Text("aa"), .Number(2.0)], .Text("a"))?
+    strings_expect("TEXTBEFORE", [.Text("abc"), .Text(""), .Number(-2.0)], .Text("abc"))?
+    strings_expect("TEXTAFTER", [.Text("abc"), .Text("z"), .Number(-1.0), .Blank, .Number(1.0)], .Text("abc"))?
+    strings_expect("TEXTBEFORE", [.Text("abc"), .Text("z"), .Number(1.0), .Blank, .Blank, .Bool(true)], .Bool(true))?
+    strings_expect("TEXTAFTER", [.Text("a"), .Text("xx")], .Error("#N/A"))?
+    strings_expect("TEXTAFTER", [.Text("a"), .Text("xx"), .Number(1.0)], .Error("#VALUE!"))?
+    strings_expect("TEXTSPLIT", [.Text("a"), .Text("")], .Error("#VALUE!"))?
+    let work: u64 = 0
+    let elements: u64 = 0
+    let delimiters = Arg { width: 2, ranged: true, values: [.Text("X"), .Text(",")] }
+    let split = full_strings("TEXTSPLIT", [scalar_arg(.Text("Ax,,😀;B;")), delimiters, scalar_arg(.Text(";")),
+        scalar_arg(.Bool(true)), scalar_arg(.Number(1.0)), scalar_arg(.Number(7.0))], mut work, mut elements)?
+    assert split.ranged && split.height == 2 && split.width == 2 && elements == 4
+    let joined = full_strings("TEXTJOIN", [scalar_arg(.Text("|")), scalar_arg(.Bool(true)), split], mut work, mut elements)?
+    check_scalar("join", joined.values[0], .Text("A|😀|B|7"))
+    strings_expect("TEXTJOIN", [.Text("."), .Bool(false), .Text(""), .Text("x"), .Text("")], .Text(".x."))?
+}

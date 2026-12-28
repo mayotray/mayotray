@@ -1,0 +1,143 @@
+namespace mayotray.workflow
+
+priv fn context() -> Context {
+    Context { clock_ms: "0", seed: "1", time_zone: "UTC", tz_version: "2026e" }
+}
+
+priv fn purchase() -> Blueprint {
+    Blueprint {
+        id: "purchase",
+        states: [
+            State { id: "open", kind: .Initial },
+            State { id: "paid", kind: .Terminal },
+            State { id: "void", kind: .Cancelled }
+        ],
+        transitions: [
+            Transition {
+                id: "pay", from: "open", to: "paid", required: ["order"],
+                guards: [Guard { field: "cents", op: .Gte, value: .Integer { value: 1000 } }],
+                quorum: .Some(Quorum { k: 2, roles: ["finance"], actors: ["director"], distinct_from_requester: true })
+            },
+            Transition { id: "cancel", from: "open", to: "void" }
+        ]
+    }
+}
+
+priv fn opened() -> Snapshot fails { WorkflowError } {
+    let start: Edit = .Start { id: "po", at_utc: 5, requester: "buyer" }
+    apply(init(context(), purchase())?, "0", context(), [start])?.state
+}
+
+priv fn payment() -> Event {
+    Event {
+        actor: "agent", cause: "purchase", key: "tx", transition: "pay", at_utc: 6,
+        fields: [
+            Field { name: "order", value: .String { value: "PO-1" } },
+            Field { name: "cents", value: .Integer { value: 1000 } }
+        ]
+    }
+}
+
+priv fn submit(event: Event) -> Edit { .Advance { id: "po", event: event.clone() } }
+
+test "blueprint finds unreachable states and reachable cycles with no exit" {
+    let b = purchase()
+    assert validate_blueprint(b)? == "open"
+    b.states.push(State { id: "review", kind: .Intermediate })
+    assert (try validate_blueprint(b)).err() is .Some(.Unreachable { state: "review" })
+    b.transitions.push(Transition { id: "review", from: "open", to: "review" })
+    b.transitions.push(Transition { id: "loop", from: "review", to: "review" })
+    assert (try validate_blueprint(b)).err() is .Some(.DeadEnd { state: "review" })
+    b.transitions.push(Transition { id: "return", from: "review", to: "open" })
+    assert validate_blueprint(b)? == "open"
+    b.transitions.push(Transition { id: "redo", from: "void", to: "open" })
+    assert (try validate_blueprint(b)).err() is .Some(.InvalidBlueprint)
+}
+
+test "witnesses distinguish field absence, type mismatch, quorum and requester" {
+    let s = opened()?
+    let event = payment()
+    let result = try apply(s, "1", context(), [submit(event)])
+    assert result.err() == .Some(.QuorumMissing { actors: ["director"], roles: ["finance"], needed: 2 })
+    event.approvals = [Approval { actor: "buyer", role: .Some("finance"), at_utc: 6 }]
+    assert (try apply(s, "1", context(), [submit(event)])).err() is .Some(.SelfApproval { actor: "buyer" })
+    event.fields[1].value = .String { value: "1000" }
+    assert (try apply(s, "1", context(), [submit(event)])).err() is .Some(.GuardFailed { field: "cents" })
+    event.fields = []
+    assert (try apply(s, "1", context(), [submit(event)])).err() is .Some(.MissingField { field: "order" })
+    assert s.instances[0].log.is_empty()
+}
+
+test "votes are distinct, timestamped, bound to one proposal and replayed on validation" {
+    let s = opened()?
+    let event = payment()
+    event.staged = true
+    let first: Edit = .Approve {
+        id: "po", key: "tx", approval: Approval { actor: "cashier", role: .Some("finance"), at_utc: 7 }
+    }
+    let pending = apply(s, "1", context(), [submit(event), first])?.state
+    assert pending.instances[0].state == "open" && pending.instances[0].status == .Pending
+    let final_vote: Edit = .Approve { id: "po", key: "tx", approval: Approval { actor: "director", at_utc: 8 } }
+    let done = apply(pending, "2", context(), [final_vote])?
+    assert done.state.instances[0].status == .Approved && done.state.instances[0].entered_utc == 8
+    assert done.diff.recomputed_dependents == [change("state", "po"), change("approval", "po")]
+    validate(done.state)?
+    let retry = apply(done.state, "3", context(), [submit(event)])?
+    assert retry.diff.changed_inputs.is_empty()
+    event.cause = "changed"
+    assert (try apply(done.state, "3", context(), [submit(event)])).err() is .Some(.KeyMismatch)
+    let forged = done.state.clone()
+    forged.instances[0].log[0].approvals[1].actor = "cashier"
+    assert (try validate(forged)).err() is .Some(.InvalidSnapshot)
+    assert fork(done.state)?.tx == "0"
+    let restored = transition(done.state, "3", context(), pending)?
+    assert restored.state.tx == "4" && restored.state.instances == pending.instances
+}
+
+test "atomic edges cannot reuse one actor or one role or run backwards" {
+    let s = opened()?
+    let event = payment()
+    event.approvals = [
+        Approval { actor: "director", role: .Some("finance"), at_utc: 7 },
+        Approval { actor: "director", at_utc: 8 }
+    ]
+    assert (try apply(s, "1", context(), [submit(event)])).err() is .Some(.DuplicateApproval { .. })
+    event.approvals[0].actor = "cashier"
+    event.approvals[1].role = .Some("finance")
+    assert (try apply(s, "1", context(), [submit(event)])).err() is .Some(.DuplicateApproval { .. })
+    event.approvals[1].role = .None
+    event.approvals[1].at_utc = 6
+    assert (try apply(s, "1", context(), [submit(event)])).err() is .Some(.InvalidTimestamp)
+    event.approvals[1].at_utc = 9
+    let done = apply(s, "1", context(), [submit(event)])?.state
+    assert done.instances[0].state == "paid"
+    event.key = "another"
+    event.at_utc = 10
+    assert (try apply(done, "2", context(), [submit(event)])).err() is .Some(.InvalidTransition)
+}
+
+test "business time respects partial days, exact shift close and full weeks" {
+    let w = Window { start_minute: 540, end_minute: 1020, weekdays: [.Mo, .Tu, .We, .Th, .Fr] }
+    let friday = DAY + 960 * MINUTE
+    let monday = 4 * DAY + 540 * MINUTE
+    assert deadline(w, friday, 60 * MINUTE) == friday + 60 * MINUTE
+    assert deadline(w, friday, 60 * MINUTE + 1) == monday + 1
+    assert elapsed(w, friday, monday) == 60 * MINUTE
+    let durations: Vec<i64> = [1, 60000, 2400 * MINUTE, 2400 * MINUTE + 1, 365 * DAY]
+    for days in 0..14 {
+        let start = days.to_i64() * DAY + 617 * MINUTE
+        for duration in durations {
+            let due = deadline(w, start, duration)
+            assert elapsed(w, start, due) == duration
+            assert elapsed(w, start, due - 1) == duration - 1
+        }
+    }
+}
+
+test "wire rejects duplicate keys, unknown fields, malformed and fractional inputs" {
+    let refusal = r#"{"code":"InvalidRequest","details":{},"ok":false,"v":1}"#
+    assert dispatch(r#"{"op":"info","v":1,"v":1}"#) == refusal
+    assert dispatch(r#"{"op":"info","v":1,"extra":0}"#) == refusal
+    assert dispatch(r#"{"op":"info","v":1.2}"#) == refusal
+    assert dispatch(r#"{"op":"info","v":1,"extra":"\ud800"}"#) == refusal
+}

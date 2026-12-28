@@ -1,0 +1,153 @@
+namespace mayotray.sheet
+
+priv fn eng_arity(name: str) -> (u64, u64) {
+    match name {
+        "ERFC" | "ERF.PRECISE" | "ERFC.PRECISE" | "BIN2DEC" |
+        "IMABS" | "IMAGINARY" | "IMARGUMENT" | "IMCONJUGATE" | "IMCOS" | "IMCOSH" |
+        "IMCOT" | "IMCSC" | "IMCSCH" | "IMEXP" | "IMLN" | "IMLOG10" | "IMLOG2" |
+        "IMREAL" | "IMSEC" | "IMSECH" | "IMSIN" | "IMSINH" | "IMSQRT" | "IMTAN" => (1, 1)
+        "ERF" | "DELTA" | "GESTEP" | "BIN2HEX" | "BIN2OCT" | "DEC2BIN" | "DEC2HEX" |
+        "DEC2OCT" | "HEX2BIN" | "HEX2DEC" | "HEX2OCT" | "OCT2BIN" | "OCT2DEC" | "OCT2HEX" => (1, 2)
+        "BESSELI" | "BESSELJ" | "BESSELK" | "BESSELY" | "BITAND" | "BITOR" | "BITXOR" |
+        "BITLSHIFT" | "BITRSHIFT" | "IMDIV" | "IMPOWER" | "IMPRODUCT" | "IMSUB" | "IMSUM" => (2, 2)
+        "COMPLEX" => (2, 3)
+        "CONVERT" => (3, 3)
+        _ => (0, 0)
+    }
+}
+
+priv fn is_engineering(name: str) -> bool {
+    let (minimum, _) = eng_arity(name)
+    minimum != 0
+}
+
+priv fn map_engineering(name: str) -> bool {
+    is_engineering(name)
+}
+
+priv fn full_engineering(name: str, args: Vec<Arg>, mut work: u64, mut _elements: u64) -> Arg fails { Refusal } {
+    let (minimum, maximum) = eng_arity(name)
+    if minimum == 0 { return scalar_arg(.Error("#NAME?")) }
+    if args.len() < minimum || args.len() > maximum { return scalar_arg(.Error("#ERROR!")) }
+    for arg in args {
+        if arg.values.len() == 1 && arg.values[0] is .Text(s) { charge(mut work, s.len())? }
+    }
+    if name.starts_with("IM") { return scalar_arg(eng_imaginary(name, args)) }
+    if name.len() == 7 && name.byte(3) == '2' { return scalar_arg(eng_basis(name, args)) }
+    let strict = !name.starts_with("BIT") && name != "COMPLEX" && name != "CONVERT"
+    let first = finance_number(args[0], strict, false)
+    let .Number(x) = first else { return scalar_arg(first) }
+    if name == "CONVERT" { return scalar_arg(eng_convert(x, args)) }
+    let y = 0.0
+    if args.len() > 1 {
+        let second = finance_number(args[1], strict, false)
+        let .Number(n) = second else { return scalar_arg(second) }
+        y = n
+    }
+    scalar_arg(match name {
+        "COMPLEX" => eng_complex(x, y, args)
+        "ERF" | "ERF.PRECISE" => finite_number(if args.len() == 2 { y.erf() - x.erf() } else { x.erf() })
+        "ERFC" | "ERFC.PRECISE" => finite_number(x.erfc())
+        "DELTA" | "GESTEP" => {
+            let a = std.num.parse_f64(std.text.fmt_f64_sci(x, 15)) ?? x
+            let b = std.num.parse_f64(std.text.fmt_f64_sci(y, 15)) ?? y
+            .Number(if a == b || (name == "GESTEP" && a > b) { 1.0 } else { 0.0 })
+        }
+        _ if name.starts_with("BIT") => eng_bits(name, x, y)
+        _ => eng_bessel(name, x, y.trunc(), mut work)?
+    })
+}
+
+priv fn eng_bits(name: str, x: f64, y: f64) -> Value {
+    let limit: u64 = 281474976710655
+    if x != x.trunc() || x < 0.0 || x > limit.to_f64() { return .Error("#NUM!") }
+    let number = x.to_u64()
+    if name == "BITLSHIFT" || name == "BITRSHIFT" {
+        if y.abs() > 53.0 { return .Error("#NUM!") }
+        let shift = y.abs().trunc().to_u64()
+        if (name == "BITLSHIFT") == (y < 0.0) { return .Number((number >> shift).to_f64()) }
+        if number > (limit >> shift) { return .Error("#NUM!") }
+        return .Number((number << shift).to_f64())
+    }
+    if y != y.trunc() || y < 0.0 || y > limit.to_f64() { return .Error("#NUM!") }
+    let other = y.to_u64()
+    let value = match name {
+        "BITAND" => number & other
+        "BITOR" => number | other
+        _ => number ^ other
+    }
+    .Number(value.to_f64())
+}
+
+priv fn eng_radix(code: str) -> u64 {
+    match code {
+        "BIN" => 2
+        "OCT" => 8
+        "HEX" => 16
+        _ => 10
+    }
+}
+
+priv fn eng_modulus(base: u64) -> u64 {
+    match base {
+        2 => 1024
+        8 => 1073741824
+        _ => 1099511627776
+    }
+}
+
+priv fn eng_decode(s: str, base: u64) -> Value {
+    let modulus = eng_modulus(base)
+    let start: u64 = if s.starts_with("+") { 1 } else { 0 }
+    if s.len() == start || (base == 16 && s.len() > 10) { return .Error("#NUM!") }
+    let value: u64 = 0
+    for i in start..s.len() {
+        let c = std.text.ascii_upper(s.byte(i))
+        let digit = if c >= '0' && c <= '9' { c - '0' } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .Error("#NUM!") }
+        if digit.to_u64() >= base { return .Error("#NUM!") }
+        value = value * base + digit.to_u64()
+        if value >= modulus { return .Error("#NUM!") }
+    }
+    .Number(if value >= modulus / 2 { value.to_f64() - modulus.to_f64() } else { value.to_f64() })
+}
+
+priv fn eng_basis(name: str, args: Vec<Arg>) -> Value {
+    let from_base = eng_radix(name[0..3])
+    let to_base = eng_radix(name[4..])
+    let input = if from_base == 2 || from_base == 10 {
+        finance_number(args[0], true, false)
+    } else {
+        to_text(finance_scalar(args[0]))
+    }
+    if input is .Error(_) { return input }
+    let width: u64 = 0
+    if args.len() == 2 && to_base != 10 {
+        let places = finance_number(args[1], true, false)
+        let .Number(p) = places else { return places }
+        if p.trunc() < 1.0 || p.trunc() > 10.0 { return .Error("#NUM!") }
+        width = p.trunc().to_u64()
+    }
+    let decoded: Value = match input {
+        .Number(n) if from_base == 10 => .Number(n.trunc())
+        .Number(n) => {
+            if n < 0.0 || n > 1111111111.0 || n.trunc() != n { return .Error("#NUM!") }
+            eng_decode("${n.to_u64()}", 2)
+        }
+        .Text(s) => eng_decode(s, from_base)
+        _ => .Error("#NUM!")
+    }
+    let .Number(n) = decoded else { return decoded }
+    if to_base == 10 { return decoded }
+    let modulus = eng_modulus(to_base).to_f64()
+    if n < -modulus / 2.0 || n >= modulus / 2.0 { return .Error("#NUM!") }
+    let digits = "0123456789ABCDEF"
+    let raw = if n < 0.0 { (n + modulus).to_u64() } else { n.to_u64() }
+    let result = ""
+    while raw != 0 || result.is_empty() || result.len() < width {
+        let digit = raw % to_base
+        result = "${digits[digit..digit + 1]}$result"
+        raw /= to_base
+    }
+    if width != 0 && result.len() > width && (n >= 0.0 || from_base == 16) { return .Error("#NUM!") }
+    .Text(result)
+}

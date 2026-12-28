@@ -1,0 +1,93 @@
+namespace mayotray.plan
+
+priv struct Axis {
+    calendar: mayotray.calendar.Snapshot
+    dates: Vec<mayotray.calendar.CivilDate>
+    hours: i64
+    open: u8
+    schedule: mayotray.calendar.BusinessSchedule
+    zone: mayotray.calendar.TimeZone
+}
+
+priv fn open_axis(ctx: Context, calendar: Calendar) -> Axis fails { PlanError } {
+    let clock = std.num.parse_i64(ctx.clock_ms) catch { _ => fail .InvalidContext }
+    let seed = std.num.parse_u64(ctx.seed) catch { _ => fail .InvalidContext }
+    if "$clock" != ctx.clock_ms || "$seed" != ctx.seed { fail .InvalidContext }
+    let state = mayotray.calendar.init(mayotray.calendar.Context {
+        clock_ms: clock, seed, time_zone: "UTC", tz_version: ctx.tz_version.clone()
+    }) catch { _ => fail .InvalidContext }
+    if calendar.tzif.len() > 2 * mayotray.calendar.TZIF_LIMIT { fail .LimitExceeded }
+    if !calendar.tzif.is_empty() {
+        let bytes = std.enc.hex_decode_vec(calendar.tzif) catch { _ => fail .InvalidZone }
+        if std.enc.hex_str(bytes) != calendar.tzif || mayotray.calendar.builtin_zone(ctx.time_zone).is_some() {
+            fail .InvalidZone
+        }
+        state.zones.push(mayotray.calendar.ZoneRecord {
+            id: ctx.time_zone.clone(), source: .Tzif { bytes }
+        })
+    }
+    let zone = mayotray.calendar.resolve_zone(state, ctx.time_zone) catch { _ => fail .InvalidZone }
+    state.zones.clear()
+    if calendar.hours_per_day == 0 || calendar.start_hour.to_u32() + calendar.hours_per_day.to_u32() > 23 ||
+        calendar.start.year < 1 || calendar.start.year > 9900 { fail .InvalidCalendar }
+    if calendar.holiday_sets.len() > 16 { fail .LimitExceeded }
+    let count: u64 = 0
+    let names: Vec<str> = []
+    for set in calendar.holiday_sets {
+        count += set.dates.len()
+        if count > 512 { fail .LimitExceeded }
+        names.push(set.id.clone())
+    }
+    for i in 1..calendar.workweek.len() {
+        if calendar.workweek[i - 1] >= calendar.workweek[i] { fail .InvalidCalendar }
+    }
+    state.holiday_sets = calendar.holiday_sets.clone()
+    let schedule = mayotray.calendar.BusinessSchedule { holiday_sets: names, workweek: calendar.workweek.clone() }
+    let day = mayotray.calendar.days_from_civil(calendar.start) catch { _ => fail .InvalidDate }
+    let prior = mayotray.calendar.civil_from_days(day - 1) catch { _ => fail .InvalidDate }
+    let first = mayotray.calendar.add_business_days(state, schedule, prior, 1) catch { _ => fail .InvalidCalendar }
+    Axis { calendar: state, dates: [first], hours: calendar.hours_per_day.to_i64(), open: calendar.start_hour, schedule, zone }
+}
+
+priv fn resolve(axis: Axis, date: mayotray.calendar.CivilDate, hour: u8) -> i64 fails { PlanError } {
+    let local = mayotray.calendar.LocalDateTime { date, hour, millisecond: 0, minute: 0, second: 0 }
+    mayotray.calendar.resolve_local(axis.zone, local, .Reject) catch { _ => fail .InvalidDate }
+}
+
+priv fn work_hour(axis: Axis, value: WorkDate, finish: bool) -> i64 fails { PlanError } {
+    let date = mayotray.calendar.days_from_civil(value.date) catch { _ => fail .InvalidDate }
+    let first = mayotray.calendar.days_from_civil(axis.dates[0]) catch { _ => fail .InvalidDate }
+    if date < first || date - first > (DAY_LIMIT + 513) * 7 { fail .InvalidDate }
+    let days = mayotray.calendar.business_days(axis.calendar, axis.schedule, axis.dates[0], value.date) catch {
+        _ => fail .InvalidCalendar
+    }
+    let next = mayotray.calendar.civil_from_days(date + 1) catch { _ => fail .InvalidDate }
+    let working = mayotray.calendar.business_days(axis.calendar, axis.schedule, value.date, next) catch {
+        _ => fail .InvalidCalendar
+    }
+    let h = value.hour.to_i64() - axis.open.to_i64()
+    if working == 0 || h < 0 || h > axis.hours || (!finish && h == axis.hours) || (finish && h == 0) {
+        fail .InvalidDate
+    }
+    let offset = days.to_i64() * axis.hours + h
+    if offset > DAY_LIMIT * axis.hours { fail .LimitExceeded }
+    let _ = resolve(axis, value.date, value.hour)?
+    offset
+}
+
+priv fn epoch(mut axis: Axis, hour: i64, finish: bool) -> i64 fails { PlanError } {
+    if hour < 0 || hour > DAY_LIMIT * axis.hours { fail .LimitExceeded }
+    let day = (if finish && hour > 0 { hour - 1 } else { hour }) / axis.hours
+    while axis.dates.len() <= day.to_u64() {
+        let next = mayotray.calendar.add_business_days(axis.calendar, axis.schedule, axis.dates[axis.dates.len() - 1], 1) catch {
+            _ => fail .InvalidCalendar
+        }
+        axis.dates.push(next)
+    }
+    resolve(axis, axis.dates[day.to_u64()], axis.open + (hour - day * axis.hours).to_u8())?
+}
+
+priv fn instant(mut axis: Axis, hour: i64, finish: bool) -> Instant fails { PlanError } {
+    let ms = epoch(mut axis, hour, finish)?
+    Instant { hour, ms: "$ms" }
+}

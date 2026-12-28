@@ -1,0 +1,67 @@
+namespace mayotray.doc.docx
+
+priv const SNAPSHOT_PART: str = "word/mayotray.json"
+
+priv fn publication(state: mayotray.doc.Snapshot) -> mayotray.doc.ResolvedAst fails { mayotray.doc.Refusal } {
+    mayotray.doc.render_resolved_ast(state) catch {
+        mayotray.doc.Refusal.InvalidRequest => {
+            for slot in state.doc_slots {
+                if slot.value is .ErrorCode { value } {
+                    let location = mayotray.doc.Location { node_id: "", block_id: "", slot_key: slot.slot_key.clone() }
+                    fail .ErrorValueBlocked { location, error_code: value.clone() }
+                }
+            }
+            fail .InvalidRequest
+        }
+        _ => ?
+    }
+}
+
+pub fn export_docx(state: mayotray.doc.Snapshot, partial: bool = false) -> ExportResult fails { DocxError, mayotray.doc.Refusal } {
+    let ast = publication(state)?
+    write_parts(state, ast, partial)?
+}
+
+priv fn native_snapshot(bytes: [u8]) -> mayotray.doc.Snapshot fails { DocxError } {
+    if bytes.len() > 2097152 { fail .LimitExceeded }
+    mayotray.doc.check_frame(bytes, false) catch { _ => fail .InvalidDocument }
+    std.json.decode_bytes<mayotray.doc.Snapshot>(bytes) catch { _ => fail .InvalidDocument }
+}
+
+priv fn regenerate(snapshot: mayotray.doc.Snapshot) -> ExportResult fails { DocxError } {
+    let ast = publication(snapshot) catch { _ => fail .InvalidDocument }
+    write_parts(snapshot, ast, true)?
+}
+
+priv fn matches(original: Map<str, Vec<u8>>, generated: [u8]) -> bool fails { DocxError } {
+    let parts = open_parts(generated)?
+    if parts.len() != original.len() { return false }
+    for path in parts.keys_view() {
+        let .Some(actual) = original.get_view(path) else { return false }
+        let .Some(expected) = parts.get_view(path) else { return false }
+        if actual != expected { return false }
+    }
+    true
+}
+
+pub fn import_docx(bytes: [u8], partial: bool = false) -> ImportResult fails { DocxError } {
+    let parts = open_parts(bytes)?
+    if parts.get_view(SNAPSHOT_PART) is .Some(data) {
+        if (try native_snapshot(data.view_of())) is .Ok(snapshot) && (try regenerate(snapshot)) is .Ok(generated) {
+            if matches(parts, generated.bytes)? {
+                if !partial && !generated.losses.is_empty() { fail .Unsupported }
+                return ImportResult { snapshot, losses: generated.losses }
+            }
+        }
+        if !partial { fail .Unsupported }
+    }
+    let result = import_parts(parts, partial)?
+    if parts.contains(SNAPSHOT_PART) {
+        loss(mut result.losses, partial, "StaleSnapshot", SNAPSHOT_PART, "Ignored native metadata that did not reproduce the document")?
+    }
+    let _ = mayotray.doc.validate(result.snapshot) catch {
+        mayotray.doc.Refusal.LimitExceeded => fail .LimitExceeded
+        _ => fail .InvalidDocument
+    }
+    result
+}

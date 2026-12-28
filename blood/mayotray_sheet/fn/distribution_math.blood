@@ -1,0 +1,250 @@
+namespace mayotray.sheet
+
+priv const DIST_LOG_SQRT_TAU: f64 = 0.91893853320467274178
+
+priv fn dist_stirling_error(x: f64) -> f64 {
+    let u = 1.0 / (x * x)
+    let tail = 1.0 / 1188.0 + u * (-691.0 / 360360.0 + u / 156.0)
+    (1.0 / 12.0 + u * (-1.0 / 360.0 + u * (1.0 / 1260.0 + u * (-1.0 / 1680.0 + u * tail)))) / x
+}
+
+priv fn dist_lanczos_log(x: f64, wasm: bool) -> f64 {
+    if !wasm { return (x - 1.0).log1p() }
+    let e = (x.to_bits() >> 52).to_f64() - 1023.0
+    let m = std.f64.from_bits((x.to_bits() & 0x000fffffffffffff) | 0x3ff0000000000000)
+    if m > std.f64.sqrt(2.0) {
+        e += 1.0
+        m *= 0.5
+    }
+    let f = m - 1.0
+    let s = f / (m + 1.0)
+    let h = f * f * 0.5
+    let r = 0.0
+    for i in 0..11 { r = s * s * (r + 2.0 / (23.0 - 2.0 * i.to_f64())) }
+    e * 6.931471803691238e-1 - ((h - (s * (h + r) + e * 1.9082149292705877e-10)) - f)
+}
+
+priv fn dist_lanczos(x: f64, wasm: bool) -> f64 {
+    let coefficients: [f64; 10] = [
+        1.05142378581721974210, -3.45687097222016235469, 4.51227709466894823700,
+        -2.98285225323576655721, 1.05639711577126713077, -1.95428773191645869583e-1,
+        1.70970543404441224307e-2, -5.71926117404305781283e-4, 4.63399473359905636708e-6,
+        -2.71994908488607703910e-9
+    ]
+    let sum = 2.48574089138753565546e-5
+    for i in 0..10 { sum += coefficients[i] / (x + i.to_f64()) }
+    let z = x - 0.5
+    sum.ln() + 0.6207822376352452 + z * dist_lanczos_log((z + 10.900511) / std.f64.E, wasm)
+}
+
+priv fn dist_log_gamma(shape: f64) -> f64 {
+    if shape <= 0.0 { return std.f64.NAN }
+    if shape == 1.0 || shape == 2.0 { return 0.0 }
+    if shape < 0.5 { return dist_lanczos(shape + 1.0, true) - shape.ln() }
+    dist_lanczos(shape, true)
+}
+
+priv fn dist_gamma(x: f64) -> f64 {
+    if x == x.trunc() {
+        if x <= 0.0 || x > 171.0 { return std.f64.NAN }
+        let product = 1.0
+        for i in 2..x.to_u64() { product *= i.to_f64() }
+        return product
+    }
+    if x > 0.0 { return dist_log_gamma(x).exp() }
+    let sine = (std.f64.PI * x.rem_euclid(2.0)).sin()
+    std.f64.PI / sine * (-dist_log_gamma(1.0 - x)).exp()
+}
+
+priv fn dist_log_beta(alpha: f64, beta: f64) -> f64 {
+    if alpha == 1.0 { return -beta.ln() }
+    if beta == 1.0 { return -alpha.ln() }
+    let a = alpha
+    let b = beta
+    let shift = 0.0
+    while a < 10.0 {
+        shift += (a + b).ln() - a.ln()
+        a += 1.0
+    }
+    while b < 10.0 {
+        shift += (a + b).ln() - b.ln()
+        b += 1.0
+    }
+    let main = -(a - 0.5) * (b / a).log1p() - (b - 0.5) * (a / b).log1p()
+    main + DIST_LOG_SQRT_TAU - 0.5 * (a + b).ln() + dist_stirling_error(a) +
+        dist_stirling_error(b) - dist_stirling_error(a + b) + shift
+}
+
+priv fn dist_nonzero(x: f64) -> f64 {
+    if x.abs() < 1e-290 { 1e-290 } else { x }
+}
+
+priv fn dist_beta_fraction(a: f64, b: f64, x: f64, mut work: u64) -> f64 fails { Refusal } {
+    let c = 1.0
+    let d = 1.0 / dist_nonzero(1.0 - (a + b) * x / (a + 1.0))
+    let fraction = d
+    for i in 1..=4096 {
+        charge(mut work, 1)?
+        let m = i.to_f64()
+        let t = a + 2.0 * m
+        let even = m * (b - m) * x / ((t - 1.0) * t)
+        d = 1.0 / dist_nonzero(1.0 + even * d)
+        c = dist_nonzero(1.0 + even / c)
+        fraction = fraction * d * c
+        let odd = -(a + m) * (a + b + m) * x / (t * (t + 1.0))
+        d = 1.0 / dist_nonzero(1.0 + odd * d)
+        c = dist_nonzero(1.0 + odd / c)
+        let delta = d * c
+        fraction *= delta
+        if (delta - 1.0).abs() <= std.f64.EPSILON * 0.5 { return fraction }
+    }
+    std.f64.NAN
+}
+
+priv fn dist_beta_cdf(x: f64, a: f64, b: f64, mut work: u64) -> f64 fails { Refusal } {
+    if x <= 0.0 { return 0.0 }
+    if x >= 1.0 { return 1.0 }
+    if x == 0.5 && a == b { return 0.5 }
+    if b == 1.0 { return x.pow(a) }
+    if a == 1.0 { return -(b * (-x).log1p()).expm1() }
+    dist_beta_integral(x, a, b, dist_log_beta(a, b), mut work)?
+}
+
+priv fn dist_beta_integral(x: f64, a: f64, b: f64, log_beta: f64, mut work: u64) -> f64 fails { Refusal } {
+    let factor = (-log_beta + a * x.ln() + b * (1.0 - x).ln()).exp()
+    if x < (a + 1.0) / (a + b + 2.0) {
+        return factor * dist_beta_fraction(a, b, x, mut work)? / a
+    }
+    1.0 - factor * dist_beta_fraction(b, a, 1.0 - x, mut work)? / b
+}
+
+priv fn dist_beta_newton(p: f64, a: f64, b: f64, wasm: bool, mut work: u64) -> f64 fails { Refusal } {
+    let log_beta = dist_lanczos(a, wasm) + dist_lanczos(b, wasm) - dist_lanczos(a + b, wasm)
+    let r = (-(p * p).ln()).sqrt()
+    let z = r - (2.30753 + 0.27061 * r) / (1.0 + (0.99229 + 0.04481 * r) * r)
+    let variance = 1.0 / (9.0 * b)
+    let base = 1.0 - variance + z * variance.sqrt()
+    let q = 2.0 * b * (if wasm { wasm_power(base, 3.0) } else { base.pow(3.0) })
+    let ratio = 2.0 * (2.0 * a + b - 1.0) / q
+    let x = if ratio > 1.0 { 1.0 - 2.0 / (1.0 + ratio) } else { (((p * a).ln() + log_beta) / a).exp() }
+    let exponent = (13.0 + 5.0 / a / a + 1.0 / p.pow(0.2)).trunc().min(30.0)
+    let tolerance = std.f64.pow(10.0, -exponent)
+    for _ in 0..32 {
+        if x <= 0.0 || x >= 1.0 || !x.is_finite() { break }
+        charge(mut work, 1)?
+        let residual = dist_beta_integral(x, a, b, log_beta, mut work)? - p
+        let step = residual * (log_beta + (1.0 - a) * x.ln() + (1.0 - b) * (1.0 - x).ln()).exp()
+        let next = x - step
+        if next == x { return x }
+        if next > 0.0 && next < 1.0 && step * step <= tolerance && step.abs() < x * 1e-6 { return next }
+        x = next
+    }
+    std.f64.NAN
+}
+
+priv fn dist_beta_pdf(x: f64, a: f64, b: f64) -> f64 {
+    if x == 0.0 {
+        return if a == 1.0 { b } else if a > 1.0 { 0.0 } else { std.f64.NAN }
+    }
+    if x == 1.0 {
+        return if b == 1.0 { a } else if b > 1.0 { 0.0 } else { std.f64.NAN }
+    }
+    ((a - 1.0) * x.ln() + (b - 1.0) * (-x).log1p() - dist_log_beta(a, b)).exp()
+}
+
+priv fn dist_normal_cdf(x: f64) -> f64 {
+    0.5 * dist_erfc(-x / std.f64.sqrt(2.0))
+}
+
+priv fn dist_normal_pdf(x: f64) -> f64 {
+    (-(x * x) / 2.0).exp() / std.f64.TAU.sqrt()
+}
+
+priv fn dist_normal_inv(p: f64, mut work: u64) -> f64 fails { Refusal } {
+    if p <= 0.0 || p >= 1.0 { return std.f64.NAN }
+    if p == 0.5 { return 0.0 }
+    let tail = p.min(1.0 - p)
+    let lo = 0.0
+    let hi = 40.0
+    for _ in 0..64 {
+        charge(mut work, 1)?
+        let mid = (lo + hi) * 0.5
+        if mid == lo || mid == hi { break }
+        if 0.5 * (mid / std.f64.sqrt(2.0)).erfc() > tail { lo = mid } else { hi = mid }
+    }
+    if p < 0.5 { -hi } else { hi }
+}
+
+priv fn dist_gamma_tail(x: f64, a: f64, upper: bool, mut work: u64) -> f64 fails { Refusal } {
+    if x == 0.0 { return if upper { 1.0 } else { 0.0 } }
+    if x.is_infinite() { return if upper { 0.0 } else { 1.0 } }
+    if a == 1.0 { return if upper { (-x).exp() } else { -(-x).expm1() } }
+    if a > 1e6 {
+        let z = ((x / a).cbrt() - (1.0 - 1.0 / (9.0 * a))) * (3.0 * a.sqrt())
+        return dist_normal_cdf(if upper { -z } else { z })
+    }
+    let factor = (a * x.ln() - x - dist_log_gamma(a)).exp()
+    if x < a + 1.0 {
+        let term = 1.0
+        let total = term
+        for i in 1..=10000 {
+            charge(mut work, 1)?
+            term *= x / (a + i.to_f64())
+            total += term
+            if term <= total * std.f64.EPSILON {
+                let p = factor / a * total
+                return if upper { 1.0 - p } else { p }
+            }
+        }
+    } else {
+        let b = x + 1.0 - a
+        let c = 1e290
+        let d = 1.0 / b
+        let fraction = d
+        for i in 1..=10000 {
+            charge(mut work, 1)?
+            let k = i.to_f64()
+            let r = k * (a - k)
+            b += 2.0
+            d = 1.0 / dist_nonzero(b + r * d)
+            c = dist_nonzero(b + r / c)
+            let delta = d * c
+            fraction *= delta
+            if (delta - 1.0).abs() <= 1e-15 {
+                let q = factor * fraction
+                return if upper { q } else { 1.0 - q }
+            }
+        }
+    }
+    std.f64.NAN
+}
+
+priv fn dist_quantile(p: f64, a: f64, beta: f64, mut work: u64) -> f64 fails { Refusal } {
+    if p == 0.0 { return 0.0 }
+    if p <= 0.0 || p >= 1.0 { return std.f64.NAN }
+    if beta != 0.0 && p * p == 0.0 { return std.f64.NAN }
+    if p <= 0.5 && a >= 0.5 && a <= 80.0 && beta >= 0.5 && beta <= 1.0 {
+        let root = dist_beta_newton(p, a, beta, std.os.target() is .Wasm, mut work)?
+        if root.is_finite() { return root }
+    }
+    let lo: u64 = 0
+    let hi = if beta == 0.0 { std.f64.MAX.to_bits() } else { std.f64.to_bits(1.0) }
+    while hi - lo > 1 {
+        charge(mut work, 1)?
+        let mid = lo + (hi - lo) / 2
+        let x = std.f64.from_bits(mid)
+        let upper = p > 0.5
+        let probability = if beta == 0.0 {
+            dist_gamma_tail(x, a, upper, mut work)?
+        } else if upper {
+            dist_beta_cdf(1.0 - x, beta, a, mut work)?
+        } else {
+            dist_beta_cdf(x, a, beta, mut work)?
+        }
+        if !probability.is_finite() { return std.f64.NAN }
+        let target = if upper { 1.0 - p } else { p }
+        if probability == target { return x }
+        if (probability < target) != upper { lo = mid } else { hi = mid }
+    }
+    std.f64.from_bits(hi)
+}

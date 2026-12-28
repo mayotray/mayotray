@@ -1,0 +1,112 @@
+namespace mayotray.doc.docx
+
+priv const MAX_XML_BYTES: u64 = mayotray.ooxml.MAX_XML_BYTES
+priv const OFFICE_MIME: str = "application/vnd.openxmlformats-officedocument"
+priv const PACKAGE_MIME: str = "application/vnd.openxmlformats-package"
+
+priv struct ImportPolicy {
+    partial: bool
+    losses: Vec<Loss> = []
+}
+
+priv fn dropped(mut policy: ImportPolicy, code: str, path: str, detail: str) fails { DocxError } {
+    loss(mut policy.losses, policy.partial, code, path, detail)?
+}
+
+priv fn package_error(e: mayotray.ooxml.Error) -> DocxError {
+    match e {
+        .InvalidZip => .InvalidZip
+        .InvalidPath => .InvalidPath
+        .LimitExceeded => .LimitExceeded
+        .MissingPart => .MissingPart
+        .InvalidXml => .InvalidXml
+        .InvalidPackage => .InvalidDocument
+        .Unsupported => .Unsupported
+    }
+}
+
+priv fn zip_failure(e: zip.Error) -> DocxError {
+    package_error(mayotray.ooxml.zip_error(e))
+}
+
+pub fn open_parts(bytes: [u8]) -> Map<str, Vec<u8>> fails { DocxError } {
+    mayotray.ooxml.open_parts(bytes) catch { e => fail package_error(e) }
+}
+
+priv fn role(content: str) -> str {
+    if content == "$PACKAGE_MIME.relationships+xml" { return "rels" }
+    if content == "$PACKAGE_MIME.core-properties+xml" { return "core" }
+    if content == "$OFFICE_MIME.extended-properties+xml" { return "extended-properties" }
+    if content == "$OFFICE_MIME.theme+xml" { return "theme" }
+    if content == "$OFFICE_MIME.wordprocessingml.document.main+xml" { return "officeDocument" }
+    if content == "application/vnd.ms-word.stylesWithEffects+xml" { return "stylesWithEffects" }
+    if content == "application/xml" { return "customXml" }
+    if content == "$OFFICE_MIME.customXmlProperties+xml" { return "customXmlProps" }
+    for kind in ["styles", "settings", "webSettings", "numbering", "fontTable"] {
+        if content == "$OFFICE_MIME.wordprocessingml.$kind+xml" { return kind.clone() }
+    }
+    if content is "image/png" | "image/jpeg" { return "image" }
+    "unknown"
+}
+
+priv fn permitted_edge(source: str, kind: str, uri: str) -> bool {
+    if source == "" {
+        if kind == "core" { return uri == "$PACKAGE_REL/metadata/core-properties" }
+        if kind == "image" { return uri == "$PACKAGE_REL/metadata/thumbnail" }
+        return (kind is "officeDocument" | "extended-properties") && uri == "$OFFICE_REL/$kind"
+    }
+    if kind == "snapshot" { return source == "officeDocument" && uri == "https://mayotray.dev/doc/snapshot" }
+    if kind == "stylesWithEffects" {
+        return source == "officeDocument" && uri == "http://schemas.microsoft.com/office/2007/relationships/stylesWithEffects"
+    }
+    if uri != "$OFFICE_REL/$kind" { return false }
+    if source == "customXml" { return kind == "customXmlProps" }
+    source == "officeDocument" && kind is "styles" | "numbering" | "settings" | "webSettings" | "fontTable" | "theme" | "customXml"
+}
+
+priv fn index_package(parts: Map<str, Vec<u8>>, mut policy: ImportPolicy) -> mayotray.ooxml.PackageIndex fails { DocxError } {
+    let package_policy = mayotray.ooxml.ImportPolicy { partial: policy.partial }
+    let index = mayotray.ooxml.index_package(.Word, role, permitted_edge, parts, mut package_policy) catch { e => fail package_error(e) }
+    for item in package_policy.losses {
+        policy.losses.push(Loss { code: item.code.clone(), detail: item.detail.clone(), location: item.location.clone() })
+    }
+    let .Some(main) = related(index, "", "officeDocument")? else { fail .MissingPart }
+    if main != "word/document.xml" { fail .InvalidDocument }
+    for path in index.roles.keys_view() {
+        let kind = index.roles.get(path) ?? ""
+        if !(kind is "rels" | "unknown") && !index.targets.contains(path) {
+            dropped(mut policy, "OrphanPart", path, "Unreferenced $kind part")?
+        }
+        let root = match kind {
+            "core" => "cp:coreProperties"
+            "extended-properties" => "ep:Properties"
+            "theme" => "a:theme"
+            "styles" | "stylesWithEffects" => "w:styles"
+            "fontTable" => "w:fonts"
+            "settings" | "webSettings" => "w:$kind"
+            _ => ""
+        }
+        if kind == "officeDocument" && path == main || kind == "numbering" && index.targets.contains(path) { continue }
+        if !root.is_empty() || kind is "customXml" | "customXmlProps" | "officeDocument" || std.text.ascii_lower_str(path).ends_with(".xml") {
+            let doc = document(parts, path, root)?
+            if kind == "customXml" && (doc.nodes[0].name != "b:Sources" || doc.nodes.len() > 1 || !doc.nodes[0].text.trim().is_empty()) {
+                dropped(mut policy, "CustomXml", path, "Dropped a custom XML data store")?
+            }
+            if kind == "settings" && child(doc, 0, "w:trackRevisions")?.is_some() {
+                dropped(mut policy, "Revisions", path, "Change tracking settings were not imported")?
+            }
+            if kind is "styles" | "stylesWithEffects" {
+                for i in 0..doc.nodes.len() {
+                    if doc.nodes[i].name is "w:vanish" | "w:webHidden" | "w:ins" | "w:del" | "w:rPrChange" | "w:pPrChange" {
+                        unsupported(doc, i, mut policy)?
+                    }
+                }
+            }
+        }
+    }
+    index
+}
+
+priv fn related(index: mayotray.ooxml.PackageIndex, source: str, kind: str) -> Option<str> fails { DocxError } {
+    mayotray.ooxml.related(index, source, kind) catch { e => fail package_error(e) }
+}

@@ -1,0 +1,243 @@
+namespace mayotray.csv
+
+priv const MAX_SHEET_TABS: u64 = 256
+priv const MAX_NAME_WORK: u64 = 16777216
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+priv struct SheetWire {
+    schema: u32
+    engine: str
+    tx: str
+    calc_tx: str
+    ctx: mayotray.sheet.JsonContext
+    locale: str
+    date_system: str
+    sheets: Vec<mayotray.sheet.Sheet>
+    names: Vec<mayotray.sheet.Name>
+    cells: Vec<SheetCell>
+    spills: Vec<mayotray.sheet.Spill>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+priv struct SheetCell {
+    sheet_id: u32
+    row: u32
+    col: u32
+    kind: mayotray.sheet.Kind
+    @std.Json(raw) input: str
+    @std.Json(raw) value: str
+    @std.Json(raw) anchor: str
+}
+
+@derive(Copy)
+priv struct SheetAdmission {}
+
+impl mayotray.sheet.CellEvaluator<u32, u32> for SheetAdmission {
+    fn compile_cell(
+        _e: SheetAdmission, input: str, _addr: mayotray.sheet.Addr,
+        sheets: Vec<mayotray.sheet.Sheet>, names: Vec<mayotray.sheet.Name>
+    ) -> mayotray.sheet.CellProgram<u32> fails { mayotray.sheet.Refusal } {
+        let source = mayotray.sheet.compile_formula(input, sheets, names, "tier3_full")?
+        mayotray.sheet.CellProgram { kind: source.kind, mentions: [], plan: 0 }
+    }
+
+    fn start_cell(_e: SheetAdmission, move _plan: u32, _addr: mayotray.sheet.Addr, _ctx: mayotray.sheet.Ctx, _tx: u64) -> u32 {
+        0
+    }
+
+    fn step_cell(
+        _e: SheetAdmission, mut _frame: u32, _answer: Option<mayotray.sheet.Value>,
+        _spills: Vec<mayotray.sheet.Spill>, _occupied: Vec<mayotray.sheet.Addr>
+    ) -> mayotray.sheet.Step fails { mayotray.sheet.Refusal } {
+        fail .NotImplemented
+    }
+}
+
+priv fn validate_sheet(book: mayotray.sheet.Snapshot) fails { Error } {
+    if book.sheets.len() > MAX_SHEET_TABS { fail invalid("LimitExceeded") }
+    if !book.names.is_empty() {
+        let bytes: u64 = 0
+        for item in book.names { bytes += item.name.len() + item.formula.len() }
+        let programs = book.names.len()
+        for cell in book.cells { if cell.kind == .Formula { programs += 1 } }
+        if bytes * programs > MAX_NAME_WORK { fail invalid("LimitExceeded") }
+    }
+    let _ = mayotray.sheet.store_validate(SheetAdmission {}, book) catch {
+        mayotray.sheet.Refusal.LimitExceeded { .. } => fail invalid("LimitExceeded")
+        _ => fail invalid("InvalidSnapshot")
+    }
+}
+
+priv fn sheet_bounds(height: u64, width: u64) fails { Error } {
+    if height == 0 || width == 0 { fail invalid("EmptyGrid") }
+    if height > MAX_ROWS || width > MAX_COLS || height * width > MAX_CELLS { fail invalid("LimitExceeded") }
+}
+
+priv fn sheet_literal(row: u64, col: u64, text: str) -> mayotray.sheet.Cell {
+    mayotray.sheet.Cell {
+        sheet_id: 1, row: row.to_u32(), col: col.to_u32(), kind: .Literal,
+        input: .Some("'$text"), value: .Text(text.clone()), anchor: .None
+    }
+}
+
+pub fn import_sheet(rows: Vec<Vec<str>>, ctx: str, sheet_name: str) -> str fails { Error } {
+    let context = std.json.decode<mayotray.sheet.JsonContext>(ctx) catch { _ => fail invalid("InvalidContext") }
+    let decoded = context.decode() catch { _ => fail invalid("InvalidContext") }
+    let book = mayotray.sheet.init([], decoded) catch { _ => fail invalid("InvalidContext") }
+    book.sheets[0].name = sheet_name.clone()
+    validate_sheet(book) catch { _ => fail invalid("InvalidSheet") }
+    let height = rows.len()
+    let width = if rows.is_empty() { 0 } else { rows[0].len() }
+    sheet_bounds(height, width)?
+    let last_row = false
+    let last_col = false
+    let bytes: u64 = 0
+    for r in 0..height {
+        if rows[r].len() != width { fail invalid("RaggedRow") }
+        for c in 0..width {
+            let field = rows[r][c]
+            if field.is_empty() { continue }
+            if field.len() > MAX_FIELD || field.len() > MAX_BYTES - bytes { fail invalid("LimitExceeded") }
+            bytes += field.len()
+            book.cells.push(sheet_literal(r + 1, c + 1, field))
+            if r + 1 == height { last_row = true }
+            if c + 1 == width { last_col = true }
+        }
+    }
+    if (height > 1 && !last_row) || (width > 1 && !last_col) {
+        book.cells.push(sheet_literal(height, width, ""))
+    }
+    validate_sheet(book)?
+    let state = std.json.encode(mayotray.sheet.json_state(book))
+    try {
+        std.text.from_utf8_slice(std.json.Cursor.new(state).field("state")?.raw()?)?
+    } catch { _ => fail invalid("InvalidSnapshot") }
+}
+
+priv fn sheet_revision(text: str) -> u64 fails { Error } {
+    let tx = std.num.parse_u64(text) catch { _ => fail invalid("InvalidSnapshot") }
+    if "$tx" != text { fail invalid("InvalidSnapshot") }
+    tx
+}
+
+priv fn sheet_value(raw: str) -> mayotray.sheet.Value fails { Error } {
+    let p = std.json.Pull.new(raw)
+    try {
+        p.enter_array()?
+        if p.next_elem_kind()?.is_none() { fail invalid("InvalidSnapshot") }
+        let tag = p.read_str()?
+        let payload = p.next_elem_kind()?
+        if tag == "blank" && payload.is_none() { return .Blank }
+        if payload.is_none() { fail invalid("InvalidSnapshot") }
+        let result: mayotray.sheet.Value = match tag {
+            "boolean" => .Bool(p.read_bool()?)
+            "text" => .Text(p.read_str()?)
+            "error" => .Error(p.read_str()?)
+            "number" => {
+                let bits = p.read_str()?
+                if bits.len() != 16 || !std.enc.is_lower_hex(bits) { fail invalid("InvalidSnapshot") }
+                let bytes = std.enc.hex_decode_vec(bits)?
+                .Number(std.f64.from_bits(std.bytes.load_u64_be(bytes, 0)))
+            }
+            _ => fail invalid("InvalidSnapshot")
+        }
+        if p.next_elem_kind()?.is_some() { fail invalid("InvalidSnapshot") }
+        result
+    } catch { _ => fail invalid("InvalidSnapshot") }
+}
+
+priv fn sheet_snapshot(snapshot: str) -> mayotray.sheet.Snapshot fails { Error } {
+    if snapshot.len() > mayotray.sheet.SNAPSHOT_LIMIT { fail invalid("LimitExceeded") }
+    let wire = std.json.decode<SheetWire>(snapshot) catch { _ => fail invalid("InvalidSnapshot") }
+    let ctx = wire.ctx.decode() catch { _ => fail invalid("InvalidContext") }
+    let cells: Vec<mayotray.sheet.Cell> = []
+    for cell in wire.cells {
+        let input = std.json.decode<Option<str>>(cell.input) catch { _ => fail invalid("InvalidSnapshot") }
+        let anchor = std.json.decode<Option<mayotray.sheet.Addr>>(cell.anchor) catch { _ => fail invalid("InvalidSnapshot") }
+        let value = sheet_value(cell.value)?
+        if cell.kind == .Literal && input is .Some(text) {
+            let src = mayotray.sheet.compile_formula(text, [], [], "tier3_full") catch { _ => fail invalid("InvalidSnapshot") }
+            if src.kind != .Literal || src.plan.nodes.len() != 1 { fail invalid("InvalidSnapshot") }
+            let .Literal(v) = src.plan.nodes[0] else { fail invalid("InvalidSnapshot") }
+            if std.json.encode(mayotray.sheet.json_value(v)) != std.json.encode(mayotray.sheet.json_value(value)) {
+                fail invalid("InvalidSnapshot")
+            }
+        }
+        cells.push(mayotray.sheet.Cell {
+            sheet_id: cell.sheet_id, row: cell.row, col: cell.col, kind: cell.kind, input, anchor, value
+        })
+    }
+    let book = mayotray.sheet.Snapshot {
+        schema: wire.schema, engine: wire.engine, tx: sheet_revision(wire.tx)?, calc_tx: sheet_revision(wire.calc_tx)?,
+        ctx, locale: wire.locale, date_system: wire.date_system, sheets: wire.sheets,
+        names: wire.names, cells, spills: wire.spills
+    }
+    validate_sheet(book)?
+    book
+}
+
+priv fn sheet_field(cell: mayotray.sheet.Cell, mut losses: Vec<Loss>, partial: bool) -> str fails { Error } {
+    let location = "sheet:${cell.sheet_id}/R${cell.row}C${cell.col}"
+    if cell.kind == .Formula {
+        let detail = if cell.value is .Error(code) { "Formula omitted; stored error $code cannot be emitted" }
+            else { "Formula omitted; using stored result without recalculation" }
+        disclose(mut losses, partial, "FormulaCache", location, detail)?
+    }
+    match cell.value {
+        .Blank => ""
+        .Bool(b) => if b { "TRUE" } else { "FALSE" }
+        .Text(s) => s.clone()
+        .Number(n) => {
+            let text = ""
+            std.text.push_f64_shortest_compact(mut text, n)
+            text
+        }
+        .Error(code) => {
+            disclose(mut losses, partial, "CellError", location, "Error $code replaced by an empty field")?
+            ""
+        }
+    }
+}
+
+pub fn export_sheet(snapshot: str, sheet_name: str, partial: bool) -> Grid fails { Error } {
+    let book = sheet_snapshot(snapshot)?
+    let id: u32 = 0
+    for tab in book.sheets {
+        if sheet_name.is_empty() || tab.name == sheet_name {
+            id = tab.sheet_id
+            break
+        }
+    }
+    if id == 0 { fail invalid("InvalidSheet") }
+    let height: u64 = 1
+    let width: u64 = 1
+    for cell in book.cells {
+        if cell.sheet_id != id { continue }
+        height = std.num.max(height, cell.row.to_u64())
+        width = std.num.max(width, cell.col.to_u64())
+    }
+    sheet_bounds(height, width)?
+    let losses: Vec<Loss> = []
+    for tab in book.sheets {
+        if tab.sheet_id != id {
+            disclose(mut losses, partial, "OmittedSheet", "sheet:${tab.sheet_id}", "Sheet ${tab.name} omitted")?
+        }
+    }
+    for item in book.names {
+        disclose(mut losses, partial, "DefinedName", "name:${item.name}", "Defined name omitted")?
+    }
+    for spill in book.spills {
+        if spill.sheet_id == id {
+            disclose(mut losses, partial, "Spill", "sheet:$id/R${spill.row}C${spill.col}",
+                "Spill of ${spill.height} rows by ${spill.width} columns flattened")?
+        }
+    }
+    let rows = Vec.filled<Vec<str>>(height, Vec.filled<str>(width, ""))
+    for cell in book.cells {
+        if cell.sheet_id != id { continue }
+        rows[cell.row.to_u64() - 1][cell.col.to_u64() - 1] = sheet_field(cell, mut losses, partial)?
+    }
+    Grid { rows, losses }
+}

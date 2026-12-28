@@ -1,0 +1,182 @@
+namespace mayotray.sheet
+
+priv fn database_range(width: u64, move values: Vec<Value>) -> Arg {
+    let height = values.len() / width
+    let rect = Mention { first: sample_addr(1, 1), last: sample_addr(height.to_u32(), width.to_u32()) }
+    Arg { height, width, values, ranged: true, reference: .Some(rect) }
+}
+
+priv fn database_args(db: Arg, field: Arg, criteria: Arg) -> Vec<Arg> {
+    [db.clone(), field.clone(), criteria.clone()]
+}
+
+priv fn database_expect(name: str, args: Vec<Arg>, expected: Value) needs { std.r#test.Asserts } fails { Refusal } {
+    let work: u64 = 0
+    let elements: u64 = 0
+    let result = full_database(name, args, mut work, mut elements)?
+    assert !result.ranged && result.values.len() == 1
+    check_scalar(name, result.values[0], expected)
+}
+
+test "database catalog rejects every non-three arity including M5 registration" {
+    let a1 = scalar_arg(.Number(-90.0))
+    for name in ["DAVERAGE", "DCOUNT", "DCOUNTA", "DGET", "DMAX", "DMIN", "DPRODUCT",
+                 "DSTDEV", "DSTDEVP", "DSUM", "DVAR", "DVARP"] {
+        assert is_database(name)
+        for n in 0..=4 {
+            if n == 3 { continue }
+            database_expect(name, Vec.filled<Arg>(n, a1.clone()), .Error("#ERROR!"))?
+        }
+    }
+    assert !is_database("DB") && !is_database("DATE") && !is_database("SUM")
+}
+
+test "database date criteria, referenced fields, numeric summaries and exact statistics" {
+    let db = database_range(3, [
+        .Text("ID"), .Text("Date"), .Text("Amount"),
+        .Number(1.0), .Number(46037.0), .Number(1200.0),
+        .Number(2.0), .Number(46096.0), .Number(900.0),
+        .Number(3.0), .Number(46188.0), .Number(2100.0)
+    ])
+    let field = scalar_arg(.Text("AMOUNT"))
+    field.reference = .Some(Mention { first: sample_addr(1, 3), last: sample_addr(1, 3) })
+    let criteria = database_range(1, [.Text("date"), .Text(" >= 2026-03-01 ")])
+    let args = database_args(db, field, criteria)
+    database_expect("DMIN", args, .Number(900.0))?
+    database_expect("DMAX", args, .Number(2100.0))?
+    database_expect("DAVERAGE", args, .Number(1500.0))?
+    database_expect("DSUM", args, .Number(3000.0))?
+    database_expect("DPRODUCT", args, .Number(1890000.0))?
+    database_expect("DCOUNT", args, .Number(2.0))?
+    database_expect("DCOUNTA", args, .Number(2.0))?
+    database_expect("DVAR", args, .Number(720000.0))?
+    database_expect("DVARP", args, .Number(360000.0))?
+    database_expect("DSTDEV", args, .Number(std.f64.from_bits(0x408a8439a01d1a14)))?
+    database_expect("DSTDEVP", args, .Number(600.0))?
+    for value in ["1/15/26", "1/15/2026", "2026.1.15", "Jan-15-26", "January/15/2026"] {
+        let first = database_range(1, [.Text("Date"), .Text(value.clone())])
+        database_expect("DGET", database_args(db, field, first), .Number(1200.0))?
+    }
+}
+
+test "database row alternatives use AND across repeated columns and OR across rows" {
+    let db = database_range(2, [
+        .Text("Fruit"), .Text("Sales"),
+        .Text("Apple"), .Number(100.0),
+        .Text("Apricot"), .Number(200.0),
+        .Text("Pear"), .Number(50.0),
+        .Text("Banana"), .Number(300.0),
+        .Text("A*"), .Number(25.0)
+    ])
+    let criteria = database_range(3, [
+        .Text("Fruit"), .Text("sales"), .Text("Sales"),
+        .Text("=AP"), .Text("> 100"), .Text("<=200"),
+        .Text("p??r"), .Blank, .Blank,
+        .Text("a~*"), .Blank, .Blank,
+        .Text("*cot"), .Blank, .Blank
+    ])
+    let field = scalar_arg(.Number(2.9))
+    database_expect("DSUM", database_args(db, field, criteria), .Number(275.0))?
+    let exclude = database_range(1, [.Text("FRUIT"), .Text("<>A*")])
+    database_expect("DSUM", database_args(db, field, exclude), .Number(350.0))?
+    let exact = database_range(1, [.Text("Fruit"), .Text("<>AP")])
+    database_expect("DCOUNT", database_args(db, field, exact), .Number(5.0))?
+    let low = database_range(1, [.Text("Fruit"), .Text("< banana")])
+    database_expect("DCOUNT", database_args(db, field, low), .Number(3.0))?
+    let high = database_range(1, [.Text("Sales"), .Text(">= 30,000%")])
+    database_expect("DGET", [db, scalar_arg(.Bool(true)), high], .Text("Banana"))?
+}
+
+test "database comparisons preserve typed, empty, zero and error distinctions" {
+    let db = database_range(2, [
+        .Text("Flag"), .Text("Value"),
+        .Bool(true), .Text("2"),
+        .Bool(false), .Error("#DIV/0!"),
+        .Text("TRUE"), .Bool(false),
+        .Number(0.0), .Blank,
+        .Blank, .Text(""),
+        .Number(1.0), .Number(-8.0)
+    ])
+    let field = scalar_arg(.Text("Value"))
+    let all = database_range(1, [.Text("Flag"), .Blank])
+    let args = database_args(db, field, all)
+    database_expect("DGET", args, .Error("#NUM!"))?
+    database_expect("DCOUNTA", args, .Number(5.0))?
+    database_expect("DCOUNT", args, .Number(1.0))?
+    database_expect("DMAX", args, .Number(-8.0))?
+    database_expect("DSUM", args, .Number(-8.0))?
+    database_expect("DVAR", args, .Error("#DIV/0!"))?
+    database_expect("DSTDEV", args, .Error("#DIV/0!"))?
+    database_expect("DVARP", args, .Number(0.0))?
+    database_expect("DSTDEVP", args, .Number(0.0))?
+    for (criterion, expected) in [
+        (Value.Bool(true), Value.Text("2")), (.Bool(false), .Error("#DIV/0!")),
+        (.Text("true"), .Bool(false)), (.Number(0.0), .Blank),
+        (.Text("=0"), .Error("#NUM!")), (.Error("#N/A"), .Error("#VALUE!")),
+        (.Number(1.0 + std.f64.EPSILON), .Number(-8.0))
+    ] {
+        let criteria = database_range(1, [.Text("Flag"), criterion.clone()])
+        database_expect("DGET", database_args(db, field, criteria), expected)?
+    }
+}
+
+test "database no hits, missing headers, and labels-only references" {
+    let db = database_range(1, [.Text("X"), .Number(4.0)])
+    let field = scalar_arg(.Number(1.0))
+    let missing = database_range(1, [.Text("Y"), .Number(4.0)])
+    let args = database_args(db, field, missing)
+    for name in ["DCOUNT", "DCOUNTA", "DMAX", "DMIN", "DPRODUCT", "DSUM"] {
+        database_expect(name, args, .Number(0.0))?
+    }
+    for name in ["DAVERAGE", "DVAR", "DVARP", "DSTDEV", "DSTDEVP"] {
+        database_expect(name, args, .Error("#DIV/0!"))?
+    }
+    database_expect("DGET", args, .Error("#VALUE!"))?
+    let ignored = database_range(1, [.Text("Y"), .Blank])
+    database_expect("DSUM", database_args(db, field, ignored), .Number(4.0))?
+    let labels = database_range(1, [.Text("X")])
+    for args in [database_args(db, field, labels), database_args(labels, field, db),
+                 database_args(db, field, field), database_args(field, field, db)] {
+        database_expect("DSUM", args, .Error("#VALUE!"))?
+    }
+    for bad in [Value.Text("Z"), .Bool(false), .Blank, .Number(0.9), .Number(2.0), .Number(1e100)] {
+        database_expect("DSUM", database_args(db, scalar_arg(bad), db), .Error("#VALUE!"))?
+    }
+    database_expect("DSUM", database_args(db, db, db), .Error("#N/IMPL!"))?
+    let err = scalar_arg(.Error("#REF!"))
+    for args in [database_args(err, field, db), database_args(db, err, db), database_args(db, field, err)] {
+        database_expect("DSUM", args, .Error("#REF!"))?
+    }
+    let array = db.clone()
+    array.reference = .None
+    database_expect("DSUM", database_args(array, field, db), .Error("#VALUE!"))?
+    database_expect("DSUM", [db, field, array], .Error("#VALUE!"))?
+}
+
+test "database field names resolve the first matching typed header and ignore empty cells" {
+    let db = database_range(6, [
+        .Blank, .Number(1.234567890123456), .Bool(false), .Text(""), .Text("A"), .Text("a"),
+        .Number(1.0), .Number(2.0), .Number(3.0), .Number(4.0), .Number(5.0), .Number(6.0)
+    ])
+    let all = database_range(1, [.Text("A"), .Blank])
+    let fields: Vec<(Value, f64)> = [
+        (.Text("1.234567890123456"), 2.0), (.Text("FALSE"), 3.0), (.Blank, 4.0), (.Text("a"), 5.0)
+    ]
+    for (field, expected) in fields {
+        database_expect("DGET", database_args(db, scalar_arg(field), all), .Number(expected))?
+    }
+}
+
+test "database running moments remain stable at a large offset and comparisons are bounded" {
+    let db = database_range(1, [
+        .Text("N"), .Number(1000000002.0), .Number(1000000003.0), .Number(1000000004.0), .Number(1000000005.0)
+    ])
+    let args: Vec<Arg> = [db, scalar_arg(.Number(1.0)), database_range(1, [.Text("N"), .Text("<>0")])]
+    database_expect("DVAR", args, .Number(std.f64.from_bits(0x3ffaaaaaaaaaaaab)))?
+    database_expect("DVARP", args, .Number(1.25))?
+    database_expect("DSTDEV", args, .Number(std.f64.from_bits(0x3ff4a7e9cb8a3491)))?
+    database_expect("DSTDEVP", args, .Number(std.f64.from_bits(0x3ff1e3779b97f4a8)))?
+    let work = SCALAR_OP_LIMIT - 12
+    let elements: u64 = 0
+    assert (try full_database("DSUM", args, mut work, mut elements)) is .Err(.LimitExceeded(_))
+}

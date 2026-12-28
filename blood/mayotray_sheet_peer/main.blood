@@ -1,0 +1,77 @@
+namespace mayotray.sheet_peer
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
+priv enum Request {
+    Init { v: u32, names: Vec<mayotray.sheet.Name>, ctx: mayotray.sheet.JsonContext }
+    Apply { v: u32, base_tx: str, ctx: mayotray.sheet.JsonContext, edits: Vec<mayotray.sheet.Edit> }
+    Integrity { v: u32 }
+    Validate { v: u32 }
+}
+
+@derive(Copy, std.Json)
+priv struct Success<T> { ok: bool, v: u32, value: T }
+
+@derive(std.Json)
+priv struct Verified { tx: str }
+
+priv fn success<T: std.Json>(move value: T) -> str {
+    std.json.encode(Success { ok: true, v: 1, value })
+}
+
+priv fn respond(mut book: Option<mayotray.sheet.Snapshot>, line: [u8]) -> str fails { mayotray.sheet.Refusal } {
+    let request = std.json.decode_bytes<Request>(line) catch { _ => fail .InvalidRequest }
+    match move request {
+        .Init { v: 1, names, ctx } => {
+            book = .None
+            let state = mayotray.sheet.init(names, ctx.decode()?)?
+            let reply = success(mayotray.sheet.json_state(state))
+            book = .Some(move state)
+            reply
+        }
+        .Apply { v: 1, base_tx, ctx, edits } => {
+            let .Some(state) = book else { fail .InvalidRequest }
+            let base = std.num.parse_u64(base_tx) catch { _ => fail .InvalidRequest }
+            if "$base" != base_tx { fail .InvalidRequest }
+            let mutation = mayotray.sheet.apply(state, base, ctx.decode()?, edits)?
+            let reply = success(mayotray.sheet.json_mutation(mutation))
+            book = .Some(move mutation.state)
+            reply
+        }
+        .Integrity { v: 1 } => {
+            let .Some(state) = book else { fail .InvalidRequest }
+            success(mayotray.sheet.json_integrity(mayotray.sheet.integrity(state)?))
+        }
+        .Validate { v: 1 } => {
+            let .Some(state) = book else { fail .InvalidRequest }
+            let tx = mayotray.sheet.validate(state)?
+            success(Verified { tx: "$tx" })
+        }
+        _ => fail .UnsupportedVersion
+    }
+}
+
+priv fn serve() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let book: Option<mayotray.sheet.Snapshot> = .None
+    let chunk = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut chunk)? != 0 {
+        for byte in chunk.view_of() {
+            if byte == '\n' {
+                let reply = respond(mut book, line.view_of()) catch { reason => mayotray.sheet.encode_refusal(reason, 1) }
+                reply.push("\n")
+                std.sys.Stdio.write_out(reply)?
+                line.clear()
+            } else {
+                if line.len() >= 8388608 { return 1 }
+                line.push_byte(byte)
+            }
+        }
+        chunk.clear()
+    }
+    if line.is_empty() { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    serve() catch { err => { std.sys.Stdio.eprintln("mayotray.sheet_peer: $err"); 1 } }
+}

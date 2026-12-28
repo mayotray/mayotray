@@ -1,0 +1,43 @@
+namespace mayotray.search
+
+@derive(Copy)
+priv struct Scanner { byte: u64 = 0, scalar: u64 = 0 }
+
+priv struct Token {
+    key: str
+    byte_start: u64
+    byte_end: u64
+    char_start: u64
+    char_end: u64
+}
+
+priv fn next_token(text: str, mut cursor: Scanner) -> Option<Token> {
+    while cursor.byte < text.len() {
+        let decoded = std.text.decode_char(text, cursor.byte)
+        if std.text.is_alphanumeric(decoded.c) { break }
+        cursor.byte += decoded.len
+        cursor.scalar += 1
+    }
+    if cursor.byte == text.len() { return .None }
+    let byte_start = cursor.byte
+    let char_start = cursor.scalar
+    while cursor.byte < text.len() {
+        let decoded = std.text.decode_char(text, cursor.byte)
+        if !std.text.is_alphanumeric(decoded.c) { break }
+        cursor.byte += decoded.len
+        cursor.scalar += 1
+    }
+    .Some(Token {
+        key: std.text.lower(text[byte_start..cursor.byte]),
+        byte_start, byte_end: cursor.byte, char_start, char_end: cursor.scalar
+    })
+}
+
+priv fn normalize_stop_word(text: str) -> str fails { Refusal } {
+    if text.len() > 128 { fail .LimitExceeded }
+    let cursor = Scanner {}
+    let .Some(token) = next_token(text, mut cursor) else { fail .InvalidRequest }
+    if token.byte_start != 0 || token.byte_end != text.len() { fail .InvalidRequest }
+    if token.key.len() > 128 { fail .LimitExceeded }
+    token.key
+}

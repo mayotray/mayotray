@@ -1,0 +1,158 @@
+namespace mayotray.sheet
+
+pub struct CompiledPlan {
+    pub plan: Plan
+    pub kind: Kind
+    pub snap: bool
+    pub names: Map<str, Plan>
+}
+
+priv const LAST_FORMULA_ROW: u32 = 1048576
+priv const LAST_FORMULA_COL: u32 = 16384
+
+@derive(Copy)
+priv struct Endpoint {
+    addr: Addr
+    valid: bool
+}
+
+priv struct FormulaAtom {
+    node: Node
+    endpoint: Option<Endpoint> = .None
+}
+
+priv fn literal_plan(move value: Value) -> Plan {
+    Plan { nodes: [.Literal(value)], root: 0, mentions: [] }
+}
+
+priv fn resolve_sheet(catalog: Vec<Sheet>, name: str) -> Option<u32> {
+    for sheet in catalog {
+        if std.text.eq_fold(sheet.name, name) { return .Some(sheet.sheet_id) }
+    }
+    .None
+}
+
+priv fn formula_endpoint(word: str, sheet: Option<u32>) -> Option<Endpoint> {
+    let at: u64 = if word.starts_with("$") { 1 } else { 0 }
+    let letters = at
+    let col: u32 = 0
+    while at < word.len() && std.text.is_ascii_upper(word.byte(at)) {
+        if at - letters == 3 { return .None }
+        col = col * 26 + (word.byte(at) - 'A').to_u32() + 1
+        at += 1
+    }
+    if col > 0 && at < word.len() && word.byte(at) == '$' {
+        at += 1
+        if at == word.len() { return .None }
+    }
+    let digits = at
+    let row: u32 = 0
+    while at < word.len() {
+        if !std.text.is_ascii_digit(word.byte(at)) { return .None }
+        if row <= LAST_FORMULA_ROW {
+            row = row * 10 + (word.byte(at) - '0').to_u32()
+        }
+        at += 1
+    }
+    if digits == at && col == 0 { return .None }
+    if digits < at && row == 0 { row = LAST_FORMULA_ROW + 1 }
+    .Some(Endpoint {
+        addr: Addr { sheet_id: sheet ?? 0, row, col },
+        valid: sheet.is_some() && row <= LAST_FORMULA_ROW && col <= LAST_FORMULA_COL,
+    })
+}
+
+priv fn endpoint_range(a: Endpoint, b: Endpoint) -> Option<Mention> {
+    let x = a.addr
+    let y = b.addr
+    if !a.valid || !b.valid || (x.sheet_id != 0 && y.sheet_id != 0 && x.sheet_id != y.sheet_id)
+        || (x.row == 0) != (y.row == 0) || (x.col == 0) != (y.col == 0) {
+        return .None
+    }
+    let sheet_id = if x.sheet_id != 0 { x.sheet_id } else { y.sheet_id }
+    let first = Addr {
+        sheet_id,
+        row: if x.row == 0 { 1 } else { std.num.min(x.row, y.row) },
+        col: if x.col == 0 { 1 } else { std.num.min(x.col, y.col) },
+    }
+    let last = Addr {
+        sheet_id,
+        row: if x.row == 0 { LAST_FORMULA_ROW } else { std.num.max(x.row, y.row) },
+        col: if x.col == 0 { LAST_FORMULA_COL } else { std.num.max(x.col, y.col) },
+    }
+    .Some(Mention { first, last })
+}
+
+priv fn formula_constant(token: Lexeme) -> Value fails { SyntaxIssue } {
+    match token {
+        .Decimal(s) => formula_number(s)?
+        .Text(s) => formula_text(s.clone())?
+        .Error(s) => .Error(s.clone())
+        .Word("TRUE") => .Bool(true)
+        .Word("FALSE") => .Bool(false)
+        _ => fail .Malformed
+    }
+}
+
+priv fn formula_atom(token: Lexeme, sheet: Option<u32>) -> FormulaAtom fails { SyntaxIssue } {
+    if token is .Local(name) && sheet == .Some(0) { return FormulaAtom { node: .Local(name.clone()) } }
+    if token is .Word(word) | .Decimal(word) {
+        let endpoint = formula_endpoint(word, sheet)
+        if endpoint is .Some(point) {
+            let addr = point.addr
+            if addr.row != 0 && addr.col != 0 {
+                let node: Node = if point.valid { .Reference(Mention { first: addr, last: addr }) }
+                    else { .Literal(.Error("#REF!")) }
+                return FormulaAtom { node, endpoint }
+            }
+        }
+        if sheet != .Some(0) || word.contains("$") {
+            return FormulaAtom { node: .Literal(.Error("#REF!")), endpoint }
+        }
+        if token is .Word(_) && word != "TRUE" && word != "FALSE" {
+            if word.starts_with(".") { fail .Malformed }
+            return FormulaAtom { node: .Name(word.clone()), endpoint }
+        }
+        return FormulaAtom { node: .Literal(formula_constant(token)?), endpoint }
+    }
+    if sheet != .Some(0) && !(token is .Error(_)) { fail .Malformed }
+    FormulaAtom { node: .Literal(formula_constant(token)?) }
+}
+
+priv fn collect_name_indices(plan: Plan, mut remaining: Map<str, u64>, mut queue: Vec<u64>) {
+    for node in plan.nodes {
+        if node is .Name(name) && remaining.remove(name) is .Some(index) {
+            queue.push(index)
+        } else if node is .Call { name, .. } && canonical_tier(name).is_none() && remaining.remove(name) is .Some(index) {
+            queue.push(index)
+        }
+    }
+}
+
+pub fn compile_formula(input: str, catalog: Vec<Sheet>, names: Vec<Name>, tier: str) -> CompiledPlan fails { Refusal } {
+    let (plan, kind) = parse_entry(input, catalog, tier, .None, false)?
+    let result = CompiledPlan { plan, kind, snap: input.starts_with("="), names: [] }
+    if names.is_empty() || !result.plan.nodes.any({ node => node is .Name(_) | .Call { .. } }) { return result }
+    let remaining: Map<str, u64> = []
+    for i in 0..names.len() { remaining.insert(std.text.upper(names[i].name), i) }
+    let queue: Vec<u64> = []
+    collect_name_indices(result.plan, mut remaining, mut queue)
+    let next: u64 = 0
+    let bytes = input.len()
+    let count = result.plan.nodes.len()
+    while next < queue.len() {
+        let index = queue[next]
+        next += 1
+        if index >= names.len() { fail .InvalidRequest }
+        let item = names[index]
+        if item.formula.len() > SNAPSHOT_LIMIT - bytes { fail .LimitExceeded { edit_index: .None } }
+        bytes += item.formula.len()
+        let (definition, _) = parse_entry(item.formula, catalog, tier, .None, true)?
+        count += definition.nodes.len()
+        if count > FORMULA_NODE_LIMIT { fail .LimitExceeded { edit_index: .None } }
+        collect_name_indices(definition, mut remaining, mut queue)
+        for mention in definition.mentions { result.plan.mentions.push(mention) }
+        result.names.insert(std.text.upper(item.name), move definition)
+    }
+    result
+}

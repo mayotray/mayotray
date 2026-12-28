@@ -1,0 +1,134 @@
+namespace mayotray.slides.pptx
+
+priv fn read_table(doc: mayotray.ooxml.Document, frame: u64, mut policy: ImportPolicy) -> Option<mayotray.slides.Content> fails { PptxError } {
+    let graphic = need(doc, frame, "a:graphic")?
+    let data = need(doc, graphic, "a:graphicData")?
+    if required(doc, data, "uri")? != "http://schemas.openxmlformats.org/drawingml/2006/table" {
+        dropped(mut policy, "UnsupportedGraphic", "${doc.path}#$frame", "Dropped non-table graphic frame")?
+        return .None
+    }
+    let table = need(doc, data, "a:tbl")?
+    let columns = children(doc, need(doc, table, "a:tblGrid")?, "a:gridCol").len()
+    let rows: Vec<Vec<mayotray.link.Scalar>> = []
+    if columns == 0 { fail .InvalidPresentation }
+    if columns > 64 { fail .LimitExceeded }
+    for tr in children(doc, table, "a:tr") {
+        if rows.len() >= 256 { fail .LimitExceeded }
+        let row: Vec<mayotray.link.Scalar> = []
+        let cells = children(doc, tr, "a:tc")
+        if cells.len() != columns { fail .InvalidPresentation }
+        for tc in cells {
+            let value = plain_text(doc, need(doc, tc, "a:txBody")?, mut policy)?
+            if value.is_empty() { row.push(.Blank) } else { row.push(.Text { value }) }
+        }
+        rows.push(move row)
+    }
+    if rows.is_empty() { fail .InvalidPresentation }
+    .Some(.Table { rows })
+}
+
+priv fn read_paint(doc: mayotray.ooxml.Document, i: u64, props: u64, mut policy: ImportPolicy) -> mayotray.slides.Paint fails { PptxError } {
+    let paint = mayotray.slides.Paint {}
+    if child(doc, i, "p:style")? is .Some(style) {
+        if child(doc, style, "a:fillRef")? is .Some(fill) { paint.fill = color_value(doc, fill, mut policy)? }
+        if child(doc, style, "a:lnRef")? is .Some(line) { paint.stroke = color_value(doc, line, mut policy)? }
+    }
+    if child(doc, props, "a:solidFill")? is .Some(fill) { paint.fill = color_value(doc, fill, mut policy)? }
+    if child(doc, props, "a:ln")? is .Some(line) {
+        if doc.nodes[line].attrs.contains("w") { paint.stroke_width = numeric(doc, line, "w")? }
+        if child(doc, line, "a:noFill")?.is_some() { paint.stroke_width = 0 }
+        if child(doc, line, "a:solidFill")? is .Some(fill) { paint.stroke = color_value(doc, fill, mut policy)? }
+    }
+    paint
+}
+
+priv fn preset_shape(doc: mayotray.ooxml.Document, props: u64, preset: str, mut policy: ImportPolicy) -> Option<mayotray.slides.Shape> fails { PptxError } {
+    match preset {
+        "rect" => .Some(.Rect)
+        "roundRect" => .Some(.RoundRect)
+        "ellipse" => .Some(.Ellipse)
+        "rightArrow" => .Some(.Arrow)
+        "line" | "straightConnector1" => {
+            if child(doc, props, "a:ln")? is .Some(line) {
+                if child(doc, line, "a:tailEnd")? is .Some(end) {
+                    if (doc.nodes[end].attrs.lookup("type") ?? "none") != "none" { return .Some(.Arrow) }
+                }
+            }
+            .Some(.Line)
+        }
+        _ => {
+            dropped(mut policy, "UnsupportedShape", "${doc.path}#$props", "Dropped unsupported preset: $preset")?
+            .None
+        }
+    }
+}
+
+priv fn read_shape(doc: mayotray.ooxml.Document, i: u64, layout: LayoutInfo, mut slide: mayotray.slides.Slide, mut policy: ImportPolicy) fails { PptxError } {
+    let ph = placeholder(doc, i)?
+    let key = if ph is .Some(n) { place_id(doc, n)? } else { "" }
+    let style = layout.styles.lookup(key) ?? layout.default_style.clone()
+    let explicit = shape_bounds(doc, i)?
+    let placeholder_id = if explicit.is_none() || explicit == layout.bounds.lookup(key) { key.clone() } else { "" }
+    let bounds = if explicit is .Some(box) { box }
+        else if layout.bounds.lookup(key) is .Some(inherited) { inherited }
+        else {
+            dropped(mut policy, "MissingGeometry", "${doc.path}#$i", "Shape has no explicit or inherited geometry")?
+            return
+        }
+    let id = "${slide.id}:e${slide.elements.len() + 1}"
+    if doc.nodes[i].name == "p:graphicFrame" {
+        if read_table(doc, i, mut policy)? is .Some(content) {
+            slide.elements.push(mayotray.slides.Element { id, bounds, content, placeholder: placeholder_id })
+        }
+        return
+    }
+    let props = need(doc, i, "p:spPr")?
+    let body = child(doc, i, "p:txBody")?
+    let is_box = false
+    if child(doc, i, "p:nvSpPr")? is .Some(nv) {
+        if child(doc, nv, "p:cNvSpPr")? is .Some(meta) { is_box = flag(doc, meta, "txBox", false)? }
+    }
+    let preset = if child(doc, props, "a:prstGeom")? is .Some(geom) { required(doc, geom, "prst")? } else { "" }
+    let text_only = is_box || preset.is_empty() && body.is_some()
+    let drawn = false
+    if !text_only {
+        if preset_shape(doc, props, preset, mut policy)? is .Some(shape) {
+            let paint = read_paint(doc, i, props, mut policy)?
+            if !(shape is .Line | .Arrow) && child(doc, props, "a:noFill")?.is_some() {
+                dropped(mut policy, "TransparentFill", "${doc.path}#$i", "Replaced transparent shape fill")?
+            }
+            slide.elements.push(mayotray.slides.Element {
+                id: id.clone(), bounds, content: .Shape { paint, shape }, placeholder: placeholder_id.clone()
+            })
+            drawn = true
+        }
+    } else if child(doc, props, "a:solidFill")?.is_some() || child(doc, props, "a:ln")?.is_some() {
+        dropped(mut policy, "TextBoxPaint", "${doc.path}#$i", "Dropped text box background or outline")?
+    }
+    if body is .Some(text) {
+        let content = read_text(doc, text, style, mut policy)?
+        if !text_only && content is .TextBox { runs, .. } && runs.is_empty() { return }
+        let text_id = if drawn { "$id:text" } else { id.clone() }
+        slide.elements.push(mayotray.slides.Element {
+            id: text_id, bounds, content, placeholder: placeholder_id, allow_overlap: drawn
+        })
+    }
+}
+
+priv fn read_notes(doc: mayotray.ooxml.Document, mut policy: ImportPolicy) -> str fails { PptxError } {
+    let tree = need(doc, need(doc, 0, "p:cSld")?, "p:spTree")?
+    let notes: Vec<str> = []
+    for i in children(doc, tree, "") {
+        if doc.nodes[i].name is "p:nvGrpSpPr" | "p:grpSpPr" { continue }
+        if doc.nodes[i].name != "p:sp" {
+            dropped(mut policy, "NotesArtwork", "${doc.path}#$i", "Dropped non-text notes artwork")?
+            continue
+        }
+        let .Some(text) = child(doc, i, "p:txBody")? else { continue }
+        if placeholder(doc, i)? is .Some(ph) {
+            if (doc.nodes[ph].attrs.lookup("type") ?? "") is "sldNum" | "dt" | "ftr" | "hdr" | "sldImg" { continue }
+        }
+        notes.push(plain_text(doc, text, mut policy)?)
+    }
+    std.text.join(notes, "\n")
+}

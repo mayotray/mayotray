@@ -1,0 +1,51 @@
+namespace mayotray.config
+
+pub fn resolve_enum_member(state: Snapshot, enum_id: str, member: str) -> Symbol fails { Refusal } {
+    let a = checked(state)?
+    if !identifier(enum_id, true) || !identifier(member) { fail .InvalidRequest }
+    let .Some(symbol) = a.symbols.lookup("$enum_id/$member") else { fail .UnknownMember }
+    symbol
+}
+
+priv fn scalar(value: Value) -> mayotray.link.Scalar {
+    match value.data {
+        .Bool { value: x } => .Bool { value: x }
+        .Text { value: x } => .Text { value: x.clone() }
+        .DecimalBps { value: x } | .I64 { value: x } => .I64Decimal { value: x.clone() }
+        .EnumRef { member, .. } => .Text { value: member.clone() }
+        .SecretRef { .. } => .Text { value: std.json.encode(value) }
+    }
+}
+
+pub fn export_value(state: Snapshot, selector: str, fallback: mayotray.link.Scalar = .Blank) -> mayotray.link.Scalar fails { Refusal } {
+    let a = checked(state)?
+    mayotray.link.validate_scalar(fallback) catch { _ => fail .InvalidRequest }
+    let parts = selector.split("/")
+    if selector == "layers" { return .Text { value: std.json.encode(state.layers) } }
+    if parts.len() == 2 && parts[0] == "schema" {
+        if a.schemas.lookup(parts[1]) is .Some(i) { return .Text { value: std.json.encode(state.keys[i]) } }
+        return .ErrorCode { value: "#N/A" }
+    }
+    if parts.len() == 3 && parts[0] == "layer" {
+        if a.rows.lookup(selector) is .Some(i) { return .Text { value: std.json.encode(state.assignments[i]) } }
+        return .ErrorCode { value: "#N/A" }
+    }
+    if parts.len() == 2 && parts[0] == "key" {
+        if !a.schemas.contains(parts[1]) { return .ErrorCode { value: "#N/A" } }
+        if effective(a, parts[1]) is .Some(item) { return scalar(item.value) }
+        return fallback.clone()
+    }
+    if parts.len() == 2 && parts[0] == "enum" {
+        for vocabulary in state.enums {
+            if vocabulary.id == parts[1] { return .Text { value: std.json.encode(vocabulary) } }
+        }
+        return .ErrorCode { value: "#N/A" }
+    }
+    if parts.len() == 3 && parts[0] == "member" {
+        if a.symbols.lookup("${parts[1]}/${parts[2]}") is .Some(symbol) {
+            return .Text { value: if symbol.status == .Active { "active" } else { "deprecated" } }
+        }
+        return .ErrorCode { value: "#N/A" }
+    }
+    fail .InvalidRequest
+}

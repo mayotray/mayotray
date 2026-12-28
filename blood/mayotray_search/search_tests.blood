@@ -1,0 +1,170 @@
+namespace mayotray.search
+
+priv fn record(id: str, title: str, body: str = "", tags: str = "", move facets: Vec<Facet> = []) -> Document {
+    Document { body: body.clone(), facets, id: id.clone(), tags: tags.clone(), title: title.clone() }
+}
+
+test "BM25 micro-score agrees with the analytical single-field case" {
+    let state = apply(init(), 0, [
+        .Upsert { document: record("c", "steel") },
+        .Upsert { document: record("a", "copper") },
+        .Upsert { document: record("b", "iron") }
+    ])?.state
+    let results = query(state, Query { text: "COPPER" })?
+    assert results.tx == "1"
+    assert results.total == 1
+    assert results.hits[0].id == "a"
+    assert results.hits[0].score == 2942487
+    assert results.hits[0].highlights == [
+        Highlight { field: .Title, byte_start: 0, byte_end: 6, char_start: 0, char_end: 6 }
+    ]
+}
+
+test "field length, term frequency and field weights affect BM25" {
+    let state = apply(init(), 0, [
+        .Upsert { document: record("a", "", "solar") },
+        .Upsert { document: record("b", "", "solar nova nova") },
+        .Upsert { document: record("c", "", "solar solar nova") },
+        .Upsert { document: record("d", "solar", "") }
+    ])?.state
+    let results = query(state, Query { text: "solar" })?
+    assert results.total == 4
+    assert results.hits[0].id == "d"
+    assert results.hits[1].id == "a"
+    assert results.hits[2].id == "c"
+    assert results.hits[3].id == "b"
+}
+
+test "ordered adjacent phrase observes stop-word positions and filters do not change scores" {
+    let state = apply(init(), 0, [
+        .Configure { config: Config { weights: Weights { body: 1, tags: 2, title: 3 }, stop_words: ["THE", "big", "the"] } },
+        .Upsert { document: record("a", "solar big farm", "", "", [Facet { name: "chosen", value: .Bool { value: true } }]) },
+        .Upsert { document: record("b", "solar the farm") },
+        .Upsert { document: record("c", "farm the solar") }
+    ])?.state
+    assert state.search_config.stop_words == ["big", "the"]
+    let all = query(state, Query { text: "solar THE farm" })?
+    assert all.total == 3
+    assert all.hits[0].id == "b"
+    assert all.hits[1].id == "a"
+    assert all.hits[2].id == "c"
+    assert all.hits[0].score == all.hits[1].score + 750000
+    let filtered = query(state, Query { text: "solar The farm", filter: .Some(.Eq { name: "chosen", value: .Bool { value: true } }) })?
+    assert filtered.total == 1
+    assert filtered.hits[0].score == all.hits[1].score
+    assert query(state, Query { text: "The big" })?.total == 0
+    assert query(state, Query { text: "  — ", limit: 0 })?.total == 3
+}
+
+test "prefix highlights use source bytes and scalar positions through simple lowercase" {
+    let state = apply(init(), 0, [
+        .Upsert { document: record("café", "😀 CAFÉ—İSTANBUL", "CAFE café", "猫") }
+    ])?.state
+    let results = query(state, Query { text: "ca caf ist 猫", mode: .Prefix })?
+    assert results.total == 1
+    assert results.hits[0].highlights == [
+        Highlight { field: .Title, byte_start: 5, byte_end: 8, char_start: 2, char_end: 5 }
+        Highlight { field: .Title, byte_start: 13, byte_end: 17, char_start: 7, char_end: 10 }
+        Highlight { field: .Body, byte_start: 0, byte_end: 3, char_start: 0, char_end: 3 }
+        Highlight { field: .Body, byte_start: 5, byte_end: 8, char_start: 5, char_end: 8 }
+        Highlight { field: .Tags, byte_start: 0, byte_end: 3, char_start: 0, char_end: 1 }
+    ]
+    let exact = query(state, Query { text: "café" })?
+    assert exact.hits[0].highlights.len() == 2
+    assert exact.hits[0].highlights[0].byte_end == 10
+}
+
+test "typed boolean composition, signed bounds, buckets before pagination and empty names" {
+    let state = apply(init(), 0, [
+        .Upsert { document: record("a", "nova", "", "", [
+            Facet { name: "num", value: .I64 { value: "9223372036854775807" } }
+            Facet { name: "kind", value: .String { value: "a" } }
+        ]) },
+        .Upsert { document: record("b", "nova", "", "", [
+            Facet { name: "num", value: .I64 { value: "-9223372036854775808" } }
+            Facet { name: "kind", value: .Keyword { value: "a" } }
+        ]) },
+        .Upsert { document: record("c", "nova", "", "", [
+            Facet { name: "num", value: .I64 { value: "-5" } }
+            Facet { name: "kind", value: .Keyword { value: "a" } }
+        ]) },
+        .Upsert { document: record("d", "nova", "", "", [
+            Facet { name: "num", value: .String { value: "-6" } }
+            Facet { name: "kind", value: .Bool { value: true } }
+        ]) }
+    ])?.state
+    let results = query(state, Query { text: "nova", offset: 1, limit: 1, facets: ["num", "none", "kind"],
+        filter: .Some(.And { filters: [
+            .Or { filters: [
+                .Range { name: "num", min: .Some("-9223372036854775808"), max: .Some("-5") },
+                .In { name: "kind", values: [.Bool { value: true }] }
+            ] },
+            .Not { filter: Box.new(.Eq { name: "kind", value: .Bool { value: true } }) }
+        ] })
+    })?
+    assert results.total == 2
+    assert results.hits.len() == 1 && results.hits[0].id == "c"
+    assert results.facets[0].name == "kind"
+    assert results.facets[0].buckets[0].count == 2
+    assert results.facets[1].name == "none" && results.facets[1].buckets.is_empty()
+    assert results.facets[2].buckets[0].value == FacetValue.I64 { value: "-9223372036854775808" }
+    assert results.facets[2].buckets[1].value == FacetValue.I64 { value: "-5" }
+}
+
+test "bulk upserts, replacement, deletion and canonical snapshot transition emit net effects" {
+    let initial = apply(init(), 0, [
+        .Upsert { document: record("😀", "old") },
+        .Upsert { document: record("", "old") },
+        .Delete { id: "missing" }
+    ])?
+    assert initial.diff.changed_inputs.len() == 2
+    assert initial.diff.changed_inputs[0].element.named.key == "document/"
+    assert initial.state.search_documents[0].id == ""
+    let all = query(initial.state, Query { text: "old" })?
+    assert all.hits[0].id == ""
+    let updated = apply(initial.state, 1, [
+        .Upsert { document: record("😀", "new") },
+        .Delete { id: "" },
+        .Upsert { document: record("tmp", "temp") },
+        .Delete { id: "tmp" }
+    ])?
+    assert updated.diff.changed_inputs.len() == 2
+    assert updated.state.search_documents.len() == 1
+    assert query(updated.state, Query { text: "old" })?.total == 0
+    let restored = transition(updated.state, 2, fork(initial.state)?)?
+    assert restored.state.tx == "3"
+    assert restored.state.search_documents == initial.state.search_documents
+    assert restored.diff.base_tx == "2"
+    assert restored.diff.tx == "3"
+    assert query(restored.state, Query { text: "new" })?.total == 0
+}
+
+test "invalid and noncanonical model input fails before query or commit" {
+    let valid = init()
+    let state = valid.clone()
+    state.search_documents = [record("b", ""), record("a", "")]
+    assert (try { validate(state)? }).is_err()
+    assert (try { apply(valid, 1, [])? }).is_err()
+    assert (try { query(valid, Query { text: "", facets: ["kind", "kind"] })? }).is_err()
+    assert (try {
+        query(valid, Query { text: "", filter: .Some(.Range { name: "points", min: .Some("4"), max: .Some("2") }) })?
+    }).is_err()
+    assert (try {
+        apply(valid, 0, [.Upsert { document: record("bad", "", "", "", [Facet { name: "num", value: .I64 { value: "-0" } }]) }])?
+    }).is_err()
+}
+
+test "ABI query emits canonical bytes with recursive filters and exact Unicode spans" {
+    let state = apply(init(), 0, [
+        .Upsert { document: record("id", "😀 Café", "", "", [Facet { name: "active", value: .Bool { value: true } }]) }
+    ])?.state
+    let snapshot = std.json.encode(state)
+    let want = r#"{"ok":true,"v":1,"value":{"facets":[{"buckets":[{"count":1,"value":{"kind":"bool","value":true}}],"name":"active"}],"hits":[{"highlights":[{"byteEnd":10,"byteStart":5,"charEnd":6,"charStart":2,"field":"title"}],"id":"id","score":863046}],"total":1,"tx":"1"}}"#
+    let prefix = r#"{"op":"query","v":1,"state":"#
+    let suffix = r#","query":{"text":"CAFÉ","facets":["active"],"filter":{"op":"not","filter":{"op":"eq","name":"active","value":{"kind":"bool","value":false}}}}}"#
+    assert dispatch("$prefix$snapshot$suffix") == want
+    let bad = r#","query":{"text":"","filter":{"op":"not","filter":{"op":"and","filters":[],"unknown":true}}}}"#
+    assert dispatch("$prefix$snapshot$bad") == r#"{"code":"InvalidRequest","details":{},"ok":false,"v":1}"#
+    assert dispatch(r#"{"op":"info","v":1,"\u0076":1}"#) == r#"{"code":"InvalidRequest","details":{},"ok":false,"v":1}"#
+    assert dispatch(r#"{"op":"info","v":2}"#) == r#"{"code":"UnsupportedVersion","details":{},"ok":false,"v":1}"#
+}

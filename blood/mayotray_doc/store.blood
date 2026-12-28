@@ -1,0 +1,132 @@
+namespace mayotray.doc
+
+pub fn init() -> Snapshot {
+    Snapshot { doc_nodes: [], doc_root: Root { kind: .Document, title: "" }, doc_slots: [],
+        engine: ENGINE, schema: SCHEMA, tx: "0" }
+}
+
+priv fn unsigned(text: str) -> u64 fails { Refusal } {
+    let n = std.num.parse_u64(text) catch { _ => fail .InvalidRequest }
+    if "$n" != text { fail .InvalidRequest }
+    n
+}
+
+priv fn check_slot(slot: Slot) fails { Refusal } {
+    check_key(slot.slot_key)?
+    check_key(slot.source_doc, 512)?
+    check_key(slot.source_rev.engine, 128)?
+    let _ = unsigned(slot.source_rev.tx)?
+    let digest = slot.source_rev.digest
+    if digest.len() != 64 { fail .InvalidRequest }
+    for i in 0..64 {
+        let c = digest.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { fail .InvalidRequest }
+    }
+    mayotray.link.validate_scalar(slot.value) catch { _ => fail .InvalidRequest }
+}
+
+priv fn check_header(state: Snapshot) fails { Refusal } {
+    if state.schema != SCHEMA { fail .UnsupportedVersion }
+    if state.engine != ENGINE { fail .EngineMismatch }
+    let _ = unsigned(state.tx)?
+    check_text(state.doc_root.title)?
+    if state.doc_nodes.len() > MAX_NODES || state.doc_slots.len() > MAX_SLOTS ||
+        state.doc_root.theme.len() > MAX_SLOTS { fail .LimitExceeded }
+    let previous = ""
+    for token in state.doc_root.theme {
+        check_key(token.key)?
+        check_text(token.value)?
+        if !(std.text.cmp(previous, token.key) is .Less) { fail .InvalidRequest }
+        previous = token.key.clone()
+    }
+    previous = ""
+    for slot in state.doc_slots {
+        check_slot(slot)?
+        if !(std.text.cmp(previous, slot.slot_key) is .Less) { fail .InvalidRequest }
+        previous = slot.slot_key.clone()
+    }
+}
+
+pub fn validate(state: Snapshot) -> u64 fails { Refusal } {
+    let _ = render_resolved_ast(state)?
+    unsigned(state.tx)?
+}
+
+pub fn fork(state: Snapshot) -> Snapshot fails { Refusal } {
+    let _ = validate(state)?
+    let next = state.clone()
+    next.tx = "0"
+    next
+}
+
+priv fn slot_index(slots: Vec<Slot>, key: str) -> u64 {
+    let lo: u64 = 0
+    let hi = slots.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if std.text.cmp(slots[mid].slot_key, key) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn bind(mut slots: Vec<Slot>, slot: Slot) fails { Refusal } {
+    check_slot(slot)?
+    let i = slot_index(slots, slot.slot_key)
+    if i == slots.len() || slots[i].slot_key != slot.slot_key {
+        slots.insert(i, slot.clone()) catch { _ => fail .InvalidRequest }
+        return
+    }
+    let old = slots[i]
+    if old.source_doc != slot.source_doc || old.source_rev.engine != slot.source_rev.engine ||
+        unsigned(old.source_rev.tx)? > unsigned(slot.source_rev.tx)? ||
+        old.source_rev.tx == slot.source_rev.tx && old != slot {
+        fail .StaleRevision { slot_key: slot.slot_key.clone() }
+    }
+    slots[i] = slot.clone()
+}
+
+priv fn next_tx(state: Snapshot, base_tx: u64) -> str fails { Refusal } {
+    if unsigned(state.tx)? != base_tx { fail .Conflict { head_tx: state.tx.clone() } }
+    if base_tx == std.u64.MAX { fail .LimitExceeded }
+    "${base_tx + 1}"
+}
+
+pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Mutation fails { Refusal } {
+    if edits.is_empty() { fail .InvalidRequest }
+    if edits.len() > MAX_EDITS { fail .LimitExceeded }
+    let before = render_resolved_ast(state)?
+    let next = state.clone()
+    next.tx = next_tx(state, base_tx)?
+    let template = false
+    let touched: Set<str> = Set.new()
+    for edit in edits {
+        match edit {
+            .SetTemplate { root, nodes } => {
+                if template { fail .InvalidRequest }
+                template = true
+                next.doc_root = root.clone()
+                next.doc_root.theme.sort_by { a, b => std.text.cmp(a.key, b.key) }
+                next.doc_nodes = nodes.clone()
+            }
+            .Bind { slot } => {
+                if !touched.insert(slot.slot_key.clone()) { fail .InvalidRequest }
+                bind(mut next.doc_slots, slot)?
+            }
+            .Unbind { slot_key } => {
+                if !touched.insert(slot_key.clone()) { fail .InvalidRequest }
+                let i = slot_index(next.doc_slots, slot_key)
+                if i >= next.doc_slots.len() || next.doc_slots[i].slot_key != slot_key { fail .InvalidRequest }
+                let _ = next.doc_slots.remove(i) catch { _ => fail .InvalidRequest }
+            }
+        }
+    }
+    let after = render_resolved_ast(next)?
+    Mutation { diff: compare(state, next, before, after), state: next }
+}
+
+pub fn transition(state: Snapshot, base_tx: u64, target: Snapshot) -> Mutation fails { Refusal } {
+    let _ = validate(target)?
+    let next = target.clone()
+    next.tx = next_tx(state, base_tx)?
+    Mutation { diff: diff_revisions(state, next)?, state: next }
+}

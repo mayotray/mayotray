@@ -1,0 +1,191 @@
+namespace mayotray.calendar
+
+priv const WIRE_BAD_FRAME: str = r#"{"code":"InvalidRequest","details":{},"ok":false,"v":1}"#
+priv const WIRE_BAD_VERSION: str = r#"{"code":"UnsupportedVersion","details":{},"ok":false,"v":1}"#
+priv const WIRE_LIMIT: str = r#"{"code":"LimitExceeded","details":{},"ok":false,"v":1}"#
+priv const WIRE_CTX: str = r#"{"clockMs":"0","seed":"9007199254740993","timeZone":"UTC","tzVersion":"2026e"}"#
+priv const WIRE_START: str = r#"{"date":{"day":31,"month":12,"year":1969},"hour":23,"millisecond":900,"minute":59,"second":59}"#
+priv const WIRE_CALENDAR: str = r#"{"id":"team","name":"Team"}"#
+priv const WIRE_HOLIDAYS: str = r#"{"dates":[{"day":2,"month":1,"year":1970}],"id":"office"}"#
+
+priv fn wire_body(frame: str) -> str fails { std.json.Bad, std.Malformed } {
+    std.json.Cursor.new(frame).field("value")?.raw()?.to_str()?
+}
+
+priv fn wire_state(frame: str) -> str fails { std.json.Bad, std.Malformed } {
+    std.json.Cursor.new(frame).field("value")?.field("state")?.raw()?.to_str()?
+}
+
+priv fn wire_init() -> str fails { std.json.Bad, std.Malformed } {
+    wire_state(dispatch("{\"v\":1,\"op\":\"init\",\"ctx\":$WIRE_CTX}"))?
+}
+
+priv fn wire_example_event() -> str {
+    let event = "{\"busy\":true,\"calendarId\":\"team\",\"durationMs\":\"200\",\"exdates\":[],\"id\":\"early\","
+    event.push("\"overrides\":[],\"policy\":\"first\",\"rdates\":[],\"rrule\":null,\"start\":$WIRE_START,\"zone\":\"UTC\"}")
+    event
+}
+
+priv fn wire_example_apply(state: str, edits: str, base_tx: str = "0") -> str {
+    dispatch("{\"baseTx\":\"$base_tx\",\"ctx\":$WIRE_CTX,\"edits\":$edits,\"op\":\"apply\",\"state\":$state,\"v\":1}")
+}
+
+test "calendar wire uses strict versioned UTF-8 frames" {
+    assert dispatch(r#"{"v":1,"op":"info"}"#) ==
+        r#"{"ok":true,"v":1,"value":{"abi":1,"engine":"mayotray.calendar/1","schema":1}}"#
+    for invalid in [
+        "", "null", "[]", " {}\n", "\u{feff}{\"op\":\"info\",\"v\":1}", "{\"op\":\"info\",\"v\":1}\u{0}",
+        r#"{"op":"info","v":1}{"op":"info","v":1}"#,
+        r#"{"op":"info","v":1,"v":1}"#,
+        r#"{"op":"info","v":1,"\u0076":1}"#,
+        r#"{"op":"info","v":1,"extra":null}"#,
+        r#"{"op":"info","v":1.0}"#,
+        r#"{"op":"info","v":1e0}"#,
+        r#"{"op":"info","v":01}"#,
+        r#"{"op":"info","v":-0}"#,
+        r#"{"op":"info","v":"1"}"#,
+        r#"{"op":"info","v":1,}"#,
+        r#"{"op":"calendar.info","v":1}"#,
+        r#"{"op":"info"}"#,
+        r#"{"op":"\uD800","v":1}"#,
+        r#"{"op":"info","v":1,"\uD800":0}"#
+    ] { assert dispatch(invalid) == WIRE_BAD_FRAME }
+    assert dispatch(b"{\"op\":\"\xff\",\"v\":1}") == WIRE_BAD_FRAME
+    assert dispatch(r#"{"op":"info","v":2}"#) == WIRE_BAD_VERSION
+    let deep = std.text.repeat("[", 32)
+    let end = std.text.repeat("]", 32)
+    assert dispatch("{\"op\":\"info\",\"v\":1,\"extra\":${deep}0$end}") == WIRE_BAD_FRAME
+    assert dispatch(std.text.repeat("x", mayotray.abi.FRAME_LIMIT + 1)) == WIRE_LIMIT
+}
+
+test "calendar wire validates full decimal range without floating point" {
+    assert wire_unsigned("18446744073709551615")? == std.u64.MAX
+    assert wire_signed("-9223372036854775808")? == std.i64.MIN
+    assert wire_signed("9223372036854775807")? == std.i64.MAX
+    for bad in ["+1", "-0", "00", "01", "-01", "1e1", "1.0", " 1", ""] {
+        assert (try wire_signed(bad)).is_err()
+        assert (try wire_unsigned(bad)).is_err()
+    }
+    assert (try wire_signed("9223372036854775808")).is_err()
+    assert (try wire_signed("-9223372036854775809")).is_err()
+    assert (try wire_unsigned("18446744073709551616")).is_err()
+    let state = wire_init()?
+    let maximum = state.replace(r#""tx":"0""#, r#""tx":"18446744073709551615""#)
+    assert dispatch("{\"op\":\"validate\",\"state\":$maximum,\"v\":1}") ==
+        r#"{"ok":true,"v":1,"value":{"tx":"18446744073709551615"}}"#
+    assert wire_example_apply(maximum, "[]") ==
+        r#"{"code":"Conflict","details":{"headTx":"18446744073709551615"},"ok":false,"v":1}"#
+    for token in ["0", "\"01\"", "\"-0\"", "\"+1\"", "\"18446744073709551616\""] {
+        let bad = state.replace(r#""tx":"0""#, "\"tx\":$token")
+        assert dispatch("{\"op\":\"validate\",\"state\":$bad,\"v\":1}") == WIRE_BAD_FRAME
+    }
+    let expand = "{\"endMs\":\"1000\",\"op\":\"expand\",\"startMs\":\"-1000\",\"state\":$state,\"v\":1}"
+    for token in ["0", "\"-0\"", "\"-01\"", "\"-9223372036854775809\""] {
+        assert dispatch(expand.replace(r#""-1000""#, token)) == WIRE_BAD_FRAME
+    }
+}
+
+test "calendar wire serializes canonical state, reversible changes and detached queries" {
+    let initial = wire_init()?
+    let zones = std.json.Cursor.new(initial).field("zones")?.raw()?.to_str()?
+    assert initial == "{\"calendars\":[],\"ctx\":$WIRE_CTX,\"engine\":\"mayotray.calendar/1\",\"events\":[],\"holidaySets\":[],\"schema\":1,\"tx\":\"0\",\"zones\":$zones}"
+    assert dispatch("{\"op\":\"validate\",\"state\":$initial,\"v\":1}") ==
+        r#"{"ok":true,"v":1,"value":{"tx":"0"}}"#
+    let event = wire_example_event()
+    let edits = "[{\"op\":\"createCalendar\",\"calendar\":$WIRE_CALENDAR},{\"op\":\"upsertEvent\",\"event\":$event},{\"op\":\"defineHolidaySet\",\"holidaySet\":$WIRE_HOLIDAYS}]"
+    let applied = wire_example_apply(initial, edits)
+    let state = wire_state(applied)?
+    let diff = "{\"baseTx\":\"0\",\"changedCalendars\":[{\"after\":$WIRE_CALENDAR,\"before\":null,\"id\":\"team\"}],"
+    diff.push("\"changedEvents\":[{\"after\":$event,\"before\":null,\"id\":\"early\"}],")
+    diff.push("\"changedHolidaySets\":[{\"after\":$WIRE_HOLIDAYS,\"before\":null,\"id\":\"office\"}],\"tx\":\"1\",\"v\":1}")
+    assert applied == "{\"ok\":true,\"v\":1,\"value\":{\"diff\":$diff,\"state\":$state}}"
+    assert std.json.Cursor.new(state).field("events")?.raw()?.to_str()? == "[$event]"
+    assert dispatch("{\"op\":\"validate\",\"state\":$state,\"v\":1}") == r#"{"ok":true,"v":1,"value":{"tx":"1"}}"#
+    assert wire_state(dispatch("{\"op\":\"fork\",\"state\":$state,\"v\":1}"))? ==
+        state.replace(r#""tx":"1""#, r#""tx":"0""#)
+    let expanded = dispatch("{\"endMs\":\"1000\",\"op\":\"expand\",\"startMs\":\"-1000\",\"state\":$state,\"v\":1}")
+    let occurrence = "{\"busy\":true,\"calendarId\":\"team\",\"endMs\":\"100\",\"eventId\":\"early\",\"recurrenceId\":$WIRE_START,\"startMs\":\"-100\"}"
+    assert expanded == "{\"ok\":true,\"v\":1,\"value\":[$occurrence]}"
+    assert dispatch("{\"calendarIds\":[\"team\"],\"endMs\":\"1000\",\"minDurationMs\":\"1\",\"op\":\"freeBusy\",\"startMs\":\"-1000\",\"state\":$state,\"v\":1}") ==
+        r#"{"ok":true,"v":1,"value":{"busy":[{"endMs":"100","startMs":"-100"}],"free":[{"endMs":"-100","startMs":"-1000"},{"endMs":"1000","startMs":"100"}]}}"#
+    let proposed = event.replace("\"early\"", "\"proposal\"")
+    assert dispatch("{\"op\":\"findConflicts\",\"proposedEvent\":$proposed,\"state\":$state,\"v\":1,\"windowEndMs\":\"1000\"}") ==
+        r#"{"ok":true,"v":1,"value":[{"endMs":"100","eventId":"early","startMs":"-100"}]}"#
+    let schedule = r#"{"holidaySets":["office"],"workweek":["mo","tu","we","th","fr"]}"#
+    let start = r#"{"day":5,"month":1,"year":1970}"#
+    assert dispatch("{\"delta\":-1,\"op\":\"addBusinessDays\",\"schedule\":$schedule,\"startDate\":$start,\"state\":$state,\"v\":1}") ==
+        r#"{"ok":true,"v":1,"value":{"day":1,"month":1,"year":1970}}"#
+    let restored = dispatch("{\"baseTx\":\"1\",\"ctx\":$WIRE_CTX,\"op\":\"transition\",\"state\":$state,\"target\":$initial,\"v\":1}")
+    assert wire_state(restored)? == initial.replace(r#""tx":"0""#, r#""tx":"2""#)
+    assert wire_body(restored)?.contains("\"after\":null,\"before\":$event,\"id\":\"early\"")
+}
+
+test "calendar wire closes nested edit, rule, policy, zone and weekday shapes" {
+    let initial = wire_init()?
+    let event = wire_example_event()
+    for bad in [
+        event.replace(r#","rrule":null"#, ""),
+        event.replace(r#""rrule":null"#, r#""rrule":{}"#),
+        event.replace(r#""rrule":null"#, r#""rrule":null,"\u0072rule":null"#),
+        event.replace(r#""policy":"first""#, r#""policy":{"first":{}}"#),
+        event.replace(r#""policy":"first""#, r#""policy":"FIRST""#),
+        event.replace(r#""durationMs":"200""#, r#""durationMs":200"#),
+        event.replace(r#""durationMs":"200""#, r#""durationMs":"+200""#),
+        event.replace(r#""busy":true,"#, ""),
+        event.replace(r#""millisecond":900"#, r#""millisecond":900,"extra":null"#),
+        event.replace(r#""millisecond":900,"#, ""),
+        event.replace(r#""overrides":[]"#, "\"overrides\":[{\"recurrenceId\":$WIRE_START}]"),
+        event.replace(r#""overrides":[]"#, "\"overrides\":[{\"recurrenceId\":$WIRE_START,\"replacement\":{\"start\":$WIRE_START,\"durationMs\":200}}]")
+    ] {
+        assert wire_example_apply(initial, "[{\"op\":\"upsertEvent\",\"event\":$bad}]") == WIRE_BAD_FRAME
+    }
+    assert wire_example_apply(initial, "[{\"op\":\"createCalendar\",\"calendar\":$WIRE_CALENDAR,\"extra\":null}]") == WIRE_BAD_FRAME
+    for source in [
+        r#"{"mode":{"fixed":{}},"offset":"+00:00"}"#,
+        r#"{"mode":"fixed","offset":"+00:00","bytes":""}"#,
+        r#"{"mode":"tzif","bytes":"FF"}"#,
+        r#"{"mode":"tzif","bytes":"f"}"#,
+        r#"{"mode":"tzif","bytes":[0,1]}"#
+    ] {
+        assert wire_example_apply(initial, "[{\"op\":\"registerZone\",\"zone\":{\"id\":\"Test/Zone\",\"source\":$source}}]") ==
+            WIRE_BAD_FRAME
+    }
+    let start = r#"{"day":5,"month":1,"year":1970}"#
+    for day in [r#"{"mo":{}}"#, "\"MO\"", "null", "0"] {
+        let schedule = "{\"holidaySets\":[],\"workweek\":[$day]}"
+        assert dispatch("{\"delta\":1,\"op\":\"addBusinessDays\",\"schedule\":$schedule,\"startDate\":$start,\"state\":$initial,\"v\":1}") ==
+            WIRE_BAD_FRAME
+    }
+}
+
+test "calendar wire bounds the canonical snapshot before domain validation" {
+    let initial = wire_init()?
+    let padded = std.text.repeat(" ", SNAPSHOT_LIMIT)
+    let spaced = initial.replace(r#""calendars":[]"#, "\"calendars\":[$padded]")
+    assert dispatch("{\"op\":\"validate\",\"state\":$spaced,\"v\":1}") ==
+        r#"{"ok":true,"v":1,"value":{"tx":"0"}}"#
+    let name = std.text.repeat("a", SNAPSHOT_LIMIT)
+    let large = initial.replace(r#""calendars":[]"#, "\"calendars\":[{\"id\":\"team\",\"name\":\"$name\"}]")
+    assert dispatch("{\"op\":\"validate\",\"state\":$large,\"v\":1}") == WIRE_LIMIT
+    assert dispatch("{\"baseTx\":\"0\",\"ctx\":$WIRE_CTX,\"op\":\"transition\",\"state\":$initial,\"target\":$large,\"v\":1}") ==
+        WIRE_LIMIT
+}
+
+test "calendar wire round-trips nullable override and lowercase TZif hex" {
+    let zone = ZoneRecord { id: "Test/Zone", source: .Tzif { bytes: [0, 15, 16, 255] } }
+    let encoded = to_wire_zone(zone)
+    assert std.json.encode(encoded) == r#"{"id":"Test/Zone","source":{"bytes":"000f10ff","mode":"tzif"}}"#
+    assert from_wire_zone(encoded)? == zone
+    let fixed = ZoneRecord { id: "Test/Fixed", source: .Fixed { offset: "+05:45" } }
+    let encoded = to_wire_zone(fixed)
+    assert std.json.encode(encoded) == r#"{"id":"Test/Fixed","source":{"mode":"fixed","offset":"+05:45"}}"#
+    assert from_wire_zone(encoded)? == fixed
+    let start = LocalDateTime { date: CivilDate { day: 1, month: 1, year: 1970 }, hour: 0, minute: 0, second: 0, millisecond: 0 }
+    let skipped = Override { recurrence_id: start, replacement: .None }
+    assert std.json.Cursor.new(std.json.encode(to_wire_override(skipped))).field("replacement")?.raw()?.to_str()? == "null"
+    assert from_wire_override(to_wire_override(skipped))? == skipped
+    let replaced = Override { recurrence_id: start, replacement: .Some(Replacement { duration_ms: 9007199254740993, start }) }
+    let encoded = to_wire_override(replaced)
+    assert encoded.replacement.contains(r#""durationMs":"9007199254740993""#)
+    assert from_wire_override(encoded)? == replaced
+}

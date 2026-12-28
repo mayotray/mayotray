@@ -1,0 +1,308 @@
+namespace mayotray.sheet
+
+@derive(Copy)
+priv enum StringsRange {
+    Span(u32, u32)
+    Class(u32)
+    Posix(u32, bool)
+}
+
+@derive(Copy)
+priv enum StringsOp {
+    Test { start: u64, end: u64, inverted: bool, fold: bool }
+    Anchor(u32, bool)
+    Save(u64)
+    Fork(u64, bool)
+    Skip(u64)
+    Back(u64)
+}
+
+@derive(Copy)
+priv struct StringsFlags {
+    fold: bool = false
+    multiline: bool = false
+    dot_all: bool = false
+    lazy: bool = false
+    verbose: bool = false
+    crlf: bool = false
+}
+
+priv struct StringsPattern {
+    source: str
+    pos: u64 = 0
+    flags: StringsFlags = StringsFlags {}
+    code: Vec<StringsOp> = []
+    ranges: Vec<StringsRange> = []
+    names: Vec<str> = [""]
+}
+
+priv fn StringsPattern.peek(p: StringsPattern) -> u32 {
+    if p.pos == p.source.len() { return 0x110000 }
+    std.text.decode_char(p.source, p.pos).c
+}
+
+priv fn StringsPattern.take(mut p: StringsPattern) -> u32 fails { TextError } {
+    if p.pos == p.source.len() { fail TextError { code: "#VALUE!" } }
+    let d = std.text.decode_char(p.source, p.pos)
+    p.pos += d.len
+    d.c
+}
+
+priv fn StringsPattern.eat(mut p: StringsPattern, token: u8) -> bool {
+    if p.pos == p.source.len() || p.source.byte(p.pos) != token { return false }
+    p.pos += 1
+    true
+}
+
+priv fn StringsPattern.space(mut p: StringsPattern) {
+    if !p.flags.verbose { return }
+    while p.pos < p.source.len() {
+        if p.eat('#') {
+            p.pos = p.source.find_from("\n", p.pos) ?? p.source.len()
+        } else if strings_space(p.source.byte(p.pos).to_u32()) { p.pos += 1 }
+        else { break }
+    }
+}
+
+priv fn StringsPattern.posix(mut p: StringsPattern) -> StringsRange fails { TextError } {
+    p.pos += 2
+    let negated = p.eat('^')
+    let end = p.source.find_from(":]", p.pos) ?? fail TextError { code: "#VALUE!" }
+    let kind: u32 = match p.source[p.pos..end] {
+        "alnum" => 'n'
+        "alpha" => 'a'
+        "ascii" => 'A'
+        "blank" => 'b'
+        "cntrl" => 'c'
+        "digit" => 'd'
+        "graph" => 'g'
+        "lower" => 'l'
+        "print" => 'p'
+        "punct" => 'P'
+        "space" => 's'
+        "upper" => 'u'
+        "word" => 'w'
+        "xdigit" => 'x'
+        _ => fail TextError { code: "#VALUE!" }
+    }
+    p.pos = end + 2
+    .Posix(kind, negated)
+}
+
+priv fn StringsPattern.integer(mut p: StringsPattern, radix: u8, width: u64) -> u64 fails { TextError } {
+    let from = p.pos
+    while p.pos < p.source.len() && (width == 0 || p.pos - from < width) {
+        let b = p.source.byte(p.pos)
+        if !(std.text.is_ascii_digit(b) || (radix == 16 && std.text.is_ascii_hexdigit(b))) { break }
+        p.pos += 1
+    }
+    if p.pos == from || (width > 0 && p.pos - from != width) { fail TextError { code: "#VALUE!" } }
+    std.num.parse_u64_radix(p.source[from..p.pos], radix) ?? fail TextError { code: "#VALUE!" }
+}
+
+priv fn StringsPattern.range(mut p: StringsPattern) -> StringsRange fails { TextError } {
+    let c = p.take()?
+    if c != '\\' { return .Span(c, c) }
+    let escape = p.take()?
+    if escape is 'd' | 'D' | 'w' | 'W' | 's' | 'S' { return .Class(escape) }
+    let scalar: u32 = match escape {
+        'a' => 7
+        'f' => 12
+        't' => 9
+        'n' => 10
+        'r' => 13
+        'v' => 11
+        'x' | 'u' | 'U' => {
+            let braces = p.eat('{')
+            let width: u64 = if braces { 0 } else if escape == 'x' { 2 } else if escape == 'u' { 4 } else { 8 }
+            let cp = p.integer(16, width)?
+            if (braces && !p.eat('}')) || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) {
+                fail TextError { code: "#VALUE!" }
+            }
+            cp.to_u32()
+        }
+        _ => {
+            if escape < 128 && std.text.is_ascii_alnum(escape.to_u8()) { fail TextError { code: "#VALUE!" } }
+            escape
+        }
+    }
+    .Span(scalar, scalar)
+}
+
+priv fn StringsPattern.atom(mut p: StringsPattern) fails { TextError } {
+    let start = p.ranges.len()
+    let inverted = false
+    let c = p.peek()
+    if c is '^' | '$' {
+        p.pos += 1
+        p.code.push(.Anchor(c, p.flags.multiline))
+        return
+    }
+    if c == '\\' && p.pos + 1 < p.source.len() && p.source.byte(p.pos + 1) is 'b' | 'B' | 'A' | 'z' | '<' | '>' {
+        p.pos += 1
+        let anchor = p.take()?
+        if anchor == 'b' {
+            if p.source.matches_at(p.pos, "{start}") {
+                anchor = '<'
+                p.pos += 7
+            } else if p.source.matches_at(p.pos, "{end}") {
+                anchor = '>'
+                p.pos += 5
+            }
+        }
+        p.code.push(.Anchor(anchor, false))
+        return
+    }
+    if c is '*' | '+' | '?' | '{' { fail TextError { code: "#VALUE!" } }
+    if p.eat('[') {
+        inverted = p.eat('^')
+        while p.ranges.len() == start || !p.eat(']') {
+            if p.source.matches_at(p.pos, "[:") {
+                let class = p.posix()?
+                p.ranges.push(class)
+                continue
+            }
+            if p.peek() == '[' || p.source.matches_at(p.pos, "&&") ||
+                p.source.matches_at(p.pos, "--") || p.source.matches_at(p.pos, "~~") {
+                fail TextError { code: "#VALUE!" }
+            }
+            let a = p.range()?
+            if p.peek() == '-' && !p.source.matches_at(p.pos, "-]") {
+                p.pos += 1
+                let .Span(lo, _) = a else { fail TextError { code: "#VALUE!" } }
+                let .Span(hi, _) = p.range()? else { fail TextError { code: "#VALUE!" } }
+                if lo > hi { fail TextError { code: "#VALUE!" } }
+                p.ranges.push(.Span(lo, hi))
+            } else { p.ranges.push(a) }
+        }
+    } else if p.eat('.') {
+        inverted = true
+        if !p.flags.dot_all { p.ranges.push(.Span(10, 10)) }
+        if !p.flags.dot_all && p.flags.crlf { p.ranges.push(.Span(13, 13)) }
+    } else {
+        let range = p.range()?
+        p.ranges.push(range)
+    }
+    p.code.push(.Test { start, end: p.ranges.len(), inverted, fold: p.flags.fold })
+}
+
+priv fn StringsPattern.quantifier(mut p: StringsPattern, start: u64, mut work: u64) fails { TextError, Refusal } {
+    let min: u64 = 0
+    let max: Option<u64> = .None
+    if p.eat('?') { max = .Some(1) }
+    else if p.eat('+') { min = 1 }
+    else if p.eat('{') {
+        min = p.integer(10, 0)?
+        if !p.eat(',') { max = .Some(min) }
+        else if p.peek() != '}' { max = .Some(p.integer(10, 0)?) }
+        if !p.eat('}') || (max is .Some(n) && min > n) { fail TextError { code: "#VALUE!" } }
+    } else if !p.eat('*') { return }
+    let greedy = p.eat('?') == p.flags.lazy
+    let size = p.code.len() - start
+    if min > TEXT_SCALAR_LIMIT || (max is .Some(n) && n > TEXT_SCALAR_LIMIT) { fail .LimitExceeded(.None) }
+    let copies = max ?? (min + 1)
+    charge(mut work, copies * (size + 1))?
+    if start + copies * (size + 1) > ARRAY_ELEMENT_LIMIT { fail .LimitExceeded(.None) }
+    let fragment = p.code.slice(start, p.code.len())
+    p.code.truncate(start)
+    for _ in 0..min { p.code.append_copy(fragment) }
+    if max is .Some(n) {
+        for i in min..n {
+            p.code.push(.Fork((n - i) * (size + 1), greedy))
+            p.code.append_copy(fragment)
+        }
+    } else {
+        p.code.push(.Fork(size + 2, greedy))
+        p.code.append_copy(fragment)
+        p.code.push(.Back(size + 1))
+    }
+}
+
+priv fn StringsPattern.group(mut p: StringsPattern, depth: u32, mut work: u64) fails { TextError, Refusal } {
+    let saved = p.flags
+    let capture = true
+    let name = ""
+    if p.eat('?') {
+        if p.source.matches_at(p.pos, "P<") { p.pos += 1 }
+        if p.eat('<') {
+            let start = p.pos
+            while p.pos < p.source.len() && (std.text.is_ascii_alnum(p.source.byte(p.pos)) || p.source.byte(p.pos) == '_') {
+                p.pos += 1
+            }
+            name = p.source[start..p.pos].clone()
+            charge(mut work, p.names.len())?
+            if name.is_empty() || std.text.is_ascii_digit(name.byte(0)) || !p.eat('>') || p.names.contains(name) {
+                fail TextError { code: "#VALUE!" }
+            }
+        } else {
+            capture = false
+            let enabled = true
+            let begin = p.pos
+            while !p.eat(':') {
+                if p.pos > begin && p.eat(')') { return }
+                match p.take()? {
+                    '-' => {
+                        if !enabled || p.peek() is ':' | ')' { fail TextError { code: "#VALUE!" } }
+                        enabled = false
+                    }
+                    'i' => p.flags.fold = enabled
+                    'm' => p.flags.multiline = enabled
+                    's' => p.flags.dot_all = enabled
+                    'U' => p.flags.lazy = enabled
+                    'R' => p.flags.crlf = enabled
+                    'x' => p.flags.verbose = enabled
+                    'u' => {}
+                    _ => fail TextError { code: "#VALUE!" }
+                }
+            }
+        }
+    }
+    let group = p.names.len()
+    if capture {
+        p.names.push(move name)
+        p.code.push(.Save(group * 2))
+    }
+    p.expression(depth + 1, mut work)?
+    if !p.eat(')') { fail TextError { code: "#VALUE!" } }
+    if capture { p.code.push(.Save(group * 2 + 1)) }
+    p.flags = saved
+}
+
+priv fn StringsPattern.expression(mut p: StringsPattern, depth: u32, mut work: u64) fails { TextError, Refusal } {
+    if depth > FORMULA_DEPTH { fail .LimitExceeded(.None) }
+    let jumps: Vec<u64> = []
+    let branch = p.code.len()
+    loop {
+        p.space()
+        if p.pos == p.source.len() || p.peek() == ')' { break }
+        if p.eat('|') {
+            let len = p.code.len() - branch
+            charge(mut work, len + 1)?
+            p.code.insert_copy(branch, .Fork(len + 2, true)) catch { NotFound {} => fail .InvalidRequest }
+            jumps.push(p.code.len())
+            p.code.push(.Skip(0))
+            branch = p.code.len()
+            continue
+        }
+        let start = p.code.len()
+        if p.eat('(') { p.group(depth, mut work)? }
+        else { p.atom()? }
+        p.space()
+        while p.peek() is '?' | '*' | '+' | '{' {
+            p.quantifier(start, mut work)?
+            p.space()
+        }
+        if p.code.len() > ARRAY_ELEMENT_LIMIT { fail .LimitExceeded(.None) }
+    }
+    let end = p.code.len()
+    for jump in jumps { p.code[jump] = .Skip(end - jump) }
+}
+
+priv fn strings_compile(source: str, mut work: u64) -> StringsPattern fails { TextError, Refusal } {
+    charge(mut work, source.len())?
+    if source.char_count() > TEXT_SCALAR_LIMIT { fail .LimitExceeded(.None) }
+    let pattern = StringsPattern { source: source.clone() }
+    pattern.expression(0, mut work)?
+    if pattern.pos != source.len() { fail TextError { code: "#VALUE!" } }
+    pattern
+}

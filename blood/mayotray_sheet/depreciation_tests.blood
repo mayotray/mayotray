@@ -1,0 +1,117 @@
+namespace mayotray.sheet
+
+priv fn depr_expect(name: str, numbers: Vec<f64>, expected: Value) needs { std.r#test.Asserts } fails { Refusal } {
+    let args = Vec.with_capacity<Arg>(numbers.len())
+    for x in numbers { args.push(scalar_arg(.Number(x))) }
+    let work: u64 = 0
+    let actual = depreciation_function(name, args, mut work)?
+    assert actual.values.len() == 1 && !actual.ranged
+    check_scalar("$name($numbers)", actual.values[0], expected)
+}
+
+test "depreciation matches the pinned M5 registration and corpus bits" {
+    let asset: Vec<f64> = [1000.0, 200.0, 10.0, 2.0]
+    depr_expect("DB", asset, .Number(std.f64.from_bits(0x405fb322d0e56041)))?
+    depr_expect("DDB", asset, .Number(std.f64.from_bits(0x4063fffffffffffc)))?
+    depr_expect("SYD", asset, .Number(std.f64.from_bits(0x40605d1745d1745d)))?
+    depr_expect("SLN", [1000.0, 200.0, 10.0], .Number(80.0))?
+    depr_expect("VDB", [1000.0, 200.0, 10.0, 1.0, 2.0], .Number(160.0))?
+    depr_expect("DOLLARDE", [1.25, 16.0], .Number(2.5625))?
+    depr_expect("DOLLARFR", [1.25, 16.0], .Number(std.f64.from_bits(0x3ff0a3d70a3d70a4)))?
+    let purchase: Vec<f64> = [1000.0, 43800.0, 44000.0, 200.0, 1.0, 0.15]
+    depr_expect("AMORDEGRC", purchase, .Number(298.0))?
+    depr_expect("AMORLINC", purchase, .Number(150.0))?
+    depr_expect("DB", [100000.0, 1000.0, 5.0, 2.0], .Number(std.f64.from_bits(0x40d765e666666666)))?
+}
+
+test "DB prorates the two partial years and DDB stops at salvage" {
+    depr_expect("DB", [1000000.0, 100000.0, 6.0, 1.0, 7.0], .Number(std.f64.from_bits(0x4106b71aaaaaaaab)))?
+    depr_expect("DB", [1000000.0, 100000.0, 6.0, 7.0, 7.0], .Number(std.f64.from_bits(0x40cef28c9aca827d)))?
+    depr_expect("DB", [1000.0, 200.0, 10.0, 11.0], .Error("#NUM!"))?
+    depr_expect("DB", [1000.0, 200.0, 10.0, 2.5], .Number(std.f64.from_bits(0x405fb322d0e56041)))?
+    depr_expect("DB", [1000.0, 200.0, 10.0, 1.0, 0.0], .Error("#NUM!"))?
+    depr_expect("DB", [0.0, 200.0, 10.0, 1.0], .Number(0.0))?
+    depr_expect("DDB", [2400.0, 300.0, 10.0, 1.0, 3.0], .Number(720.0))?
+    depr_expect("DDB", [1000.0, 200.0, 10.0, 9.0], .Number(0.0))?
+    depr_expect("DDB", [1000.0, 200.0, 10.0, 1.0, 0.0], .Error("#NUM!"))?
+    depr_expect("DDB", [1000.0, 200.0, 1.0, 1.0], .Number(800.0))?
+    depr_expect("SLN", [1000.0, 200.0, 0.0], .Error("#DIV/0!"))?
+    depr_expect("SLN", [1000.0, 200.0, -10.0], .Number(-80.0))?
+    depr_expect("SYD", [1000.0, 200.0, 10.0, 0.0], .Error("#NUM!"))?
+}
+
+test "variable depreciation switches to straight line unless disabled" {
+    depr_expect("VDB", [1000.0, 0.0, 10.0, 8.0, 10.0], .Number(std.f64.from_bits(0x4060624dd2f1a9fc)))?
+    depr_expect("VDB", [1000.0, 0.0, 10.0, 8.0, 10.0, 2.0, 1.0], .Number(std.f64.from_bits(0x404e32f0ee144530)))?
+    depr_expect("VDB", [1000.0, 0.0, 10.0, 1.5, 6.6], .Number(std.f64.from_bits(0x407f12d77318fc50)))?
+    depr_expect("VDB", [1000.0, 200.0, 10.0, 1.0, 10.0], .Number(600.0))?
+    depr_expect("VDB", [1000.0, 0.0, 10.0, 3.0, 2.0], .Error("#NUM!"))?
+    depr_expect("VDB", [1000.0, 0.0, 10.0, 3.0, 3.0], .Number(0.0))?
+}
+
+test "fractional dollars use the truncated denominator and signed fractional part" {
+    depr_expect("DOLLARDE", [1.02, 16.0], .Number(1.125))?
+    depr_expect("DOLLARFR", [-1.125, 16.0], .Number(-1.02))?
+    depr_expect("DOLLARDE", [-1.25, 16.0], .Number(-2.5625))?
+    depr_expect("DOLLARDE", [1.25, 3.9], .Number(std.f64.from_bits(0x3ffd555555555556)))?
+    for name in ["DOLLARDE", "DOLLARFR"] {
+        depr_expect(name, [1.25, 10.0], .Number(1.25))?
+        depr_expect(name, [1.25, 0.8], .Error("#DIV/0!"))?
+        depr_expect(name, [1.25, -0.1], .Error("#NUM!"))?
+    }
+}
+
+test "French depreciation prorates the first period, then follows its own schedule" {
+    let first: Vec<f64> = [1000.0, 43800.0, 44000.0, 200.0, 0.0, 0.15]
+    depr_expect("AMORDEGRC", first, .Number(205.0))?
+    depr_expect("AMORLINC", first, .Number(std.f64.from_bits(0x4054855555555556)))?
+    depr_expect("AMORLINC", [1000.0, 43800.0, 44000.0, 200.0, 5.0, 0.15], .Number(std.f64.from_bits(0x405d7aaaaaaaaaa8)))?
+    depr_expect("AMORDEGRC", [1364.0, 43800.0, 44000.0, 0.0, 3.0, 0.11], .Number(168.0))?
+    depr_expect("AMORDEGRC", [1000.0, 43800.0, 44000.0, 0.0, 6.0, 0.15], .Number(61.0))?
+    depr_expect("AMORDEGRC", [1000.0, 43800.0, 44000.0, 200.0, 4.0, 0.15], .Number(0.0))?
+    depr_expect("AMORDEGRC", [1000.0, 43800.0, 44000.0, 0.0, 1.0, 0.25], .Error("#NUM!"))?
+    for name in ["AMORDEGRC", "AMORLINC"] {
+        depr_expect(name, [1000.0, 43800.0, 43800.0, 0.0, 0.0, 0.1], .Error("#NUM!"))?
+        depr_expect(name, [1000.0, 43800.0, 44000.0, 0.0, 0.0, 0.1, 2.0], .Error("#NUM!"))?
+    }
+}
+
+test "French day counts distinguish US, actual and European leap day conventions" {
+    let inputs: Vec<Arg> = [
+        scalar_arg(.Number(1000.0)), scalar_arg(.Text("2020-02-29")), scalar_arg(.Text("3/1/2020")),
+        scalar_arg(.Blank), scalar_arg(.Bool(false)), scalar_arg(.Text("15%"))
+    ]
+    let work: u64 = 0
+    let actual = depreciation_function("AMORLINC", inputs, mut work)?
+    check_scalar("US", actual.values[0], .Number(std.f64.from_bits(0x3fdaaaaaaaaaaaab)))
+    depr_expect("AMORLINC", [1000.0, 43890.0, 43891.0, 0.0, 0.0, 0.15, 1.0], .Number(std.f64.from_bits(0x3fea3ac10c9714fc)))?
+    depr_expect("AMORLINC", [1000.0, 43890.0, 43891.0, 0.0, 0.0, 0.15, 3.0], .Number(std.f64.from_bits(0x3fea4d269349a4d2)))?
+    depr_expect("AMORLINC", [1000.0, 43890.0, 43891.0, 0.0, 0.0, 0.15, 4.0], .Number(std.f64.from_bits(0x3feaaaaaaaaaaaab)))?
+}
+
+test "depreciation distinguishes Boolean options, arrays and cell ranges" {
+    let flag = scalar_arg(.Bool(true))
+    check_scalar("SLN cost", depr_number("SLN", 0, flag), .Number(1.0))
+    check_scalar("VDB no_switch", depr_number("VDB", 6, flag), .Number(1.0))
+    check_scalar("DOLLARDE amount", depr_number("DOLLARDE", 0, flag), .Error("#VALUE!"))
+    check_scalar("DDB factor", depr_number("DDB", 4, flag), .Error("#VALUE!"))
+    check_scalar("AMORLINC basis", depr_number("AMORLINC", 6, flag), .Error("#VALUE!"))
+    let pair = Arg { height: 2, values: [.Number(1.0), .Number(2.0)], ranged: true }
+    check_scalar("array", depr_number("SLN", 0, pair), .Error("#N/IMPL!"))
+    pair.reference = .Some(Mention { first: sample_addr(1, 1), last: sample_addr(2, 1) })
+    check_scalar("range", depr_number("SLN", 0, pair), .Error("#VALUE!"))
+}
+
+test "depreciation returns scalar errors and refuses oversized schedules" {
+    let work: u64 = 0
+    let args: Vec<Arg> = [scalar_arg(.Error("#N/A")), scalar_arg(.Number(16.0))]
+    let error = depreciation_function("DOLLARFR", args, mut work)?
+    check_scalar("error propagation", error.values[0], .Error("#N/A"))
+    depr_expect("SLN", [1.0, 2.0], .Error("#ERROR!"))?
+    depr_expect("SLN", [1e308, -1e308, 1.0], .Error("#NUM!"))?
+    depr_expect("AMORLINC", [1000.0, -1e308, 44000.0, 200.0, 1.0, 0.15], .Error("#NUM!"))?
+    assert (try depr_vdb(1000.0, 0.0, 1e100, 0.0, 1e100, 2.0, false, mut work)) is .Err(.LimitExceeded(_))
+    work = SCALAR_OP_LIMIT - 2
+    assert (try depr_db(1000.0, 200.0, 10.0, 3.0, 6.0, mut work)) is .Err(.LimitExceeded(_))
+    assert (try depr_amor(1000.0, 43800.0, 44000.0, 0.0, 4.0, 0.1, 0.0, true, mut work)) is .Err(.LimitExceeded(_))
+}

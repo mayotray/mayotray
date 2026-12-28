@@ -1,0 +1,109 @@
+namespace mayotray.sheet
+
+@derive(Copy)
+priv struct FinanceSet {}
+
+impl FunctionSet for FinanceSet {
+    fn schedule(_set: FinanceSet, mut frame: EvalFrame, name: str, args: Vec<u32>) fails { Refusal } {
+        match name {
+            "LET" => schedule_let(mut frame, args)?
+            "LAMBDA" => capture_lambda(mut frame, args)?
+            "NPV" => schedule_npv(mut frame, args)
+            _ if canonical_tier(name).is_none() && frame.compiled.names.contains(name) => {
+                schedule_invoke(mut frame, args)
+                visit_name(mut frame, name)
+            }
+            _ => schedule_call(mut frame, name, args)
+        }
+    }
+
+    fn extra(_set: FinanceSet, mut frame: EvalFrame, action: FinanceAction) fails { Refusal } {
+        step_finance(mut frame, action)?
+    }
+
+    fn collect(_set: FinanceSet, mut acc: Accumulator, v: Value, referenced: bool, array: bool) {
+        if acc.name != "NPV" { return accumulate(mut acc, v, referenced) }
+        if array { return }
+        if v is .Error(_) {
+            acc.error = .Some(v.clone())
+        } else if v is .Number(amount) {
+            acc.count += 1
+            acc.number += amount / period_power(acc.discount, acc.count)
+        }
+    }
+
+    fn scalar(_set: FinanceSet, name: str, args: Vec<Arg>, mut work: u64) -> Arg fails { Refusal } {
+        TableSet {}.scalar(name, args, mut work)?
+    }
+
+    fn call(_set: FinanceSet, name: str, args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+        match name {
+            "FVSCHEDULE" | "IRR" | "MIRR" | "XIRR" | "XNPV" => flows_function(name, args, mut work)?
+            "CUMIPMT" | "CUMPRINC" | "EFFECT" | "FV" | "IPMT" | "ISPMT" | "NOMINAL" |
+            "NPER" | "PDURATION" | "PMT" | "PPMT" | "PV" | "RATE" | "RRI" => tvm_function(name, args, mut work)?
+            "AMORDEGRC" | "AMORLINC" | "DB" | "DDB" | "DOLLARDE" | "DOLLARFR" | "SLN" |
+            "SYD" | "VDB" => depreciation_function(name, args, mut work)?
+            "ACCRINT" | "ACCRINTM" | "DISC" | "INTRATE" | "PRICEDISC" | "PRICEMAT" | "RECEIVED" |
+            "TBILLEQ" | "TBILLPRICE" | "TBILLYIELD" | "YIELDDISC" | "YIELDMAT" => discount_function(name, args, mut work)?
+            "DURATION" | "MDURATION" | "PRICE" | "YIELD" | "ODDFPRICE" | "ODDFYIELD" | "ODDLPRICE" |
+            "ODDLYIELD" | "COUPDAYBS" | "COUPDAYS" | "COUPDAYSNC" | "COUPNCD" | "COUPNUM" | "COUPPCD" =>
+                bond_function(name, args, mut work)?
+            _ => TableSet {}.call(name, args, mut work, mut elements)?
+        }
+    }
+}
+
+priv fn finance_scalar(arg: Arg) -> Value {
+    if arg.values.len() != 1 {
+        return .Error(if arg.ranged && arg.reference.is_none() { "#N/IMPL!" } else { "#VALUE!" })
+    }
+    arg.values[0].clone()
+}
+
+priv fn finance_number(arg: Arg, strict: bool, dates: bool) -> Value {
+    let value = finance_scalar(arg)
+    if strict && value is .Bool(_) { return .Error("#VALUE!") }
+    if dates && value is .Text(s) && parse_calendar_date(s.trim_view()) is .Some(date) {
+        return date_serial(date)
+    }
+    to_number(value)
+}
+
+priv fn period_power(factor: f64, count: u64) -> f64 {
+    let base = factor
+    let periods = count
+    let result = 1.0
+    while periods > 0 {
+        if periods % 2 == 1 { result *= base }
+        periods /= 2
+        base *= base
+    }
+    result
+}
+
+priv fn schedule_npv(mut frame: EvalFrame, args: Vec<u32>) {
+    if args.len() < 2 {
+        frame.data.push(scalar_arg(.Error("#ERROR!")))
+        return
+    }
+    frame.folds.push(Accumulator { name: "NPV" })
+    frame.tasks.push(.Reduce)
+    for i in 1..args.len() { frame.tasks.push(.Argument(args[args.len() - i])) }
+    frame.tasks.push(.Finance(.Discount))
+    schedule_value(mut frame.tasks, args[0])
+}
+
+priv fn set_discount(mut frame: EvalFrame) fails { Refusal } {
+    let arg = pop_arg(mut frame)?
+    let index = frame.folds.len() - 1
+    let rate = finance_number(arg, false, false)
+    if rate is .Number(r) {
+        if r == -1.0 {
+            frame.folds[index].error = .Some(.Error("#DIV/0!"))
+        } else {
+            frame.folds[index].discount = 1.0 + r
+        }
+    } else {
+        frame.folds[index].error = .Some(rate)
+    }
+}

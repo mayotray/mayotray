@@ -1,0 +1,186 @@
+namespace mayotray.pipeline
+
+@derive(Copy)
+priv struct Arc { parent: u64, edge: u64 }
+priv struct Plan {
+    incoming: Vec<Vec<Arc>>
+    outgoing: Vec<Vec<u64>>
+    order: Vec<u64> = []
+    findings: Vec<Finding> = []
+}
+
+priv fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 96 { return false }
+    for c in id.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+            c is '.' | '_' | '-') { return false }
+    }
+    true
+}
+
+priv fn valid_key(key: str) -> bool {
+    !key.is_empty() && key.len() <= 96 && !key.contains("\0")
+}
+
+priv fn check_value(value: mayotray.link.Scalar) fails { Refusal } {
+    mayotray.link.validate_scalar(value) catch { _ => fail .InvalidRequest }
+    if value is .Text { value: text } && text.len() > MAX_TEXT { fail .LimitExceeded }
+}
+
+priv fn check_payload(fields: Vec<Field>) fails { Refusal } {
+    if fields.len() > 64 || std.json.encode(fields).len() > 16384 { fail .LimitExceeded }
+    let keys: Set<str> = []
+    for field in fields {
+        if !valid_key(field.key) || !keys.insert(field.key.clone()) { fail .InvalidRequest }
+        check_value(field.value)?
+    }
+}
+
+priv fn note(mut plan: Plan, code: str, id: str) {
+    plan.findings.push(Finding { code: code.clone(), node_id: id.clone() })
+}
+
+priv fn check_node(mut plan: Plan, node: Node, ports: Set<str>) fails { Refusal } {
+    if node.rules.len() > 32 || node.mappings.len() > 32 { fail .LimitExceeded }
+    if !(node.kind is "trigger" | "branch" | "transform" | "fan_out" | "join" | "delay" | "action" | "sink") ||
+        !(node.mode is "first" | "all") || node.mode == "first" && node.kind != "join" ||
+        !node.position.is_empty() && node.position.len() != 2 ||
+        node.kind != "delay" && node.delay_ms != 0 ||
+        node.kind != "transform" && (node.keep_input || !node.mappings.is_empty()) ||
+        !(node.kind is "transform" | "branch") && !node.rules.is_empty() ||
+        !(node.kind is "trigger" | "action") && (!node.method.is_empty() || !node.target.is_empty()) {
+        fail .InvalidDefinition
+    }
+    if node.kind == "action" && (node.target.is_empty() || node.target == "opaque") {
+        note(mut plan, "UnboundAction", node.id)
+    }
+    if node.kind == "delay" && (node.delay_ms < 0 || node.delay_ms > MAX_DELAY) {
+        note(mut plan, "InvalidDelay", node.id)
+    }
+    let retry = node.retry
+    if retry.max_attempts < 1 || retry.max_attempts > 8 || retry.backoff_ms < 0 || retry.backoff_ms > MAX_DELAY ||
+        !(node.kind is "action" | "delay") && retry != (Retry {}) ||
+        !retry.fallback_port.is_empty() && (retry.fallback_port == "main" || !ports.contains(retry.fallback_port)) {
+        note(mut plan, "InvalidRetry", node.id)
+    }
+    let expected: Set<str> = []
+    if node.kind == "branch" {
+        let _ = expected.insert("default")
+        if node.rules.is_empty() || !ports.contains("default") { note(mut plan, "MissingBranchPort", node.id) }
+    } else {
+        let _ = expected.insert("main")
+        if !retry.fallback_port.is_empty() { let _ = expected.insert(retry.fallback_port.clone()) }
+    }
+    for rule in node.rules {
+        if !valid_key(rule.field) || !valid_key(rule.port) || !(rule.op is "eq" | "ne" | "lt" | "lte" | "gt" | "gte") ||
+            !(rule.op is "eq" | "ne") && !(rule.value is .I64Decimal { .. }) { fail .InvalidDefinition }
+        check_value(rule.value)?
+        if rule.value is .ErrorCode { .. } { fail .InvalidDefinition }
+        if node.kind == "branch" {
+            if rule.port == "default" { fail .InvalidDefinition }
+            let _ = expected.insert(rule.port.clone())
+            if !ports.contains(rule.port) { note(mut plan, "MissingBranchPort", node.id) }
+        }
+    }
+    for port in ports.items_view() {
+        if !expected.contains(port) || node.kind == "sink" { note(mut plan, "InvalidPort", node.id) }
+    }
+    let keys: Set<str> = []
+    for mapping in node.mappings {
+        if !valid_key(mapping.key) || !keys.insert(mapping.key.clone()) ||
+            mapping.source.is_empty() != mapping.value.is_some() ||
+            !mapping.source.is_empty() && !valid_key(mapping.source) { fail .InvalidDefinition }
+        if mapping.value is .Some(value) { check_value(value)? }
+    }
+}
+
+priv fn graph_id(i: u64) -> graph.NodeId { graph.NodeId.from_u32(i.to_u32()) }
+
+priv fn compile(def: Definition) -> Plan fails { Refusal } {
+    let n = def.nodes.len()
+    if n > MAX_NODES || def.edges.len() > MAX_EDGES { fail .LimitExceeded }
+    if def.name.is_empty() || def.version == 0 { fail .InvalidDefinition }
+    let ids: Map<str, u64> = Map.new()
+    let plan = Plan { incoming: Vec.filled(n, []), outgoing: Vec.filled(n, []) }
+    let ports: Vec<Set<str>> = Vec.filled(n, Set.new())
+    let reached: Vec<bool> = Vec.filled(n, false)
+    let queue: Vec<u64> = []
+    for i in 0..n {
+        let node = def.nodes[i]
+        if !valid_id(node.id) || ids.contains(node.id) { fail .InvalidDefinition }
+        ids.insert(node.id.clone(), i)
+        if node.kind == "trigger" {
+            reached[i] = true
+            queue.push(i)
+        }
+    }
+    if queue.len() != 1 { note(mut plan, "InvalidTriggerCount", "") }
+    let edges: Vec<(graph.NodeId, graph.NodeId)> = []
+    for j in 0..def.edges.len() {
+        let edge = def.edges[j]
+        if !valid_id(edge.from) || !valid_id(edge.to) || !valid_key(edge.port) || edge.input >= 128 {
+            fail .InvalidDefinition
+        }
+        let .Some(a) = ids.lookup(edge.from) else { note(mut plan, "UnknownNode", edge.from)
+            continue }
+        let .Some(b) = ids.lookup(edge.to) else { note(mut plan, "UnknownNode", edge.to)
+            continue }
+        let _ = ports[a].insert(edge.port.clone())
+        plan.incoming[b].push(Arc { parent: a, edge: j })
+        plan.outgoing[a].push(b)
+        edges.push((graph_id(a), graph_id(b)))
+    }
+    let g = graph.CsrDiGraph.from_edges(n, edges) catch { _ => fail .LimitExceeded }
+    if g.is_cyclic() {
+        let parts = g.tarjan_scc()
+        for i in 0..parts.len() {
+            let witness: Vec<str> = []
+            for v in parts.component(i) {
+                if parts.component(i).len() > 1 || plan.outgoing[v.index()].contains(v.index()) {
+                    witness.push(def.nodes[v.index()].id.clone())
+                }
+            }
+            if !witness.is_empty() {
+                witness.sort()
+                plan.findings.push(Finding { code: "Cycle", witness })
+            }
+        }
+    } else {
+        let order = g.toposort() catch { _ => fail .InvalidDefinition }
+        for v in order { plan.order.push(v.index()) }
+    }
+    let cursor: u64 = 0
+    while cursor < queue.len() {
+        for child in plan.outgoing[queue[cursor]] {
+            if !reached[child] {
+                reached[child] = true
+                queue.push(child)
+            }
+        }
+        cursor += 1
+    }
+    for i in 0..n {
+        let node = def.nodes[i]
+        check_node(mut plan, node, ports[i])?
+        if !reached[i] { note(mut plan, "Unreachable", node.id) }
+        let count = plan.incoming[i].len()
+        if node.kind != "trigger" && count == 0 { note(mut plan, "Orphan", node.id) }
+        if node.kind == "trigger" && count != 0 { note(mut plan, "TriggerHasParent", node.id) }
+        if node.kind == "join" && count < 2 || node.kind != "join" && count > 1 {
+            note(mut plan, "AmbiguousFanIn", node.id)
+        }
+        let seen: Set<str> = []
+        let duplicate = false
+        for arc in plan.incoming[i] {
+            if !seen.insert("${arc.parent}/${def.edges[arc.edge].port}") { duplicate = true }
+        }
+        if duplicate { note(mut plan, "AmbiguousFanIn", node.id) }
+        plan.incoming[i].sort_by { a, b =>
+            let left = def.edges[a.edge].input
+            let right = def.edges[b.edge].input
+            if left < right || left == right && a.edge < b.edge { .Less }
+            else if left == right && a.edge == b.edge { .Equal } else { .Greater }
+        }
+    }
+    plan
+}

@@ -1,0 +1,189 @@
+namespace mayotray.calendar
+
+priv struct Claim {
+    priority: i32
+    start: i64
+    occurrence: u64
+    rule: u64
+    value: str
+}
+
+priv struct Resolution {
+    claims: Map<str, Vec<Claim>> = []
+    touched: Set<str> = []
+    values: Map<str, str> = []
+    active: u64 = 0
+    work: u64 = MAX_QUERY_WORK
+    budget: u64 = mayotray.abi.FRAME_LIMIT
+    remaining_claims: u64 = 32768
+    matches: Vec<StateMatch> = []
+}
+
+priv fn state_label(text: str) -> str { std.text.lower(text.trim()) }
+
+priv fn state_filters(rules: Vec<StateRule>, defaults: Map<str, str>) -> Vec<StateMatch> fails { CalendarError } {
+    if rules.len() > 64 { fail .LimitExceeded }
+    if !defaults.is_empty() { check_read_assertion(StateAssertion { set: defaults.clone() })? }
+    let filters: Vec<StateMatch> = []
+    for rule in rules {
+        let criteria = rule.criteria
+        if criteria.calendar is .Some(name) { if !store_text(name, 128) { fail .InvalidRequest } }
+        if criteria.uid is .Some(uid) { if !store_text(uid, 128) { fail .InvalidRequest } }
+        if criteria.title is .Some(title) { if title.len() > 512 { fail .InvalidRequest } }
+        if criteria.category is .Some(name) { if name.len() > 128 { fail .InvalidRequest } }
+        check_read_assertion(StateAssertion { priority: rule.priority, set: rule.set.clone() })?
+        filters.push(StateMatch {
+            calendar: criteria.calendar.clone(), uid: criteria.uid.clone(),
+            title: criteria.title.clone().map { move text => state_label(text) },
+            category: criteria.category.clone().map { move text => state_label(text) }
+        })
+    }
+    filters
+}
+
+priv fn rule_matches(item: StateOccurrence, criteria: StateMatch, title: str, categories: Vec<str>) -> bool {
+    if criteria.calendar is .Some(name) { if item.calendar != name { return false } }
+    if criteria.uid is .Some(uid) { if item.uid != uid { return false } }
+    if criteria.title is .Some(expected) { if title != expected { return false } }
+    if criteria.category is .Some(name) { return categories.contains(name) }
+    true
+}
+
+priv fn outranks(a: Claim, b: Claim) -> bool {
+    if a.priority != b.priority { return a.priority > b.priority }
+    if a.start != b.start { return a.start > b.start }
+    if a.occurrence != b.occurrence { return a.occurrence < b.occurrence }
+    a.rule < b.rule
+}
+
+priv fn update_claims(mut current: Resolution, occurrence: u64, start: i64, starts: bool,
+    rule: u64, priority: i32, values: Map<str, str>) fails { CalendarError } {
+    if starts { spend(mut current.remaining_claims, values.len())? }
+    for i in 0..values.len() {
+        let key = values.keys_view()[i]
+        let claim = Claim { priority, start, occurrence, rule, value: if starts { values.values_view()[i].clone() } else { "" } }
+        let list = current.claims.take_or_default(key)
+        let at = std.slice.partition_point<Claim>(list) { other => outranks(other, claim) }
+        spend(mut current.work, 1 + list.len() - at)?
+        if starts {
+            list.insert(at, move claim) catch { _ => fail .InvalidRequest }
+        } else {
+            let _ = list.try_remove(at)
+        }
+        current.claims.insert(key.clone(), move list)
+        let _ = current.touched.insert(key.clone())
+    }
+}
+
+priv fn update_occurrence(mut current: Resolution, item: StateOccurrence, index: u64, starts: bool,
+    rules: Vec<StateRule>) fails { CalendarError } {
+    if starts {
+        if current.active >= 1000 { fail .LimitExceeded }
+        current.active += 1
+    } else { current.active -= 1 }
+    let start = wire_signed(item.start_ms)?
+    if item.state is .Some(assertion) {
+        update_claims(mut current, index, start, starts, 0, assertion.priority, assertion.set)?
+    }
+    if rules.is_empty() { return }
+    spend(mut current.work, rules.len() * (1 + item.categories.len()))?
+    let title = state_label(item.title)
+    let categories = item.categories.map(state_label)
+    for i in 0..rules.len() {
+        let rule = rules[i]
+        if rule_matches(item, current.matches[i], title, categories) {
+            update_claims(mut current, index, start, starts, i + 1, rule.priority, rule.set)?
+        }
+    }
+}
+
+priv fn decided_by(claims: Vec<Claim>) -> str {
+    if claims.is_empty() { return "default" }
+    if claims.len() == 1 { return "only" }
+    if claims[0].priority != claims[1].priority { return "priority" }
+    if claims[0].start != claims[1].start { return "start" }
+    "order"
+}
+
+priv fn contender(claim: Claim, items: Vec<StateOccurrence>) -> StateContender {
+    let item = items[claim.occurrence]
+    StateContender {
+        calendar: item.calendar.clone(), priority: claim.priority, recurrence_id: item.recurrence_id,
+        rule: if claim.rule == 0 { .None } else { .Some(claim.rule - 1) },
+        start_ms: item.start_ms.clone(), uid: item.uid.clone(), value: claim.value.clone()
+    }
+}
+
+priv fn initial_state(mut current: Resolution, items: Vec<StateOccurrence>, defaults: Map<str, str>)
+    -> Map<str, StateDecision> fails { CalendarError } {
+    for key in defaults.keys_view() { let _ = current.touched.insert(key.clone()) }
+    let result: Map<str, StateDecision> = []
+    let keys = current.touched.items()
+    keys.sort()
+    for key in keys {
+        let contenders: Vec<StateContender> = []
+        let reason = "default"
+        if current.claims.get_view(key) is .Some(list) {
+            for claim in list {
+                let entry = contender(claim, items)
+                spend(mut current.budget, std.json.encode(entry).len() + 1)?
+                contenders.push(move entry)
+            }
+            reason = decided_by(list)
+        }
+        let value = if contenders.is_empty() {
+            defaults.get(key) catch { _ => fail .InvalidRequest }
+        } else { contenders[0].value.clone() }
+        current.values.insert(key.clone(), value.clone())
+        let decision = StateDecision { by: contenders.get_cloned(0), contenders, decided_by: reason, value }
+        spend(mut current.budget, 80 + std.json.str_encoded_len(key) + std.json.str_encoded_len(decision.value) +
+            std.json.encode(decision.by).len())?
+        result.insert(key.clone(), move decision)
+    }
+    result
+}
+
+priv fn effective_changes(mut current: Resolution, items: Vec<StateOccurrence>, defaults: Map<str, str>)
+    -> Map<str, KeyChange> fails { CalendarError } {
+    let result: Map<str, KeyChange> = []
+    let keys = current.touched.items()
+    keys.sort()
+    for key in keys {
+        let .Some(list) = current.claims.get_view(key) else { fail .InvalidRequest }
+        let value: Option<str> = if list.is_empty() { defaults.lookup(key) } else { .Some(list[0].value.clone()) }
+        let was = current.values.lookup(key)
+        if value == was { continue }
+        if value is .Some(next) { current.values.insert(key.clone(), next.clone()) }
+        else { let _ = current.values.remove(key) }
+        let by: Option<StateContender> = if list.is_empty() { .None } else { .Some(contender(list[0], items)) }
+        let change = KeyChange { by, decided_by: decided_by(list), value, was }
+        spend(mut current.budget, std.json.str_encoded_len(key) + std.json.encode(change).len() + 2)?
+        result.insert(key.clone(), move change)
+    }
+    result
+}
+
+priv fn read_state(state: Snapshot, sources: Vec<StateSource>, external: Vec<StateOccurrence>,
+    rules: Vec<StateRule>, defaults: Map<str, str>, after: i64, until: i64, limit: u64)
+    -> NextTransitionsResult fails { CalendarError } {
+    let current = Resolution { matches: state_filters(rules, defaults)? }
+    let (page, edges) = state_page(state, sources, external, after, until, limit, mut current.work, mut current.budget)?
+    for index in page.active { update_occurrence(mut current, page.occurrences[index], index, true, rules)? }
+    page.state = initial_state(mut current, page.occurrences, defaults)?
+    let i: u64 = 0
+    while i < edges.len() {
+        let instant = edges[i].at
+        current.touched.clear()
+        while i < edges.len() && edges[i].at == instant {
+            let edge = edges[i]
+            update_occurrence(mut current, page.occurrences[edge.span], edge.span, edge.starts, rules)?
+            page.transitions.push(StateTransition {
+                at_ms: "$instant", kind: if edge.starts { "start" } else { "end" }, occurrence: edge.span
+            })
+            i += 1
+        }
+        let changes = effective_changes(mut current, page.occurrences, defaults)?
+        if !changes.is_empty() { page.state_changes.push(StateChange { at_ms: "$instant", changes }) }
+    }
+    page
+}

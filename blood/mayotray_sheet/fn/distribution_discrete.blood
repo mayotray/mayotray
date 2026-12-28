@@ -1,0 +1,102 @@
+namespace mayotray.sheet
+
+priv const DIST_COUNT_MAX: f64 = 18446744073709551616.0
+
+priv fn dist_log_choose(n: f64, k: f64) -> f64 {
+    if k == 0.0 || k == n { return 0.0 }
+    -(n + 1.0).ln() - dist_log_beta(k + 1.0, n - k + 1.0)
+}
+
+priv fn dist_binomial_cdf(k: f64, n: f64, p: f64, mut work: u64) -> f64 fails { Refusal } {
+    if k < 0.0 { return 0.0 }
+    if k >= n || p == 0.0 { return 1.0 }
+    if p == 1.0 { return 0.0 }
+    if k == 0.0 { return (n * (-p).log1p()).exp() }
+    dist_beta_cdf(1.0 - p, n - k, k + 1.0, mut work)?
+}
+
+priv fn dist_binomial(name: str, values: [f64; 6], count: u64, mut work: u64) -> f64 fails { Refusal } {
+    let x = values[0].trunc()
+    let y = values[1]
+    let z = values[2]
+    if x < 0.0 || x > DIST_COUNT_MAX { return std.f64.NAN }
+    if name == "BINOM.INV" || name == "CRITBINOM" {
+        if y <= 0.0 || y >= 1.0 || z <= 0.0 || z >= 1.0 { return std.f64.NAN }
+        let low = 0.0
+        let high = x
+        while low < high {
+            charge(mut work, 1)?
+            let mid = (low + (high - low) * 0.5).floor()
+            if mid == high { break }
+            let cdf = dist_binomial_cdf(mid, x, y, mut work)?
+            if !cdf.is_finite() { return std.f64.NAN }
+            if cdf >= z {
+                high = mid
+            } else {
+                if mid + 1.0 == low { break }
+                low = mid + 1.0
+            }
+        }
+        return high
+    }
+    if name == "BINOM.DIST.RANGE" {
+        let lower = z.trunc()
+        let upper = if count == 4 { values[3].trunc() } else { lower }
+        if y < 0.0 || y > 1.0 || lower < 0.0 || upper < lower || upper > x { return std.f64.NAN }
+        let above = dist_binomial_cdf(upper, x, y, mut work)?
+        let below = dist_binomial_cdf(lower - 1.0, x, y, mut work)?
+        return above - below
+    }
+    let n = y.trunc()
+    let cumulative = values[3] != 0.0
+    if name == "NEGBINOM.DIST" || name == "NEGBINOMDIST" {
+        if n < 1.0 || z <= 0.0 || z >= 1.0 { return std.f64.NAN }
+        if cumulative { return dist_beta_cdf(z, n, x + 1.0, mut work)? }
+        return (dist_log_choose(n + x - 1.0, x) + n * z.ln() + x * (-z).log1p()).exp()
+    }
+    if n < x || n > DIST_COUNT_MAX || z < 0.0 || z > 1.0 { return std.f64.NAN }
+    if cumulative { return dist_binomial_cdf(x, n, z, mut work)? }
+    if z == 0.0 { return if x == 0.0 { 1.0 } else { 0.0 } }
+    if z == 1.0 { return if x == n { 1.0 } else { 0.0 } }
+    (dist_log_choose(n, x) + x * z.ln() + (n - x) * (-z).log1p()).exp()
+}
+
+priv fn dist_hypergeometric(values: [f64; 6], mut work: u64) -> f64 fails { Refusal } {
+    let k = values[0].trunc()
+    let n = values[1].trunc()
+    let successes = values[2].trunc()
+    let population = values[3].trunc()
+    let least = (n + successes - population).max(0.0)
+    let most = n.min(successes)
+    if k < least || k > most || n <= 0.0 || successes <= 0.0 || n > population ||
+        successes > population || population > DIST_COUNT_MAX { return std.f64.NAN }
+    let cumulative = values[4] != 0.0
+    if cumulative && k == most { return 1.0 }
+    let upper = cumulative && k > n * successes / population
+    let i = if upper { k + 1.0 } else { k }
+    let failures = population - successes
+    let term = (dist_log_choose(successes, i) + dist_log_choose(failures, n - i) - dist_log_choose(population, n)).exp()
+    if !cumulative { return term }
+    let total = term
+    while (upper && i < most) || (!upper && i > least) {
+        charge(mut work, 1)?
+        if upper {
+            term *= (successes - i) * (n - i) / ((i + 1.0) * (failures - n + i + 1.0))
+            i += 1.0
+        } else {
+            term *= i * (failures - n + i) / ((successes - i + 1.0) * (n - i + 1.0))
+            i -= 1.0
+        }
+        total += term
+        if term <= total * std.f64.EPSILON { break }
+    }
+    if upper { 1.0 - total } else { total }
+}
+
+priv fn dist_poisson(x: f64, mean: f64, cumulative: bool, mut work: u64) -> f64 fails { Refusal } {
+    if x < 0.0 || x > DIST_COUNT_MAX || mean < 0.0 { return std.f64.NAN }
+    let k = x.trunc()
+    if mean == 0.0 { return if cumulative || k == 0.0 { 1.0 } else { 0.0 } }
+    if cumulative { return dist_gamma_tail(mean, k + 1.0, true, mut work)? }
+    (k * mean.ln() - mean - dist_log_gamma(k + 1.0)).exp()
+}

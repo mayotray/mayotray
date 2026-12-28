@@ -1,0 +1,31 @@
+namespace mayotray.brain_wasm
+
+test "Brain discovery negotiates buffer size without partial writes" {
+    let info = r#"{"op":"info","v":1}"#
+    let expected = r#"{"ok":true,"v":1,"value":{"abi":1,"capabilities":["brain.checkRead","brain.plan","brain.verify","brain.verifyRetained","brain.window"],"hooks":[],"kit":"mayotray.brain","schema":1}}"#
+    let short: [u8; 2] = [1, 2]
+    assert run(info, mut short).to_u64() == expected.len()
+    assert short[0] == 1 && short[1] == 2
+    let out = Vec.filled<u8>(expected.len(), 0)
+    assert run(info, mut out).to_u64() == expected.len()
+    assert std.text.from_utf8(out)? == expected
+}
+
+test "read failures distinguish a valid floor from a broken one" {
+    let check = r#"{"v":1,"op":"brain.checkRead","floor":"2","at":"1","head":"3"}"#
+    assert mayotray.brain.dispatch(check) == r#"{"code":"BelowFloor","details":{"floor":"2"},"ok":false,"v":1}"#
+    assert mayotray.brain.dispatch(check.replace("\"3\"", "\"0\"")) ==
+        r#"{"code":"CorruptHistory","details":{},"ok":false,"v":1}"#
+    assert mayotray.brain.dispatch(check.replace("\"3\"", "\"03\"")) ==
+        r#"{"code":"InvalidRequest","details":{},"ok":false,"v":1}"#
+}
+
+test "retained history requires a connected anchor and explicit base" {
+    let anchor = r#"{"tx":"0","engine":"mayotray.table/1","digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#
+    let check = r#"{"v":1,"op":"brain.verifyRetained","anchor":A,"entries":[{"base":null,"revision":A}],"end":A}"#.replace("A", anchor)
+    assert mayotray.brain.dispatch(check) == r#"{"ok":true,"v":1,"value":{"tx":"0"}}"#
+    assert mayotray.brain.dispatch(check.replace("\"base\":null,", "")) ==
+        r#"{"code":"InvalidRequest","details":{},"ok":false,"v":1}"#
+    assert mayotray.brain.dispatch(check.replace("\"0\"", "\"1\"")) ==
+        r#"{"code":"CorruptHistory","details":{},"ok":false,"v":1}"#
+}

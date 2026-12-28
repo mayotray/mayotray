@@ -1,0 +1,116 @@
+namespace mayotray.sheet
+
+priv fn tvm_args(inputs: Vec<f64>) -> Vec<Arg> {
+    let args = Vec.with_capacity<Arg>(inputs.len())
+    for x in inputs { args.push(scalar_arg(.Number(x))) }
+    args
+}
+
+priv fn tvm_expect(name: str, inputs: Vec<f64>, expected: Value) needs { std.r#test.Asserts } fails { Refusal } {
+    let work: u64 = 0
+    let actual = tvm_function(name, tvm_args(inputs), mut work)?
+    check_scalar(name, actual.values[0], expected)
+}
+
+test "TVM native M5 registration and finance witnesses" {
+    tvm_expect("FV", [0.02, 12.0, -20.0], .Number(std.f64.from_bits(0x4070c3de63f9a7bc)))?
+    tvm_expect("PV", [0.02, 12.0, -20.0], .Number(std.f64.from_bits(0x406a7037e7d7b339)))?
+    tvm_expect("PMT", [0.02, 12.0, -20.0], .Number(std.f64.from_bits(0x3ffe425278c5edda)))?
+    tvm_expect("NPER", [0.02, -100.0, 1000.0], .Number(std.f64.from_bits(0x402689693fa3f512)))?
+    tvm_expect("IPMT", [0.02, 2.0, 12.0, 1000.0], .Number(std.f64.from_bits(0xc03282413eda0788)))?
+    tvm_expect("PPMT", [0.02, 2.0, 12.0, 1000.0], .Number(std.f64.from_bits(0xc05303401ea41ff0)))?
+    tvm_expect("ISPMT", [0.02, 2.0, 12.0, 1000.0], .Number(std.f64.from_bits(0xc030aaaaaaaaaaab)))?
+    let first_three: Vec<f64> = [0.02, 12.0, 1000.0, 1.0, 3.0, 0.0]
+    tvm_expect("CUMIPMT", first_three, .Number(std.f64.from_bits(0xc04bbf9099c93975)))?
+    tvm_expect("CUMPRINC", first_three, .Number(std.f64.from_bits(0xc06c85d47f15a45e)))?
+    tvm_expect("PDURATION", [0.05, 100.0, 120.0], .Number(std.f64.from_bits(0x400de511f46764da)))?
+    tvm_expect("RRI", [12.0, 100.0, 120.0], .Number(std.f64.from_bits(0x3f8f5a9258ec6280)))?
+    tvm_expect("EFFECT", [0.04, 4.0], .Number(std.f64.from_bits(0x3fa4ca0c7e12aa80)))?
+    tvm_expect("NOMINAL", [0.04, 4.0], .Number(std.f64.from_bits(0x3fa42e05d70e5d00)))?
+    tvm_expect("PMT", [0.05 / 12.0, 360.0, 250000.0], .Number(std.f64.from_bits(0xc094f8375adb73d1)))?
+    tvm_expect("PV", [0.06, 10.0, -1000.0], .Number(std.f64.from_bits(0x40bcc01649006338)))?
+    tvm_expect("FV", [0.04, 5.0, -100.0, -1000.0], .Number(std.f64.from_bits(0x409b7924009048ba)))?
+}
+
+priv fn tvm_amortization(principal: f64, annual: f64, paid: u64, interest: u64, residual: u64) needs { std.r#test.Asserts } fails { Refusal } {
+    let work: u64 = 0
+    let result = tvm_function("PMT", tvm_args([annual / 12.0, 36.0, principal]), mut work)?
+    let .Number(payment) = result.values[0] else { fail .InvalidRequest }
+    let balance = principal
+    let total = 0.0
+    for _ in 0..36 {
+        let accrued = balance * annual / 12.0
+        total += accrued
+        balance -= -payment - accrued
+    }
+    std.r#test.assert_eq("D1 payment", (-payment).to_bits(), paid)
+    std.r#test.assert_eq("E1 interest", total.to_bits(), interest)
+    std.r#test.assert_eq("A38 residual", balance.to_bits(), residual)
+}
+
+test "TVM preserves all three 36-payment amortization prefixes bit for bit" {
+    tvm_amortization(25000.0, 0.06875, 0x408813fed2a4b4f3, 0x40a563f567ca5824, 0xbe01570000000000)?
+    tvm_amortization(25000.0, 0.0275, 0x4086a23b8ca533b2, 0x4090c82fe39d91a4, 0xbe10de0000000000)?
+    tvm_amortization(4700.0, 0.0275, 0x406105434f242af9, 0x40693d772115f191, 0xbde9670000000000)?
+}
+
+test "TVM beginning-of-period payments, future balances and fractional windows" {
+    tvm_expect("PMT", [0.02, 12.0, 1000.0, 50.0, 1.0], .Number(std.f64.from_bits(0xc05817104971604e)))?
+    tvm_expect("IPMT", [0.02, 1.0, 12.0, 1000.0, 50.0, 1.0], .Number(0.0))?
+    tvm_expect("IPMT", [0.02, 3.0, 12.0, 1000.0, 50.0, 1.0], .Number(std.f64.from_bits(0xc03081cd71e0fb16)))?
+    tvm_expect("PPMT", [0.02, 3.0, 12.0, 1000.0, 50.0, 1.0], .Number(std.f64.from_bits(0xc053f69cecf92188)))?
+    tvm_expect("NPER", [0.02, -100.0, 1000.0, 100.0, 1.0], .Number(std.f64.from_bits(0x4028010994656011)))?
+    tvm_expect("CUMIPMT", [0.02, 12.0, 1000.0, 1.0, 3.0, 1.0], .Number(std.f64.from_bits(0xc0416679afde607c)))?
+    tvm_expect("CUMPRINC", [0.02, 12.0, 1000.0, 1.0, 3.0, 1.0], .Number(std.f64.from_bits(0xc06e6a1b9fbadd61)))?
+    tvm_expect("CUMIPMT", [0.02, 12.0, 1000.0, 1.5, 2.9, 0.0], .Number(std.f64.from_bits(0xc03282413eda0788)))?
+}
+
+test "TVM RATE solver honors the guess, convergence and failure limits" {
+    tvm_expect("RATE", [12.0, -100.0, 1000.0], .Number(std.f64.from_bits(0x3f9dee162ada751c)))?
+    tvm_expect("RATE", [60.0, -200.0, 10000.0], .Number(std.f64.from_bits(0x3f7953c754e242fe)))?
+    tvm_expect("RATE", [12.0, -100.0, 1000.0, 100.0, 1.0, 0.08], .Number(std.f64.from_bits(0x3f947195f4ad1c86)))?
+    tvm_expect("RATE", [12.0, -100.0, 1200.0, 0.0, 0.0, 0.0], .Number(0.0))?
+    tvm_expect("RATE", [12.0, -100.0, 1000.0, 0.0, 0.0, -1.0], .Error("#VALUE!"))?
+    tvm_expect("RATE", [12.0, -100.0, 1000.0, 0.0, 0.0, 100.0], .Error("#NUM!"))?
+    tvm_expect("RATE", [12.0, 0.0, 0.0], .Error("#NUM!"))?
+}
+
+test "TVM zero rates, signed zeros, domain checks and arity" {
+    let negative_zero = std.f64.from_bits(0x8000000000000000)
+    tvm_expect("PV", [0.0, 10.0, -50.0, 100.0], .Number(400.0))?
+    tvm_expect("FV", [0.0, 10.0, -50.0, 100.0], .Number(400.0))?
+    tvm_expect("PMT", [0.0, 10.0, 100.0, 100.0], .Number(-20.0))?
+    tvm_expect("NPER", [0.0, -100.0, 1000.0, 100.0], .Number(11.0))?
+    for name in ["PMT", "PV", "FV"] {
+        tvm_expect(name, [0.0, 10.0, 0.0], .Number(negative_zero))?
+    }
+    tvm_expect("IPMT", [0.0, 1.0, 10.0, 500.0], .Number(negative_zero))?
+    tvm_expect("IPMT", [0.05, 1.0, 10.0, 0.0, -100.0], .Number(0.0))?
+    tvm_expect("PPMT", [0.0, 1.0, 10.0, 500.0], .Number(-50.0))?
+    tvm_expect("RRI", [12.0, 0.0, 0.0], .Number(0.0))?
+    tvm_expect("RRI", [12.0, 0.0, 100.0], .Error("#NUM!"))?
+    tvm_expect("PV", [-1.0, 3.0, -20.0], .Error("#DIV/0!"))?
+    tvm_expect("PMT", [0.1, 0.0, 1.0], .Error("#NUM!"))?
+    tvm_expect("IPMT", [0.1, 4.0, 3.0, 10.0], .Error("#NUM!"))?
+    tvm_expect("ISPMT", [0.1, 3.0, 0.0, 1.0], .Error("#DIV/0!"))?
+    tvm_expect("NPER", [0.0, 0.0, 1000.0], .Error("#DIV/0!"))?
+    tvm_expect("PDURATION", [0.01, 0.0, 100.0], .Error("#NUM!"))?
+    tvm_expect("NOMINAL", [0.01, 0.9], .Error("#NUM!"))?
+    tvm_expect("CUMPRINC", [0.02, 12.0, 1000.0, 1.0, 3.0, 2.0], .Error("#NUM!"))?
+    tvm_expect("FV", [0.1, 10.0], .Error("#ERROR!"))?
+    tvm_expect("PPMT", [0.1, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0], .Error("#ERROR!"))?
+}
+
+test "TVM coerces numeric arguments and charges iterative work" {
+    let work: u64 = 0
+    let args: Vec<Arg> = [scalar_arg(.Blank), scalar_arg(.Text("10")), scalar_arg(.Bool(true))]
+    check_scalar("payment", tvm_function("PMT", args, mut work)?.values[0], .Number(-0.1))
+    let invalid: Vec<Arg> = [scalar_arg(.Bool(true)), scalar_arg(.Number(4.0))]
+    check_scalar("boolean", tvm_function("EFFECT", invalid, mut work)?.values[0], .Error("#VALUE!"))
+    let error: Vec<Arg> = [scalar_arg(.Number(-1.0)), scalar_arg(.Error("#N/A")), scalar_arg(.Number(0.0))]
+    check_scalar("error", tvm_function("PMT", error, mut work)?.values[0], .Error("#N/A"))
+    let long = tvm_args([0.01, 1e30, 1.0, 1.0, 1e30, 0.0])
+    assert (try tvm_function("CUMIPMT", long, mut work)) is .Err(.LimitExceeded(_))
+    work = SCALAR_OP_LIMIT - 4
+    assert (try tvm_function("RATE", tvm_args([12.0, -100.0, 1000.0]), mut work)) is .Err(.LimitExceeded(_))
+}

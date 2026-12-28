@@ -1,0 +1,189 @@
+namespace mayotray.emulate
+
+priv struct Reject { code: str, status: u32 = 422 }
+
+priv struct Call {
+    params: Vec<Pair> = []
+    row: Vec<Field> = []
+    response: Response = Response {}
+    events: Vec<Event> = []
+    trace: Vec<str> = []
+    hit: bool = false
+}
+
+priv fn pair_value(pairs: Vec<Pair>, key: str) -> str {
+    for pair in pairs { if pair.key == key { return pair.value.clone() } }
+    ""
+}
+
+priv fn normalize_pairs(mut pairs: Vec<Pair>, headers: bool) fails { Reject } {
+    let keys: Set<str> = []
+    for pair in mut pairs {
+        if headers { pair.key = std.text.ascii_lower_str(pair.key) }
+        if !valid_id(pair.key) || !keys.insert(pair.key.clone()) || pair.value.contains("\r") ||
+            pair.value.contains("\n") || pair.value.contains("\0") {
+            fail Reject { status: 400, code: "InvalidParameters" }
+        }
+    }
+    pairs.sort_by { a, b => std.text.cmp(a.key, b.key) }
+}
+
+priv fn pairs_ok(pairs: Vec<Pair>, rules: Vec<Rule>, strict: bool) -> bool {
+    for pair in pairs {
+        if strict && !has_rule(rules, pair.key) { return false }
+        for rule in rules {
+            if rule.key != pair.key { continue }
+            match rule.r#type {
+                "i64" => { if (try integer(pair.value)).is_err() { return false } }
+                "positive" => { if (integer(pair.value) ?? 0) <= 0 { return false } }
+                "id" => { if !valid_id(pair.value) { return false } }
+                "boolean" => { if !(pair.value is "true" | "false") { return false } }
+                _ => {}
+            }
+        }
+    }
+    for rule in rules {
+        if !rule.optional && pair_value(pairs, rule.key).is_empty() { return false }
+    }
+    true
+}
+
+priv fn route_index(s: Service, req: HttpRequest, mut call: Call) -> u64 fails { Reject } {
+    for i in 0..s.routes.len() {
+        let r = s.routes[i]
+        if req.method != r.method { continue }
+        if req.method == "WEBHOOK" {
+            if req.path == r.path { return i }
+        } else if overlaps(r.path, req.path) {
+            let pattern = r.path.split("/")
+            let values = req.path.split("/")
+            for j in 0..pattern.len() {
+                let part = pattern[j]
+                if part.starts_with(":") {
+                    call.params.push(Pair { key: part[1..part.len()].clone(), value: values[j].clone() })
+                }
+            }
+            return i
+        }
+    }
+    fail Reject { status: 404, code: "NoRoute" }
+}
+
+priv fn authorize(s: Service, r: Route, req: HttpRequest, w: World, now: str) fails { Reject } {
+    if r.auth.is_empty() { return }
+    for scheme in s.auth_schemes {
+        if scheme.id != r.auth { continue }
+        if scheme.kind == "attested" {
+            if req.attestation is .Some(a) && a.verified && a.scheme == r.auth { return }
+            fail Reject { status: 401, code: "Unverified" }
+        }
+        let credential = pair_value(req.headers, "authorization")
+        for t in w.tokens {
+            if t.service != s.id || credential != "Bearer ${t.opaque_value}" || !active(w, t, now) { continue }
+            for scope in r.scopes {
+                if !t.scopes.contains(scope) { fail Reject { status: 403, code: "MissingScope" } }
+            }
+            return
+        }
+    }
+    fail Reject { status: 401, code: "Unauthorized" }
+}
+
+priv fn replay(mut w: World, req: HttpRequest, now: str, mut call: Call) fails { Reject } {
+    let key = pair_value(req.headers, "idempotency-key")
+    if !valid_id(key) { fail Reject { status: 400, code: "IdempotencyKeyRequired" } }
+    for i in 0..w.idempotency.len() {
+        if w.idempotency[i].service != req.service || w.idempotency[i].key != key { continue }
+        if expired(w.idempotency[i].expires_at_utc, now) {
+            let _ = w.idempotency.remove(i) catch { _ => fail Reject { code: "InvalidCache" } }
+            call.trace.push("expired $key")
+            return
+        }
+        if w.idempotency[i].fingerprint != std.json.encode(req) {
+            fail Reject { status: 409, code: "Conflict" }
+        }
+        call.response = w.idempotency[i].response.clone()
+        call.trace.push("hit $key")
+        call.hit = true
+        return
+    }
+}
+
+priv fn check_headers(r: Route, req: HttpRequest) fails { Reject } {
+    for header in req.headers {
+        if header.key == "authorization" {
+            if r.auth.is_empty() || req.attestation.is_some() { fail Reject { status: 400, code: "UnexpectedCredential" } }
+        } else if header.key != "idempotency-key" && !has_rule(r.headers, header.key) {
+            fail Reject { status: 400, code: "UnknownHeader" }
+        }
+    }
+    if !pairs_ok(req.headers, r.headers, false) { fail Reject { code: "ValidationFailed" } }
+}
+
+priv fn validate_cache(s: Service, req: HttpRequest, response: Response) fails { Reject } {
+    let call = Call {}
+    let r = s.routes[route_index(s, req, mut call)?]
+    let headers = req.headers.clone()
+    let query = req.query.clone()
+    let fields = req.body.clone()
+    normalize_pairs(mut headers, true)?
+    normalize_pairs(mut query, false)?
+    sort_fields(mut fields)
+    check_headers(r, req)?
+    let output = response.headers.clone()
+    normalize_pairs(mut output, true)?
+    let status = r.steps[r.steps.len() - 1].status
+    if !r.idempotent || headers != req.headers || query != req.query || fields != req.body ||
+        req.method != "WEBHOOK" && !path_ok(req.path, false) || !pairs_ok(query, r.query, true) ||
+        !fields_ok(fields, r.body) || output != response.headers || std.json.encode(response).len() > 65536 ||
+        response.status != (if status == 0 { 200 } else { status }) {
+        fail Reject { code: "InvalidCache" }
+    }
+}
+
+priv fn cache(mut w: World, s: Service, req: HttpRequest, now: str, response: Response) fails { Reject } {
+    let expiry = std.i64.checked_add(integer(now) ?? 0, s.ttl_ms.to_i64()) catch { _ => fail Reject { code: "ClockOverflow" } }
+    let count: u64 = 0
+    let oldest: u64 = 0
+    for i in 0..w.idempotency.len() {
+        if w.idempotency[i].service != s.id { continue }
+        if count == 0 || (integer(w.idempotency[i].created_at_utc) ?? 0) < (integer(w.idempotency[oldest].created_at_utc) ?? 0) {
+            oldest = i
+        }
+        count += 1
+    }
+    if count >= 32 {
+        let _ = w.idempotency.remove(oldest) catch { _ => fail Reject { code: "InvalidCache" } }
+    }
+    w.idempotency.push(Cache {
+        service: s.id.clone(), key: pair_value(req.headers, "idempotency-key"), fingerprint: std.json.encode(req),
+        response: response.clone(), created_at_utc: now.clone(), expires_at_utc: "$expiry"
+    })
+}
+
+priv fn request(mut state: Snapshot, move req: HttpRequest, inbound: bool, mut call: Call) fails { Reject } {
+    if inbound && !valid_event(req.path) || !inbound && (!method(req.method) || !path_ok(req.path, false)) {
+        fail Reject { status: 400, code: "InvalidPath" }
+    }
+    normalize_pairs(mut req.headers, true)?
+    normalize_pairs(mut req.query, false)?
+    sort_fields(mut req.body)
+    if std.json.encode(req).len() > 32768 { fail Reject { status: 413, code: "TooLarge" } }
+    let index = service_index(state.blueprint, req.service) catch { _ => fail Reject { status: 404, code: "NoService" } }
+    let s = state.blueprint.services[index]
+    let r = s.routes[route_index(s, req, mut call)?]
+    call.trace.push("matched ${s.id}/${r.id} ${r.method} ${r.path}")
+    authorize(s, r, req, state.world, state.ctx.clock_ms)?
+    if r.idempotent { replay(mut state.world, req, state.ctx.clock_ms, mut call)? }
+    if call.hit { return }
+    check_headers(r, req)?
+    if !fields_ok(req.body, r.body) || !pairs_ok(req.query, r.query, true) {
+        fail Reject { code: "ValidationFailed" }
+    }
+    for step in r.steps {
+        call.trace.push(step.op.clone())
+        execute(mut state.world, s, req, step, state.ctx.clock_ms, mut call)?
+    }
+    if std.json.encode(call.response).len() > 65536 { fail Reject { code: "ResponseLimit" } }
+    if r.idempotent { cache(mut state.world, s, req, state.ctx.clock_ms, call.response)? }
+}

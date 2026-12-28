@@ -1,0 +1,176 @@
+namespace mayotray.doc.docx
+
+priv fn write_text(mut out: std.bytes.Bytes, text: str) fails { DocxError } {
+    for c in text.chars() {
+        if c == 0xfffe || c == 0xffff { fail .InvalidXml }
+    }
+    xml.escape_text(mut out, text)
+    if out.len() > MAX_XML_BYTES { fail .LimitExceeded }
+}
+
+priv fn run_text(mut out: std.bytes.Bytes, text: str, style: str) fails { DocxError } {
+    out.push_str("<w:r>")
+    if !style.is_empty() {
+        let marks = style.split(" ")
+        out.push_str("<w:rPr>")
+        if marks.contains("bold") { out.push_str("<w:b/>") }
+        if marks.contains("italic") { out.push_str("<w:i/>") }
+        if marks.contains("underline") { out.push_str("<w:u w:val=\"single\"/>") }
+        out.push_str("</w:rPr>")
+    }
+    out.push_str("<w:t xml:space=\"preserve\">")
+    write_text(mut out, text)?
+    out.push_str("</w:t></w:r>")
+}
+
+priv fn title(mut out: std.bytes.Bytes, name: str, style: str) fails { DocxError } {
+    if name.is_empty() { return }
+    out.push_str("<w:p><w:pPr><w:pStyle w:val=\"$style\"/></w:pPr>")
+    run_text(mut out, name, "")?
+    out.push_str("</w:p>")
+}
+
+priv fn table(mut out: std.bytes.Bytes, rows: Vec<Vec<mayotray.doc.Resolved>>) fails { DocxError } {
+    out.push_str("<w:tbl><w:tblPr><w:tblW w:w=\"5000\" w:type=\"pct\"/><w:tblBorders>")
+    for edge in ["top", "left", "bottom", "right", "insideH", "insideV"] {
+        out.push_str("<w:$edge w:val=\"single\" w:sz=\"4\" w:color=\"B8C8D8\"/>")
+    }
+    out.push_str("</w:tblBorders></w:tblPr><w:tblGrid>")
+    let width = 9360 / rows[0].len()
+    for _ in rows[0] { out.push_str("<w:gridCol w:w=\"$width\"/>") }
+    out.push_str("</w:tblGrid>")
+    for i in 0..rows.len() {
+        out.push_str("<w:tr>")
+        if i == 0 { out.push_str("<w:trPr><w:tblHeader/></w:trPr>") }
+        for cell in rows[i] {
+            out.push_str("<w:tc><w:tcPr><w:tcW w:w=\"$width\" w:type=\"dxa\"/>")
+            if i == 0 { out.push_str("<w:shd w:fill=\"DFEAF4\"/>") }
+            out.push_str("</w:tcPr><w:p>")
+            run_text(mut out, cell.text, if i == 0 { "bold" } else { "" })?
+            out.push_str("</w:p></w:tc>")
+        }
+        out.push_str("</w:tr>")
+    }
+    out.push_str("</w:tbl>")
+}
+
+priv fn body_xml(ast: mayotray.doc.ResolvedAst, mut numbering: str, mut policy: ImportPolicy) -> std.bytes.Bytes fails { DocxError } {
+    if ast.root.kind is .Deck { fail .Unsupported }
+    let theme: Map<str, str> = Map.new()
+    for token in ast.root.theme { theme.insert(token.key.clone(), token.value.clone()) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("<w:document xmlns:w=\"$WML\"><w:body>")
+    title(mut out, ast.root.title, "Title")?
+    let list: u64 = 0
+    for node in ast.nodes {
+        title(mut out, node.title, "Heading1")?
+        for block in node.blocks {
+            if block.kind is .Table {
+                table(mut out, block.rows)?
+                continue
+            }
+            if block.kind is .AssetRef {
+                dropped(mut policy, "AssetRef", block.id, "Rendered a static identifier instead of embedding the asset")?
+            }
+            let style = match block.kind {
+                .Heading => "Heading2"
+                .Callout => "Quote"
+                .Bullets => {
+                    list += 1
+                    let decimal = (theme.lookup("docx.list.${block.id}") ?? "") == "decimal"
+                    let definition = if decimal { "1" } else { "0" }
+                    numbering.push("<w:num w:numId=\"$list\"><w:abstractNumId w:val=\"$definition\"/></w:num>")
+                    if decimal { "ListNumber" } else { "ListBullet" }
+                }
+                _ => "Normal"
+            }
+            for i in 0..block.rows.len() {
+                out.push_str("<w:p><w:pPr><w:pStyle w:val=\"$style\"/>")
+                if block.kind is .Bullets {
+                    out.push_str("<w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"$list\"/></w:numPr>")
+                }
+                out.push_str("</w:pPr>")
+                for j in 0..block.rows[i].len() {
+                    let marks = theme.lookup("docx.run.${block.id}.$i.$j") ?? ""
+                    run_text(mut out, block.rows[i][j].text, marks)?
+                }
+                out.push_str("</w:p>")
+            }
+        }
+    }
+    out.push_str("<w:sectPr><w:pgSz w:w=\"12240\" w:h=\"15840\"/><w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/></w:sectPr></w:body></w:document>")
+    if out.len() > MAX_XML_BYTES { fail .LimitExceeded }
+    out
+}
+
+priv fn styles_xml() -> str {
+    """
+    <w:styles xmlns:w="$WML">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/>
+        <w:pPr><w:spacing w:after="160"/></w:pPr><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:sz w:val="22"/></w:rPr></w:style>
+      <w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/><w:basedOn w:val="Normal"/>
+        <w:rPr><w:b/><w:color w:val="193451"/><w:sz w:val="52"/></w:rPr></w:style>
+      <w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/>
+        <w:pPr><w:keepNext/><w:outlineLvl w:val="0"/></w:pPr><w:rPr><w:b/><w:color w:val="254B74"/><w:sz w:val="36"/></w:rPr></w:style>
+      <w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/>
+        <w:pPr><w:keepNext/><w:outlineLvl w:val="1"/></w:pPr><w:rPr><w:b/><w:color w:val="275979"/><w:sz w:val="28"/></w:rPr></w:style>
+      <w:style w:type="paragraph" w:styleId="Quote"><w:name w:val="Quote"/><w:basedOn w:val="Normal"/>
+        <w:pPr><w:ind w:left="360"/></w:pPr><w:rPr><w:i/></w:rPr></w:style>
+      <w:style w:type="paragraph" w:styleId="ListBullet"><w:name w:val="List Bullet"/><w:basedOn w:val="Normal"/></w:style>
+      <w:style w:type="paragraph" w:styleId="ListNumber"><w:name w:val="List Number"/><w:basedOn w:val="Normal"/></w:style>
+    </w:styles>
+    """
+}
+
+priv fn write_parts(state: mayotray.doc.Snapshot, ast: mayotray.doc.ResolvedAst, partial: bool) -> ExportResult fails { DocxError } {
+    let policy = ImportPolicy { partial }
+    let numbers = "<w:numbering xmlns:w=\"$WML\">"
+    for i in 0..2 {
+        let format = if i == 0 { "bullet" } else { "decimal" }
+        let marker = if i == 0 { "•" } else { "%1." }
+        numbers.push("""
+            <w:abstractNum w:abstractNumId="$i"><w:multiLevelType w:val="singleLevel"/>
+              <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="$format"/><w:lvlText w:val="$marker"/>
+              <w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr></w:lvl></w:abstractNum>
+        """)
+    }
+    let body = body_xml(ast, mut numbers, mut policy)?
+    numbers.push("</w:numbering>")
+    let core = std.bytes.Bytes.new()
+    core.push_str("<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>")
+    write_text(mut core, ast.root.title)?
+    core.push_str("</dc:title></cp:coreProperties>")
+    let archive = zip.Archive.new()
+    archive.put("[Content_Types].xml", """
+        <Types xmlns="$CONTENT_TYPES">
+          <Default Extension="rels" ContentType="$PACKAGE_MIME.relationships+xml"/>
+          <Default Extension="xml" ContentType="application/xml"/>
+          <Override PartName="/docProps/core.xml" ContentType="$PACKAGE_MIME.core-properties+xml"/>
+          <Override PartName="/word/document.xml" ContentType="$OFFICE_MIME.wordprocessingml.document.main+xml"/>
+          <Override PartName="/word/styles.xml" ContentType="$OFFICE_MIME.wordprocessingml.styles+xml"/>
+          <Override PartName="/word/numbering.xml" ContentType="$OFFICE_MIME.wordprocessingml.numbering+xml"/>
+          <Override PartName="/$SNAPSHOT_PART" ContentType="application/json"/>
+        </Types>
+    """, .Deflated) catch { e => fail zip_failure(e) }
+    archive.put("_rels/.rels", """
+        <Relationships xmlns="$PACKAGE_REL">
+          <Relationship Id="rId1" Type="$OFFICE_REL/officeDocument" Target="word/document.xml"/>
+          <Relationship Id="rId2" Type="$PACKAGE_REL/metadata/core-properties" Target="docProps/core.xml"/>
+        </Relationships>
+    """, .Deflated) catch { e => fail zip_failure(e) }
+    archive.put("word/_rels/document.xml.rels", """
+        <Relationships xmlns="$PACKAGE_REL">
+          <Relationship Id="rId1" Type="$OFFICE_REL/styles" Target="styles.xml"/>
+          <Relationship Id="rId2" Type="$OFFICE_REL/numbering" Target="numbering.xml"/>
+          <Relationship Id="rId3" Type="https://mayotray.dev/doc/snapshot" Target="mayotray.json"/>
+        </Relationships>
+    """, .Deflated) catch { e => fail zip_failure(e) }
+    archive.put("docProps/core.xml", core, .Deflated) catch { e => fail zip_failure(e) }
+    archive.put("word/document.xml", body, .Deflated) catch { e => fail zip_failure(e) }
+    archive.put("word/styles.xml", styles_xml(), .Deflated) catch { e => fail zip_failure(e) }
+    archive.put("word/numbering.xml", numbers, .Deflated) catch { e => fail zip_failure(e) }
+    archive.put(SNAPSHOT_PART, std.json.encode(state), .Deflated) catch { e => fail zip_failure(e) }
+    let bytes = archive.to_bytes()
+    if bytes.len() > 6291456 { fail .LimitExceeded }
+    ExportResult { bytes, losses: policy.losses }
+}

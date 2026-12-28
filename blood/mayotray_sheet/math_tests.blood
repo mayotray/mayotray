@@ -1,0 +1,166 @@
+namespace mayotray.sheet
+
+priv fn math_check(name: str, args: Vec<Arg>, expected: Value) needs { std.r#test.Asserts } fails { Refusal } {
+    let work: u64 = 0
+    let elements: u64 = 0
+    assert is_math(name)
+    let result = full_math(name, args, mut work, mut elements)?
+    check_scalar(name, result.values[0], expected)
+}
+
+priv fn math_numbers(name: str, values: Vec<f64>, expected: Value) needs { std.r#test.Asserts } fails { Refusal } {
+    let args: Vec<Arg> = []
+    for n in values { args.push(scalar_arg(.Number(n))) }
+    math_check(name, args, expected)?
+}
+
+test "math trig registration matches native and wasm rounding" {
+    check_scalar("wasm cosine", .Number(std.f64.cos(-90.0)), .Number(std.f64.from_bits(0xbfdcad3cf5de6a66)))
+    check_scalar("wasm exp and pi", .Number(math_wasm_exp(1.0) * std.f64.PI), .Number(std.f64.from_bits(0x402114580b45d475)))
+    check_scalar("wasm exp", .Number(math_wasm_exp(-90.0)), .Number(std.f64.from_bits(0x37d1d8508fa8246a)))
+    check_scalar("native exp and pi", .Number(std.f64.exp(1.0) * std.f64.PI), .Number(std.f64.from_bits(0x402114580b45d474)))
+    let names = ["SIN", "COS", "TAN", "SINH", "COSH", "TANH", "ASINH", "ATAN", "EXP", "ACOT",
+        "ACOTH", "COT", "CSCH", "CSC", "SEC", "SECH"]
+    let bits: Vec<u64> = [
+        0xbfec9b9ee41cb866, if std.os.target() is .Wasm { 0xbfdcad3cf5de6a66 } else { 0xbfdcad3cf5de6a65 },
+        0x3fffec57447666e3, 0xc7fcb108ffbec164, 0x47fcb108ffbec164, 0xbff0000000000000,
+        0xc014c59e923ac7a5, 0xbff8f478f6d22345, 0x37d1d8508fa8246a, 0x40090b3a258b282e,
+        0xbf86c1a976d1c825, if std.os.target() is .Wasm { 0x3fe009da6b690594 } else { 0x3fe009da6b690593 },
+        0xb7e1d8508fa8246a, 0xbff1e5ac2e2f9e34, 0xc001daad7149245a, 0x37e1d8508fa8246a
+    ]
+    let other: Vec<u64> = [
+        0x3fe03425b78c4db8, 0x3feb981dbf665fdf, 0x3fe2ca74d62b5d38, 0xc8e3494a9b171bf5,
+        0x48e3494a9b171bf5, 0xbff0000000000000, 0xc0153180a93d3c2a, 0xbff8f905eb2def22,
+        0x36ea8c1f14e2af5d, 0x40090d809fb90e1d, 0xbf847b0e059d059c, 0x3ffb3f4fc136effe,
+        0xb6fa8c1f14e2af5c, 0x3fff990435fb9ce2, 0x3ff28dfba71bae10, 0x36fa8c1f14e2af5c
+    ]
+    for i in 0..names.len() {
+        assert map_math(names[i])
+        math_numbers(names[i], [-90.0], .Number(std.f64.from_bits(bits[i])))?
+        math_numbers(names[i], [-100.0], .Number(std.f64.from_bits(other[i])))?
+    }
+}
+
+test "math domains, reciprocals, arity and exponentiation" {
+    for name in ["ACOS", "ACOSH", "ASIN", "ATANH", "LOG", "LOG10", "LN", "SQRT", "SQRTPI",
+        "FACT", "FACTDOUBLE", "GCD", "LCM", "MULTINOMIAL"] {
+        math_numbers(name, [-90.0], .Error("#NUM!"))?
+    }
+    for name in ["COT", "COTH", "CSC", "CSCH"] { math_numbers(name, [0.0], .Error("#DIV/0!"))? }
+    for name in ["PI", "ATAN2", "POWER", "ROUNDDOWN", "ROUNDUP", "CEILING", "ECMA.CEILING",
+        "FLOOR", "MOD", "QUOTIENT", "MROUND", "DECIMAL", "BASE", "COMBIN", "COMBINA",
+        "SUMX2MY2", "SUMX2PY2", "SUMXMY2", "PERCENTOF", "SUBTOTAL", "SERIESSUM"] {
+        math_numbers(name, [-90.0], .Error("#ERROR!"))?
+    }
+    assert !is_math("RAND") && !is_math("MUNIT") && !is_math("ROUND")
+    assert !map_math("SUMPRODUCT") && map_math("POWER")
+    math_numbers("PI", [], .Number(std.f64.PI))?
+    math_numbers("RADIANS", [180.0], .Number(std.f64.PI))?
+    math_numbers("DEGREES", [std.f64.PI], .Number(180.0))?
+    math_numbers("ATAN2", [0.0, 0.0], .Error("#DIV/0!"))?
+    math_numbers("ATAN2", [0.0, -1.0], .Number(-std.f64.HALF_PI))?
+    math_numbers("ACOT", [0.0], .Number(std.f64.HALF_PI))?
+    math_numbers("COTH", [-50.0], .Number(-1.0))?
+    math_numbers("LOG", [4.0, 1.0], .Error("#DIV/0!"))?
+    math_numbers("LOG", [4.0, 2.0], .Number(2.0))?
+    math_numbers("POWER", [0.0, 0.0], .Error("#NUM!"))?
+    math_numbers("POWER", [0.0, -1.0], .Error("#DIV/0!"))?
+    math_numbers("POWER", [-8.0, 1.0 / 3.0], .Number(-2.0))?
+    math_numbers("POWER", [-4.0, 0.5], .Error("#NUM!"))?
+    math_numbers("SQRTPI", [std.f64.PI], .Number(std.f64.PI))?
+    math_check("SIN", [scalar_arg(.Error("#REF!"))], .Error("#REF!"))?
+}
+
+test "math directional rounding, modes, truncation and divisors" {
+    math_numbers("INT", [-1.25], .Number(-2.0))?
+    math_numbers("EVEN", [-3.0], .Number(-4.0))?
+    math_numbers("ODD", [0.0], .Number(1.0))?
+    math_numbers("SIGN", [-3.0], .Number(-1.0))?
+    math_numbers("ROUNDUP", [-123.45, -1.0], .Number(-130.0))?
+    math_numbers("ROUNDDOWN", [-1.23, 1.9], .Number(-1.2))?
+    math_numbers("TRUNC", [-1.9], .Number(-1.0))?
+    math_numbers("TRUNC", [0.29, 2.0], .Number(0.29))?
+    math_numbers("ROUNDUP", [1.0, -400.0], .Error("#NUM!"))?
+    math_numbers("MROUND", [1.5, 1.0], .Number(2.0))?
+    math_numbers("MROUND", [4.0, -2.0], .Error("#NUM!"))?
+    math_numbers("QUOTIENT", [-7.0, 3.0], .Number(-2.0))?
+    math_numbers("MOD", [-7.0, 3.0], .Number(2.0))?
+    math_numbers("MOD", [7.0, -3.0], .Number(-2.0))?
+    math_numbers("MOD", [2.0, 0.0], .Error("#DIV/0!"))?
+    math_numbers("FLOOR", [3.0, 0.0], .Error("#DIV/0!"))?
+    math_numbers("CEILING", [3.0, 0.0], .Number(0.0))?
+    math_numbers("ECMA.CEILING", [3.0, -1.0], .Error("#NUM!"))?
+    math_numbers("FLOOR.MATH", [-3.5, -2.0, 1.0], .Number(-2.0))?
+    math_numbers("CEILING.MATH", [-3.5, 2.0, 1.0], .Number(-4.0))?
+    math_numbers("FLOOR.PRECISE", [0.3, 0.1], .Number(0.30000000000000004))?
+    for name in ["ISO.CEILING", "CEILING.PRECISE", "CEILING.MATH"] {
+        math_numbers(name, [-3.5], .Number(-3.0))?
+    }
+}
+
+test "math base digits and Roman forms" {
+    math_numbers("BASE", [255.0, 16.0, 4.0], .Text("00FF"))?
+    math_numbers("BASE", [0.0, 2.0], .Text("0"))?
+    math_numbers("BASE", [0.0, 2.0, 0.0], .Text(""))?
+    math_numbers("BASE", [9007199254740992.0, 2.0], .Error("#NUM!"))?
+    math_check("DECIMAL", [scalar_arg(.Text("  ff")), scalar_arg(.Number(16.0))], .Number(255.0))?
+    math_check("DECIMAL", [scalar_arg(.Text("-1")), scalar_arg(.Number(10.0))], .Error("#NUM!"))?
+    let forms = ["CDXCIX", "LDVLIV", "XDIX", "VDIV", "ID"]
+    for i in 0..forms.len() {
+        math_numbers("ROMAN", [499.0, i.to_f64()], .Text(forms[i].clone()))?
+        math_check("ARABIC", [scalar_arg(.Text(forms[i].clone()))], .Number(499.0))?
+    }
+    math_check("ROMAN", [scalar_arg(.Number(999.0)), scalar_arg(.Bool(false))], .Text("IM"))?
+    math_check("ARABIC", [scalar_arg(.Text("IIV"))], .Error("#VALUE!"))?
+    math_numbers("ARABIC", [-90.0], .Error("#VALUE!"))?
+    math_numbers("ROMAN", [-90.0], .Error("#VALUE!"))?
+}
+
+test "math combinations, gcd, lcm and resource limits" {
+    math_numbers("GCD", [8.5, 12.0, 18.0], .Number(2.0))?
+    math_numbers("LCM", [8.5, 12.0, 18.0], .Number(72.0))?
+    math_numbers("LCM", [0.0, 0.0], .Number(0.0))?
+    math_numbers("LCM", [9007199254740991.0, 2.0], .Error("#NUM!"))?
+    math_numbers("FACT", [5.9], .Number(120.0))?
+    math_numbers("FACT", [1e300], .Error("#NUM!"))?
+    math_numbers("FACTDOUBLE", [-1.0], .Number(1.0))?
+    math_numbers("FACTDOUBLE", [7.0], .Number(105.0))?
+    math_numbers("COMBIN", [5.0, 2.0], .Number(10.0))?
+    math_numbers("COMBIN", [1.0, 2.0], .Error("#NUM!"))?
+    math_numbers("COMBINA", [3.0, 2.0], .Number(6.0))?
+    math_numbers("MULTINOMIAL", [2.0, 3.0, 4.0], .Number(1260.0))?
+    let work = SCALAR_OP_LIMIT
+    let elements: u64 = 0
+    assert (try full_math("FACT", [scalar_arg(.Number(10.0))], mut work, mut elements)) is .Err(.LimitExceeded(_))
+}
+
+test "math aggregates distinguish scalar and referenced data and validate shapes" {
+    let x = Arg { width: 3, ranged: true, values: [.Number(1.0), .Number(2.0), .Number(3.0)] }
+    let y = Arg { width: 3, ranged: true, values: [.Number(4.0), .Text("ignored"), .Bool(true)] }
+    let z = Arg { height: 3, ranged: true, values: [.Number(1.0), .Number(2.0), .Number(3.0)] }
+    math_check("SUMPRODUCT", [x.clone(), y.clone()], .Number(4.0))?
+    math_check("SUMPRODUCT", [x.clone(), z.clone()], .Error("#VALUE!"))?
+    math_check("SUMXMY2", [x.clone(), z.clone()], .Number(0.0))?
+    math_check("SUMX2MY2", [x.clone(), y.clone()], .Number(-2.0))?
+    math_check("SUMX2PY2", [x.clone(), y.clone()], .Number(30.0))?
+    math_check("SUMSQ", [x.clone(), scalar_arg(.Bool(true))], .Number(14.0))?
+    math_check("PERCENTOF", [x.clone(), y.clone()], .Number(1.5))?
+    math_check("SERIESSUM", [scalar_arg(.Number(2.0)), scalar_arg(.Number(1.0)),
+        scalar_arg(.Number(2.0)), x.clone()], .Number(114.0))?
+    math_check("PRODUCT", [scalar_arg(.Text("2")), scalar_arg(.Number(-3.0))], .Number(-6.0))?
+    let first = Addr { sheet_id: 1, row: 1, col: 1 }
+    let last = Addr { sheet_id: 1, row: 1, col: 3 }
+    x.reference = .Some(Mention { first, last })
+    y.reference = .Some(Mention { first, last })
+    math_check("PRODUCT", [x.clone(), y.clone()], .Number(24.0))?
+    math_check("SUBTOTAL", [scalar_arg(.Number(3.0)), y.clone()], .Number(3.0))?
+    math_check("SUBTOTAL", [scalar_arg(.Number(2.0)), y.clone()], .Number(1.0))?
+    let expected: Vec<f64> = [2.0, 3.0, 3.0, 3.0, 1.0, 6.0, 1.0, std.f64.sqrt(2.0 / 3.0), 6.0, 1.0, 2.0 / 3.0]
+    for i in 0..expected.len() {
+        for code in [i + 1, i + 101] {
+            math_check("SUBTOTAL", [scalar_arg(.Number(code.to_f64())), x.clone()], .Number(expected[i]))?
+        }
+    }
+    math_numbers("SUBTOTAL", [7.0, 42.0], .Error("#DIV/0!"))?
+    math_numbers("SUBTOTAL", [12.0, 42.0], .Error("#VALUE!"))?
+}

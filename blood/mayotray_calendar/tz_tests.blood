@@ -1,0 +1,220 @@
+namespace mayotray.calendar
+
+priv const TZ_64_FIXTURE: str = "545a69663200000000000000000000000000000000000000000000000000000000000000000000010000000100000000000000545a69663200000000000000000000000000000000000000000000000000000000000003000000030000000cffffffff7c5581800000000096d872f000000000981229e0010201ffffba9e0000ffffb9b00004ffffc7c001084c4d540045535400454454000a455354354544542c4d332e322e302c4d31312e312e300a"
+priv const TZ_LEAP_FIXTURE: str = "545a69663200000000000000000000000000000000000000000000000000000000000000000000010000000100000000000000545a6966320000000000000000000000000000000000000000000000000000020000000200000003000000040000000004b258010000000005a4ec0201020000000000000000003c0000000000780000555443000000000004b25800000000010000000005a4ec01000000020a0a"
+priv const TZ_EMPTY_FIXTURE: str = "545a69663200000000000000000000000000000000000000000000000000000000000000000000010000000100000000000000545a696632000000000000000000000000000000000000000000000000000000000000000000000100000001000000000000000a0a"
+
+/// IANA tzdata 2026e (public domain), zic -b slim -r @1710054000, America/New_York.
+priv const TZ_PINNED_NEW_YORK: str = "545a69663200000000000000000000000000000000000000000000000000000000000000000000010000000100000000000000545a6966320000000000000000000000000000000000000000000000000000000000000100000001000000040000000065ed5a7000ffffc7c00100454454000a455354354544542c4d332e322e302c4d31312e312e300a"
+
+priv fn tz_test_local(
+    year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8, millisecond: u16
+) -> LocalDateTime {
+    LocalDateTime { date: CivilDate { year, month, day }, hour, minute, second, millisecond }
+}
+
+priv fn tz_test_zone(hex: str) -> TimeZone fails { CalendarError, std.Malformed } {
+    timezone(.Tzif { bytes: std.enc.hex_decode_vec(hex)? })?
+}
+
+priv fn tz_test_footer(version: u8, text: str) -> Vec<u8> fails { std.Malformed, NotFound } {
+    let bytes = std.enc.hex_decode_vec(TZ_EMPTY_FIXTURE)?
+    let _ = bytes.replace(4, version)?
+    let _ = bytes.replace(55, version)?
+    let _ = bytes.pop()?
+    bytes.append_copy(std.bytes.of_str(text))
+    bytes.push('\n')
+    bytes
+}
+
+test "timezone civil arithmetic supports the Gregorian epoch, leap rules and ISO week-years" {
+    assert days_from_civil(CivilDate { year: 1970, month: 1, day: 1 })? == 0
+    assert days_from_civil(CivilDate { year: 1969, month: 12, day: 31 })? == -1
+    assert civil_from_days(-719162)? == CivilDate { year: 1, month: 1, day: 1 }
+    assert civil_from_days(2932896)? == CivilDate { year: 9999, month: 12, day: 31 }
+    assert civil_from_days(std.time.CIVIL_MIN_DAY)? == CivilDate { year: std.i32.MIN, month: 1, day: 1 }
+    assert civil_from_days(std.time.CIVIL_MAX_DAY)? == CivilDate { year: std.i32.MAX, month: 12, day: 31 }
+    assert month_length(1900, 2) == 28
+    assert month_length(2000, 2) == 29
+    assert month_length(2026, 0) == 0
+    assert month_length(2026, 13) == 0
+    assert weekday_from_days(-4) == .Su
+    assert weekday_from_days(0) == .Th
+    assert weekday_from_days(std.i64.MIN) == .We
+    assert weekday_index(.Mo) == 0
+    assert iso_week(CivilDate { year: 2016, month: 1, day: 1 })? == (2015, 53)
+    assert iso_week(CivilDate { year: 2018, month: 12, day: 31 })? == (2019, 1)
+    assert iso_week(CivilDate { year: 2020, month: 12, day: 31 })? == (2020, 53)
+    assert (try days_from_civil(CivilDate { year: 1900, month: 2, day: 29 })).err() == .Some(.InvalidDate)
+    assert (try days_from_civil(CivilDate { year: 2026, month: 4, day: 0 })).err() == .Some(.InvalidDate)
+    assert (try civil_from_days(std.i64.MAX)).err() == .Some(.InvalidDate)
+}
+
+test "timezone timestamp conversions floor negative instants and refuse overflow without traps" {
+    let before = tz_test_local(1969, 12, 31, 23, 59, 59, 999)
+    assert local_millis(before)? == -1
+    assert local_from_millis(-1)? == before
+    assert local_seconds(before)? == -1
+    assert millis_to_seconds(-1) == -1
+    assert millis_to_seconds(-1000) == -1
+    assert millis_to_seconds(-1001) == -2
+    assert seconds_to_millis(-10)? == -10000
+    assert local_millis(local_from_millis(std.i64.MIN)?)? == std.i64.MIN
+    assert local_millis(local_from_millis(std.i64.MAX)?)? == std.i64.MAX
+    assert (try seconds_to_millis(std.i64.MIN)).err() == .Some(.LimitExceeded)
+    assert (try seconds_to_millis(std.i64.MAX)).err() == .Some(.LimitExceeded)
+    assert (try local_from_seconds(std.i64.MAX)).err() == .Some(.InvalidDate)
+    assert (try local_millis(tz_test_local(2040, 1, 1, 24, 0, 0, 0))).err() == .Some(.InvalidDate)
+    assert (try local_millis(tz_test_local(2040, 1, 1, 12, 60, 0, 0))).err() == .Some(.InvalidDate)
+    assert (try local_millis(tz_test_local(2040, 1, 1, 23, 59, 60, 0))).err() == .Some(.InvalidDate)
+    assert (try local_millis(tz_test_local(2040, 1, 1, 23, 59, 59, 1000))).err() == .Some(.InvalidDate)
+}
+
+test "timezone fixed offsets are explicit signed wall offsets, not POSIX TZ signs" {
+    let utc = builtin_zone("UTC").get()?
+    let nepal = timezone(.Fixed { offset: "+05:45" })?
+    let west = timezone(.Fixed { offset: "-03:30" })?
+    let epoch = tz_test_local(1970, 1, 1, 0, 0, 0, 0)
+    assert offset_at(nepal, std.i64.MIN) == 20700
+    assert offset_bounds(west) == (-12600, -12600)
+    assert resolve_local(utc, epoch, .Reject)? == 0
+    assert resolve_local(nepal, epoch, .Second)? == -20700000
+    assert resolve_local(west, epoch, .Reject)? == 12600000
+    assert local_at(nepal, 0)? == tz_test_local(1970, 1, 1, 5, 45, 0, 0)
+    assert resolve_local(nepal, local_at(nepal, std.i64.MAX)?, .First)? == std.i64.MAX
+    assert resolve_local(west, local_at(west, std.i64.MIN)?, .First)? == std.i64.MIN
+    for invalid in ["GMT", "Europe/London", "+24:00", "-01:60", "05:30", "+5:30", "+0500", "+xy:30", "+05:é"] {
+        assert builtin_zone(invalid).is_none()
+        assert (try timezone(.Fixed { offset: invalid.clone() })).err() == .Some(.InvalidZone)
+    }
+}
+
+test "timezone TZif uses signed 64-bit transitions, a type zero default, and exact bounds" {
+    let zone = tz_test_zone(TZ_64_FIXTURE)?
+    assert offset_bounds(zone) == (-18000, -14400)
+    assert offset_at(zone, -2208988801) == -17762
+    assert offset_at(zone, -2208988800) == -18000
+    assert offset_at(zone, 2530767599) == -18000
+    assert offset_at(zone, 2530767600) == -14400
+    assert offset_at(zone, 2551327199) == -14400
+    assert offset_at(zone, 2551327200) == -18000
+    assert offset_at(zone, 4108690799) == -18000
+    assert offset_at(zone, 4108690800) == -14400
+    assert offset_at(zone, 4129250400) == -18000
+    assert offset_at(zone, std.i64.MAX) == offset_at(zone, std.i64.MAX - 12622780800)
+}
+
+test "timezone TZif gaps refuse every policy, folds preserve milliseconds and wall time survives DST" {
+    let zone = tz_test_zone(TZ_64_FIXTURE)?
+    let gap = tz_test_local(2050, 3, 13, 2, 30, 0, 0)
+    let policies: Vec<LocalPolicy> = [.First, .Second, .Reject]
+    for policy in policies {
+        assert (try resolve_local(zone, gap, policy)).err() == .Some(.NonexistentLocalTime)
+    }
+    assert resolve_local(zone, tz_test_local(2050, 3, 13, 1, 59, 59, 999), .Reject)? == 2530767599999
+    assert resolve_local(zone, tz_test_local(2050, 3, 13, 3, 0, 0, 0), .Reject)? == 2530767600000
+    let fold = tz_test_local(2050, 11, 6, 1, 30, 0, 123)
+    let first = resolve_local(zone, fold, .First)?
+    let second = resolve_local(zone, fold, .Second)?
+    assert (try resolve_local(zone, fold, .Reject)).err() == .Some(.AmbiguousLocalTime)
+    assert first == 2551325400123
+    assert second - first == 3600000
+    assert local_at(zone, first)? == fold
+    assert local_at(zone, second)? == fold
+    let before = tz_test_local(2050, 3, 12, 9, 0, 0, 0)
+    let after = tz_test_local(2050, 3, 13, 9, 0, 0, 0)
+    assert resolve_local(zone, after, .First)? - resolve_local(zone, before, .First)? == 82800000
+}
+
+test "timezone pinned New York uses its POSIX footer after the table ends" {
+    let zone = tz_test_zone(TZ_PINNED_NEW_YORK)?
+    assert offset_at(zone, 1710054000) == -14400
+    assert offset_at(zone, 1730611799) == -14400
+    assert offset_at(zone, 1730615400) == -18000
+    assert offset_at(zone, 2530767599) == -18000
+    assert offset_at(zone, 2530767600) == -14400
+    assert offset_at(zone, 2551327200) == -18000
+}
+
+test "timezone POSIX evaluates southern seasons, half-hour folds and quoted designations" {
+    let bytes = tz_test_footer('2', "<+1030>-10:30<+11>-11,M10.1.0,M4.1.0")?
+    let zone = timezone(.Tzif { bytes: move bytes })?
+    assert offset_at(zone, 2524608000) == 39600
+    assert offset_at(zone, 2540246400) == 37800
+    assert offset_at(zone, 2548250999) == 37800
+    assert offset_at(zone, 2548251000) == 39600
+    let wall = tz_test_local(2050, 4, 3, 1, 45, 0, 0)
+    assert resolve_local(zone, wall, .First)? == 2532523500000
+    assert resolve_local(zone, wall, .Second)? == 2532525300000
+}
+
+test "timezone POSIX separates leap-sensitive ordinal rules from Julian rules" {
+    let julian = timezone(.Tzif { bytes: tz_test_footer('2', "STD0DST,J60/0,J300/0")? })?
+    let ordinal = timezone(.Tzif { bytes: tz_test_footer('2', "STD0DST,59/0,299/0")? })?
+    let leap_day = local_seconds(tz_test_local(2000, 2, 29, 0, 0, 0, 0))?
+    let next_day = local_seconds(tz_test_local(2000, 3, 1, 0, 0, 0, 0))?
+    assert offset_at(julian, leap_day) == 0
+    assert offset_at(ordinal, leap_day) == 3600
+    assert offset_at(julian, next_day) == 3600
+}
+
+test "timezone TZif v3 accepts signed and extended-time rules and permanent DST" {
+    let signed = timezone(.Tzif { bytes: tz_test_footer('3', "<-03>3<-02>,M3.5.0/-2,M10.5.0/-1")? })?
+    let start = local_seconds(tz_test_local(2050, 3, 27, 1, 0, 0, 0))?
+    let end = local_seconds(tz_test_local(2050, 10, 30, 1, 0, 0, 0))?
+    assert offset_at(signed, start - 1) == -10800
+    assert offset_at(signed, start) == -7200
+    assert offset_at(signed, end - 1) == -7200
+    assert offset_at(signed, end) == -10800
+    let extended = timezone(.Tzif { bytes: tz_test_footer('3', "IST-2IDT,M3.4.4/26,M10.5.0")? })?
+    assert offset_at(extended, 2531779199) == 7200
+    assert offset_at(extended, 2531779200) == 10800
+    let permanent = timezone(.Tzif { bytes: tz_test_footer('3', "EST5EDT,0/0,J365/25")? })?
+    assert offset_at(permanent, std.i64.MIN) == -14400
+    assert offset_at(permanent, std.i64.MAX) == -14400
+    assert offset_at(permanent, 2524626000) == -14400
+}
+
+test "timezone TZif leap records normalize counted transitions to Unix seconds" {
+    let zone = tz_test_zone(TZ_LEAP_FIXTURE)?
+    assert offset_at(zone, 78796799) == 0
+    assert offset_at(zone, 78796800) == 60
+    assert offset_at(zone, 94694399) == 60
+    assert offset_at(zone, 94694400) == 120
+    assert offset_at(zone, std.i64.MAX) == 120
+}
+
+test "timezone TZif refuses truncation, bad lengths, nonmonotonic transitions and invalid type data" {
+    let full = std.enc.hex_decode_vec(TZ_64_FIXTURE)?
+    for n in 0..full.len() {
+        assert (try timezone(.Tzif { bytes: full.slice(0, n) })).err() == .Some(.InvalidZone)
+    }
+    let mutations: Vec<(u64, u8)> = [
+        (4, '1'), (55, '3'), (76, 255), (83, 255), (90, 0), (111, 255),
+        (119, 3), (126, 2), (127, 12), (151, 'x'), (154, 'X')
+    ]
+    for (at, value) in mutations {
+        let bad = full.clone()
+        let _ = bad.replace(at, value)?
+        assert (try timezone(.Tzif { bytes: move bad })).err() == .Some(.InvalidZone)
+    }
+    let oversized = Vec.filled(TZIF_LIMIT + 1, 0u8)
+    assert (try timezone(.Tzif { bytes: move oversized })).err() == .Some(.LimitExceeded)
+}
+
+test "timezone TZif refuses inconsistent footer state and malformed POSIX rules" {
+    let fixture = TZ_64_FIXTURE.replace("455354354544542c", "455354364544542c")
+    let inconsistent = std.enc.hex_decode_vec(fixture)?
+    assert (try timezone(.Tzif { bytes: move inconsistent })).err() == .Some(.InvalidZone)
+    for text in [
+        "EST5EDT", "EST5EDT,M3.2.0/-2,M11.1.0", "EST5EDT,M3.2.0/26,M11.1.0",
+        "EST25", "EST5EDT,M0.2.0,M11.1.0", "EST5EDT,J0,365", "EST5EDT,0,366",
+        "EST5EDT,M3.6.0,M11.1.0", "EST5EDT,M3.2.7,M11.1.0", "EST5EDT,M3.2.0,M11.1.0\n",
+        "<+12-12", "UTC0\0", " UTC0", ":America/New_York"
+    ] {
+        let bytes = tz_test_footer('2', text)?
+        assert (try timezone(.Tzif { bytes: move bytes })).err() == .Some(.InvalidZone)
+    }
+    let far = tz_test_footer('3', "EST5EDT,M3.2.0/168,M11.1.0")?
+    assert (try timezone(.Tzif { bytes: move far })).err() == .Some(.InvalidZone)
+}

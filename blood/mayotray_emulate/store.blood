@@ -1,0 +1,137 @@
+namespace mayotray.emulate
+
+priv fn selectors(w: World) -> Map<str, str> fails { Refusal } {
+    let entries: Map<str, str> = []
+    for row in w.collections {
+        let path = "${row.service}.${row.collection}/${row.key}"
+        entries.insert("collection/$path", std.json.encode(row.fields))
+        for field in row.fields {
+            entries.insert("field/$path#${field.key}", std.json.encode(field.value))
+        }
+        if entries.len() > 8192 { fail .LimitExceeded }
+    }
+    for b in w.inputs { entries.insert("input/${b.service}/${b.name}", std.json.encode(b.value)) }
+    for b in w.singletons { entries.insert("singleton/${b.service}/${b.name}", std.json.encode(b.value)) }
+    for seq in w.sequences { entries.insert("sequence/${seq.service}/${seq.name}", seq.value.clone()) }
+    for token in w.tokens { entries.insert("token/${token.service}/${token.id}", std.json.encode(token)) }
+    for g in w.grants { entries.insert("grant/${g.service}/${g.id}", std.json.encode(g)) }
+    for x in w.state_machines { entries.insert("machine/${x.service}/${x.machine}/${x.id}", x.state.clone()) }
+    for entry in w.idempotency { entries.insert("idempotency/${entry.service}/${entry.key}", std.json.encode(entry)) }
+    for event in w.outbox { entries.insert("event/${event.service}/${event.id}", std.json.encode(event)) }
+    for d in w.deliveries { entries.insert("delivery/${d.service}/${d.id}", std.json.encode(d)) }
+    entries
+}
+
+priv fn delta(before: Snapshot, after: Snapshot) -> MutationDiff fails { Refusal } {
+    let diff = MutationDiff { base_tx: before.tx.clone(), tx: after.tx.clone() }
+    if before.world == after.world { return diff }
+    let prior = selectors(before.world)?
+    let next = selectors(after.world)?
+    let keys: Vec<str> = []
+    for key in next.keys_view() {
+        if prior.lookup(key) != next.lookup(key) { keys.push(key.clone()) }
+    }
+    for key in prior.keys_view() { if !next.contains(key) { keys.push(key.clone()) } }
+    if keys.len() > mayotray.link.CHANGE_LIMIT { fail .LimitExceeded }
+    keys.sort()
+    for key in move keys {
+        let derived = key.starts_with("field/") || key.starts_with("event/") || key.starts_with("delivery/")
+        let change = mayotray.link.ChangedElement { element: .Named { key, r#namespace: "mayotray.emulate" } }
+        if derived { diff.recomputed_dependents.push(move change) } else { diff.changed_inputs.push(move change) }
+    }
+    diff
+}
+
+priv fn next_tx(state: Snapshot, base: u64) -> str fails { Refusal } {
+    if validate(state)? != base { fail .Conflict { head_tx: state.tx.clone() } }
+    if base == std.u64.MAX { fail .LimitExceeded }
+    "${base + 1}"
+}
+
+priv fn deliver(mut w: World, service: str, id: str, result: Outcome, now: str) fails { Refusal } {
+    if result.status < 100 || result.status > 599 || result.success != (result.status >= 200 && result.status < 300) {
+        fail .InvalidEdit
+    }
+    for d in mut w.deliveries {
+        if d.service != service || d.id != id { continue }
+        if d.state == "delivered" || d.attempts == std.u32.MAX { fail .InvalidEdit }
+        d.attempts += 1
+        d.last_attempt_at_utc = now.clone()
+        d.last_status = result.status
+        d.state = if result.success { "delivered" } else { "failed" }
+        return
+    }
+    fail .UnknownTarget
+}
+
+priv fn run_http(mut state: Snapshot, move req: HttpRequest, inbound: bool, mut call: Call) {
+    match try request(mut state, move req, inbound, mut call) {
+        .Ok(_) => {}
+        .Err(error) => {
+            call.events.clear()
+            call.trace.push("rejected ${error.status} ${error.code}")
+            call.response = Response { status: error.status, error: error.code }
+        }
+    }
+}
+
+pub fn apply(state: Snapshot, base: u64, ctx: Context, edits: Vec<Edit>) -> Mutation fails { Refusal } {
+    check_context(ctx)?
+    if edits.len() != 1 { fail .InvalidEdit }
+    let tx = next_tx(state, base)?
+    let next = state.clone()
+    next.tx = tx
+    next.ctx = ctx.clone()
+    let call = Call {}
+    match edits[0] {
+        .Reset { seed } => {
+            next.world = seeded(next.blueprint, seed ?? Seed {})?
+            call.trace.push("reset")
+        }
+        .BindInput { service, name, value } => {
+            let s = next.blueprint.services[service_index(next.blueprint, service)?]
+            if !s.inputs.contains(name) { fail .UnknownTarget }
+            mayotray.link.validate_scalar(value) catch { _ => fail .InvalidEdit }
+            let found = false
+            for b in mut next.world.inputs {
+                if b.service == service && b.name == name {
+                    found = true
+                    b.value = value.clone()
+                }
+            }
+            if !found { next.world.inputs.push(Binding { service: service.clone(), name: name.clone(), value: value.clone() }) }
+            call.trace.push("bind $service/$name")
+        }
+        .RecordDelivery { service, delivery_id, result } => {
+            deliver(mut next.world, service, delivery_id, result, ctx.clock_ms)?
+            call.trace.push("delivery $service/$delivery_id ${result.status}")
+        }
+        .Request { request: req } => run_http(mut next, req.clone(), false, mut call)
+        .IngestWebhook { service, event, headers, body, attestation } => {
+            run_http(mut next, HttpRequest {
+                service: service.clone(), method: "WEBHOOK", path: event.clone(), headers: headers.clone(),
+                body: body.clone(), attestation: .Some(attestation.clone())
+            }, true, mut call)
+        }
+    }
+    if call.hit || call.response.status >= 400 { next = state.clone() }
+    else {
+        normalize(mut next.world)
+        limits(next)?
+    }
+    Mutation { diff: delta(state, next)?, state: next, response: call.response, events: call.events, trace: call.trace }
+}
+
+pub fn preview(state: Snapshot, ctx: Context, edits: Vec<Edit>) -> Preview fails { Refusal } {
+    let m = apply(state, unsigned(state.tx)?, ctx, edits)?
+    let findings = audit(m.state)?
+    Preview { state: m.state, diff: m.diff, response: m.response, events: m.events, trace: m.trace, audit: findings }
+}
+
+pub fn transition(state: Snapshot, base: u64, target: Snapshot) -> Mutation fails { Refusal } {
+    let _ = validate(target)?
+    if target.blueprint != state.blueprint { fail .InvalidBlueprint }
+    let next = target.clone()
+    next.tx = next_tx(state, base)?
+    Mutation { diff: delta(state, next)?, state: next, events: [], response: Response {}, trace: ["transition"] }
+}

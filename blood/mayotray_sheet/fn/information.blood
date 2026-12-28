@@ -1,0 +1,175 @@
+namespace mayotray.sheet
+
+priv fn error_type(value: Value) -> Value {
+    let .Error(error) = value else { return .Error("#N/A") }
+    .Number(match error {
+        "#NULL!" => 1.0
+        "#DIV/0!" => 2.0
+        "#VALUE!" => 3.0
+        "#REF!" => 4.0
+        "#NAME?" => 5.0
+        "#NUM!" => 6.0
+        "#N/A" => 7.0
+        "#SPILL!" => 9.0
+        "#CALC!" => 14.0
+        "#ERROR!" => 101.0
+        "#N/IMPL!" => 102.0
+        _ => 104.0
+    })
+}
+
+priv fn is_predicate(name: str) -> bool {
+    name is "ISLOGICAL" | "ISNUMBER" | "ISTEXT" | "ISNONTEXT" | "ISBLANK" |
+        "ISERROR" | "ISERR" | "ISNA" | "ISEVEN" | "ISODD"
+}
+
+priv fn information_value(name: str, args: Vec<Arg>) -> Value {
+    if name == "NA" { return .Error("#N/A") }
+    if args.len() != 1 { return .Error("#ERROR!") }
+    let arg = args[0]
+    if name == "ISOMITTED" { return .Bool(arg.reference.is_none() && !arg.ranged && arg.values[0] is .Blank) }
+    if arg.closure.is_some() {
+        if is_predicate(name) { return .Bool(name == "ISNONTEXT") }
+        return .Error("#N/IMPL!")
+    }
+    if arg.ranged {
+        if name == "TYPE" { return .Number(64.0) }
+        if name == "ERROR.TYPE" { return .Error("#N/A") }
+        return .Error("#N/IMPL!")
+    }
+    let v = arg.values[0]
+    match name {
+        "ISNUMBER" => .Bool(v is .Number(_))
+        "ISTEXT" => .Bool(v is .Text(_))
+        "ISNONTEXT" => .Bool(!(v is .Text(_)))
+        "ISLOGICAL" => .Bool(v is .Bool(_))
+        "ISBLANK" => .Bool(v is .Blank)
+        "ISERROR" => .Bool(v is .Error(_))
+        "ISERR" => .Bool(v is .Error(code) && code != "#N/A")
+        "ISNA" => .Bool(v is .Error("#N/A"))
+        "ISODD" | "ISEVEN" => {
+            if v is .Bool(_) { return .Error("#VALUE!") }
+            let number = to_number(v)
+            let .Number(n) = number else { return number }
+            let odd = n.abs() < 9007199254740992.0 && n.abs().to_u64() % 2 == 1
+            .Bool(odd == (name == "ISODD"))
+        }
+        "N" => if v is .Text(_) { .Number(0.0) } else { to_number(v) }
+        "ERROR.TYPE" => error_type(v)
+        "TYPE" => .Number(match v {
+            .Number(_) | .Blank => 1.0
+            .Text(_) => 2.0
+            .Bool(_) => 4.0
+            .Error(_) => 16.0
+        })
+        _ => .Error("#NAME?")
+    }
+}
+
+priv fn formula_display(input: str) -> str from {} {
+    let .Ok(tokens) = try formula_tokens(input) else { return input.clone() }
+    let out = "="
+    for token in tokens {
+        match token {
+            .Text(s) => {
+                out.push("\"")
+                out.push(s.replace("\"", "\"\""))
+                out.push("\"")
+            }
+            .Sheet(s) => out.push(sheet_prefix(s))
+            .Call(s) | .LocalCall(s) => {
+                out.push(s)
+                out.push("(")
+            }
+            .Word(s) | .Local(s) | .Decimal(s) | .Op(s) | .Error(s) => out.push(s)
+            .Invalid => return input.clone()
+        }
+    }
+    out
+}
+
+priv fn formula_metadata(name: str, args: Vec<Arg>, book: BookInfo, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    if args.len() != 1 { return scalar_arg(.Error("#ERROR!")) }
+    let arg = args[0]
+    let .Some(rect) = arg.reference else {
+        if name == "FORMULATEXT" { return scalar_arg(.Error("#N/A")) }
+        return reference_error(arg)
+    }
+    let n = arg.height * arg.width
+    reserve_elements(mut elements, n)?
+    charge(mut work, n)?
+    let values = Vec.with_capacity<Value>(n)
+    for row in rect.first.row..=rect.last.row {
+        for col in rect.first.col..=rect.last.col {
+            let point = Addr { sheet_id: rect.first.sheet_id, row, col }
+            if name == "ISFORMULA" {
+                values.push(.Bool(book.formulas.contains(point)))
+            } else if book.formulas.lookup(point) is .Some(input) {
+                charge(mut work, input.len())?
+                values.push(.Text(formula_display(input)))
+            } else {
+                values.push(.Error("#N/A"))
+            }
+        }
+    }
+    Arg { values, height: arg.height, width: arg.width, ranged: n > 1 }
+}
+
+priv fn sheet_info(name: str, args: Vec<Arg>, sheets: Vec<Sheet>, addr: Addr) -> Value {
+    if args.len() > 1 { return .Error("#ERROR!") }
+    if name == "SHEETS" {
+        if args.is_empty() { return .Number(sheets.len().to_f64()) }
+        return .Error("#N/IMPL!")
+    }
+    let sheet_id = addr.sheet_id
+    if !args.is_empty() {
+        let arg = to_text(finance_scalar(args[0]))
+        let .Text(text) = arg else { return arg }
+        let .Some(id) = resolve_sheet(sheets, text) else { return .Error("#N/A") }
+        sheet_id = id
+    }
+    for i in 0..sheets.len() {
+        if sheets[i].sheet_id == sheet_id { return .Number((i + 1).to_f64()) }
+    }
+    .Error("#N/A")
+}
+
+priv fn cell_info(args: Vec<Arg>, mut frame: EvalFrame, book: BookInfo) -> Arg {
+    if args.is_empty() || args.len() > 2 { return scalar_arg(.Error("#ERROR!")) }
+    let point = frame.addr
+    if args.len() == 2 {
+        let .Some(area) = args[1].reference else { return reference_error(args[1]) }
+        point = area.first
+    }
+    let key = to_text(finance_scalar(args[0]))
+    let .Text(info) = key else { return scalar_arg(key) }
+    match std.text.ascii_upper_str(info) {
+        "ROW" => scalar_arg(.Number(point.row.to_f64()))
+        "COL" => scalar_arg(.Number(point.col.to_f64()))
+        "ADDRESS" => {
+            if point.sheet_id != frame.addr.sheet_id { return scalar_arg(.Error("#N/IMPL!")) }
+            scalar_arg(address_text(point.row, point.col, 1, true))
+        }
+        "CONTENTS" | "TYPE" => {
+            if std.text.eq_ignore_ascii_case(info, "TYPE") {
+                frame.tasks.push(.Apply { name: "CELL.TYPE", count: 1 })
+            }
+            frame.tasks.push(.Resolve)
+            reference_arg(Mention { first: point, last: point }, false)
+        }
+        "FILENAME" => {
+            for sheet in book.sheets {
+                if sheet.sheet_id == point.sheet_id { return scalar_arg(.Text("[Book1.xlsx]${sheet.name}")) }
+            }
+            scalar_arg(.Error("#VALUE!"))
+        }
+        _ => scalar_arg(.Error("#VALUE!"))
+    }
+}
+
+priv fn hyperlink(args: Vec<Arg>) -> Value {
+    if args.is_empty() || args.len() > 2 { return .Error("#ERROR!") }
+    let location = to_text(finance_scalar(args[0]))
+    if location is .Error(_) || args.len() == 1 { return location }
+    finance_scalar(args[1])
+}

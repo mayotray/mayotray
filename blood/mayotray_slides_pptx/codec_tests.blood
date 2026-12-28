@@ -1,0 +1,67 @@
+namespace mayotray.slides.pptx
+
+test "PowerPoint defaults to strict mode and returns stable caller-facing codes" {
+    let bad = r#"{"op":"import","pptxBase64":"YWJj","v":1}"#
+    assert dispatch(bad) == r#"{"code":"InvalidZip","details":{},"ok":false,"v":1}"#
+    assert dispatch(r#"{"op":"import","partial":true,"pptxBase64":"YWJj","v":1}"#) == dispatch(bad)
+    assert dispatch(r#"{"op":"import","partial":true,"pptxBase64":"!!!","v":1}"#).contains("InvalidRequest")
+    assert dispatch(r#"{"op":"info","op":"info","v":1}"#).contains("InvalidRequest")
+}
+
+test "published native metadata is accepted only against identical OpenXML parts" {
+    let state = mayotray.slides.init()
+    state.slides = [mayotray.slides.Slide { id: "cover", notes: "<notes> & detail" }]
+    let bytes = export_pptx(state)?.bytes
+    let imported = import_pptx(bytes)?
+    assert imported.snapshot == state && imported.losses.is_empty()
+    let parts = open_parts(bytes)?
+    assert matches(parts, bytes)?
+    parts.insert("ppt/slides/slide1.xml", std.bytes.of_str("external revision"))
+    assert !matches(parts, bytes)?
+    parts.insert("ppt/evil.bin", [])
+    assert !matches(parts, bytes)?
+}
+
+test "stale native metadata cannot supersede edits made by another presentation editor" {
+    let state = export_sample()
+    let archive = zip.Archive.from_bytes(export_pptx(state)?.bytes)?
+    let path = "ppt/slides/slide1.xml"
+    let original = exported_text(archive, path)?
+    let changed = original.replace("Q1", "Updated").replace("</p:sld>", "<p:transition/></p:sld>")
+    assert archive.remove(path)
+    archive.put(path, changed, .Deflated)?
+    let bytes = archive.to_bytes()
+    assert (try import_pptx(bytes)) is .Err(.Unsupported)
+    let imported = import_pptx(bytes, true)?
+    assert imported.snapshot.slides[0].hidden
+    assert imported.snapshot.slides[0].notes == state.slides[0].notes
+    let content = imported.snapshot.slides[0].elements[0].content
+    let .TextBox { runs, .. } = content else { fail PptxError.InvalidPresentation }
+    assert runs[0].text.starts_with("Updated")
+    assert imported.losses[imported.losses.len() - 1].code == "StaleSnapshot"
+    assert imported.losses == import_pptx(bytes, true)?.losses
+}
+
+test "partial publication does not bypass Link refusals and retains deterministic conversion losses" {
+    let state = mayotray.slides.init()
+    state.slides = [mayotray.slides.Slide { id: "cover", layout_id: "missing" }]
+    let encoded = std.json.encode(state)
+    let strict = "{\"op\":\"export\",\"snapshot\":$encoded,\"v\":1}"
+    assert dispatch(strict).contains("\"code\":\"Unsupported\"")
+    let draft = export_pptx(state, true)?
+    assert draft.losses.len() == 1 && draft.losses[0].code == "MissingLayout"
+    assert (try import_pptx(draft.bytes)).err() is .Some(.Unsupported)
+    assert import_pptx(draft.bytes, true)?.losses == draft.losses
+    state.slides[0].elements = [mayotray.slides.Element {
+        id: "total", content: .LinkSlot { slot_key: "sales" },
+        bounds: mayotray.slides.Bounds { x: 0, y: 0, width: 4000000, height: 500000 }
+    }]
+    state.slots = [mayotray.slides.Slot {
+        slot_key: "sales", source_doc: "sheet",
+        source_rev: mayotray.slides.Revision { engine: "mayotray.sheet/1", tx: "1", digest: std.text.repeat("a", 64) },
+        value: .ErrorCode { value: "#DIV/0!" }
+    }]
+    let payload = std.json.encode(state)
+    let reply = dispatch("{\"op\":\"export\",\"partial\":true,\"snapshot\":$payload,\"v\":1}")
+    assert reply == r##"{"code":"ErrorValueBlocked","details":{"errorCode":"#DIV/0!","slotKey":"sales"},"ok":false,"v":1}"##
+}

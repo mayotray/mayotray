@@ -1,0 +1,83 @@
+namespace mayotray.graph
+
+priv fn changes<T: Eq + Clone>(before: Vec<T>, after: Vec<T>, key_of: T -> view str) -> Vec<Change<T>> {
+    let result: Vec<Change<T>> = []
+    let a: u64 = 0
+    let b: u64 = 0
+    while a < before.len() || b < after.len() {
+        let order: Ordering = if a == before.len() { .Greater } else if b == after.len() { .Less }
+            else { std.text.cmp(key_of(before[a]), key_of(after[b])) }
+        match order {
+            .Less => {
+                result.push(Change { after: .None, before: .Some(before[a].clone()), id: key_of(before[a]).to_owned() })
+                a += 1
+            }
+            .Greater => {
+                result.push(Change { after: .Some(after[b].clone()), before: .None, id: key_of(after[b]).to_owned() })
+                b += 1
+            }
+            .Equal => {
+                if before[a] != after[b] {
+                    result.push(Change {
+                        after: .Some(after[b].clone()), before: .Some(before[a].clone()), id: key_of(before[a]).to_owned()
+                    })
+                }
+                a += 1
+                b += 1
+            }
+        }
+    }
+    result
+}
+
+priv fn invalidation(scope: str, id: str) -> Invalidation {
+    Invalidation { element: Element { named: Named { key: id.clone(), r#namespace: scope.clone() } } }
+}
+
+priv fn endpoints(mut seeds: std.BTreeSet<str>, edge: Edge) {
+    let _ = seeds.insert(edge.from.clone())
+    let _ = seeds.insert(edge.to.clone())
+}
+
+priv fn affected(state: Snapshot, seeds: std.BTreeSet<str>, mut dirty: std.BTreeSet<str>) fails { Refusal } {
+    if seeds.is_empty() { return }
+    let roots: Vec<u64> = []
+    for i in 0..state.nodes.len() {
+        if seeds.contains(state.nodes[i].id) { roots.push(i) }
+    }
+    let index = index_graph(state, .Downstream, .None)?
+    let walk = breadth(index, roots, MAX_DEPTH)
+    for i in walk.order {
+        let _ = dirty.insert(state.nodes[i].id.clone())
+    }
+}
+
+priv fn mutation_diff(before: Snapshot, after: Snapshot) -> MutationDiff fails { Refusal } {
+    let nodes = changes(before.nodes, after.nodes, node_key)
+    let edges = changes(before.edges, after.edges, edge_key)
+    let constraints = changes(before.constraints, after.constraints, constraint_key)
+    let changed_inputs: Vec<Invalidation> = []
+    let changed_nodes: std.BTreeSet<str> = std.BTreeSet.new()
+    let seeds: std.BTreeSet<str> = std.BTreeSet.new()
+    for rule in constraints { changed_inputs.push(invalidation("mayotray.graph.constraint", rule.id)) }
+    for edge in edges {
+        changed_inputs.push(invalidation("mayotray.graph.edge", edge.id))
+        if edge.before is .Some(old) { endpoints(mut seeds, old) }
+        if edge.after is .Some(new) { endpoints(mut seeds, new) }
+    }
+    for node in nodes {
+        changed_inputs.push(invalidation("mayotray.graph.node", node.id))
+        let _ = changed_nodes.insert(node.id.clone())
+        let _ = seeds.insert(node.id.clone())
+    }
+    let dirty: std.BTreeSet<str> = std.BTreeSet.new()
+    affected(before, seeds, mut dirty)?
+    affected(after, seeds, mut dirty)?
+    let recomputed_dependents: Vec<Invalidation> = []
+    for id in dirty.to_vec_cloned() {
+        if !changed_nodes.contains(id) { recomputed_dependents.push(invalidation("mayotray.graph.node", id)) }
+    }
+    MutationDiff {
+        base_tx: "${before.tx}", changed_inputs, constraints, edges, nodes, recomputed_dependents, tx: "${after.tx}", v: 1
+    }
+}

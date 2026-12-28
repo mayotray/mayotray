@@ -1,0 +1,184 @@
+namespace mayotray.sheet
+
+priv fn sample_addr(row: u32, col: u32) -> Addr {
+    Addr { sheet_id: 1, row, col }
+}
+
+priv fn sample_frame(input: str) -> EvalFrame fails { Refusal } {
+    let compiled = compile_formula(input, [Sheet { sheet_id: 1, name: "Sheet1" }], [], "tier1_table")?
+    eval_start(compiled, sample_addr(12, 5))
+}
+
+priv fn eval_sample(input: str, rows: Vec<Vec<Value>>) -> Output fails { Refusal } {
+    let frame = sample_frame(input)?
+    let answer: Option<Value> = .None
+    loop {
+        match eval_next(mut frame, answer)? {
+            .NeedValue(addr) => {
+                if addr.sheet_id != 1 || addr.row == 0 || addr.col == 0 { fail .InvalidRequest }
+                let row = addr.row.to_u64() - 1
+                let col = addr.col.to_u64() - 1
+                answer = if row < rows.len() && col < rows[row].len() {
+                    .Some(rows[row][col].clone())
+                } else { .Some(.Blank) }
+            }
+            .Done(output) => return output.clone()
+        }
+    }
+}
+
+priv fn check_scalar(input: str, actual: Value, expected: Value) needs { std.r#test.Asserts } {
+    if expected is .Number(x) && actual is .Number(y) {
+        std.r#test.assert_eq(input, y.to_bits(), x.to_bits())
+    } else {
+        std.r#test.assert_eq(input, "$actual", "$expected")
+    }
+}
+
+priv fn expect_cell(input: str, rows: Vec<Vec<Value>>, expected: Value) needs { std.r#test.Asserts } fails { Refusal } {
+    let .Scalar(result) = eval_sample(input, rows)? else { fail .InvalidRequest }
+    check_scalar(input, result, expected)
+}
+
+priv fn expect_array(input: str, rows: Vec<Vec<Value>>, h: u32, w: u32, expected: Vec<Value>) needs { std.r#test.Asserts } fails { Refusal } {
+    let .Array { height, width, values } = eval_sample(input, rows)? else { fail .InvalidRequest }
+    std.r#test.assert_eq(input, height, h)
+    std.r#test.assert_eq(input, width, w)
+    std.r#test.assert_eq(input, values.len(), expected.len())
+    for i in 0..values.len() { check_scalar(input, values[i], expected[i]) }
+}
+
+test "M9 cancellation inside, outside and exactly at each threshold" {
+    for input in [
+        "=0.5-0.4-0.1", "=0.5+(-0.4)+(-0.1)", "=(1+4.8E-15)-1",
+        "=(8+15*2^-49)-8", "=(-8-15*2^-49)+8", "=(-1-4.8E-15)-(-1)",
+        "=0.7+0.1-0.8", "=0.1+0.2-0.3", "=(0.1+0.2-0.3)", "=0", "=-(-0)"
+    ] { expect_cell(input, [], .Number(0.0))? }
+    expect_cell("=(1+5.2E-15)-1", [], .Number(std.f64.from_bits(0x3cf7000000000000)))?
+    expect_cell("=(8+16*2^-49)-8", [], .Number(std.f64.from_bits(0x3d20000000000000)))?
+    expect_cell("=(-8-16*2^-49)+8", [], .Number(std.f64.from_bits(0xbd20000000000000)))?
+    expect_cell("=(2^52+1)-2^52", [], .Number(1.0))?
+    expect_cell("=-0", [], .Number(std.f64.from_bits(0x8000000000000000)))?
+    expect_cell("=0.1+0.2", [], .Number(std.f64.from_bits(0x3fd3333333333334)))?
+}
+
+test "M9 only the final scalar subtraction snaps, not its operands or consumers" {
+    for input in [
+        "=1*(0.5-0.4-0.1)", "=(0.5-0.4-0.1)*1", "=(0.5-0.4-0.1)+0",
+        "=SUM(0.5,-0.4,-0.1)", "+0.5-0.4-0.1",
+        "=IF(TRUE,0.5-0.4-0.1,0)", "=IFERROR(1/0,0.5-0.4-0.1)"
+    ] { expect_cell(input, [], .Number(std.f64.from_bits(0xbc80000000000000)))? }
+    for input in ["=-(0.5-0.4-0.1)", "=ABS(0.5-0.4-0.1)"] {
+        expect_cell(input, [], .Number(std.f64.from_bits(0x3c80000000000000)))?
+    }
+    expect_cell("=1*(0.1+0.2-0.3)", [], .Number(std.f64.from_bits(0x3c90000000000000)))?
+    expect_cell("=0.5-0.4-0.1=0", [], .Bool(true))?
+    expect_cell(r#"=0.5-0.4-0.1&"""#, [], .Text("-2.77555756156289E-17"))?
+    let named = compile_formula("=residual", [], [Name { name: "Residual", formula: "=0.5-0.4-0.1" }], "tier0_calc")?
+    let frame = eval_start(named, sample_addr(1, 1))
+    let .Done(.Scalar(.Number(n))) = eval_next(mut frame, .None)? else { fail Refusal.InvalidRequest }
+    assert n.to_bits() == 0xbc80000000000000
+}
+
+test "M9 references snap after coercion but 1x1 arrays and range arithmetic never do" {
+    let b3 = Value.Number(std.f64.from_bits(0x3fd3333333333334))
+    let b4 = Value.Number(std.f64.from_bits(0x3fe3333333333334))
+    let rows: Vec<Vec<Value>> = [
+        [.Blank, .Number(0.3)], [.Blank, .Number(0.6)], [.Blank, b3.clone()], [.Blank, b4.clone()]
+    ]
+    expect_cell("=SUM(0.1,0.2)", [], b3)?
+    expect_cell("=SUM(0.4,0.2)", [], b4)?
+    expect_cell("=B1-B2", [[.Blank, .Number(0.3)], [.Blank, b3.clone()]], .Number(0.0))?
+    expect_cell("=A1*1E17", [[.Number(0.0)]], .Number(0.0))?
+    expect_cell(r#"="0.3"-B3"#, rows, .Number(0.0))?
+    let first = Value.Number(std.f64.from_bits(0xbc90000000000000))
+    expect_array("=B1:B2-B3:B4", rows, 2, 1, [first.clone(), .Number(std.f64.from_bits(0xbca0000000000000))])?
+    expect_array("={0.3}-(0.1+0.2)", [], 1, 1, [first.clone()])?
+    expect_array("=B1:B1-B3", rows, 1, 1, [first.clone()])?
+}
+
+test "operators preserve precedence, coercion, error codes and signed entry" {
+    expect_cell("=-2^2", [], .Number(4.0))?
+    expect_cell("=2^3^2", [], .Number(64.0))?
+    expect_cell("=+25%*8+6/3-2", [], .Number(2.0))?
+    expect_cell(r#"="Ab"&TRUE&12"#, [], .Text("AbTRUE12"))?
+    for input in ["=3>2", "=2>=2", "=1<2", "=1<=1", "=1<>2", r#"="ab"="AB""#] {
+        expect_cell(input, [], .Bool(true))?
+    }
+    expect_cell("=1/0", [], .Error("#DIV/0!"))?
+    expect_cell("=10^400", [], .Error("#NUM!"))?
+    expect_cell("=1+", [], .Error("#ERROR!"))?
+    expect_cell("=UNKNOWNM5FN(7)", [], .Error("#NAME?"))?
+    expect_cell(r#"="""#, [], .Text(""))?
+    expect_cell("=Z4", [], .Number(0.0))?
+    expect_cell("'=1+2", [], .Text("=1+2"))?
+    expect_cell("", [], .Blank)?
+    for code in [
+        "#REF!", "#NAME?", "#VALUE!", "#DIV/0!", "#N/A", "#NUM!",
+        "#ERROR!", "#N/IMPL!", "#SPILL!", "#CALC!", "#CIRC!", "#NULL!"
+    ] { expect_cell("=$code", [], .Error(code.clone()))? }
+}
+
+test "lazy arms skip dormant demands, binary operators and AND OR stay eager" {
+    for input in ["=IF(FALSE,A1,B1)", "=IF(TRUE,B1,A1)", "=IFERROR(B1,A1)"] {
+        let frame = sample_frame(input)?
+        assert eval_next(mut frame, .None)? is .NeedValue(addr) && addr == sample_addr(1, 2)
+        assert eval_next(mut frame, .Some(.Number(7.0)))? is .Done(.Scalar(.Number(n))) && n == 7.0
+    }
+    for input in ["=A1+B1", "=AND(A1,B1)", "=OR(A1,B1)", "=IFERROR(A1,B1)"] {
+        let frame = sample_frame(input)?
+        assert eval_next(mut frame, .None)? is .NeedValue(a) && a == sample_addr(1, 1)
+        assert eval_next(mut frame, .Some(.Error("#CIRC!")))? is .NeedValue(b) && b == sample_addr(1, 2)
+        let .Done(.Scalar(v)) = eval_next(mut frame, .Some(.Number(5.0)))? else { fail Refusal.InvalidRequest }
+        if input == "=IFERROR(A1,B1)" { check_scalar(input, v, .Number(5.0)) }
+        else { check_scalar(input, v, .Error("#CIRC!")) }
+    }
+}
+
+test "aggregate reads stop on the first row-major error without following later arguments" {
+    for name in ["SUM", "MIN", "MAX", "AVERAGE"] {
+        let frame = sample_frame("=${name}(A1:B3,C1)")?
+        assert eval_next(mut frame, .None)? is .NeedValue(a) && a == sample_addr(1, 1)
+        assert eval_next(mut frame, .Some(.Blank))? is .NeedValue(b) && b == sample_addr(1, 2)
+        assert eval_next(mut frame, .Some(.Number(1.0)))? is .NeedValue(c) && c == sample_addr(2, 1)
+        assert eval_next(mut frame, .Some(.Error("#DIV/0!")))? is .Done(.Scalar(.Error("#DIV/0!")))
+    }
+}
+
+test "metadata endpoints, spill footprints, INDEX and implicit intersection do not demand unused cells" {
+    let inputs: Vec<Vec<Value>> = [[.Number(2.0)], [.Number(3.0)]]
+    expect_cell("=SUM((@A1):(A2))", inputs, .Number(5.0))?
+    expect_cell("=SUM(@(A1:(A2)))", inputs, .Error("#VALUE!"))?
+    let frame = sample_frame("=SUM(A1#)")?
+    let footprints: Vec<Spill> = [Spill { sheet_id: 1, row: 1, col: 1, height: 1, width: 2 }]
+    assert eval_next_with_spills(mut frame, .None, footprints)? is .NeedValue(a) && a == sample_addr(1, 1)
+    assert eval_next_with_spills(mut frame, .Some(.Number(2.0)), footprints)? is .NeedValue(b) && b == sample_addr(1, 2)
+    assert eval_next_with_spills(mut frame, .Some(.Number(3.0)), footprints)? is .Done(.Scalar(.Number(n))) && n == 5.0
+    expect_cell("=A1#", [], .Error("#REF!"))?
+    for input in ["=INDEX(A1:B14,12,1)", "=@(A1:A14)"] {
+        let selected = sample_frame(input)?
+        assert eval_next(mut selected, .None)? is .NeedValue(addr) && addr == sample_addr(12, 1)
+        assert eval_next(mut selected, .Some(.Number(3.0)))? is .Done(.Scalar(.Number(n))) && n == 3.0
+    }
+    let columns = sample_frame("=SUM(A:A)")?
+    let keys: Vec<Addr> = [sample_addr(1, 1), sample_addr(2, 3), sample_addr(1048576, 1)]
+    assert eval_next_sparse(mut columns, .None, [], keys)? is .NeedValue(x) && x == keys[0]
+    assert eval_next_sparse(mut columns, .Some(.Number(1.0)), [], keys)? is .NeedValue(y) && y == keys[2]
+    assert eval_next_sparse(mut columns, .Some(.Number(2.0)), [], keys)? is .Done(.Scalar(.Number(n))) && n == 3.0
+}
+
+test "continuation protocol fails closed and budgets reject before materialization" {
+    let frame = sample_frame("=A1")?
+    assert (try eval_next(mut frame, .Some(.Blank))) is .Err(.InvalidRequest)
+    assert eval_next(mut frame, .None)? is .NeedValue(_)
+    assert (try eval_next(mut frame, .None)) is .Err(.InvalidRequest)
+    let huge = sample_frame("=A1:A100001+1")?
+    assert (try eval_next(mut huge, .None)) is .Err(.LimitExceeded(_))
+    let budget = sample_frame("=1+1")?
+    budget.work = 999999
+    assert (try eval_next(mut budget, .None)) is .Err(.LimitExceeded(_))
+    let text = ""
+    for _ in 0..32767 { text.push("😀") }
+    expect_cell("=LEN(A1)", [[.Text(text.clone())]], .Number(32767.0))?
+    assert (try eval_sample(r#"=A1&"x""#, [[.Text(text.clone())]])) is .Err(.LimitExceeded(_))
+}

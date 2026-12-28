@@ -1,0 +1,152 @@
+namespace mayotray.sheet
+
+priv fn registration_rows() -> Vec<Vec<Value>> {
+    [
+        [.Number(-90.0), .Number(44000.0)],
+        [.Number(35.0), .Number(44180.0)],
+        [.Number(150.0), .Number(44360.0)]
+    ]
+}
+
+test "tier zero registration and arithmetic witnesses" {
+    let rows = registration_rows()
+    expect_cell("=SUM(A1:A3)", rows, .Number(95.0))?
+    expect_cell("=AVERAGE(A1:A3)", rows, .Number(std.f64.from_bits(0x403faaaaaaaaaaab)))?
+    expect_cell("=MIN(A1:A3)", rows, .Number(-90.0))?
+    expect_cell("=MAX(A1:A3)", rows, .Number(150.0))?
+    expect_cell("=IF(A2>0,A1,A3)", rows, .Number(-90.0))?
+    expect_cell("=ROUND(A1/7,3)", rows, .Number(std.f64.from_bits(0xc029b6c8b4395810)))?
+    expect_cell("=ROUND(-2.5,0)", [], .Number(-3.0))?
+    expect_cell("=ROUND(2.675,2)", [], .Number(2.68))?
+    expect_cell("=ROUND(12345,-2)", [], .Number(12300.0))?
+    expect_cell("=SUM()", [], .Error("#ERROR!"))?
+    expect_cell("=AVERAGE()", [], .Error("#ERROR!"))?
+    expect_cell("=MIN()", [], .Number(0.0))?
+    expect_cell("=AVERAGE(Z2:Z4)", [], .Error("#DIV/0!"))?
+    expect_cell("=IF(TRUE,3,1/0)", [], .Number(3.0))?
+}
+
+test "range elements and scalar arguments have separate numeric coercions" {
+    let rows: Vec<Vec<Value>> = [
+        [.Blank, .Bool(true)], [.Blank, .Text("2")], [.Blank, .Number(3.0)], [.Blank, .Text("")]
+    ]
+    expect_cell("=SUM(B1:B4)", rows, .Number(3.0))?
+    expect_cell("=AVERAGE(B1:B4)", rows, .Number(3.0))?
+    expect_cell("=COUNT(B1:B4)", rows, .Number(1.0))?
+    expect_cell("=COUNTA(B1:B4)", rows, .Number(4.0))?
+    expect_cell(r#"=SUM(TRUE,"2",3)"#, [], .Number(6.0))?
+    expect_cell("=COUNT(A1:A3)", registration_rows(), .Number(3.0))?
+    expect_cell("=COUNTA(A1:A3)", registration_rows(), .Number(3.0))?
+}
+
+test "logical functions evaluate eagerly except for catches and conditionals" {
+    let rows = registration_rows()
+    expect_cell("=ABS(A1)", rows, .Number(90.0))?
+    expect_cell("=AND(A1:A3)", rows, .Bool(true))?
+    expect_cell("=OR(A1:A3)", rows, .Bool(true))?
+    expect_cell("=NOT(A1)", rows, .Bool(false))?
+    expect_cell("=IFERROR(1/0,A1)", rows, .Number(-90.0))?
+    expect_cell("=AND(FALSE,1/0)", [], .Error("#DIV/0!"))?
+    expect_cell("=OR(TRUE,1/0)", [], .Error("#DIV/0!"))?
+    expect_cell("=IFERROR(2,1/0)", [], .Number(2.0))?
+}
+
+test "criteria predicates combine across aligned ranges, including text and escapes" {
+    let rows = registration_rows()
+    expect_cell(r#"=SUMIF(A1:A3,">0",B1:B3)"#, rows, .Number(88540.0))?
+    expect_cell(r#"=COUNTIF(A1:A3,">0")"#, rows, .Number(2.0))?
+    expect_cell(r#"=AVERAGEIF(A1:A3,">0",B1:B3)"#, rows, .Number(44270.0))?
+    expect_cell(r#"=SUMIFS(B1:B3,A1:A3,">0")"#, rows, .Number(88540.0))?
+    expect_cell(r#"=COUNTIFS(A1:A3,">0")"#, rows, .Number(2.0))?
+    expect_cell(r#"=AVERAGEIFS(B1:B3,A1:A3,">0")"#, rows, .Number(44270.0))?
+    expect_cell(r#"=COUNTIFS(A1:A3,"<>-90",B1:B3,"<="&B2)"#, rows, .Number(1.0))?
+    expect_cell(r#"=AVERAGEIF(A1:A3,">999")"#, rows, .Error("#DIV/0!"))?
+    expect_cell(r#"=COUNTIF({"abc";"A?";"AB"},"a~?")"#, [], .Number(1.0))?
+    expect_cell(r#"=COUNTIF({"abc";"A?";"AB"},"a*")"#, [], .Number(3.0))?
+}
+
+test "INDEX, MATCH, XLOOKUP and table lookups return first exact matches" {
+    let rows = registration_rows()
+    expect_cell("=INDEX(A1:B3,2,2)", rows, .Number(44180.0))?
+    expect_cell("=MATCH(A2,A1:A3,0)", rows, .Number(2.0))?
+    expect_cell("=XLOOKUP(A2,A1:A3,B1:B3)", rows, .Number(44180.0))?
+    expect_cell("=VLOOKUP(A2,A1:B3,2,FALSE)", rows, .Number(44180.0))?
+    expect_cell("=HLOOKUP(B1,A1:B3,2,FALSE)", rows, .Number(44180.0))?
+    let keys: Vec<Vec<Value>> = [
+        [.Number(1.0), .Text("a")], [.Number(2.0), .Text("b")], [.Number(2.0), .Text("c")]
+    ]
+    expect_cell("=MATCH(2,A1:A3,0)", keys, .Number(2.0))?
+    expect_cell("=XLOOKUP(2,A1:A3,B1:B3)", keys, .Text("b"))?
+    expect_cell("=VLOOKUP(2,A1:B3,2,FALSE)", keys, .Text("b"))?
+    expect_cell("=XLOOKUP(2,A1:A3,B1:B3,,0,-1)", keys, .Text("c"))?
+    expect_cell(r#"=XLOOKUP(3,A1:A3,B1:B3,"absent")"#, keys, .Text("absent"))?
+    expect_cell("=MATCH(7,A1:A3,0)", keys, .Error("#N/A"))?
+    expect_cell("=INDEX(A1:B3,4,1)", keys, .Error("#REF!"))?
+}
+
+test "dates normalize month ends using Gregorian days, not a fictitious leap day" {
+    expect_cell("=DATE(2024,2,29)", [], .Number(45351.0))?
+    expect_cell("=DATE(1900,2,28)", [], .Number(60.0))?
+    expect_cell("=DATE(1900,2,29)", [], .Number(61.0))?
+    expect_cell("=DAY(60)", [], .Number(28.0))?
+    expect_cell("=DAY(45001)", [], .Number(16.0))?
+    expect_cell("=MONTH(45001)", [], .Number(3.0))?
+    expect_cell("=YEAR(45001)", [], .Number(2023.0))?
+    expect_cell("=EDATE(45001,2)", [], .Number(45062.0))?
+    expect_cell("=EOMONTH(45001,2)", [], .Number(45077.0))?
+    expect_cell("=WEEKDAY(45001)", [], .Number(5.0))?
+    expect_cell("=EDATE(DATE(2024,1,31),1)", [], .Number(45351.0))?
+    expect_cell("=EOMONTH(DATE(2024,3,8),-1)", [], .Number(45351.0))?
+}
+
+test "text registration, search offsets and scalar slicing across UTF-8 boundaries" {
+    let rows = registration_rows()
+    expect_cell("=CONCAT(A1:A3)", rows, .Text("-9035150"))?
+    expect_cell(r#"=CONCATENATE(A1,"/",A3)"#, rows, .Text("-90/150"))?
+    expect_cell(r#"=TEXT(A1,"0.00")"#, rows, .Text("-90.00"))?
+    expect_cell(r#"=FIND("b","abc")"#, [], .Number(2.0))?
+    expect_cell(r#"=SEARCH("b","abc")"#, [], .Number(2.0))?
+    expect_cell(r#"=SUBSTITUTE("aba","b","c")"#, [], .Text("aca"))?
+    expect_cell(r#"=VALUE("-1.23")"#, [], .Number(-1.23))?
+    expect_cell(r#"=LEFT("abc",2)"#, [], .Text("ab"))?
+    expect_cell(r#"=RIGHT("abc",2)"#, [], .Text("bc"))?
+    expect_cell(r#"=MID("abcd",2,2)"#, [], .Text("bc"))?
+    expect_cell(r#"=LEN(" aBc ")"#, [], .Number(5.0))?
+    expect_cell(r#"=UPPER(" aBc ")"#, [], .Text(" ABC "))?
+    expect_cell(r#"=LOWER(" aBc ")"#, [], .Text(" abc "))?
+    expect_cell(r#"=TRIM(" aBc ")"#, [], .Text("aBc"))?
+    expect_cell(r#"=LEFT("αβγ",2)"#, [], .Text("αβ"))?
+    expect_cell(r#"=LEN("😀")"#, [], .Number(1.0))?
+    expect_cell(r#"=MID("α😀z",2,1)"#, [], .Text("😀"))?
+    expect_cell(r#"=FIND("z","α😀z")"#, [], .Number(3.0))?
+    expect_cell(r#"=SEARCH("Z","α😀z")"#, [], .Number(3.0))?
+    expect_cell(r#"=TEXT(DATE(2024,2,29),"yyyy-mm-dd")"#, [], .Text("2024-02-29"))?
+}
+
+test "FILTER SORT UNIQUE preserve shape, stable order, and no-match behavior" {
+    let rows = registration_rows()
+    expect_array("=FILTER(B1:B3,A1:A3>0)", rows, 2, 1, [.Number(44180.0), .Number(44360.0)])?
+    let serials: Vec<Value> = [.Number(44000.0), .Number(44180.0), .Number(44360.0)]
+    expect_array("=SORT(B1:B3)", rows, 3, 1, serials)?
+    expect_array("=UNIQUE(B1:B3)", rows, 3, 1, serials)?
+    expect_cell("=FILTER(A1:A3,A1:A3>999)", rows, .Error("#CALC!"))?
+    expect_cell(r#"=FILTER(A1:A3,A1:A3>999,"none")"#, rows, .Text("none"))?
+    expect_array("=SORT(UNIQUE({5;5;5}))", [], 1, 1, [.Number(5.0)])?
+    expect_array("=UNIQUE({8;2;8;5})", [], 3, 1, [.Number(8.0), .Number(2.0), .Number(5.0)])?
+    expect_array("=SORT({2,3;1,2;2,1})", [], 3, 2, [
+        .Number(1.0), .Number(2.0), .Number(2.0), .Number(3.0), .Number(2.0), .Number(1.0)
+    ])?
+    expect_array("=FILTER({1,2;3,4},{FALSE;TRUE})", [], 1, 2, [.Number(3.0), .Number(4.0)])?
+    expect_array("={1;2}*{10,100}", [], 2, 2, [.Number(10.0), .Number(100.0), .Number(20.0), .Number(200.0)])?
+}
+
+test "array masks skip unneeded branches and scalar functions preserve their shape" {
+    expect_array("=IF({TRUE;FALSE},{1;2},{3;4})", [], 2, 1, [.Number(1.0), .Number(4.0)])?
+    expect_array("=IFERROR({1;#DIV/0!},7)", [], 2, 1, [.Number(1.0), .Number(7.0)])?
+    expect_array("=ROUND(ABS({-2.5;2.675}),{0;2})", [], 2, 1, [.Number(3.0), .Number(2.68)])?
+    expect_array(r#"=LEN({"α","😀!"})"#, [], 1, 2, [.Number(1.0), .Number(2.0)])?
+    for input in ["=IF({TRUE;TRUE},3,A1)", "=IFERROR({3;3},A1)"] {
+        let frame = sample_frame(input)?
+        assert eval_next(mut frame, .None)? is .Done(.Array { height: 2, width: 1, .. })
+    }
+}

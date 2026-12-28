@@ -1,0 +1,165 @@
+namespace mayotray.config
+
+priv fn pair_order(primary: Ordering, left: str, right: str) -> Ordering {
+    if primary is .Equal { std.text.cmp(left, right) } else { primary }
+}
+
+priv fn order(mut state: Snapshot) {
+    state.enums.sort_by { a, b => pair_order(std.text.cmp(a.id, b.id), a.layer, b.layer) }
+    for vocabulary in mut state.enums {
+        vocabulary.members.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    }
+    state.keys.sort_by { a, b => std.text.cmp(a.key, b.key) }
+    for key in mut state.keys {
+        if key.allowed_values is .Some(values) {
+            let sorted = values.clone()
+            sorted.sort()
+            key.allowed_values = .Some(move sorted)
+        }
+    }
+    state.assignments.sort_by { a, b => pair_order(std.text.cmp(a.key, b.key), a.layer, b.layer) }
+}
+
+priv fn checked(state: Snapshot) -> Analysis fails { Refusal } {
+    let a = analyze(state)?
+    if a.invalid.len() != 0 { fail .InvalidConfig }
+    let sorted = state.clone()
+    order(mut sorted)
+    if sorted != state { fail .InvalidConfig }
+    a
+}
+
+pub fn validate(state: Snapshot) -> u64 fails { Refusal } {
+    let _ = checked(state)?
+    unsigned(state.tx)?
+}
+
+pub fn fork(state: Snapshot) -> Snapshot fails { Refusal } {
+    let _ = validate(state)?
+    let next = state.clone()
+    next.tx = "0"
+    next
+}
+
+priv fn next_tx(state: Snapshot, base_tx: u64) -> str fails { Refusal } {
+    if unsigned(state.tx)? != base_tx { fail .Conflict { head_tx: state.tx.clone() } }
+    if base_tx == std.u64.MAX { fail .LimitExceeded }
+    "${base_tx + 1}"
+}
+
+priv fn touch(mut touched: Set<str>, path: str) fails { Refusal } {
+    if !touched.insert(path.clone()) { fail .InvalidRequest }
+}
+
+priv fn drop_enum(mut next: Snapshot, id: str, layer: str, required: bool) fails { Refusal } {
+    for i in 0..next.enums.len() {
+        if next.enums[i].id == id && next.enums[i].layer == layer {
+            let _ = next.enums.remove(i) catch { _ => fail .InvalidRequest }
+            return
+        }
+    }
+    if required { fail .InvalidRequest }
+}
+
+priv fn drop_key(mut next: Snapshot, key: str, required: bool) fails { Refusal } {
+    for i in 0..next.keys.len() {
+        if next.keys[i].key == key {
+            let _ = next.keys.remove(i) catch { _ => fail .InvalidRequest }
+            return
+        }
+    }
+    if required { fail .InvalidRequest }
+}
+
+priv fn drop_assignment(mut next: Snapshot, key: str, layer: str, required: bool) fails { Refusal } {
+    for i in 0..next.assignments.len() {
+        if next.assignments[i].key == key && next.assignments[i].layer == layer {
+            let _ = next.assignments.remove(i) catch { _ => fail .InvalidRequest }
+            return
+        }
+    }
+    if required { fail .InvalidRequest }
+}
+
+priv fn propose(state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Snapshot fails { Refusal } {
+    if edits.is_empty() { fail .InvalidRequest }
+    if edits.len() > MAX_EDITS { fail .LimitExceeded }
+    let next = state.clone()
+    next.tx = next_tx(state, base_tx)?
+    let touched: Set<str> = []
+    for edit in edits {
+        match edit {
+            .SetLayers { layers } => {
+                touch(mut touched, "layers")?
+                next.layers = layers.clone()
+            }
+            .SetEnum { vocabulary } => {
+                touch(mut touched, "enum/${vocabulary.layer}/${vocabulary.id}")?
+                drop_enum(mut next, vocabulary.id, vocabulary.layer, false)?
+                next.enums.push(vocabulary.clone())
+            }
+            .RemoveEnum { id, layer } => {
+                touch(mut touched, "enum/$layer/$id")?
+                drop_enum(mut next, id, layer, true)?
+            }
+            .SetKey { schema } => {
+                touch(mut touched, "schema/${schema.key}")?
+                drop_key(mut next, schema.key, false)?
+                next.keys.push(schema.clone())
+            }
+            .RemoveKey { key } => {
+                touch(mut touched, "schema/$key")?
+                drop_key(mut next, key, true)?
+            }
+            .Set { assignment } => {
+                touch(mut touched, "layer/${assignment.layer}/${assignment.key}")?
+                drop_assignment(mut next, assignment.key, assignment.layer, false)?
+                next.assignments.push(assignment.clone())
+            }
+            .Unset { key, layer } => {
+                touch(mut touched, "layer/$layer/$key")?
+                drop_assignment(mut next, key, layer, true)?
+            }
+        }
+    }
+    order(mut next)
+    next
+}
+
+pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Mutation fails { Refusal } {
+    let before = checked(state)?
+    let next = propose(state, base_tx, edits)?
+    let after = checked(next)?
+    Mutation { diff: compare(state, before, next, after)?.diff, state: next }
+}
+
+pub fn transition(state: Snapshot, base_tx: u64, target: Snapshot) -> Mutation fails { Refusal } {
+    let before = checked(state)?
+    let after = checked(target)?
+    let next = target.clone()
+    next.tx = next_tx(state, base_tx)?
+    Mutation { diff: compare(state, before, next, after)?.diff, state: next }
+}
+
+pub fn diff_revisions(before: Snapshot, after: Snapshot) -> MutationDiff fails { Refusal } {
+    compare(before, checked(before)?, after, checked(after)?)?.diff
+}
+
+pub fn preview(state: Snapshot, edits: Vec<Edit>) -> Preview fails { Refusal } {
+    let before = checked(state)?
+    let next = propose(state, unsigned(state.tx)?, edits)?
+    let after = analyze(next)?
+    Preview { diff: compare(state, before, next, after)?.diff, audit: after.findings }
+}
+
+pub fn impact(state: Snapshot, edits: Vec<Edit>) -> Impact fails { Refusal } {
+    let before = checked(state)?
+    let next = propose(state, unsigned(state.tx)?, edits)?
+    let after = analyze(next)?
+    let report = compare(state, before, next, after)?
+    let conflicts: Vec<Finding> = []
+    for finding in after.findings {
+        if finding.severity == "error" { conflicts.push(finding.clone()) }
+    }
+    Impact { conflicts, keys: report.keys, selectors: report.selectors }
+}

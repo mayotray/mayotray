@@ -1,0 +1,109 @@
+namespace mayotray.calendar
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct ProposalDeltaQuery {
+    pub calendar_ids: Option<Vec<str>> = .None
+    pub end_ms: str
+    pub start_ms: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ProposalConflict {
+    pub calendar_id: str
+    pub end_ms: str
+    pub event_id: str
+    pub other_event_id: str
+    pub other_recurrence_id: LocalDateTime
+    pub recurrence_id: LocalDateTime
+    pub soft: bool
+    pub start_ms: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ProposalDelta {
+    pub added: Vec<ProposalConflict> = []
+    pub new_hard: u64 = 0
+    pub new_soft: u64 = 0
+    pub resolved: Vec<ProposalConflict> = []
+    pub resolved_hard: u64 = 0
+    pub resolved_soft: u64 = 0
+}
+
+priv fn compare_pair(a: ProposalConflict, b: ProposalConflict) -> Ordering {
+    Ord.cmp(a.calendar_id, b.calendar_id).then(Ord.cmp(a.event_id, b.event_id))
+        .then(Ord.cmp(a.recurrence_id, b.recurrence_id)).then(Ord.cmp(a.other_event_id, b.other_event_id))
+        .then(Ord.cmp(a.other_recurrence_id, b.other_recurrence_id)).then(Ord.cmp(a.start_ms, b.start_ms))
+        .then(Ord.cmp(a.end_ms, b.end_ms)).then(Ord.cmp(a.soft, b.soft))
+}
+
+priv fn conflict_pair(first: Occurrence, second: Occurrence, window: Interval, soft: bool) -> ProposalConflict {
+    let start = std.num.max(window.start_ms, second.start_ms)
+    let end = std.num.min(window.end_ms, std.num.min(first.end_ms, second.end_ms))
+    let swap = first.event_id > second.event_id ||
+        first.event_id == second.event_id && first.recurrence_id > second.recurrence_id
+    ProposalConflict {
+        calendar_id: first.calendar_id.clone(), start_ms: "$start", end_ms: "$end", soft,
+        event_id: if swap { second.event_id.clone() } else { first.event_id.clone() },
+        recurrence_id: if swap { second.recurrence_id } else { first.recurrence_id },
+        other_event_id: if swap { first.event_id.clone() } else { second.event_id.clone() },
+        other_recurrence_id: if swap { first.recurrence_id } else { second.recurrence_id }
+    }
+}
+
+priv fn proposal_pairs(state: Snapshot, window: Interval, ids: Option<Vec<str>>, mut work: u64)
+    -> Vec<ProposalConflict> fails { CalendarError } {
+    let catalog = open_calendar(state)?
+    let occurrences = query_occurrences(state, catalog, window, ids, .None, true, mut work)?
+    let pairs: Vec<ProposalConflict> = []
+    for i in 0..occurrences.len() {
+        let first = occurrences[i]
+        let tentative = state.events[event_index(state.events, first.event_id)].tentative
+        for j in i + 1..occurrences.len() {
+            spend(mut work)?
+            let second = occurrences[j]
+            if second.start_ms >= first.end_ms { break }
+            if first.calendar_id != second.calendar_id { continue }
+            if pairs.len() >= 2048 { fail .LimitExceeded }
+            let soft = tentative || state.events[event_index(state.events, second.event_id)].tentative
+            pairs.push(conflict_pair(first, second, window, soft))
+        }
+    }
+    pairs.sort_by(compare_pair)
+    pairs
+}
+
+pub fn proposal_delta(source: Snapshot, target: Snapshot, query: ProposalDeltaQuery) -> ProposalDelta fails { CalendarError } {
+    let window = query_window(wire_signed(query.start_ms)?, wire_signed(query.end_ms)?)?
+    if query.calendar_ids is .Some(ids) {
+        if ids.len() > CALENDAR_LIMIT { fail .LimitExceeded }
+        let seen: Vec<str> = []
+        for id in ids {
+            if seen.contains(id) || !calendar_exists(source, id) && !calendar_exists(target, id) { fail .InvalidRequest }
+            seen.push(id.clone())
+        }
+    }
+    let work = MAX_QUERY_WORK
+    let before = proposal_pairs(source, window, query.calendar_ids, mut work)?
+    let after = proposal_pairs(target, window, query.calendar_ids, mut work)?
+    let result = ProposalDelta {}
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < before.len() || j < after.len() {
+        if i < before.len() && j < after.len() && before[i] == after[j] {
+            i += 1
+            j += 1
+        } else if j == after.len() || i < before.len() && compare_pair(before[i], after[j]) == .Less {
+            if before[i].soft { result.resolved_soft += 1 } else { result.resolved_hard += 1 }
+            result.resolved.push(before[i].clone())
+            i += 1
+        } else {
+            if after[j].soft { result.new_soft += 1 } else { result.new_hard += 1 }
+            result.added.push(after[j].clone())
+            j += 1
+        }
+    }
+    result
+}

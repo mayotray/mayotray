@@ -1,0 +1,818 @@
+namespace mayotray.table
+
+priv const WIRE_VERSION: u32 = 1
+priv const WIRE_FRAME_LIMIT: u64 = 8388608
+priv const WIRE_DEPTH: u64 = 32
+
+priv fn array_limit(key: str, depth: u64) -> u64 {
+    if depth == 1 && key == "edits" { EDIT_LIMIT } else { std.u64.MAX }
+}
+
+priv fn value_array_limit(_key: str, _depth: u64) -> u64 {
+    std.u64.MAX
+}
+
+priv fn wire_shape(cursor: std.json.Cursor, names: [str]) fails { Refusal, std.json.Bad } {
+    let scan = cursor
+    let seen: u64 = 0
+    let found: u64 = 0
+    while scan.next_field()? is .Some(field) {
+        let name = std.json.key_str(field.key_raw)?
+        let index: u64 = 0
+        while index < names.len && names[index] != name { index += 1 }
+        if index == names.len || (seen & (1 << index)) != 0 { fail .InvalidRequest }
+        seen |= 1 << index
+        found += 1
+    }
+    if found != names.len { fail .InvalidRequest }
+}
+
+priv fn wire_array<T: std.Storable>(
+    source: std.json.Cursor, decode: std.json.Cursor -> T fails E
+) -> Vec<T> fails { E, std.json.Bad } {
+    let cursor = source
+    let values: Vec<T> = []
+    while cursor.next_elem()? is .Some(item) { values.push(decode(item)?) }
+    values
+}
+
+priv fn wire_nullable<T>(
+    cursor: std.json.Cursor, decode: std.json.Cursor -> T fails E
+) -> Option<T> fails { E, std.json.Bad } {
+    if cursor.kind()? is .Null { .None } else { .Some(decode(cursor)?) }
+}
+
+priv fn wire_string(cursor: std.json.Cursor) -> str fails { std.json.Bad } {
+    cursor.as_str()?
+}
+
+priv fn wire_u32(cursor: std.json.Cursor) -> u32 fails { Refusal, std.json.Bad } {
+    let number = cursor.as_u64()?
+    if number > std.u32.MAX.to_u64() { fail .InvalidRequest }
+    number.to_u32()
+}
+
+priv fn wire_unsigned(cursor: std.json.Cursor) -> u64 fails { Refusal, std.json.Bad } {
+    let text = cursor.as_str()?
+    let number = std.num.parse_u64(text) catch { _ => fail .InvalidRequest }
+    if "$number" != text { fail .InvalidRequest }
+    number
+}
+
+priv fn wire_signed(cursor: std.json.Cursor) -> i64 fails { Refusal, std.json.Bad } {
+    let text = cursor.as_str()?
+    let number = std.num.parse_i64(text) catch { _ => fail .InvalidRequest }
+    if "$number" != text { fail .InvalidRequest }
+    number
+}
+
+priv fn wire_context(cursor: std.json.Cursor) -> Ctx fails { Refusal, std.json.Bad } {
+    wire_shape(cursor, ["clockMs", "seed", "timeZone", "tzVersion"])?
+    let clock_ms = wire_signed(cursor.field("clockMs")?) catch { _ => fail .InvalidContext }
+    let seed = wire_unsigned(cursor.field("seed")?) catch { _ => fail .InvalidContext }
+    let time_zone = cursor.field("timeZone")?.as_str() catch { _ => fail .InvalidContext }
+    let tz_version = cursor.field("tzVersion")?.as_str() catch { _ => fail .InvalidContext }
+    if seed > std.i64.MAX.to_u64() || time_zone != "UTC" || tz_version != TZ_VERSION { fail .InvalidContext }
+    Ctx { clock_ms, seed, time_zone, tz_version }
+}
+
+priv fn wire_bits(cursor: std.json.Cursor) -> u64 fails { Refusal, std.json.Bad } {
+    let text = cursor.as_str()?
+    if text.len() != 16 { fail .InvalidRequest }
+    let bits: u64 = 0
+    for i in 0..16 {
+        let byte = text.byte(i)
+        let digit = if byte >= '0' && byte <= '9' { byte - '0' }
+        else if byte >= 'a' && byte <= 'f' { byte - 'a' + 10 }
+        else { fail .InvalidRequest }
+        bits = (bits << 4) | digit.to_u64()
+    }
+    bits
+}
+
+priv fn wire_element(mut array: std.json.Cursor) -> std.json.Cursor fails { Refusal, std.json.Bad } {
+    let .Some(value) = array.next_elem()? else { fail .InvalidRequest }
+    value
+}
+
+priv fn wire_end(mut array: std.json.Cursor) fails { Refusal, std.json.Bad } {
+    if array.next_elem()?.is_some() { fail .InvalidRequest }
+}
+
+priv fn wire_cell_value(source: std.json.Cursor) -> CellValue fails { Refusal, std.json.Bad } {
+    let cursor = source
+    let tag = wire_element(mut cursor)?.as_str()?
+    let payload = wire_element(mut cursor)?
+    let value: CellValue = match tag {
+        "text" => .Text(payload.as_str()?)
+        "int64" => .Int64(wire_signed(payload)?)
+        "float64" => .Float64(wire_bits(payload)?)
+        "bool" => .Bool(payload.as_bool()?)
+        "date" => .Date(payload.as_str()?)
+        "select" => .Select(payload.as_str()?)
+        "ref" => .Ref(payload.as_str()?)
+        _ => fail .InvalidRequest
+    }
+    wire_end(mut cursor)?
+    value
+}
+
+priv fn wire_column_type(source: std.json.Cursor) -> ColumnType fails { Refusal, std.json.Bad } {
+    let cursor = source
+    let tag = wire_element(mut cursor)?.as_str()?
+    let kind: ColumnType = match tag {
+        "text" => .Text
+        "int64" => .Int64
+        "float64" => .Float64
+        "bool" => .Bool
+        "date" => .Date
+        "select" => .Select { options: wire_array(wire_element(mut cursor)?, wire_string)? }
+        "ref" => .Ref { target_table: wire_element(mut cursor)?.as_str()? }
+        _ => fail .InvalidRequest
+    }
+    wire_end(mut cursor)?
+    kind
+}
+
+priv fn wire_column(cursor: std.json.Cursor) -> Column fails { Refusal, std.json.Bad } {
+    wire_shape(cursor, ["default", "kind", "name", "onDelete", "required", "unique"])?
+    let on_delete: OnDelete = match cursor.field("onDelete")?.as_str()? {
+        "restrict" => .Restrict
+        "setNull" => .SetNull
+        _ => fail .InvalidRequest
+    }
+    Column {
+        default: wire_nullable(cursor.field("default")?, wire_cell_value)?,
+        kind: wire_column_type(cursor.field("kind")?)?,
+        name: cursor.field("name")?.as_str()?,
+        on_delete,
+        required: cursor.field("required")?.as_bool()?,
+        unique: cursor.field("unique")?.as_bool()?
+    }
+}
+
+priv fn wire_cell(cursor: std.json.Cursor) -> Cell fails { Refusal, std.json.Bad } {
+    wire_shape(cursor, ["column", "value"])?
+    Cell { column: cursor.field("column")?.as_str()?, value: wire_cell_value(cursor.field("value")?)? }
+}
+
+priv fn wire_field(cursor: std.json.Cursor) -> Field fails { Refusal, std.json.Bad } {
+    wire_shape(cursor, ["column", "value"])?
+    Field { column: cursor.field("column")?.as_str()?, value: wire_nullable(cursor.field("value")?, wire_cell_value)? }
+}
+
+priv fn wire_row(cursor: std.json.Cursor) -> Row fails { Refusal, std.json.Bad } {
+    wire_shape(cursor, ["cells", "id"])?
+    Row { cells: wire_array(cursor.field("cells")?, wire_cell)?, id: cursor.field("id")?.as_str()? }
+}
+
+priv fn wire_predicate(source: std.json.Cursor) -> Predicate fails { Refusal, std.json.Bad } {
+    let cursor = source
+    let tag = wire_element(mut cursor)?.as_str()?
+    if tag == "and" || tag == "or" {
+        let children: Vec<Predicate> = []
+        while cursor.next_elem()? is .Some(child) { children.push(wire_predicate(child)?) }
+        return if tag == "and" { .And(move children) } else { .Or(move children) }
+    }
+    let item = wire_element(mut cursor)?
+    if tag == "not" {
+        let child = wire_predicate(item)?
+        wire_end(mut cursor)?
+        return .Not(Box.new(move child))
+    }
+    let column = item.as_str()?
+    let result: Predicate = match tag {
+        "eq" => .Eq { column, value: wire_cell_value(wire_element(mut cursor)?)? }
+        "ne" => .Ne { column, value: wire_cell_value(wire_element(mut cursor)?)? }
+        "lt" => .Lt { column, value: wire_cell_value(wire_element(mut cursor)?)? }
+        "lte" => .Lte { column, value: wire_cell_value(wire_element(mut cursor)?)? }
+        "gt" => .Gt { column, value: wire_cell_value(wire_element(mut cursor)?)? }
+        "gte" => .Gte { column, value: wire_cell_value(wire_element(mut cursor)?)? }
+        "contains" => .Contains { column, value: wire_element(mut cursor)?.as_str()? }
+        "in" => .In { column, values: wire_array(wire_element(mut cursor)?, wire_cell_value)? }
+        "isNull" => .IsNull { column }
+        "isNotNull" => .IsNotNull { column }
+        _ => fail .InvalidRequest
+    }
+    wire_end(mut cursor)?
+    result
+}
+
+priv fn wire_sort(cursor: std.json.Cursor) -> SortKey fails { Refusal, std.json.Bad } {
+    wire_shape(cursor, ["column", "direction", "nulls"])?
+    let direction: Direction = match cursor.field("direction")?.as_str()? {
+        "asc" => .Asc
+        "desc" => .Desc
+        _ => fail .InvalidRequest
+    }
+    let nulls: Nulls = match cursor.field("nulls")?.as_str()? {
+        "first" => .First
+        "last" => .Last
+        _ => fail .InvalidRequest
+    }
+    SortKey { column: cursor.field("column")?.as_str()?, direction, nulls }
+}
+
+priv fn wire_aggregate(cursor: std.json.Cursor) -> Aggregate fails { Refusal, std.json.Bad } {
+    wire_shape(cursor, ["column", "name", "op"])?
+    let op: AggregateOp = match cursor.field("op")?.as_str()? {
+        "count" => .Count
+        "sum" => .Sum
+        "min" => .Min
+        "max" => .Max
+        "avg" => .Avg
+        _ => fail .InvalidRequest
+    }
+    Aggregate { column: wire_nullable(cursor.field("column")?, wire_string)?, name: cursor.field("name")?.as_str()?, op }
+}
+
+priv fn wire_view(cursor: std.json.Cursor) -> ViewSpec fails { Refusal, std.json.Bad } {
+    wire_shape(cursor, ["aggregates", "filter", "groupBy", "limit", "name", "offset", "select", "sort"])?
+    ViewSpec {
+        aggregates: wire_array(cursor.field("aggregates")?, wire_aggregate)?,
+        filter: wire_nullable(cursor.field("filter")?, wire_predicate)?,
+        group_by: wire_array(cursor.field("groupBy")?, wire_string)?,
+        limit: wire_nullable(cursor.field("limit")?, wire_u32)?,
+        name: cursor.field("name")?.as_str()?,
+        offset: wire_u32(cursor.field("offset")?)?,
+        select: wire_array(cursor.field("select")?, wire_string)?,
+        sort: wire_array(cursor.field("sort")?, wire_sort)?
+    }
+}
+
+priv fn wire_table(cursor: std.json.Cursor) -> Table fails { Refusal, std.json.Bad } {
+    wire_shape(cursor, ["columns", "name", "rows", "views"])?
+    Table {
+        columns: wire_array(cursor.field("columns")?, wire_column)?,
+        name: cursor.field("name")?.as_str()?,
+        rows: wire_array(cursor.field("rows")?, wire_row)?,
+        views: wire_array(cursor.field("views")?, wire_view)?
+    }
+}
+
+priv fn wire_snapshot(cursor: std.json.Cursor) -> Snapshot fails { Refusal, std.json.Bad } {
+    wire_shape(cursor, ["ctx", "engine", "schema", "tables", "tx"])?
+    let schema = wire_u32(cursor.field("schema")?)?
+    if schema != SCHEMA { fail .UnsupportedVersion }
+    let engine = cursor.field("engine")?.as_str()?
+    if engine != ENGINE { fail .EngineMismatch }
+    Snapshot {
+        ctx: wire_context(cursor.field("ctx")?)?,
+        engine,
+        schema,
+        tables: wire_array(cursor.field("tables")?, wire_table)?,
+        tx: wire_unsigned(cursor.field("tx")?)?
+    }
+}
+
+priv fn wire_edit(cursor: std.json.Cursor) -> Edit fails { Refusal, std.json.Bad } {
+    let op = cursor.field("op")?.as_str()?
+    match op {
+        "createTable" => {
+            wire_shape(cursor, ["columns", "name", "op"])?
+            .CreateTable { columns: wire_array(cursor.field("columns")?, wire_column)?, name: cursor.field("name")?.as_str()? }
+        }
+        "dropTable" => {
+            wire_shape(cursor, ["name", "op"])?
+            .DropTable { name: cursor.field("name")?.as_str()? }
+        }
+        "addColumn" => {
+            wire_shape(cursor, ["column", "op", "table"])?
+            .AddColumn { column: wire_column(cursor.field("column")?)?, table: cursor.field("table")?.as_str()? }
+        }
+        "dropColumn" => {
+            wire_shape(cursor, ["column", "op", "table"])?
+            .DropColumn { column: cursor.field("column")?.as_str()?, table: cursor.field("table")?.as_str()? }
+        }
+        "insertRow" | "upsertRow" => {
+            wire_shape(cursor, ["id", "op", "table", "values"])?
+            let id = cursor.field("id")?.as_str()?
+            let table = cursor.field("table")?.as_str()?
+            let values = wire_array(cursor.field("values")?, wire_field)?
+            if op == "insertRow" { .InsertRow { id, table, values } } else { .UpsertRow { id, table, values } }
+        }
+        "updateRow" => {
+            wire_shape(cursor, ["id", "op", "patch", "table"])?
+            .UpdateRow { id: cursor.field("id")?.as_str()?, patch: wire_array(cursor.field("patch")?, wire_field)?, table: cursor.field("table")?.as_str()? }
+        }
+        "deleteRow" => {
+            wire_shape(cursor, ["id", "op", "table"])?
+            .DeleteRow { id: cursor.field("id")?.as_str()?, table: cursor.field("table")?.as_str()? }
+        }
+        "defineView" => {
+            wire_shape(cursor, ["op", "table", "view"])?
+            .DefineView { table: cursor.field("table")?.as_str()?, view: wire_view(cursor.field("view")?)? }
+        }
+        "dropView" => {
+            wire_shape(cursor, ["name", "op", "table"])?
+            .DropView { name: cursor.field("name")?.as_str()?, table: cursor.field("table")?.as_str()? }
+        }
+        _ => fail .InvalidRequest
+    }
+}
+
+priv fn wire_edits(source: std.json.Cursor) -> Vec<Edit> fails { Refusal, std.json.Bad } {
+    let cursor = source
+    let edits: Vec<Edit> = []
+    while cursor.next_elem()? is .Some(item) {
+        let edit = wire_edit(item) catch { _ => fail .InvalidEdit { edit_index: edits.len() } }
+        edits.push(move edit)
+    }
+    edits
+}
+
+priv fn json_array<T: std.Storable>(mut out: std.bytes.Bytes, values: Vec<T>, emit: (mut std.bytes.Bytes, T) -> ()) {
+    out.push_byte('[')
+    for i in 0..values.len() {
+        if i > 0 { out.push_byte(',') }
+        emit(mut out, values[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn json_nullable<T>(mut out: std.bytes.Bytes, value: Option<T>, emit: (mut std.bytes.Bytes, T) -> ()) {
+    if value is .Some(item) { emit(mut out, item) }
+    else { out.push_str("null") }
+}
+
+priv fn json_decimal(mut out: std.bytes.Bytes, value: u64) {
+    out.push_byte('"')
+    out.push_u64(value)
+    out.push_byte('"')
+}
+
+priv fn json_signed(mut out: std.bytes.Bytes, value: i64) {
+    out.push_byte('"')
+    out.push_i64(value)
+    out.push_byte('"')
+}
+
+priv fn json_u32(mut out: std.bytes.Bytes, value: u32) {
+    out.push_u64(value.to_u64())
+}
+
+priv fn json_bool(mut out: std.bytes.Bytes, value: bool) {
+    out.push_str(if value { "true" } else { "false" })
+}
+
+priv fn json_context(mut out: std.bytes.Bytes, ctx: Ctx) {
+    out.push_str(r#"{"clockMs":"#)
+    json_signed(mut out, ctx.clock_ms)
+    out.push_str(r#","seed":"#)
+    json_decimal(mut out, ctx.seed)
+    out.push_str(r#","timeZone":"#)
+    std.json.push_str(mut out, ctx.time_zone)
+    out.push_str(r#","tzVersion":"#)
+    std.json.push_str(mut out, ctx.tz_version)
+    out.push_byte('}')
+}
+
+priv fn json_tag_string(mut out: std.bytes.Bytes, tag: str, text: str) {
+    out.push_byte('[')
+    std.json.push_str(mut out, tag)
+    out.push_byte(',')
+    std.json.push_str(mut out, text)
+    out.push_byte(']')
+}
+
+priv fn json_cell_value(mut out: std.bytes.Bytes, value: CellValue) {
+    match value {
+        .Text(text) => json_tag_string(mut out, "text", text)
+        .Date(text) => json_tag_string(mut out, "date", text)
+        .Select(text) => json_tag_string(mut out, "select", text)
+        .Ref(text) => json_tag_string(mut out, "ref", text)
+        .Int64(number) => {
+            out.push_str(r#"["int64","#)
+            json_signed(mut out, number)
+            out.push_byte(']')
+        }
+        .Float64(bits) => {
+            out.push_str(r#"["float64",""#)
+            for i in 0..16 { out.push_byte(std.enc.hex_digit_lower((bits >> ((15 - i) * 4)) & 15)) }
+            out.push_str(r#""]"#)
+        }
+        .Bool(flag) => {
+            out.push_str(r#"["bool","#)
+            json_bool(mut out, flag)
+            out.push_byte(']')
+        }
+    }
+}
+
+priv fn json_column_type(mut out: std.bytes.Bytes, kind: ColumnType) {
+    match kind {
+        .Text => out.push_str(r#"["text"]"#)
+        .Int64 => out.push_str(r#"["int64"]"#)
+        .Float64 => out.push_str(r#"["float64"]"#)
+        .Bool => out.push_str(r#"["bool"]"#)
+        .Date => out.push_str(r#"["date"]"#)
+        .Ref { target_table } => json_tag_string(mut out, "ref", target_table)
+        .Select { options } => {
+            out.push_str(r#"["select","#)
+            json_array(mut out, options, std.json.push_str)
+            out.push_byte(']')
+        }
+    }
+}
+
+priv fn json_column(mut out: std.bytes.Bytes, column: Column) {
+    out.push_str(r#"{"default":"#)
+    json_nullable(mut out, column.default, json_cell_value)
+    out.push_str(r#","kind":"#)
+    json_column_type(mut out, column.kind)
+    out.push_str(r#","name":"#)
+    std.json.push_str(mut out, column.name)
+    out.push_str(r#","onDelete":"#)
+    std.json.push_str(mut out, if column.on_delete is .Restrict { "restrict" } else { "setNull" })
+    out.push_str(r#","required":"#)
+    json_bool(mut out, column.required)
+    out.push_str(r#","unique":"#)
+    json_bool(mut out, column.unique)
+    out.push_byte('}')
+}
+
+priv fn json_cell(mut out: std.bytes.Bytes, cell: Cell) {
+    out.push_str(r#"{"column":"#)
+    std.json.push_str(mut out, cell.column)
+    out.push_str(r#","value":"#)
+    json_cell_value(mut out, cell.value)
+    out.push_byte('}')
+}
+
+priv fn json_row(mut out: std.bytes.Bytes, row: Row) {
+    out.push_str(r#"{"cells":"#)
+    json_array(mut out, row.cells, json_cell)
+    out.push_str(r#","id":"#)
+    std.json.push_str(mut out, row.id)
+    out.push_byte('}')
+}
+
+priv fn json_comparison(mut out: std.bytes.Bytes, tag: str, column: str, value: CellValue) {
+    out.push_byte('[')
+    std.json.push_str(mut out, tag)
+    out.push_byte(',')
+    std.json.push_str(mut out, column)
+    out.push_byte(',')
+    json_cell_value(mut out, value)
+    out.push_byte(']')
+}
+
+priv fn json_logical(mut out: std.bytes.Bytes, tag: str, children: Vec<Predicate>) {
+    out.push_byte('[')
+    std.json.push_str(mut out, tag)
+    for child in children {
+        out.push_byte(',')
+        json_predicate(mut out, child)
+    }
+    out.push_byte(']')
+}
+
+priv fn json_predicate(mut out: std.bytes.Bytes, predicate: Predicate) {
+    match predicate {
+        .Eq { column, value } => json_comparison(mut out, "eq", column, value)
+        .Ne { column, value } => json_comparison(mut out, "ne", column, value)
+        .Lt { column, value } => json_comparison(mut out, "lt", column, value)
+        .Lte { column, value } => json_comparison(mut out, "lte", column, value)
+        .Gt { column, value } => json_comparison(mut out, "gt", column, value)
+        .Gte { column, value } => json_comparison(mut out, "gte", column, value)
+        .Contains { column, value } => {
+            out.push_str(r#"["contains","#)
+            std.json.push_str(mut out, column)
+            out.push_byte(',')
+            std.json.push_str(mut out, value)
+            out.push_byte(']')
+        }
+        .In { column, values } => {
+            out.push_str(r#"["in","#)
+            std.json.push_str(mut out, column)
+            out.push_byte(',')
+            json_array(mut out, values, json_cell_value)
+            out.push_byte(']')
+        }
+        .IsNull { column } => json_tag_string(mut out, "isNull", column)
+        .IsNotNull { column } => json_tag_string(mut out, "isNotNull", column)
+        .And(children) => json_logical(mut out, "and", children)
+        .Or(children) => json_logical(mut out, "or", children)
+        .Not(child) => {
+            out.push_str(r#"["not","#)
+            json_predicate(mut out, child.view())
+            out.push_byte(']')
+        }
+    }
+}
+
+priv fn json_sort(mut out: std.bytes.Bytes, sort: SortKey) {
+    out.push_str(r#"{"column":"#)
+    std.json.push_str(mut out, sort.column)
+    out.push_str(r#","direction":"#)
+    std.json.push_str(mut out, if sort.direction is .Asc { "asc" } else { "desc" })
+    out.push_str(r#","nulls":"#)
+    std.json.push_str(mut out, if sort.nulls is .First { "first" } else { "last" })
+    out.push_byte('}')
+}
+
+priv fn json_aggregate(mut out: std.bytes.Bytes, aggregate: Aggregate) {
+    let op = match aggregate.op {
+        .Count => "count"
+        .Sum => "sum"
+        .Min => "min"
+        .Max => "max"
+        .Avg => "avg"
+    }
+    out.push_str(r#"{"column":"#)
+    json_nullable(mut out, aggregate.column, std.json.push_str)
+    out.push_str(r#","name":"#)
+    std.json.push_str(mut out, aggregate.name)
+    out.push_str(r#","op":"#)
+    std.json.push_str(mut out, op)
+    out.push_byte('}')
+}
+
+priv fn json_view(mut out: std.bytes.Bytes, view_spec: ViewSpec) {
+    out.push_str(r#"{"aggregates":"#)
+    json_array(mut out, view_spec.aggregates, json_aggregate)
+    out.push_str(r#","filter":"#)
+    json_nullable(mut out, view_spec.filter, json_predicate)
+    out.push_str(r#","groupBy":"#)
+    json_array(mut out, view_spec.group_by, std.json.push_str)
+    out.push_str(r#","limit":"#)
+    json_nullable(mut out, view_spec.limit, json_u32)
+    out.push_str(r#","name":"#)
+    std.json.push_str(mut out, view_spec.name)
+    out.push_str(r#","offset":"#)
+    json_u32(mut out, view_spec.offset)
+    out.push_str(r#","select":"#)
+    json_array(mut out, view_spec.select, std.json.push_str)
+    out.push_str(r#","sort":"#)
+    json_array(mut out, view_spec.sort, json_sort)
+    out.push_byte('}')
+}
+
+priv fn json_table(mut out: std.bytes.Bytes, table: Table) {
+    out.push_str(r#"{"columns":"#)
+    json_array(mut out, table.columns, json_column)
+    out.push_str(r#","name":"#)
+    std.json.push_str(mut out, table.name)
+    out.push_str(r#","rows":"#)
+    json_array(mut out, table.rows, json_row)
+    out.push_str(r#","views":"#)
+    json_array(mut out, table.views, json_view)
+    out.push_byte('}')
+}
+
+priv fn json_snapshot(mut out: std.bytes.Bytes, state: Snapshot) {
+    out.push_str(r#"{"ctx":"#)
+    json_context(mut out, state.ctx)
+    out.push_str(r#","engine":"#)
+    std.json.push_str(mut out, state.engine)
+    out.push_str(r#","schema":"#)
+    json_u32(mut out, state.schema)
+    out.push_str(r#","tables":"#)
+    json_array(mut out, state.tables, json_table)
+    out.push_str(r#","tx":"#)
+    json_decimal(mut out, state.tx)
+    out.push_byte('}')
+}
+
+priv fn json_finish(move out: std.bytes.Bytes) -> str {
+    std.bytes.Bytes.into_str(move out) catch {
+        _ => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn snapshot_json(state: Snapshot) -> str {
+    let out = std.bytes.Bytes.new()
+    json_snapshot(mut out, state)
+    json_finish(move out)
+}
+
+priv fn json_row_change(mut out: std.bytes.Bytes, change: RowChange) {
+    out.push_str(r#"{"after":"#)
+    json_nullable(mut out, change.after, json_row)
+    out.push_str(r#","before":"#)
+    json_nullable(mut out, change.before, json_row)
+    out.push_str(r#","id":"#)
+    std.json.push_str(mut out, change.id)
+    out.push_str(r#","table":"#)
+    std.json.push_str(mut out, change.table)
+    out.push_byte('}')
+}
+
+priv fn json_columns(mut out: std.bytes.Bytes, columns: Vec<Column>) {
+    json_array(mut out, columns, json_column)
+}
+
+priv fn json_schema_change(mut out: std.bytes.Bytes, change: SchemaChange) {
+    out.push_str(r#"{"after":"#)
+    json_nullable(mut out, change.after, json_columns)
+    out.push_str(r#","before":"#)
+    json_nullable(mut out, change.before, json_columns)
+    out.push_str(r#","table":"#)
+    std.json.push_str(mut out, change.table)
+    out.push_byte('}')
+}
+
+priv fn json_view_change(mut out: std.bytes.Bytes, change: ViewChange) {
+    out.push_str(r#"{"after":"#)
+    json_nullable(mut out, change.after, json_view)
+    out.push_str(r#","before":"#)
+    json_nullable(mut out, change.before, json_view)
+    out.push_str(r#","name":"#)
+    std.json.push_str(mut out, change.name)
+    out.push_str(r#","table":"#)
+    std.json.push_str(mut out, change.table)
+    out.push_byte('}')
+}
+
+priv fn json_diff(mut out: std.bytes.Bytes, diff: MutationDiff) {
+    out.push_str(r#"{"baseTx":"#)
+    json_decimal(mut out, diff.base_tx)
+    out.push_str(r#","rows":"#)
+    json_array(mut out, diff.rows, json_row_change)
+    out.push_str(r#","schemas":"#)
+    json_array(mut out, diff.schemas, json_schema_change)
+    out.push_str(r#","tx":"#)
+    json_decimal(mut out, diff.tx)
+    out.push_str(r#","v":"#)
+    json_u32(mut out, diff.v)
+    out.push_str(r#","views":"#)
+    json_array(mut out, diff.views, json_view_change)
+    out.push_byte('}')
+}
+
+priv fn json_optional_cell(mut out: std.bytes.Bytes, value: Option<CellValue>) {
+    json_nullable(mut out, value, json_cell_value)
+}
+
+priv fn json_group(mut out: std.bytes.Bytes, group: Group) {
+    out.push_str(r#"{"keys":"#)
+    json_array(mut out, group.keys, json_optional_cell)
+    out.push_str(r#","values":"#)
+    json_array(mut out, group.values, json_optional_cell)
+    out.push_byte('}')
+}
+
+priv fn json_query(mut out: std.bytes.Bytes, result: QueryResult) {
+    match result.data {
+        .Rows(rows) => {
+            out.push_str(r#"{"rows":"#)
+            json_array(mut out, rows, json_row)
+        }
+        .Groups(groups) => {
+            out.push_str(r#"{"groups":"#)
+            json_array(mut out, groups, json_group)
+        }
+    }
+    out.push_str(r#","tx":"#)
+    json_decimal(mut out, result.tx)
+    out.push_byte('}')
+}
+
+priv fn json_state_result(mut out: std.bytes.Bytes, state: Snapshot) fails { Refusal } {
+    let encoded = snapshot_json(state)
+    if encoded.len() > SNAPSHOT_LIMIT { fail .LimitExceeded { edit_index: .None } }
+    out.push_str(r#"{"state":"#)
+    out.push_str(encoded)
+    out.push_byte('}')
+}
+
+priv fn json_mutation(mut out: std.bytes.Bytes, result: Mutation) fails { Refusal } {
+    let encoded = snapshot_json(result.state)
+    if encoded.len() > SNAPSHOT_LIMIT { fail .LimitExceeded { edit_index: .None } }
+    out.push_str(r#"{"diff":"#)
+    json_diff(mut out, result.diff)
+    out.push_str(r#","state":"#)
+    out.push_str(encoded)
+    out.push_byte('}')
+}
+
+priv fn wire_preflight(input: [u8], budget: mayotray.abi.SnapshotBudget) fails { Refusal, std.json.Bad } {
+    mayotray.abi.preflight(input, mayotray.abi.Limits {
+        max_frame: WIRE_FRAME_LIMIT, max_depth: WIRE_DEPTH, depth: .InvalidContainers, numbers: .Raw,
+        object_frame: budget is .Frame, snapshot: budget, max_snapshot: SNAPSHOT_LIMIT,
+        array_limit: if budget is .Frame { array_limit } else { value_array_limit }
+    }) catch {
+        mayotray.abi.FrameError.LimitExceeded { .. } => fail .LimitExceeded { edit_index: .None }
+        mayotray.abi.FrameError.InvalidRequest | mayotray.abi.FrameError.InvalidContext | mayotray.abi.FrameError.RejectedValue => fail .InvalidRequest
+        _ => ?
+    }
+}
+
+pub fn decode_context(input: str) -> Ctx fails { Refusal } {
+    try {
+        wire_preflight(input, .None)?
+        wire_context(std.json.Cursor.new(input))?
+    } catch { std.json.Bad { .. } => fail .InvalidContext, _ => ? }
+}
+
+pub fn decode_snapshot(input: str) -> Snapshot fails { Refusal } {
+    let state = try {
+        wire_preflight(input, .Snapshot)?
+        wire_snapshot(std.json.Cursor.new(input))?
+    } catch { std.json.Bad { .. } => fail .InvalidRequest, _ => ? }
+    let _ = validate(state)?
+    state
+}
+
+pub fn encode_snapshot(state: Snapshot) -> str fails { Refusal } {
+    let _ = validate(state)?
+    snapshot_json(state)
+}
+
+priv fn wire_route(input: [u8]) -> str fails { Refusal, std.json.Bad } {
+    wire_preflight(input, .Frame)?
+    let root = std.json.Cursor.new(input)
+    if wire_u32(root.field("v")?)? != WIRE_VERSION { fail .UnsupportedVersion }
+    let op = root.field("op")?.as_str()?
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"ok":true,"v":1,"value":"#)
+    match op {
+        "info" => {
+            wire_shape(root, ["op", "v"])?
+            out.push_str(r#"{"abi":1,"engine":"#)
+            std.json.push_str(mut out, ENGINE)
+            out.push_str(r#","schema":"#)
+            json_u32(mut out, SCHEMA)
+            out.push_str(r#","tzVersion":"#)
+            std.json.push_str(mut out, TZ_VERSION)
+            out.push_byte('}')
+        }
+        "init" => {
+            wire_shape(root, ["ctx", "op", "v"])?
+            json_state_result(mut out, init(wire_context(root.field("ctx")?)?)?)?
+        }
+        "validate" => {
+            wire_shape(root, ["op", "state", "v"])?
+            let tx = validate(wire_snapshot(root.field("state")?)?)?
+            out.push_str(r#"{"tx":"#)
+            json_decimal(mut out, tx)
+            out.push_byte('}')
+        }
+        "apply" => {
+            wire_shape(root, ["baseTx", "ctx", "edits", "op", "state", "v"])?
+            let state = wire_snapshot(root.field("state")?)?
+            let base_tx = wire_unsigned(root.field("baseTx")?)?
+            let ctx = wire_context(root.field("ctx")?)?
+            json_mutation(mut out, apply(state, base_tx, ctx, wire_edits(root.field("edits")?)?)?)?
+        }
+        "query" => {
+            wire_shape(root, ["op", "spec", "state", "table", "v"])?
+            json_query(mut out, query(wire_snapshot(root.field("state")?)?, root.field("table")?.as_str()?, wire_view(root.field("spec")?)?)?)
+        }
+        "queryView" => {
+            wire_shape(root, ["name", "op", "state", "table", "v"])?
+            json_query(mut out, query_view(wire_snapshot(root.field("state")?)?, root.field("table")?.as_str()?, root.field("name")?.as_str()?)?)
+        }
+        "transition" => {
+            wire_shape(root, ["baseTx", "ctx", "op", "state", "target", "v"])?
+            json_mutation(mut out, transition(wire_snapshot(root.field("state")?)?, wire_unsigned(root.field("baseTx")?)?, wire_context(root.field("ctx")?)?, wire_snapshot(root.field("target")?)?)?)?
+        }
+        "fork" => {
+            wire_shape(root, ["op", "state", "v"])?
+            json_state_result(mut out, fork(wire_snapshot(root.field("state")?)?)?)?
+        }
+        _ => fail .InvalidRequest
+    }
+    out.push_byte('}')
+    if out.len() > WIRE_FRAME_LIMIT { fail .LimitExceeded { edit_index: .None } }
+    json_finish(move out)
+}
+
+priv fn wire_failure(code: str, edit_index: Option<u64> = .None, head_tx: Option<u64> = .None) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"code":"#)
+    std.json.push_str(mut out, code)
+    out.push_str(r#","details":{"#)
+    if edit_index is .Some(index) {
+        out.push_str(r#""editIndex":"#)
+        out.push_u64(index)
+    }
+    if head_tx is .Some(tx) {
+        if edit_index.is_some() { out.push_byte(',') }
+        out.push_str(r#""headTx":"#)
+        json_decimal(mut out, tx)
+    }
+    out.push_str(r#"},"ok":false,"v":1}"#)
+    json_finish(move out)
+}
+
+pub fn dispatch(frame: [u8]) -> str {
+    wire_route(frame) catch {
+        Refusal.InvalidRequest | std.json.Bad { .. } => wire_failure("InvalidRequest")
+        Refusal.UnsupportedVersion => wire_failure("UnsupportedVersion")
+        Refusal.EngineMismatch => wire_failure("EngineMismatch")
+        Refusal.InvalidContext => wire_failure("InvalidContext")
+        Refusal.Conflict { head_tx } => wire_failure("Conflict", .None, .Some(head_tx))
+        Refusal.InvalidEdit { edit_index } => wire_failure("InvalidEdit", .Some(edit_index))
+        Refusal.InvalidView { edit_index } => wire_failure("InvalidView", edit_index)
+        Refusal.RequiredViolation { edit_index } => wire_failure("RequiredViolation", edit_index)
+        Refusal.UniqueViolation { edit_index } => wire_failure("UniqueViolation", edit_index)
+        Refusal.TypeMismatch { edit_index } => wire_failure("TypeMismatch", edit_index)
+        Refusal.ReferentialIntegrityViolation { edit_index } => wire_failure("ReferentialIntegrityViolation", edit_index)
+        Refusal.LimitExceeded { edit_index } => wire_failure("LimitExceeded", edit_index)
+        Refusal.AggregateOverflow => wire_failure("AggregateOverflow")
+    }
+}

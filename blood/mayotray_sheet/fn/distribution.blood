@@ -1,0 +1,104 @@
+namespace mayotray.sheet
+
+priv fn dist_arity(name: str) -> (u64, u64) {
+    match name {
+        "GAMMA" | "GAMMALN" | "GAMMALN.PRECISE" | "GAUSS" | "PHI" | "NORM.S.INV" |
+        "NORMSINV" | "NORMSDIST" => (1, 1)
+        "CHISQ.DIST.RT" | "CHIDIST" | "CHISQ.INV" | "CHISQ.INV.RT" | "CHIINV" |
+        "CHISQ.TEST" | "CHITEST" | "F.TEST" | "FTEST" | "NORM.S.DIST" | "T.DIST.2T" |
+        "T.DIST.RT" | "T.INV" | "T.INV.2T" | "TINV" => (2, 2)
+        "BINOM.INV" | "CRITBINOM" | "CHISQ.DIST" | "CONFIDENCE" | "CONFIDENCE.NORM" |
+        "CONFIDENCE.T" | "EXPON.DIST" | "EXPONDIST" | "F.DIST.RT" | "FDIST" | "F.INV" |
+        "F.INV.RT" | "FINV" | "GAMMA.INV" | "GAMMAINV" | "LOGNORM.INV" | "LOGINV" |
+        "LOGNORMDIST" | "NEGBINOMDIST" | "NORM.INV" | "NORMINV" | "POISSON" | "POISSON.DIST" |
+        "T.DIST" | "TDIST" => (3, 3)
+        "BINOM.DIST" | "BINOMDIST" | "F.DIST" | "GAMMA.DIST" | "GAMMADIST" | "HYPGEOMDIST" |
+        "LOGNORM.DIST" | "NEGBINOM.DIST" | "NORM.DIST" | "NORMDIST" | "T.TEST" | "TTEST" |
+        "WEIBULL" | "WEIBULL.DIST" => (4, 4)
+        "HYPGEOM.DIST" => (5, 5)
+        "BETA.DIST" => (4, 6)
+        "BETADIST" | "BETA.INV" | "BETAINV" => (3, 5)
+        "BINOM.DIST.RANGE" => (3, 4)
+        "Z.TEST" | "ZTEST" => (2, 3)
+        _ => (0, 0)
+    }
+}
+
+priv fn is_distribution(name: str) -> bool {
+    let (minimum, _) = dist_arity(name)
+    minimum != 0
+}
+
+priv fn map_distribution(name: str) -> bool {
+    match name {
+        "CHISQ.TEST" | "CHITEST" | "F.TEST" | "FTEST" | "T.TEST" | "TTEST" | "Z.TEST" | "ZTEST" => false
+        _ => is_distribution(name)
+    }
+}
+
+priv fn dist_scalar(name: str, args: Vec<Arg>, mut work: u64) -> Value fails { Refusal } {
+    let flag: u64 = match name {
+        "NORM.S.DIST" => 1
+        "CHISQ.DIST" | "EXPON.DIST" | "EXPONDIST" | "POISSON.DIST" | "POISSON" | "T.DIST" => 2
+        "BETA.DIST" | "BINOM.DIST" | "BINOMDIST" | "F.DIST" | "GAMMA.DIST" | "GAMMADIST" |
+        "LOGNORM.DIST" | "NEGBINOM.DIST" | "NORM.DIST" | "NORMDIST" | "WEIBULL" | "WEIBULL.DIST" => 3
+        "HYPGEOM.DIST" => 4
+        _ => 6
+    }
+    let strict = name.starts_with("BETA") || name.starts_with("HYPGEOM") || name.starts_with("WEIBULL") ||
+        name.starts_with("F") || name == "PHI"
+    let v: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..args.len() {
+        if i == flag {
+            let raw = finance_scalar(args[i])
+            if raw is .Text(s) && s.trim_view() != s { return .Error("#VALUE!") }
+            let value = to_bool(raw)
+            let .Bool(b) = value else { return value }
+            v[i] = if b { 1.0 } else { 0.0 }
+        } else {
+            let value = finance_number(args[i], strict, false)
+            let .Number(n) = value else { return value }
+            v[i] = n
+        }
+    }
+    let x = v[0]
+    let y = v[1]
+    let result = match name {
+        "NORM.S.DIST" | "NORMSDIST" => if name == "NORMSDIST" || y != 0.0 { dist_normal_cdf(x) } else { dist_normal_pdf(x) }
+        "NORM.S.INV" | "NORMSINV" => dist_normal_inv(x, mut work)?
+        "PHI" => dist_normal_pdf(x)
+        "GAUSS" => dist_normal_cdf(x) - 0.5
+        "CONFIDENCE" | "CONFIDENCE.NORM" | "CONFIDENCE.T" => return dist_confidence(name == "CONFIDENCE.T", v, mut work)?
+        "NORM.DIST" | "NORMDIST" | "NORM.INV" | "NORMINV" | "LOGNORM.DIST" | "LOGNORMDIST" |
+        "LOGNORM.INV" | "LOGINV" => dist_normal(name, v, mut work)?
+        "GAMMA" => dist_gamma(x)
+        "GAMMALN" | "GAMMALN.PRECISE" => dist_log_gamma(x)
+        "GAMMA.DIST" | "GAMMADIST" | "GAMMA.INV" | "GAMMAINV" | "CHISQ.DIST" | "CHISQ.DIST.RT" |
+        "CHIDIST" | "CHISQ.INV" | "CHISQ.INV.RT" | "CHIINV" => dist_gamma_family(name, v, mut work)?
+        "BETA.DIST" | "BETADIST" | "BETA.INV" | "BETAINV" => dist_beta(name, v, args.len(), mut work)?
+        "BINOM.DIST" | "BINOMDIST" | "BINOM.DIST.RANGE" | "BINOM.INV" | "CRITBINOM" |
+        "NEGBINOM.DIST" | "NEGBINOMDIST" => dist_binomial(name, v, args.len(), mut work)?
+        "HYPGEOM.DIST" | "HYPGEOMDIST" => dist_hypergeometric(v, mut work)?
+        "POISSON.DIST" | "POISSON" => dist_poisson(x, y, v[2] != 0.0, mut work)?
+        "EXPON.DIST" | "EXPONDIST" => {
+            if x < 0.0 || y <= 0.0 { return .Error("#NUM!") }
+            let survival = (-y * x).exp()
+            if v[2] != 0.0 { 1.0 - survival } else { y * survival }
+        }
+        "WEIBULL.DIST" | "WEIBULL" => dist_weibull(x, y, v[2], v[3] != 0.0)
+        "F.DIST" | "F.DIST.RT" | "FDIST" | "F.INV" | "F.INV.RT" | "FINV" => dist_f(name, v, mut work)?
+        "T.DIST" | "T.DIST.2T" | "T.DIST.RT" | "TDIST" | "T.INV" | "T.INV.2T" | "TINV" =>
+            return dist_student(name, v, mut work)?
+        _ => return .Error("#NAME?")
+    }
+    finite_number(result)
+}
+
+priv fn full_distribution(name: str, args: Vec<Arg>, mut work: u64, mut _elements: u64) -> Arg fails { Refusal } {
+    let (minimum, maximum) = dist_arity(name)
+    if minimum == 0 { return scalar_arg(.Error("#NAME?")) }
+    if args.len() < minimum || args.len() > maximum { return scalar_arg(.Error("#ERROR!")) }
+    charge(mut work, args.len())?
+    if map_distribution(name) { return scalar_arg(dist_scalar(name, args, mut work)?) }
+    scalar_arg(dist_samples(name, args, mut work)?)
+}

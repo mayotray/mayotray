@@ -1,0 +1,12 @@
+namespace mayotray.workflow_wasm
+
+test "workflow info is discoverable with a short output retry" {
+    let request = r#"{"op":"info","v":1}"#
+    let expected = mayotray.workflow.dispatch(request)
+    let short = Vec.filled<u8>(expected.len() - 1, 255)
+    assert run(request, mut short) == expected.len().to_u32()
+    assert short.all { byte => byte == 255 }
+    let exact = Vec.filled<u8>(expected.len(), 0)
+    assert run(request, mut exact) == expected.len().to_u32()
+    assert std.bytes.eq(exact, expected)
+}

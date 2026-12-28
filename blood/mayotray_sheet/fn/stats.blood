@@ -1,0 +1,301 @@
+namespace mayotray.sheet
+
+@derive(Copy)
+priv enum StatsCall {
+    Scalars(u64), CountBlank, Conditional, Aggregate, Mode, Pair, Frequency,
+    Order, PercentRank, Rank, Probability, Unknown
+}
+
+priv fn stats_call(name: str) -> StatsCall {
+    match name {
+        "FISHER" | "FISHERINV" => .Scalars(1)
+        "PERMUT" | "PERMUTATIONA" => .Scalars(2)
+        "STANDARDIZE" => .Scalars(3)
+        "COUNTBLANK" => .CountBlank
+        "MAXIFS" | "MINIFS" => .Conditional
+        "AVERAGEA" | "MAXA" | "MINA" | "GEOMEAN" | "HARMEAN" | "MEDIAN" |
+        "AVEDEV" | "DEVSQ" | "SKEW" | "SKEW.P" | "KURT" |
+        "STDEV" | "STDEV.S" | "STDEV.P" | "STDEVP" | "STDEVA" | "STDEVPA" |
+        "VAR" | "VAR.S" | "VAR.P" | "VARP" | "VARA" | "VARPA" => .Aggregate
+        "MODE" | "MODE.SNGL" | "MODE.MULT" => .Mode
+        "COVAR" | "COVARIANCE.P" | "COVARIANCE.S" | "PEARSON" | "CORREL" |
+        "RSQ" | "SLOPE" | "INTERCEPT" | "STEYX" => .Pair
+        "FREQUENCY" => .Frequency
+        "SMALL" | "LARGE" | "TRIMMEAN" | "QUARTILE" | "QUARTILE.INC" | "QUARTILE.EXC" |
+        "PERCENTILE" | "PERCENTILE.INC" | "PERCENTILE.EXC" => .Order
+        "PERCENTRANK" | "PERCENTRANK.INC" | "PERCENTRANK.EXC" => .PercentRank
+        "RANK" | "RANK.EQ" | "RANK.AVG" => .Rank
+        "PROB" => .Probability
+        _ => .Unknown
+    }
+}
+
+priv fn is_stats(name: str) -> bool {
+    !(stats_call(name) is .Unknown)
+}
+
+priv fn map_stats(name: str) -> bool {
+    stats_call(name) is .Scalars(_)
+}
+
+priv fn full_stats(name: str, args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    let kind = stats_call(name)
+    let n = args.len()
+    let valid = match kind {
+        .Scalars(arity) => n == arity
+        .CountBlank => n == 1
+        .Conditional => n >= 3 && n % 2 == 1
+        .Aggregate | .Mode => n > 0
+        .Pair | .Order | .Frequency => n == 2
+        .Rank | .PercentRank => n == 2 || n == 3
+        .Probability => n == 3 || n == 4
+        .Unknown => return scalar_arg(.Error("#NAME?"))
+    }
+    if !valid { return scalar_arg(.Error("#ERROR!")) }
+    if !table_shapes(args, mut work)? { return scalar_arg(.Error("#VALUE!")) }
+    match kind {
+        .Scalars(_) => scalar_arg(stats_scalar(name, args, mut work)?)
+        .CountBlank => {
+            let blanks: u64 = 0
+            if !args[0].ranged || args[0].reference.is_some() {
+                charge(mut work, args[0].values.len())?
+                for v in args[0].values {
+                    if v is .Blank || (v is .Text(s) && s.is_empty()) { blanks += 1 }
+                }
+            }
+            scalar_arg(.Number(blanks.to_f64()))
+        }
+        .Conditional => scalar_arg(stats_conditional(name, args, mut work)?)
+        .Aggregate => scalar_arg(stats_aggregate(name, args, mut work)?)
+        .Mode => stats_mode(name, args, mut work, mut elements)?
+        .Pair => scalar_arg(stats_pair(name, args[0], args[1], mut work)?)
+        .Frequency => stats_frequency(args, mut work, mut elements)?
+        .Order | .Rank | .PercentRank | .Probability =>
+            stats_query(name, kind, args, mut work, mut elements)?
+        .Unknown => scalar_arg(.Error("#NAME?"))
+    }
+}
+
+priv fn stats_scalar(name: str, args: Vec<Arg>, mut work: u64) -> Value fails { Refusal } {
+    let numbers: [f64; 3] = [0.0, 0.0, 0.0]
+    for i in 0..args.len() {
+        let value = finance_number(args[i], name == "STANDARDIZE", false)
+        let .Number(x) = value else { return value }
+        numbers[i] = x
+    }
+    let x = numbers[0]
+    if name == "FISHERINV" { return finite_number(x.tanh()) }
+    if name == "FISHER" {
+        if x <= -1.0 || x >= 1.0 { return .Error("#NUM!") }
+        return finite_number(0.5 * stats_log((1.0 + x) / (1.0 - x)))
+    }
+    if name == "STANDARDIZE" {
+        if numbers[2] <= 0.0 { return .Error("#NUM!") }
+        return finite_number((x - numbers[1]) / numbers[2])
+    }
+    let n = x.floor().min(9223372036854775808.0)
+    let k = numbers[1].floor().min(9223372036854775808.0)
+    if n < 0.0 || k < 0.0 { return .Error("#NUM!") }
+    if name == "PERMUTATIONA" { return finite_number(finance_pow(n, k)) }
+    if k > n || k > 170.0 { return .Error("#NUM!") }
+    charge(mut work, k.to_u64())?
+    let product = 1.0
+    for i in 0..k.to_u64() { product *= n - (k - 1.0 - i.to_f64()) }
+    finite_number(product)
+}
+
+priv fn stats_log(x: f64) -> f64 {
+    if x < 2.2250738585072014e-308 || !x.is_finite() { return x.ln() }
+    let exponent = (x.to_bits() >> 52).to_f64() - 1023.0
+    let mantissa = std.f64.from_bits((x.to_bits() & 0x000fffffffffffff) | 0x3ff0000000000000)
+    if mantissa > 1.4142135623730951 {
+        mantissa *= 0.5
+        exponent += 1.0
+    }
+    let delta = mantissa - 1.0
+    let t = delta / (mantissa + 1.0)
+    let series: f64 = 0.0
+    for j in 0..12 { series = t * t * (2.0 / (25.0 - 2.0 * j.to_f64()) + series) }
+    let quadratic = 0.5 * delta * delta
+    let ln2_hi: f64 = 0.69314718036912381649
+    let ln2_lo: f64 = 1.9082149292705878e-10
+    let tail = t * (quadratic + series) + exponent * ln2_lo
+    (tail - quadratic + delta) + exponent * ln2_hi
+}
+
+priv fn stats_conditional(name: str, args: Vec<Arg>, mut work: u64) -> Value fails { Refusal } {
+    if args[0].reference.is_none() {
+        if !args[0].ranged && args[0].values[0] is .Error(_) { return args[0].values[0].clone() }
+        return .Error("#VALUE!")
+    }
+    let pairs = (args.len() - 1) / 2
+    if pairs > ARRAY_ELEMENT_LIMIT { fail .LimitExceeded(.None) }
+    let rules = Vec.with_capacity<Criterion>(pairs)
+    for j in 0..pairs {
+        let i = 1 + 2 * j
+        if args[i].reference.is_none() && !args[i].ranged && args[i].values[0] is .Error(_) {
+            return args[i].values[0].clone()
+        }
+        if args[i].reference.is_none() || args[i].width < args[0].width ||
+            args[i].height < args[0].height { return .Error("#VALUE!") }
+        if args[i + 1].ranged { return .Number(0.0) }
+        let rule = parse_criterion(args[i + 1].values[0], mut work)?
+        if rule.target is .Text(s) {
+            if parse_calendar_date(s) is .Some(date) { rule.target = date_serial(date) }
+            else if error_prefix(s, 0) is .Some(code) && code.len() == s.len() { rule.target = .Error(code.clone()) }
+        }
+        rules.push(rule)
+    }
+    let found = false
+    let result = 0.0
+    for i in 0..args[0].values.len() {
+        let include = for j in 0..pairs {
+            let index = 1 + 2 * j
+            let offset = (i / args[0].width) * args[index].width + i % args[0].width
+            if !stats_matches(rules[j], args[index].values[offset], mut work)? { break false }
+        } else { true }
+        if !include { continue }
+        charge(mut work, 1)?
+        if args[0].values[i] is .Error(e) { return .Error(e.clone()) }
+        if args[0].values[i] is .Number(v) {
+            if !found || (if name == "MINIFS" { v < result } else { v > result }) { result = v }
+            found = true
+        }
+    }
+    finite_number(result)
+}
+
+priv fn stats_matches(rule: Criterion, cell: Value, mut work: u64) -> bool fails { Refusal } {
+    charge(mut work, 1)?
+    if rule.target is .Error(e) {
+        let hit = cell is .Error(code) && code == e
+        return if rule.op is .NotEqual { !hit } else { hit }
+    }
+    if rule.target is .Number(x) && rule.op is .Equal | .NotEqual {
+        if cell is .Number(y) {
+            if rule.op is .Equal { return (x - y).abs() < std.f64.EPSILON }
+            return (x - y).abs() > std.f64.EPSILON
+        }
+        if rule.op is .NotEqual { return true }
+        if cell is .Text(s) {
+            let y = std.num.parse_f64(s) ?? return false
+            return (x - y).abs() < std.f64.EPSILON
+        }
+        return false
+    }
+    if rule.target is .Text(s) && rule.pattern.is_empty() && rule.op is .NotEqual {
+        if s.is_empty() { return !(cell is .Blank) }
+        if !(cell is .Text(_)) { return false }
+    }
+    criterion_matches(rule, cell, mut work)?
+}
+
+priv fn stats_sort(mut xs: Vec<f64>, mut work: u64) fails { Refusal } {
+    xs.sort_by { a, b =>
+        charge(mut work, 1)?
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    }?
+}
+
+priv fn stats_aggregate(name: str, args: Vec<Arg>, mut work: u64) -> Value fails { Refusal } {
+    let extreme = name == "MINA" || name == "MAXA"
+    let mean_a = name == "AVERAGEA"
+    let include_a = name == "VARA" || name == "VARPA" || name == "STDEVA" || name == "STDEVPA"
+    let coerce = extreme || mean_a || name == "GEOMEAN" || name == "HARMEAN" ||
+        name == "MEDIAN" || name == "SKEW" || name == "SKEW.P" || name == "KURT"
+    let xs: Vec<f64> = []
+    for a in args {
+        let array = a.ranged && a.reference.is_none()
+        if mean_a && array { return .Error("#N/IMPL!") }
+        let literal = !a.ranged && a.reference.is_none()
+        let include = (extreme && a.ranged) || mean_a || (include_a && a.ranged && !array)
+        charge(mut work, a.values.len())?
+        for v in a.values {
+            let x = match v {
+                .Number(n) => n
+                .Error(e) => return .Error(e.clone())
+                .Bool(b) if include || (coerce && (literal || array)) => if b { 1.0 } else { 0.0 }
+                .Text(s) if mean_a && literal => {
+                    let n = std.num.parse_f64(s) ?? return .Error("#VALUE!")
+                    if !n.is_finite() { return .Error("#VALUE!") }
+                    n
+                }
+                .Text(_) if coerce && literal => {
+                    let value = to_number(v)
+                    let .Number(n) = value else { return value }
+                    n
+                }
+                .Text(_) if include => 0.0
+                _ => continue
+            }
+            if xs.len() == ARRAY_ELEMENT_LIMIT { fail .LimitExceeded(.None) }
+            xs.push(x)
+        }
+    }
+    let count = xs.len()
+    if count == 0 {
+        if extreme { return .Error("#VALUE!") }
+        if name == "MEDIAN" || name == "GEOMEAN" { return .Error("#NUM!") }
+        return .Error("#DIV/0!")
+    }
+    if name == "MEDIAN" {
+        stats_sort(mut xs, mut work)?
+        let mid = count / 2
+        if count % 2 == 1 { return .Number(xs[mid]) }
+        return finite_number((xs[mid - 1] + xs[mid]) / 2.0)
+    }
+    charge(mut work, count)?
+    let n = count.to_f64()
+    if extreme {
+        let result = xs[0]
+        for v in xs { result = if name == "MINA" { result.min(v) } else { result.max(v) } }
+        return finite_number(result)
+    }
+    if name == "HARMEAN" || name == "GEOMEAN" {
+        let sum = 0.0
+        for x in xs {
+            if x <= 0.0 { return .Error("#NUM!") }
+            sum += if name == "HARMEAN" { 1.0 / x } else { stats_log(x) }
+        }
+        if name == "GEOMEAN" { return finite_number((sum / n).exp()) }
+        if sum == 0.0 { return .Error("#DIV/0!") }
+        return finite_number(n / sum)
+    }
+    if mean_a || name == "AVEDEV" || name == "SKEW" || name == "SKEW.P" || name == "KURT" {
+        let sum = 0.0
+        for x in xs { sum += x }
+        let mean = sum / n
+        if mean_a { return finite_number(mean) }
+        charge(mut work, count)?
+        let deviation = 0.0
+        for x in xs {
+            let d = x - mean
+            deviation += if name == "AVEDEV" { d.abs() } else { d * d }
+        }
+        if name == "AVEDEV" { return finite_number(deviation / n) }
+        if n < 3.0 || (name == "KURT" && n < 4.0) || deviation == 0.0 { return .Error("#DIV/0!") }
+        let scale = (deviation / (if name == "SKEW.P" { n } else { n - 1.0 })).sqrt()
+        let moment = 0.0
+        charge(mut work, count)?
+        for x in xs {
+            let z = (x - mean) / scale
+            moment += if name == "KURT" { z * z * z * z } else { z * z * z }
+        }
+        if name == "SKEW.P" { return finite_number(moment / n) }
+        if name == "SKEW" { return finite_number(n / ((n - 1.0) * (n - 2.0)) * moment) }
+        let correction = 3.0 * (n - 1.0) * (n - 1.0) / ((n - 2.0) * (n - 3.0))
+        return finite_number(n * (n + 1.0) / ((n - 1.0) * (n - 2.0) * (n - 3.0)) * moment - correction)
+    }
+    let mean = 0.0
+    let squares = 0.0
+    for i in 0..count {
+        let delta = xs[i] - mean
+        mean += delta / (i + 1).to_f64()
+        squares += delta * (xs[i] - mean)
+    }
+    if name == "DEVSQ" { return finite_number(squares) }
+    let population = name.ends_with("P") || name.ends_with("PA")
+    if !population && count == 1 { return .Error("#DIV/0!") }
+    let variance = squares / (if population { n } else { n - 1.0 })
+    finite_number(if name.starts_with("STDEV") { variance.sqrt() } else { variance })
+}

@@ -1,0 +1,95 @@
+namespace mayotray.csv
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
+priv enum Request {
+    Info { v: u32 }
+    Scan { v: u32, text: str, delimiter: str, header: bool, partial: bool, offset: u32, limit: u32 }
+    ImportTable {
+        v: u32, text: str, delimiter: str, header: bool, partial: bool,
+        @std.Json(raw) ctx: str, table_name: str, columns: Vec<Column>
+    }
+    ExportTable {
+        v: u32, @std.Json(raw) snapshot: str, delimiter: str, header: bool, partial: bool,
+        table_name: str, columns: Vec<Column>
+    }
+    ImportSheet { v: u32, text: str, delimiter: str, partial: bool, @std.Json(raw) ctx: str, sheet_name: str }
+    ExportSheet { v: u32, @std.Json(raw) snapshot: str, delimiter: str, partial: bool, sheet_name: str }
+}
+
+@derive(std.Json)
+priv struct Imported { losses: Vec<Loss>, @std.Json(raw) snapshot: str }
+
+@derive(std.Json)
+priv struct Exported { losses: Vec<Loss>, text: str }
+
+priv fn exported(move grid: Grid, delimiter: str, partial: bool) -> str fails { Error } {
+    let text = emit(grid.rows, delimiter, partial, mut grid.losses)?
+    success(Exported { losses: grid.losses, text })
+}
+
+@derive(Copy, std.Json)
+priv struct Success<T> { ok: bool, v: u32, value: T }
+
+priv fn success<T: std.Json>(move value: T) -> str {
+    std.json.encode(Success { ok: true, v: mayotray.abi.VERSION, value })
+}
+
+@derive(std.Json)
+priv struct Details { detail: str, location: str }
+
+@derive(std.Json)
+priv struct Failure { code: str, details: Details, ok: bool, v: u32 }
+
+priv fn array_limit(_key: str, _depth: u64) -> u64 {
+    MAX_CELLS
+}
+
+priv fn route(input: [u8]) -> str fails { Error, std.json.Bad } {
+    mayotray.abi.preflight(input, mayotray.abi.Limits {
+        max_string: MAX_BYTES,
+        array_limit
+    }) catch {
+        mayotray.abi.FrameError.LimitExceeded { .. } => fail invalid("LimitExceeded")
+        _ => fail invalid("InvalidRequest")
+    }
+    if std.json.Cursor.new(input).field("v")?.as_u64()? != mayotray.abi.VERSION.to_u64() { fail invalid("UnsupportedVersion") }
+    let request = std.json.decode_bytes<Request>(input)?
+    match move request {
+        .Info { .. } => success(mayotray.abi.Info {
+            kit: "mayotray.csv", schema: 1, capabilities: ["exportSheet", "exportTable", "importSheet", "importTable", "scan"]
+        })
+        .Scan { text, delimiter, header, partial, offset, limit, .. } => {
+            success(scan(text, Options { delimiter, header, partial }, offset.to_u64(), limit.to_u64())?)
+        }
+        .ImportTable { text, delimiter, header, partial, ctx, table_name, columns, .. } => {
+            let grid = parse(text, Options { delimiter, header, partial })?
+            let snapshot = import_table(grid.rows, ctx, table_name, header, columns)?
+            success(Imported { losses: grid.losses, snapshot })
+        }
+        .ExportTable { snapshot, delimiter, header, partial, table_name, columns, .. } => {
+            exported(export_table(snapshot, table_name, header, columns, partial)?, delimiter, partial)?
+        }
+        .ImportSheet { text, delimiter, partial, ctx, sheet_name, .. } => {
+            let grid = parse(text, Options { delimiter, header: false, partial })?
+            let snapshot = import_sheet(grid.rows, ctx, sheet_name)?
+            success(Imported { losses: grid.losses, snapshot })
+        }
+        .ExportSheet { snapshot, delimiter, partial, sheet_name, .. } => {
+            exported(export_sheet(snapshot, sheet_name, partial)?, delimiter, partial)?
+        }
+    }
+}
+
+pub fn dispatch(input: [u8]) -> str {
+    route(input) catch {
+        std.json.Bad { .. } => return failure(invalid("InvalidRequest"))
+        e => return failure(move e)
+    }
+}
+
+priv fn failure(move e: Error) -> str {
+    std.json.encode(Failure {
+        code: e.code, details: Details { detail: e.detail, location: e.location }, ok: false, v: mayotray.abi.VERSION
+    })
+}

@@ -1,0 +1,79 @@
+namespace mayotray.brain
+
+priv fn revision(tx: u64) -> Revision { Revision { tx, digest: "$tx", engine: "1" } }
+
+test "verify accepts 4096 links and rejects larger arrays before walking them" {
+    let links: Vec<Link> = []
+    for i in 0..VERIFY_LIMIT {
+        links.push(Link { base: revision(i), revision: revision(i + 1) })
+    }
+    assert verify(revision(0), links, revision(VERIFY_LIMIT))? == VERIFY_LIMIT
+    links.push(Link { base: revision(0), revision: revision(1) })
+    assert (try verify(revision(0), links, revision(VERIFY_LIMIT))) is .Err(.LimitExceeded)
+}
+
+test "retained reads include genesis, distinguish expiry and keep attribution off the plan" {
+    let genesis = HistoryEntry { base: .None, revision: revision(0), receipt_id: .Some("create") }
+    let first = HistoryEntry { base: .Some(revision(0)), revision: revision(1) }
+    let second = HistoryEntry {
+        base: .Some(revision(1)), revision: revision(2), receipt_id: .Some("update"), actor: .Some("lee")
+    }
+    let full = verify_retained(revision(0), [genesis, first.clone(), second.clone()], revision(2))?
+    assert full.at(0)?.receipt_id == .Some("create")
+    let kept = verify_retained(revision(1), [first, second], revision(2))?
+    assert (try kept.at(0)) is .Err(.BelowFloor { floor: 1 })
+    assert kept.at(1)?.receipt_id.is_none()
+    assert kept.at(2)? == full.at(2)?
+    assert kept.at(2)?.actor == .Some("lee") && kept.at(2)?.receipt_id == .Some("update")
+    assert (try kept.at(3)) is .Err(.InvalidRequest)
+}
+
+test "retained window pins the exact anchor, predecessor shape, suffix and head" {
+    let first = HistoryEntry { base: .Some(revision(0)), revision: revision(1) }
+    let second = HistoryEntry { base: .Some(revision(1)), revision: revision(2) }
+    let wrong = revision(1)
+    wrong.digest = "other"
+    assert (try verify_retained(wrong, [first.clone()], revision(1))) is .Err(.CorruptHistory)
+    assert (try verify_retained(revision(1), [], revision(1))) is .Err(.CorruptHistory)
+    assert (try verify_retained(revision(1), [first.clone()], revision(2))) is .Err(.CorruptHistory)
+    second.base = .Some(wrong)
+    assert (try verify_retained(revision(1), [first.clone(), second], revision(2))) is .Err(.CorruptHistory)
+    first.base = .None
+    assert (try verify_retained(revision(1), [first.clone()], revision(1))) is .Err(.CorruptHistory)
+    first.base = .Some(revision(std.u64.MAX))
+    assert (try verify_retained(revision(1), [first], revision(1))) is .Err(.CorruptHistory)
+}
+
+test "empty, bounded, future and oversized change windows" {
+    assert window(std.u64.MAX, std.u64.MAX)? == Window { after: std.u64.MAX, through: std.u64.MAX, count: 0 }
+    assert window(5, 1005)? == Window { after: 5, through: 1005, count: 1000 }
+    assert (try window(5, 4)) is .Err(.InvalidRequest)
+    assert (try window(5, 1006)) is .Err(.ChangesUnavailable { reason: "gap" })
+}
+
+test "verify requires exact predecessor, consecutive tx and exact final revision" {
+    let start = Revision { tx: 9007199254740993, digest: "a", engine: "1" }
+    let next = Revision { tx: 9007199254740994, digest: "b", engine: "1" }
+    let end = Revision { tx: 9007199254740995, digest: "c", engine: "1" }
+    let links: Vec<Link> = [
+        Link { base: start.clone(), revision: next.clone() },
+        Link { base: next.clone(), revision: end.clone() }
+    ]
+    assert verify(start, links, end)? == end.tx
+    assert verify(start, [], start)? == start.tx
+    assert (try verify(start, [], next)) is .Err(.CorruptHistory)
+    assert (try verify(start, [Link { base: start.clone(), revision: end.clone() }], end)) is .Err(.CorruptHistory)
+    next.digest = "wrong"
+    assert (try verify(start, links, next)) is .Err(.CorruptHistory)
+    let broken: Vec<Link> = [Link { base: next.clone(), revision: end.clone() }]
+    assert (try verify(start, broken, end)) is .Err(.CorruptHistory)
+}
+
+test "verify rejects changed engine and overflow rather than wrapping" {
+    let last = Revision { tx: std.u64.MAX, digest: "a", engine: "1" }
+    let zero = Revision { tx: 0, digest: "b", engine: "1" }
+    let changed = Revision { tx: 1, digest: "c", engine: "2" }
+    assert (try verify(last, [Link { base: last.clone(), revision: zero.clone() }], zero)) is .Err(.CorruptHistory)
+    assert (try verify(zero, [Link { base: zero.clone(), revision: changed.clone() }], changed)) is .Err(.EngineMismatch)
+    assert (try verify(zero, [Link { base: changed.clone(), revision: zero.clone() }], zero)) is .Err(.EngineMismatch)
+}

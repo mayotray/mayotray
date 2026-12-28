@@ -1,0 +1,146 @@
+namespace mayotray.plan
+
+pub const ENGINE: str = "mayotray.plan/1"
+pub const SCHEMA: u32 = 1
+pub const TASK_LIMIT: u64 = 512
+pub const RESOURCE_LIMIT: u64 = 128
+pub const EDGE_LIMIT: u64 = 4096
+pub const ASSIGNMENT_LIMIT: u64 = 2048
+pub const EDIT_LIMIT: u64 = 1024
+pub const CONFLICT_LIMIT: u64 = 4096
+pub const DAY_LIMIT: i64 = 2048
+pub const SNAPSHOT_LIMIT: u64 = 2097152
+
+@derive(Eq, Show)
+pub enum PlanError {
+    InvalidRequest
+    UnsupportedVersion
+    EngineMismatch
+    InvalidSnapshot
+    InvalidContext
+    InvalidCalendar
+    InvalidZone
+    InvalidDate
+    InvalidTask
+    InvalidResource
+    InvalidDependency
+    InfeasibleConstraint { task: str }
+    CycleDetected { witness: Vec<str> }
+    Conflict { head_tx: str }
+    LimitExceeded
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Context { pub clock_ms: str, pub seed: str, pub time_zone: str, pub tz_version: str }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Calendar {
+    @std.Json(omit_empty) pub holiday_sets: Vec<mayotray.calendar.HolidaySet> = []
+    pub hours_per_day: u8 = 8
+    pub start: mayotray.calendar.CivilDate
+    pub start_hour: u8 = 9
+    @std.Json(omit_empty) pub tzif: str = ""
+    pub workweek: Vec<mayotray.calendar.Weekday> = [.Mo, .Tu, .We, .Th, .Fr]
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct WorkDate { pub date: mayotray.calendar.CivilDate, pub hour: u8 }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Constraint {
+    @std.Json(omit_empty) pub at: Option<WorkDate> = .None
+    pub kind: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Dependency { pub from: str, pub kind: str, pub lag: i32 = 0 }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Resource { pub capacity: u32, pub id: str }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Assignment { pub resource: str, pub units: u32 }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Task {
+    @std.Json(omit_empty) pub actual_finish: Option<WorkDate> = .None
+    @std.Json(omit_empty) pub actual_start: Option<WorkDate> = .None
+    @std.Json(omit_empty) pub assignments: Vec<Assignment> = []
+    @std.Json(omit_empty) pub constraint: Option<Constraint> = .None
+    pub delay_hours: u32 = 0
+    @std.Json(omit_empty) pub dependencies: Vec<Dependency> = []
+    pub duration_days: u32 = 0
+    pub duration_hours: u32 = 0
+    pub id: str
+    pub progress: u8 = 0
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Snapshot {
+    pub calendar: Calendar
+    pub ctx: Context
+    pub engine: str
+    pub resources: Vec<Resource>
+    pub schema: u32
+    pub tasks: Vec<Task>
+    pub tx: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, tag: "op", rename_all: "camelCase")
+pub enum Edit {
+    SetCalendar { calendar: Calendar }
+    UpsertResource { resource: Resource }
+    DeleteResource { id: str }
+    UpsertTask { task: Task }
+    DeleteTask { id: str }
+}
+
+@derive(Eq, std.Json)
+pub struct Instant { pub hour: i64, pub ms: str }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Timing {
+    pub early_finish: Instant
+    pub early_start: Instant
+    pub free_float: i64
+    pub id: str
+    pub is_critical: bool
+    pub late_finish: Instant
+    pub late_start: Instant
+    pub total_float: i64
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Overload {
+    pub capacity: u32
+    pub end_ms: str
+    pub resource: str
+    pub start_ms: str
+    pub units: i64
+}
+
+@derive(Eq, std.Json)
+pub struct CriticalEdge { pub from: str, pub kind: str, pub to: str }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Schedule {
+    pub conflicts: Vec<Overload>
+    pub critical_edges: Vec<CriticalEdge>
+    pub critical_tasks: Vec<str>
+    pub finish_ms: str
+    pub makespan: i64
+    pub tasks: Vec<Timing>
+}

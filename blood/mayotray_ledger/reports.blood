@@ -1,0 +1,188 @@
+namespace mayotray.ledger
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Balance {
+    pub account_id: str
+    pub balance: Minor
+    pub credits: Minor
+    pub currency: str
+    pub debits: Minor
+    pub kind: Kind
+    pub normal: Side
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Trial {
+    pub credits: Minor
+    pub currency: str
+    pub debits: Minor
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Position {
+    pub assets: Minor
+    pub currency: str
+    pub earnings: Minor
+    pub equity: Minor
+    pub liabilities: Minor
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Profit {
+    pub currency: str
+    pub expenses: Minor
+    pub income: Minor
+    pub net_income: Minor
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Report<T> {
+    pub rows: Vec<Balance>
+    pub totals: Vec<T>
+    pub tx: str
+}
+
+priv struct Statements {
+    trial: Report<Trial>
+    position: Report<Position>
+    profit: Report<Profit>
+}
+
+priv fn statements(state: Snapshot, from: Option<str>, through: Option<str>) -> Statements fails { Refusal } {
+    let index = open_state(state)?
+    if from is .Some(start) { check_date(start)? }
+    if through is .Some(end) { check_date(end)? }
+    if from is .Some(start) && through is .Some(end) && start > end { fail .InvalidDate }
+    let sums = Vec.filled(state.accounts.len(), Sides {})
+    for entry in state.entries {
+        if from is .Some(start) && entry.date < start { continue }
+        if through is .Some(end) && entry.date > end { continue }
+        for line in entry.lines {
+            let i = account_index(index, line.account_id)?
+            match line.side {
+                .Debit => sums[i].debit += line.amount.value
+                .Credit => sums[i].credit += line.amount.value
+            }
+        }
+    }
+    let trial = Report<Trial> { rows: [], totals: [], tx: state.tx.clone() }
+    let position = Report<Position> { rows: [], totals: [], tx: state.tx.clone() }
+    let profit = Report<Profit> { rows: [], totals: [], tx: state.tx.clone() }
+    let currencies: Map<str, u64> = []
+    for i in 0..state.accounts.len() {
+        let account = state.accounts[i]
+        let side = normal(account.kind)
+        let net = sums[i].debit - sums[i].credit
+        let amount = if side == .Debit { net } else { -net }
+        let row = Balance {
+            account_id: account.id.clone(), balance: minor(amount), currency: account.currency.clone(),
+            credits: minor(sums[i].credit), debits: minor(sums[i].debit), kind: account.kind, normal: side
+        }
+        if !currencies.contains(account.currency) {
+            let slot = trial.totals.len()
+            currencies.insert(account.currency.clone(), slot)
+            trial.totals.push(Trial { currency: account.currency.clone(), debits: minor(0), credits: minor(0) })
+            position.totals.push(Position {
+                currency: account.currency.clone(), assets: minor(0), liabilities: minor(0),
+                equity: minor(0), earnings: minor(0)
+            })
+            profit.totals.push(Profit {
+                currency: account.currency.clone(), income: minor(0), expenses: minor(0), net_income: minor(0)
+            })
+        }
+        let j = currencies.get(account.currency) catch { _ => fail .InvalidAccount }
+        trial.totals[j].debits.value += sums[i].debit
+        trial.totals[j].credits.value += sums[i].credit
+        trial.rows.push(row.clone())
+        match account.kind {
+            .Asset => position.totals[j].assets.value += amount
+            .Liability => position.totals[j].liabilities.value += amount
+            .Equity => position.totals[j].equity.value += amount
+            .Income => profit.totals[j].income.value += amount
+            .Expense => profit.totals[j].expenses.value += amount
+        }
+        if account.kind is .Income | .Expense {
+            profit.rows.push(move row)
+            profit.totals[j].net_income.value -= net
+            position.totals[j].earnings.value -= net
+        } else {
+            position.rows.push(move row)
+        }
+    }
+    trial.totals.sort_by { a, b => std.text.cmp(a.currency, b.currency) }
+    position.totals.sort_by { a, b => std.text.cmp(a.currency, b.currency) }
+    profit.totals.sort_by { a, b => std.text.cmp(a.currency, b.currency) }
+    Statements { trial, position, profit }
+}
+
+pub fn trial_balance(state: Snapshot, as_of_date: Option<str> = .None) -> Report<Trial> fails { Refusal } {
+    statements(state, .None, as_of_date)?.trial
+}
+
+pub fn balance_sheet(state: Snapshot, as_of_date: Option<str> = .None) -> Report<Position> fails { Refusal } {
+    statements(state, .None, as_of_date)?.position
+}
+
+pub fn income_statement(state: Snapshot, from_date: str, to_date: str) -> Report<Profit> fails { Refusal } {
+    statements(state, .Some(from_date.clone()), .Some(to_date.clone()))?.profit
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Posting {
+    pub balance: Minor
+    pub delta: Minor
+    pub entry: Entry
+    @std.Json(omit_empty) pub reversed_by: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Explanation {
+    pub account: Account
+    pub balance: Minor
+    pub normal: Side
+    pub postings: Vec<Posting>
+    pub tx: str
+}
+
+pub fn explain_balance(state: Snapshot, account_id: str) -> Explanation fails { Refusal } {
+    let index = open_state(state)?
+    let account = state.accounts[account_index(index, account_id)?].clone()
+    let side = normal(account.kind)
+    let order: Vec<u64> = []
+    for i in 0..state.entries.len() {
+        for line in state.entries[i].lines {
+            if line.account_id == account_id {
+                order.push(i)
+                break
+            }
+        }
+    }
+    order.sort_by { a, b =>
+        let date = std.text.cmp(state.entries[a].date, state.entries[b].date)
+        if date == .Equal { Ord.cmp(a, b) } else { date }
+    }
+    let balance: i64 = 0
+    let postings: Vec<Posting> = []
+    for i in order {
+        let entry = state.entries[i]
+        let delta: i64 = 0
+        for line in entry.lines {
+            if line.account_id == account_id {
+                delta += if line.side == side { line.amount.value } else { -line.amount.value }
+            }
+        }
+        balance += delta
+        postings.push(Posting {
+            balance: minor(balance), delta: minor(delta), entry: entry.clone(),
+            reversed_by: index.reversed_by.lookup(entry.id)
+        })
+    }
+    Explanation { account, balance: minor(balance), normal: side, postings, tx: state.tx.clone() }
+}
+
+pub fn account_ledger(state: Snapshot, account_id: str) -> Vec<Posting> fails { Refusal } {
+    explain_balance(state, account_id)?.postings
+}

@@ -1,0 +1,44 @@
+namespace mayotray.sheet
+
+pub const TIER: str = "tier0_calc"
+
+@derive(Eq, Show)
+pub struct Ctx {
+    pub clock_ms: i64
+    pub seed: u64
+    pub time_zone: str
+    pub tz_version: str
+}
+
+pub service Clock { fn now_ms() -> i64 }
+pub service Rng { fn draw(addr: Addr, k: u64) -> f64 fails { Refusal } }
+pub service Tz {
+    fn zone() -> str
+    fn version() -> str
+}
+
+pub layer Clock.Fixed(ms: i64): Clock {
+    fn now_ms() -> i64 { ms }
+}
+
+pub layer Tz.Fixed(ctx: Ctx): Tz {
+    fn zone() -> str { ctx.time_zone.clone() }
+    fn version() -> str { ctx.tz_version.clone() }
+}
+
+pub layer Rng.Unavailable: Rng {
+    fn draw(_addr: Addr, _k: u64) -> f64 fails { Refusal } {
+        fail .CapabilityNotInstalled { required_tier: "tier3_full", edit_index: .None }
+    }
+}
+
+test "UTC capabilities are explicit and volatile draws are refused" {
+    let ctx = Ctx { clock_ms: -1, seed: 0, time_zone: "UTC", tz_version: TZ_VERSION }
+    provide { Clock.Fixed(ctx.clock_ms), Tz.Fixed(ctx), Rng.Unavailable } {
+        assert Clock.now_ms() == -1
+        assert Tz.zone() == "UTC"
+        assert Tz.version() == TZ_VERSION
+        let addr = Addr { sheet_id: 1, row: 1, col: 1 }
+        assert (try Rng.draw(addr, 1)) is .Err(.CapabilityNotInstalled { .. })
+    }
+}

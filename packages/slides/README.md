@@ -1,0 +1,230 @@
+# @mayotray/slides
+
+Slides is a **primitive** for authoring spatial presentations. A native snapshot
+preserves ordered slides, z-ordered elements, speaker notes, geometry, theme and
+layout references, and typed values with their source revisions. SVG previews
+and PowerPoint files are artifacts, not a replacement for that history. The
+optional PowerPoint adapter uses a separate Wasm module.
+
+After npm publication, install the SDK with `npm install @mayotray/slides`.
+For the durable replay example, also install `@mayotray/host` and `@mayotray/brain`
+as direct dependencies.
+
+## Author and check a slide
+
+```ts
+import { createSlides, EMU_PER_INCH } from "@mayotray/slides";
+import { loadSlidesWasm } from "@mayotray/slides/node";
+
+const ctx = { clockMs: "0", seed: "1", timeZone: "UTC", tzVersion: "2026e" };
+const slides = createSlides({ wasm: loadSlidesWasm() });
+const { state: empty } = slides.init({ ctx });
+const inch = EMU_PER_INCH;
+const { state, diff } = slides.apply({
+  state: empty, baseTx: empty.tx, ctx,
+  edits: [{
+    op: "setDeck",
+    deck: {
+      title: "Quarterly review",
+      theme: [{ key: "ink", kind: "color", value: "#253e84" }],
+      masters: [{ id: "paper", name: "Paper", background: "#fffaf0" }],
+      layouts: [{ id: "intro", masterId: "paper", name: "Intro" }],
+    },
+    slides: [{
+      id: "cover", layoutId: "intro", notes: "Verify the source before release.",
+      elements: [{
+        id: "heading",
+        bounds: { x: inch, y: inch, width: 10 * inch, height: inch },
+        content: {
+          kind: "text_box", textAlign: "left",
+          runs: [{ text: "Quarterly review", color: "@ink", bold: true }],
+        },
+      }],
+    }],
+  }],
+});
+console.log(slides.inspect({ state }), slides.audit({ state }));
+console.log(slides.trace({ state, target: "element/heading" }));
+console.log(slides.impact({ state, target: "theme/ink" }));
+const svg = slides.renderSlideSvg({ state, slideId: "cover" });
+```
+
+Geometry uses integer English Metric Units (914,400 EMU per inch), not pixels or
+floating-point coordinates. The default canvas is 12,192,000 × 6,858,000;
+set `width` and `height` to 9,144,000 and 6,858,000 for 4:3. A referenced
+placeholder supplies bounds from the slide's layout; explicit element bounds
+are the fallback. An empty `layoutId` selects the blank layout. A slide
+background overrides its master's background. Use `#rrggbb` colors and decimal
+strings for run sizes in EMU, or `@key` for color, font and size tokens.
+
+Use `setDeck`, `setSlide`, `removeSlide`, `bind` and `unbind` in ordered batches.
+`setDeck` replaces the template catalog and slide order, retaining bindings.
+`setSlide` replaces an existing slide in place or appends a new one.
+Keep identifiers to 1–96 ASCII letters, digits or `._:-`; element IDs are unique
+across the deck. `text_box`, `shape`, `table`, `chart_spec`, `asset_slot` and
+`link_slot` are distinct content variants. Use decimal strings rather than
+JavaScript numbers for chart values (signed 64-bit integral part, at most
+nine fractional digits) and tagged scalars for table cells. A snapshot fits
+in 2 MiB and contains at most 256 slides, 2,048 elements and 512 bindings.
+Each coordinate or extent is bounded to ±1,000,000,000 EMU.
+Inputs can omit defaulted fields; keep the complete snapshots returned by the
+engine. Transactions are decimal strings.
+
+`inspect` summarizes the deck without listing its contents. `audit` also accepts
+drafts with duplicate IDs that cannot be committed. It reports geometry,
+reference and binding problems; text overflow is an estimate, not a font
+measurement. `trace` and `impact` take `deck` or `theme/…`, `master/…`,
+`layout/…`, `slide/…`, `element/…`, `slot/…` selectors. `preview({ state, ctx,
+edits })` applies a detached candidate and returns `{ diff, audit }`.
+`renderDeckSvg({ state })` includes hidden slides in authoring order.
+
+## Exchange PowerPoint files
+
+```ts
+import { createPptxCodec } from "@mayotray/slides/pptx";
+import { loadSlidesPptxWasm } from "@mayotray/slides/pptx/node";
+
+const codec = createPptxCodec({ wasm: loadSlidesPptxWasm() });
+const { bytes, losses } = codec.export(state);
+const imported = codec.import(bytes);
+slides.validate({ state: imported.snapshot });
+```
+
+`import` accepts `Uint8Array` or `ArrayBuffer`. `export` returns `Uint8Array`
+bytes. Both return `losses`, empty on strict success. Strict mode is the
+default: unsupported features raise `PptxError` rather than silently changing
+the presentation. Use `codec.import(bytes, { partial: true })` or
+`codec.export(state, { partial: true })` only if the caller reviews every
+`{ code, location, detail }` loss. For example, an unknown slide layout fails
+strict export; partial export substitutes a blank layout and reports
+`MissingLayout` at the slide ID. Partial mode does not authorize releasing
+source errors or accepting malformed archives.
+
+The writer creates editable text boxes, shapes, tables and inline charts,
+plus themes, masters, layouts and speaker notes. It includes the complete
+native snapshot in `ppt/mayotray.json` to preserve typed cells, bindings
+and provenance. The reader accepts that snapshot only if re-exporting it
+reproduces every uncompressed part byte for byte. A third-party save can
+invalidate it: partial import then reads the edited OpenXML and reports
+`StaleSnapshot` rather than restoring old data. This check is not a signature.
+
+For foreign presentations the reader supports static slides, styled text,
+basic geometry, tables, backgrounds, theme colors and fonts, layout bounds
+and notes. It does not import foreign chart workbooks, animation, transitions,
+SmartArt, macros, OLE or media. Asset slots preview as placeholders; partial
+export can substitute the URI as text. Neither engine retrieves assets.
+Choose font sizes divisible by 127 EMU for exact PowerPoint hundredths of
+a point. ZIPs must fit the 8 MiB base64 request frame. Import allows at
+most 1,024 entries, 8 MiB per part, 32 MiB inflated in total, and 64 XML
+levels. Budget and malformed-archive errors are not recoverable losses.
+
+In browsers and workers, use the same `createSlides` and `createPptxCodec`
+factories with approved bytes or a compiled `WebAssembly.Module`. The roots
+perform no filesystem or network I/O. Serve the required package assets
+`@mayotray/slides/wasm/mayotray_slides.wasm` and, only for PowerPoint,
+`@mayotray/slides/wasm/mayotray_slides_pptx.wasm` explicitly. The corresponding
+exports `slidesWasmUrl` and `slidesPptxWasmUrl` are package-relative URLs.
+The catalogs `@mayotray/slides/tools.json` and
+`@mayotray/slides/pptx/tools.json` are plain data for host-owned tools.
+
+## Check a linked value before publication
+
+```ts
+const sourceRev = { engine: "mayotray.sheet/1", tx: "4", digest: "a".repeat(64) };
+const candidate = slides.apply({
+  state, baseTx: state.tx, ctx,
+  edits: [
+    { op: "setSlide", slide: {
+      ...state.slides[0]!, elements: [...state.slides[0]!.elements, {
+        id: "decision", bounds: { x: inch, y: 3 * inch, width: 5 * inch, height: inch },
+        content: { kind: "link_slot", slotKey: "status" },
+      }],
+    } },
+    { op: "bind", slot: {
+      slotKey: "status", sourceDoc: "metrics", sourceRev,
+      value: { kind: "errorCode", value: "#DIV/0!" },
+    } },
+  ],
+});
+console.log(slides.audit({ state: candidate.state }));
+```
+
+The revision above is illustrative. In production, read from the planned
+source revision and preserve the Link scalar (`blank`, `text`, `bool`,
+`floatBits`, `i64Decimal` or `errorCode`). Asset slots take a text asset URI.
+The draft retains the error for inspection; SVG rendering and PowerPoint
+export refuse with `ErrorValueBlocked` and
+`details: { slotKey: "status", errorCode: "#DIV/0!" }`, even on partial export.
+Use a detached candidate or `branchAt` before replacing a published head.
+
+Pass `diff.changedInputs` and `diff.recomputedDependents` to Link after the
+host computes the target revision. Named selectors use `mayotray.slides`.
+A new source revision can change `diffRevisions` without changing SVG text.
+Keep delivery cursors outside deck rows. Retain the delivery request ID,
+mapping version and both revisions, verify the settled Cut, and append a
+`UseLog` record before releasing the artifact.
+
+## Replay native history
+
+```ts
+import { compileBuild, MemoryStorage } from "@mayotray/host";
+import { createBrain } from "@mayotray/brain";
+import { loadBrainWasm } from "@mayotray/brain/node";
+import { createDurableSlides } from "@mayotray/slides";
+
+const deck = createDurableSlides({
+  wasm: compileBuild(loadSlidesWasm()),
+  store: {
+    doc: "review", actor: "fixture", requireBuild: true,
+    brain: createBrain({ wasm: loadBrainWasm() }),
+    storage: new MemoryStorage(), authorize: () => true, sampleContext: () => ctx,
+  },
+});
+await deck.create({ requestId: "init" });
+const start = await deck.pin();
+await deck.apply({
+  requestId: "author", baseTx: start.tx,
+  edits: [{ op: "setDeck", deck: state.deck, slides: state.slides }],
+});
+const end = await deck.pin();
+const slice = await deck.slice(start.tx, end.tx, end);
+const replay = await deck.reexecute(slice, { start, end });
+console.log(replay.grade, await deck.renderDeckSvg({ at: end.tx }));
+```
+
+This example uses `@mayotray/brain` and a
+disposable store. Any compatible Brain port works. The wrapper forwards
+`store.requireBuild`, `store.archive` and `store.resolveKit`. A resolver can
+return `createSlidesKit({ wasm: compileBuild(trustedBytes) })` for the requested
+build digest. Use independently trusted pins for detached replay. `snapshot`,
+rendering, inspection and diagnostics accept `{ at }`; use `diffRevisions({
+before, after })` with transaction IDs. `revertTo` creates a new revision.
+Read back sealed history before compaction.
+
+## Install the Blood libraries
+
+For a Blood 0.0.25 consumer once `v0.1.0` is published (or substitute an
+accessible pinned commit). The second package is optional.
+
+```sh
+blood pkg add --path blood/mayotray_slides --name mayotray.slides github:mayotray/mayotray@v0.1.0
+blood pkg add --path blood/mayotray_slides_pptx --name mayotray.slides.pptx github:mayotray/mayotray@v0.1.0
+blood pkg fetch && blood check
+```
+
+## Trust Boundary
+
+The engines validate supported structures, preserve supplied evidence and
+compute deterministic diffs, findings and artifacts. They do not authenticate
+sources, fetch assets, measure installed fonts or prove visual equivalence to
+PowerPoint. The host owns trusted build and commit pins, authorization,
+durability, safe asset resolution and rendering, transport and release policy.
+Treat exports as sensitive: hidden slides, speaker notes and native snapshot
+data can travel in the file. Redact before exporting; neither hiding content
+nor requesting a partial export is redaction.
+
+From the workspace, run `pnpm build`, `pnpm --filter @mayotray/slides test`
+and `pnpm --filter @mayotray/slides test:packed`. The packed exercise installs
+tarballs offline into an empty npm cache and compares the actual PPTX bytes,
+SVG, Link delivery and refusal details, commit digests and detached replay
+across Node 24, Bun 1.4 and a browser-targeted bundle without Node globals.

@@ -1,0 +1,165 @@
+namespace mayotray.pipeline
+
+priv fn unsigned(text: str) -> u64 fails { Refusal } {
+    let n = std.num.parse_u64(text) catch { _ => fail .InvalidRequest }
+    if "$n" != text { fail .InvalidRequest }
+    n
+}
+
+pub fn init() -> Snapshot {
+    Snapshot { definition: .None, engine: ENGINE, runs: [], schema: SCHEMA, tx: "0" }
+}
+
+priv fn check_size(state: Snapshot) fails { Refusal } {
+    if state.runs.len() > 64 || std.json.encode(state).len() > MAX_SNAPSHOT { fail .LimitExceeded }
+}
+
+pub fn validate(state: Snapshot) -> u64 fails { Refusal } {
+    if state.engine != ENGINE || state.schema != SCHEMA { fail .EngineMismatch }
+    let tx = unsigned(state.tx)?
+    check_size(state)?
+    let .Some(def) = state.definition else {
+        if !state.runs.is_empty() { fail .InvalidSnapshot }
+        return tx
+    }
+    let plan = compile(def)?
+    let ids: Set<str> = []
+    for run in state.runs {
+        if !ids.insert(run.id.clone()) { fail .InvalidSnapshot }
+        verify_run(run, def, plan) catch { _ => fail .InvalidSnapshot }
+    }
+    tx
+}
+
+pub fn fork(state: Snapshot) -> Snapshot fails { Refusal } {
+    let _ = validate(state)?
+    let next = state.clone()
+    next.tx = "0"
+    next
+}
+
+priv fn next_tx(state: Snapshot, base: u64) -> str fails { Refusal } {
+    if validate(state)? != base { fail .Conflict { head_tx: state.tx.clone() } }
+    if base == std.u64.MAX { fail .LimitExceeded }
+    "${base + 1}"
+}
+
+priv fn changes(keys: Set<str>) -> Vec<mayotray.link.ChangedElement> {
+    let sorted: Vec<str> = []
+    for key in keys.items_view() { sorted.push(key.clone()) }
+    sorted.sort()
+    let result: Vec<mayotray.link.ChangedElement> = []
+    for key in move sorted {
+        result.push(mayotray.link.ChangedElement { element: .Named { key, r#namespace: "mayotray.pipeline" } })
+    }
+    result
+}
+
+priv fn run_index(state: Snapshot, id: str) -> u64 {
+    for i in 0..state.runs.len() {
+        if state.runs[i].id == id { return i }
+    }
+    state.runs.len()
+}
+
+priv fn collect(before: Snapshot, after: Snapshot, mut inputs: Set<str>, mut outputs: Set<str>, mut ids: Set<str>) {
+    for run in after.runs {
+        let i = run_index(before, run.id)
+        if i < before.runs.len() && run == before.runs[i] { continue }
+        let _ = ids.insert(run.id.clone())
+        let _ = inputs.insert("run/${run.id}")
+        if i < before.runs.len() {
+            let prior = before.runs[i].trace
+            for k in 0..run.trace.len() {
+                if k >= prior.len() || run.trace[k] != prior[k] {
+                    let _ = outputs.insert("step/${run.id}/${run.trace[k].node_id}")
+                }
+            }
+        }
+        for j in 0..run.steps.len() {
+            if i >= before.runs.len() || j >= before.runs[i].steps.len() || run.steps[j] != before.runs[i].steps[j] {
+                let _ = outputs.insert("step/${run.id}/${run.steps[j].node_id}")
+            }
+        }
+    }
+}
+
+priv fn commit(before: Snapshot, move state: Snapshot) -> Mutation fails { Refusal } {
+    check_size(state)?
+    let inputs: Set<str> = []
+    let outputs: Set<str> = []
+    let ids: Set<str> = []
+    if before.definition != state.definition { let _ = inputs.insert("definition") }
+    collect(before, state, mut inputs, mut outputs, mut ids)
+    collect(state, before, mut inputs, mut outputs, mut ids)
+    if inputs.len() + outputs.len() > mayotray.link.CHANGE_LIMIT { fail .LimitExceeded }
+    let runs: Vec<str> = []
+    for id in ids.items_view() { runs.push(id.clone()) }
+    runs.sort()
+    let diff = MutationDiff {
+        base_tx: before.tx.clone(), tx: state.tx.clone(), runs,
+        changed_inputs: changes(inputs), recomputed_dependents: changes(outputs)
+    }
+    Mutation { diff, state }
+}
+
+priv struct Capture { enabled: bool = false, trace: Vec<Event> = [] }
+
+priv fn execute_edits(state: Snapshot, base: u64, edits: Vec<Edit>, mut capture: Capture) -> Mutation fails { Refusal } {
+    if edits.is_empty() || edits.len() > MAX_RESULTS { fail .InvalidRequest }
+    let next = state.clone()
+    next.tx = next_tx(state, base)?
+    for edit in edits {
+        match edit {
+            .SetDefinition { definition } => {
+                if !next.runs.is_empty() || (next.definition is .Some(old) && old.version >= definition.version) {
+                    fail .InvalidDefinition
+                }
+                let _ = compile(definition)?
+                next.definition = .Some(definition.clone())
+            }
+            .StartRun { run_id, at_utc, payload } => {
+                if next.runs.len() >= 64 { fail .LimitExceeded }
+                if run_index(next, run_id) < next.runs.len() { fail .InvalidRequest }
+                let .Some(def) = next.definition else { fail .InvalidDefinition }
+                let run = start_run(def, run_id, payload, at_utc)?
+                if capture.enabled {
+                    for event in run.trace { capture.trace.push(event.clone()) }
+                }
+                next.runs.push(move run)
+                check_size(next)?
+            }
+            .Advance { run_id, result } => {
+                let i = run_index(next, run_id)
+                if i >= next.runs.len() { fail .UnknownRun }
+                let .Some(def) = next.definition else { fail .InvalidDefinition }
+                let offset = next.runs[i].trace.len()
+                complete(mut next.runs[i], def, compile(def)?, result)?
+                if capture.enabled {
+                    for j in offset..next.runs[i].trace.len() { capture.trace.push(next.runs[i].trace[j].clone()) }
+                }
+                if next.runs.len() > 1 { check_size(next)? }
+            }
+        }
+    }
+    commit(state, move next)?
+}
+
+pub fn apply(state: Snapshot, base: u64, edits: Vec<Edit>) -> Mutation fails { Refusal } {
+    let capture = Capture {}
+    execute_edits(state, base, edits, mut capture)?
+}
+
+pub fn preview(state: Snapshot, edits: Vec<Edit>) -> Preview fails { Refusal } {
+    let capture = Capture { enabled: true }
+    let candidate = execute_edits(state, unsigned(state.tx)?, edits, mut capture)?
+    let findings = audit(candidate.state)?
+    Preview { audit: findings, diff: candidate.diff, state: candidate.state, trace: capture.trace }
+}
+
+pub fn transition(state: Snapshot, base: u64, target: Snapshot) -> Mutation fails { Refusal } {
+    let _ = validate(target)?
+    let next = target.clone()
+    next.tx = next_tx(state, base)?
+    commit(state, move next)?
+}

@@ -1,0 +1,285 @@
+namespace mayotray.calendar
+
+priv const TEST_HOUR_MS: i64 = 3600000
+
+priv fn query_date(year: i32, month: u8, day: u8) -> CivilDate { CivilDate { day, month, year } }
+
+priv fn query_local(y: i32, m: u8, d: u8, hour: u8 = 0, minute: u8 = 0) -> LocalDateTime {
+    LocalDateTime { date: query_date(y, m, d), hour, millisecond: 0, minute, second: 0 }
+}
+
+priv fn query_event(id: str, start: LocalDateTime, move rule: Option<str> = .None, zone: str = "UTC",
+    duration_ms: i64 = TEST_HOUR_MS, calendar: str = "work", busy: bool = true) -> Event {
+    Event {
+        busy, calendar_id: calendar.clone(), duration_ms, exdates: [], id: id.clone(), overrides: [],
+        policy: .First, rdates: [], rrule: rule, start, zone: zone.clone()
+    }
+}
+
+priv fn query_context() -> Context {
+    Context { clock_ms: 0, seed: 1, time_zone: "UTC", tz_version: "test-2024" }
+}
+
+priv fn query_state(events: Vec<Event>, extra: Vec<Edit> = []) -> Snapshot fails { CalendarError } {
+    let ctx = query_context()
+    let state = init(ctx)?
+    let edits: Vec<Edit> = [
+        .CreateCalendar { calendar: Calendar { id: "work", name: "Work" } },
+        .CreateCalendar { calendar: Calendar { id: "team", name: "Team" } }
+    ]
+    for item in extra { edits.push(item.clone()) }
+    for event in events { edits.push(.UpsertEvent { event: event.clone() }) }
+    apply(state, 0, ctx, edits)?.state
+}
+
+priv fn query_starts(state: Snapshot, first: LocalDateTime, last: LocalDateTime) -> Vec<i64> fails { CalendarError } {
+    expand(state, local_millis(first)?, local_millis(last)?)?.map { item => item.start_ms }
+}
+
+test "calendar monthly ordinals, set positions, inclusion, exclusion and moved instances interact" {
+    let original = query_local(2024, 3, 29, 9)
+    let moved = query_local(2024, 3, 30, 11)
+    let extra = query_local(2024, 3, 10, 9)
+    let start = query_local(2024, 1, 26, 9)
+    let event = query_event("series", start, .Some("FREQ=MONTHLY;COUNT=4;BYDAY=2MO,-1FR;BYSETPOS=-1"))
+    event.rdates = [extra, original]
+    event.exdates = [query_local(2024, 4, 26, 9)]
+    event.overrides = [
+        Override { recurrence_id: query_local(2024, 2, 23, 9), replacement: .None },
+        Override { recurrence_id: original, replacement: .Some(Replacement { start: moved, duration_ms: 1800000 }) }
+    ]
+    let state = query_state([event])?
+    let result = expand(state, local_millis(query_local(2024, 1, 1))?, local_millis(query_local(2024, 6, 1))?)?
+    assert result.map { x => x.start_ms } == [local_millis(start)?, local_millis(extra)?, local_millis(moved)?]
+    assert result[2].recurrence_id == original
+    assert result[2].end_ms - result[2].start_ms == 1800000
+}
+
+test "calendar matches positive ordinals, negative month days and yearly ordinal scope" {
+    let second_monday = query_event("month", query_local(2024, 1, 8, 9),
+        .Some("FREQ=MONTHLY;COUNT=3;BYDAY=2MO"))
+    let ends = query_event("ends", query_local(2024, 1, 31, 12),
+        .Some("FREQ=MONTHLY;COUNT=3;BYMONTHDAY=-1"))
+    let second_of_year = query_event("year", query_local(2024, 1, 8, 14),
+        .Some("FREQ=YEARLY;COUNT=2;BYDAY=2MO"))
+    let last_feb_monday = query_event("feb", query_local(2024, 2, 26, 16),
+        .Some("FREQ=YEARLY;COUNT=2;BYMONTH=2;BYDAY=-1MO"))
+    let state = query_state([second_monday, ends, second_of_year, last_feb_monday])?
+    assert query_starts(state, query_local(2024, 1, 1), query_local(2025, 3, 1))? == [
+        local_millis(query_local(2024, 1, 8, 9))?, local_millis(query_local(2024, 1, 8, 14))?,
+        local_millis(query_local(2024, 1, 31, 12))?, local_millis(query_local(2024, 2, 12, 9))?,
+        local_millis(query_local(2024, 2, 26, 16))?, local_millis(query_local(2024, 2, 29, 12))?,
+        local_millis(query_local(2024, 3, 11, 9))?, local_millis(query_local(2024, 3, 31, 12))?,
+        local_millis(query_local(2025, 1, 13, 14))?, local_millis(query_local(2025, 2, 24, 16))?
+    ]
+}
+
+test "calendar yearly recurrence skips non-leap years without spending COUNT" {
+    let event = query_event("leap", query_local(2096, 2, 29, 9), .Some("FREQ=YEARLY;COUNT=2"))
+    let state = query_state([event])?
+    assert query_starts(state, query_local(2096, 1, 1), query_local(2105, 1, 1))? == [
+        local_millis(query_local(2096, 2, 29, 9))?, local_millis(query_local(2104, 2, 29, 9))?
+    ]
+}
+
+test "calendar observes RFC 5545 alternate week starts and inclusive UTC UNTIL" {
+    let first = query_local(1997, 8, 5, 9)
+    let mon = query_event("mon", first, .Some("FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=MO"))
+    let sun = query_event("sun", first, .Some("RRULE:freq=weekly;interval=2;count=4;byday=tu,su;wkst=su"))
+    let low = query_local(1997, 8, 1)
+    let high = query_local(1997, 9, 1)
+    let m = query_state([mon])?
+    let s = query_state([sun])?
+    assert query_starts(m, low, high)? == [
+        local_millis(first)?, local_millis(query_local(1997, 8, 10, 9))?,
+        local_millis(query_local(1997, 8, 19, 9))?, local_millis(query_local(1997, 8, 24, 9))?
+    ]
+    assert query_starts(s, low, high)? == [
+        local_millis(first)?, local_millis(query_local(1997, 8, 17, 9))?,
+        local_millis(query_local(1997, 8, 19, 9))?, local_millis(query_local(1997, 8, 31, 9))?
+    ]
+    let fixed = query_event("fixed", query_local(2024, 3, 1, 9),
+        .Some("FREQ=DAILY;UNTIL=20240303T070000Z"), "+02:00")
+    assert query_starts(query_state([fixed])?, query_local(2024, 3, 1), query_local(2024, 3, 5))? == [
+        local_millis(query_local(2024, 3, 1, 7))?, local_millis(query_local(2024, 3, 2, 7))?,
+        local_millis(query_local(2024, 3, 3, 7))?
+    ]
+}
+
+test "calendar conflicts include an override moved before DTSTART" {
+    let early = query_local(2025, 1, 1, 9)
+    let start = query_local(2025, 1, 2, 9)
+    let proposed = query_event("meet", start)
+    proposed.overrides = [Override {
+        recurrence_id: start, replacement: .Some(Replacement { start: early, duration_ms: TEST_HOUR_MS })
+    }]
+    let state = query_state([query_event("busy", early)])?
+    let ms = local_millis(early)?
+    assert find_conflicts(state, proposed, local_millis(query_local(2025, 1, 3))?)? ==
+        [EventConflict { start_ms: ms, end_ms: ms + TEST_HOUR_MS, event_id: "busy" }]
+}
+
+test "calendar conflicts include RDATE even when the query ends before DTSTART" {
+    let early = query_local(2025, 1, 1, 9)
+    let proposed = query_event("meet", query_local(2025, 1, 2, 9))
+    proposed.rdates = [early]
+    let state = query_state([query_event("busy", early)])?
+    let ms = local_millis(early)?
+    assert find_conflicts(state, proposed, ms + 1800000)? ==
+        [EventConflict { start_ms: ms, end_ms: ms + 1800000, event_id: "busy" }]
+}
+
+test "calendar skips nonmembers and finds overrides whose original lies outside the window" {
+    let start = query_local(2024, 2, 25, 9)
+    let event = query_event("series", start, .Some("FREQ=DAILY;INTERVAL=2;COUNT=4"))
+    let destination = query_local(2024, 11, 3, 12)
+    event.overrides = [
+        Override {
+            recurrence_id: query_local(2024, 2, 27, 9),
+            replacement: .Some(Replacement { start: destination, duration_ms: TEST_HOUR_MS })
+        },
+        Override {
+            recurrence_id: query_local(2024, 2, 28, 9),
+            replacement: .Some(Replacement { start: destination, duration_ms: TEST_HOUR_MS })
+        }
+    ]
+    let state = query_state([event])?
+    let target = expand(state, local_millis(query_local(2024, 11, 3))?, local_millis(query_local(2024, 11, 4))?)?
+    assert target.len() == 1
+    assert target[0].recurrence_id == query_local(2024, 2, 27, 9)
+    assert target[0].start_ms == local_millis(destination)?
+    assert query_starts(state, query_local(2024, 2, 27), query_local(2024, 2, 28))?.is_empty()
+}
+
+priv fn query_tzif_block(mut bytes: std.bytes.Bytes, wide: bool) {
+    bytes.push_str("TZif2")
+    for _i in 0..15 { bytes.push_byte(0) }
+    for _i in 0..3 { bytes.push_u32_be(0) }
+    bytes.push_u32_be(2)
+    bytes.push_u32_be(2)
+    bytes.push_u32_be(8)
+    if wide {
+        bytes.push_u64_be(1710054000)
+        bytes.push_u64_be(1730613600)
+    } else {
+        bytes.push_u32_be(1710054000)
+        bytes.push_u32_be(1730613600)
+    }
+    bytes.push_byte(1)
+    bytes.push_byte(0)
+    bytes.push_u32_be(4294949296)
+    bytes.push_byte(0)
+    bytes.push_byte(0)
+    bytes.push_u32_be(4294952896)
+    bytes.push_byte(1)
+    bytes.push_byte(4)
+    bytes.push_str("EST")
+    bytes.push_byte(0)
+    bytes.push_str("EDT")
+    bytes.push_byte(0)
+}
+
+test "calendar pins recurring wall time across both DST changes and skips gaps without spending COUNT" {
+    let bytes = std.bytes.Bytes.new()
+    query_tzif_block(mut bytes, false)
+    query_tzif_block(mut bytes, true)
+    bytes.push_str("\nEST5EDT,M3.2.0,M11.1.0\n")
+    let zone = "America/New_York"
+    let spring = query_event("spring", query_local(2024, 3, 9, 9), .Some("FREQ=DAILY;COUNT=3"), zone)
+    let gap = query_event("gap", query_local(2024, 3, 9, 2, 30), .Some("FREQ=DAILY;COUNT=3"), zone)
+    let fall = query_event("fall", query_local(2024, 11, 2, 9), .Some("FREQ=DAILY;COUNT=3"), zone)
+    let state = query_state([spring, gap, fall], [
+        .RegisterZone { zone: ZoneRecord { id: zone.clone(), source: .Tzif { bytes: std.bytes.Bytes.into_vec(move bytes) } } }
+    ])?
+    assert query_starts(state, query_local(2024, 3, 9), query_local(2024, 3, 13))? == [
+        local_millis(query_local(2024, 3, 9, 7, 30))?, local_millis(query_local(2024, 3, 9, 14))?,
+        local_millis(query_local(2024, 3, 10, 13))?,
+        local_millis(query_local(2024, 3, 11, 6, 30))?, local_millis(query_local(2024, 3, 11, 13))?,
+        local_millis(query_local(2024, 3, 12, 6, 30))?
+    ]
+    assert query_starts(state, query_local(2024, 11, 2), query_local(2024, 11, 5))? == [
+        local_millis(query_local(2024, 11, 2, 13))?, local_millis(query_local(2024, 11, 3, 14))?,
+        local_millis(query_local(2024, 11, 4, 14))?
+    ]
+}
+
+test "calendar free busy clips, merges abutting blocks and ignores transparent or unselected events" {
+    let early = query_event("early", query_local(2024, 5, 1, 23, 30))
+    let a = query_event("a", query_local(2024, 5, 2, 3), .None, "UTC", 2 * TEST_HOUR_MS)
+    let b = query_event("b", query_local(2024, 5, 2, 4), .None, "UTC", 2 * TEST_HOUR_MS)
+    let c = query_event("c", query_local(2024, 5, 2, 6))
+    let d = query_event("d", query_local(2024, 5, 2, 8), .None, "UTC", TEST_HOUR_MS, "work", false)
+    let e = query_event("e", query_local(2024, 5, 2, 9), .None, "UTC", TEST_HOUR_MS, "team")
+    let state = query_state([early, a, b, c, d, e])?
+    let low = local_millis(query_local(2024, 5, 2))?
+    let high = low + 12 * TEST_HOUR_MS
+    let available = free_busy(state, ["work"], low, high, 3 * TEST_HOUR_MS)?
+    assert available.busy == [
+        Interval { start_ms: low, end_ms: low + TEST_HOUR_MS / 2 },
+        Interval { start_ms: low + 3 * TEST_HOUR_MS, end_ms: low + 7 * TEST_HOUR_MS }
+    ]
+    assert available.free == [Interval { start_ms: low + 7 * TEST_HOUR_MS, end_ms: high }]
+    assert free_busy(state, [], low, high, 0)?.free == [Interval { start_ms: low, end_ms: high }]
+}
+
+test "calendar conflicts report clipped half-open intersections across calendars without self conflicts" {
+    let proposed = query_event("same", query_local(2024, 5, 2, 9), .None, "UTC", 3 * TEST_HOUR_MS)
+    let a = query_event("left", query_local(2024, 5, 2, 8), .None, "UTC", 2 * TEST_HOUR_MS)
+    let b = query_event("right", query_local(2024, 5, 2, 11), .None, "UTC", 2 * TEST_HOUR_MS, "team")
+    let busy_right = query_event("abutting", query_local(2024, 5, 2, 12))
+    let free = query_event("transparent", query_local(2024, 5, 2, 9), .None, "UTC", TEST_HOUR_MS, "work", false)
+    let state = query_state([proposed.clone(), a, b, busy_right, free])?
+    let low = local_millis(proposed.start)?
+    let high = low + 3 * TEST_HOUR_MS
+    assert find_conflicts(state, proposed, high)? == [
+        EventConflict { event_id: "left", start_ms: low, end_ms: low + TEST_HOUR_MS },
+        EventConflict { event_id: "right", start_ms: low + 2 * TEST_HOUR_MS, end_ms: high }
+    ]
+}
+
+test "calendar business-day queries use named holidays and caller-configured weekdays" {
+    let first = query_date(2024, 7, 1)
+    let end = query_date(2024, 7, 8)
+    let state = query_state([], [
+        .DefineHolidaySet { holiday_set: HolidaySet { id: "US", dates: [query_date(2024, 7, 4)] } }
+    ])?
+    let work = BusinessSchedule { holiday_sets: ["US"], workweek: [.Mo, .Tu, .We, .Th, .Fr] }
+    assert business_days(state, work, first, end)? == 4
+    assert add_business_days(state, work, query_date(2024, 7, 3), 1)? == query_date(2024, 7, 5)
+    assert add_business_days(state, work, end, -2)? == query_date(2024, 7, 3)
+    assert add_business_days(state, work, query_date(2024, 7, 6), 0)? == query_date(2024, 7, 6)
+    let weekend = BusinessSchedule { holiday_sets: [], workweek: [.Sa, .Su] }
+    assert business_days(state, weekend, first, end)? == 2
+    let missing = BusinessSchedule { holiday_sets: ["unknown"], workweek: [.Mo] }
+    assert (try business_days(state, missing, first, end)) is .Err(CalendarError.InvalidSchedule)
+}
+
+test "calendar rejects malformed recurrence rules and refuses oversized queries without partial results" {
+    for text in [
+        "COUNT=1", "FREQ=HOURLY", "FREQ=DAILY;FREQ=WEEKLY", "FREQ=DAILY;",
+        "FREQ=DAILY;COUNT=0", "FREQ=DAILY;COUNT=1;UNTIL=20240101T020304Z",
+        "FREQ=WEEKLY;BYMONTHDAY=-1", "FREQ=DAILY;BYDAY=2MO", "FREQ=DAILY;BYSETPOS=2",
+        "FREQ=YEARLY;UNTIL=21000229T020304Z", "FREQ=YEARLY;UNTIL=20240101T020304",
+        "FREQ=MONTHLY;BYDAY=-0FR", "FREQ=MONTHLY;BYMONTH=13", "FREQ=MONTHLY;BYMONTHDAY=-32",
+        "FREQ=MONTHLY;BYMONTHDAY=001",
+        "FREQ=MONTHLY;BYDAY=🌞"
+    ] {
+        assert (try parse_rrule(text)) is .Err(CalendarError.InvalidRule)
+    }
+    let state = query_state([])?
+    assert (try expand(state, std.i64.MIN, std.i64.MAX)) is .Err(CalendarError.LimitExceeded)
+    assert (try expand(state, 5, 5)) is .Err(CalendarError.InvalidRequest)
+    let events: Vec<Event> = []
+    for n in 0..11 {
+        events.push(query_event("event-$n", query_local(2024, 1, 1, 9), .Some("FREQ=DAILY;COUNT=1000")))
+    }
+    let dense = query_state(events)?
+    let end = local_millis(query_local(2027, 1, 1))?
+    assert (try expand(dense, local_millis(query_local(2024, 1, 1))?, end)) is .Err(CalendarError.LimitExceeded)
+    let rule = parse_rrule("FREQ=DAILY;COUNT=10")?
+    let zone = builtin_zone("UTC").get()?
+    let day = days_from_civil(query_date(2024, 1, 1))?
+    let work: u64 = 1
+    let event = query_event("limited", query_local(2024, 1, 1))
+    assert (try rule_occurrences(rule, event, zone, day, day + 3, mut work)) is .Err(CalendarError.LimitExceeded)
+}

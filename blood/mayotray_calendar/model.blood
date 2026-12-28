@@ -1,0 +1,210 @@
+namespace mayotray.calendar
+
+pub const ENGINE: str = "mayotray.calendar/1"
+pub const SCHEMA: u32 = 1
+pub const SNAPSHOT_LIMIT: u64 = 2097152
+pub const EDIT_LIMIT: u64 = 4096
+pub const CALENDAR_LIMIT: u64 = 256
+pub const EVENT_LIMIT: u64 = 4096
+pub const HOLIDAY_SET_LIMIT: u64 = 256
+pub const DATE_LIST_LIMIT: u64 = 4096
+pub const EXCEPTION_LIMIT: u64 = 1024
+pub const ZONE_LIMIT: u64 = 64
+pub const TZIF_LIMIT: u64 = 65536
+pub const MAX_OCCURRENCES: u64 = 10000
+pub const MAX_WINDOW_MS: i64 = 316224000000
+pub const MAX_DURATION_MS: i64 = 316224000000
+pub const MAX_QUERY_WORK: u64 = 1000000
+pub const DAY_MS: i64 = 86400000
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CivilDate { pub day: u8, pub month: u8, pub year: i32 }
+
+impl Ord for CivilDate {
+    fn cmp(a: CivilDate, b: CivilDate) -> Ordering {
+        Ord.cmp(a.year, b.year).then(Ord.cmp(a.month, b.month)).then(Ord.cmp(a.day, b.day))
+    }
+    fn unordered(_value: CivilDate) -> bool { false }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LocalDateTime {
+    pub date: CivilDate
+    pub hour: u8
+    pub millisecond: u16
+    pub minute: u8
+    pub second: u8
+}
+
+impl Ord for LocalDateTime {
+    fn cmp(a: LocalDateTime, b: LocalDateTime) -> Ordering {
+        Ord.cmp(a.date, b.date).then(Ord.cmp(a.hour, b.hour)).then(Ord.cmp(a.minute, b.minute))
+            .then(Ord.cmp(a.second, b.second)).then(Ord.cmp(a.millisecond, b.millisecond))
+    }
+    fn unordered(_value: LocalDateTime) -> bool { false }
+}
+
+@derive(Copy, Eq, Ord, Show, std.Json)
+@std.Json(rename_all: "lowercase", deny_unknown_fields)
+pub enum Weekday { Mo, Tu, We, Th, Fr, Sa, Su }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase", deny_unknown_fields)
+pub enum LocalPolicy { First, Second, Reject }
+
+@derive(Eq, Show)
+pub struct Context { pub clock_ms: i64, pub seed: u64, pub time_zone: str, pub tz_version: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Calendar { pub id: str, pub name: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct HolidaySet { pub dates: Vec<CivilDate>, pub id: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct BusinessSchedule { pub holiday_sets: Vec<str>, pub workweek: Vec<Weekday> }
+
+@derive(Eq, Show)
+pub enum ZoneSource { Fixed { offset: str }, Tzif { bytes: Vec<u8> } }
+
+@derive(Eq, Show)
+pub struct ZoneRecord { pub id: str, pub source: ZoneSource }
+
+@derive(Copy, Eq, Show)
+pub struct Replacement { pub duration_ms: i64, pub start: LocalDateTime }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase", deny_unknown_fields)
+pub enum GapPolicy { Skip, Shift }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct StateAssertion {
+    pub priority: i32 = 0
+    pub set: Map<str, str>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Solar {
+    pub at: str
+    @std.Json(omit_empty) pub duration_minutes: Option<i32> = .None
+    pub lat: str
+    pub lon: str
+    pub offset_minutes: i32 = 0
+}
+
+@derive(Eq, Show)
+pub struct Override {
+    pub recurrence_id: LocalDateTime
+    pub replacement: Option<Replacement>
+    pub state: Option<StateAssertion> = .None
+}
+
+@derive(Eq, Show)
+pub struct Event {
+    pub busy: bool
+    pub calendar_id: str
+    pub categories: Vec<str> = []
+    pub duration_ms: i64
+    pub exdates: Vec<LocalDateTime>
+    pub gap: GapPolicy = .Skip
+    pub id: str
+    pub overrides: Vec<Override>
+    pub policy: LocalPolicy
+    pub rdates: Vec<LocalDateTime>
+    pub rrule: Option<str>
+    pub solar: Option<Solar> = .None
+    pub start: LocalDateTime
+    pub state: Option<StateAssertion> = .None
+    pub tentative: bool = false
+    pub title: str = ""
+    pub zone: str
+}
+
+@derive(Eq, Show)
+pub struct Snapshot {
+    pub calendars: Vec<Calendar>
+    pub ctx: Context
+    pub engine: str
+    pub events: Vec<Event>
+    pub holiday_sets: Vec<HolidaySet>
+    pub schema: u32
+    pub tx: u64
+    pub zones: Vec<ZoneRecord>
+}
+
+@derive(Eq, Show)
+pub enum Edit {
+    CreateCalendar { calendar: Calendar }
+    DeleteCalendar { calendar_id: str }
+    UpsertEvent { event: Event }
+    DeleteEvent { event_id: str }
+    AddException { event_id: str, recurrence_id: LocalDateTime }
+    OverrideOccurrence { event_id: str, instance: Override }
+    DefineHolidaySet { holiday_set: HolidaySet }
+    RegisterZone { zone: ZoneRecord }
+}
+
+@derive(Eq, Show)
+pub struct Change<T> { pub after: Option<T>, pub before: Option<T>, pub id: str }
+
+@derive(Eq, Show)
+pub struct MutationDiff {
+    pub base_tx: u64
+    pub changed_calendars: Vec<Change<Calendar>>
+    pub changed_events: Vec<Change<Event>>
+    pub changed_holiday_sets: Vec<Change<HolidaySet>>
+    pub tx: u64
+    pub v: u32
+}
+
+@derive(Eq, Show)
+pub struct Mutation { pub diff: MutationDiff, pub state: Snapshot }
+
+@derive(Copy, Eq, Show)
+pub struct Interval { pub end_ms: i64, pub start_ms: i64 }
+
+@derive(Eq, Show)
+pub struct Occurrence {
+    pub busy: bool
+    pub calendar_id: str
+    pub end_ms: i64
+    pub event_id: str
+    pub recurrence_id: LocalDateTime
+    pub start_ms: i64
+}
+
+@derive(Eq, Show)
+pub struct Availability { pub busy: Vec<Interval>, pub free: Vec<Interval> }
+
+@derive(Eq, Show)
+pub struct EventConflict {
+    pub end_ms: i64
+    pub event_id: str
+    pub start_ms: i64
+}
+
+@derive(Eq, Show)
+pub enum CalendarError {
+    InvalidRequest
+    UnsupportedVersion
+    EngineMismatch
+    InvalidSnapshot
+    InvalidContext
+    InvalidDate
+    InvalidZone
+    InvalidRule
+    InvalidEvent
+    InvalidSchedule
+    AmbiguousLocalTime
+    NonexistentLocalTime
+    LimitExceeded
+    InvalidEdit { edit_index: u32, reason: str }
+    Conflict { head_tx: u64 }
+}

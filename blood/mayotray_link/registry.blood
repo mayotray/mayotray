@@ -1,0 +1,335 @@
+namespace mayotray.link
+
+pub fn empty_registry() -> LinkRegistry { LinkRegistry { cursors: [], links: [], schema: SCHEMA } }
+
+priv fn valid_id(id: str, limit: u64 = 85) -> bool {
+    if id.is_empty() || id.len() > limit { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !(ascii_lower(c) || c >= 'A' && c <= 'Z' || ascii_digit(c) || c is '-' | '_') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_digest(digest: str) -> bool {
+    if digest.len() != 64 { return false }
+    for i in 0..64 {
+        let c = digest.byte(i)
+        if !(ascii_digit(c) || c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+priv fn valid_revision(revision: Revision) -> bool {
+    valid_digest(revision.digest) && valid_text(revision.engine, 128)
+}
+
+priv fn valid_reason(reason: str) -> bool { valid_text(reason, 512) }
+
+priv fn validate_link(link: LinkSpec) fails { LinkRefusal } {
+    if !valid_id(link.id) || !valid_endpoint(link.source) || !valid_endpoint(link.target) ||
+        !link.transform.is_empty() && !valid_text(link.transform, 256) {
+        fail .InvalidLink { link_id: if valid_id(link.id) { link.id.clone() } else { "" } }
+    }
+}
+
+priv fn link_position(links: [LinkSpec], id: str) -> u64 {
+    let lo: u64 = 0
+    let hi = links.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if links[mid].id < id { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn cursor_position(cursors: Vec<LinkCursor>, id: str) -> u64 {
+    let lo: u64 = 0
+    let hi = cursors.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if cursors[mid].link_id < id { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn validate_shape(registry: LinkRegistry) fails { LinkRefusal } {
+    if registry.schema != SCHEMA { fail .UnsupportedVersion }
+    if registry.links.len() > LINK_LIMIT || registry.cursors.len() > LINK_LIMIT {
+        fail .LimitExceeded
+    }
+    for i in 0..registry.links.len() {
+        let link = registry.links[i]
+        validate_link(link)?
+        if link.source.element != canonical_element(link.source.element) ||
+            link.target.element != canonical_element(link.target.element) ||
+            i > 0 && registry.links[i - 1].id >= link.id { fail .InvalidRegistry }
+    }
+    let link_index: u64 = 0
+    for i in 0..registry.cursors.len() {
+        let cursor = registry.cursors[i]
+        if i > 0 && registry.cursors[i - 1].link_id >= cursor.link_id { fail .InvalidRegistry }
+        while link_index < registry.links.len() && registry.links[link_index].id < cursor.link_id {
+            link_index += 1
+        }
+        if link_index == registry.links.len() || registry.links[link_index].id != cursor.link_id ||
+            cursor.last_applied.is_none() && cursor.observed_through.is_none() && cursor.retry.is_none() {
+            fail .InvalidRegistry
+        }
+        if cursor.last_applied is .Some(last) && !valid_applied(last) { fail .InvalidRegistry }
+        if cursor.observed_through is .Some(observed) {
+            if !valid_revision(observed) { fail .InvalidRegistry }
+            if cursor.last_applied is .Some(last) && (observed.tx < last.source_rev.tx ||
+                observed.tx == last.source_rev.tx && observed != last.source_rev) { fail .InvalidRegistry }
+        }
+        if cursor.retry is .Some(retry) {
+            if !valid_revision(retry.source_rev) || !valid_reason(retry.reason) ||
+                retry.attempts == 0 || retry.attempts > MAX_RETRIES ||
+                retry.attempts == MAX_RETRIES && !retry.dead_letter { fail .InvalidRegistry }
+            if coverage(cursor) is .Some(tx) && tx >= retry.source_rev.tx { fail .InvalidRegistry }
+        }
+    }
+}
+
+priv fn feeds(upstream: LinkSpec, downstream: LinkSpec) -> bool {
+    upstream.target.doc == downstream.source.doc &&
+        canonical_overlaps(upstream.target.element, downstream.source.element)
+}
+
+priv fn cycle_path(links: Vec<LinkSpec>, remaining: Vec<u32>) -> Vec<str> {
+    let at: u64 = 0
+    while remaining[at] == 0 { at += 1 }
+    let seen: Vec<Option<u64>> = std.Vec.filled(links.len(), .None)
+    let walk: Vec<u64> = []
+    while seen[at].is_none() {
+        seen[at] = .Some(walk.len())
+        walk.push(at)
+        for pred in 0..links.len() {
+            if remaining[pred] > 0 && feeds(links[pred], links[at]) {
+                at = pred
+                break
+            }
+        }
+    }
+    let start = seen[at] ?? 0
+    let path: Vec<str> = [links[at].id.clone()]
+    let i = walk.len()
+    while i > start {
+        i -= 1
+        path.push(links[walk[i]].id.clone())
+    }
+    path
+}
+
+priv fn topological_order(links: Vec<LinkSpec>, selected: Vec<bool>) -> Vec<u64> fails { LinkRefusal } {
+    let indegree = std.Vec.filled(links.len(), 0u32)
+    let pending = std.Vec.filled(links.len(), false)
+    let count: u64 = 0
+    for i in 0..links.len() {
+        if !links[i].enabled { continue }
+        pending[i] = true
+        count += 1
+        for j in 0..links.len() {
+            if links[j].enabled && feeds(links[i], links[j]) { indegree[j] += 1 }
+        }
+    }
+    let order: Vec<u64> = []
+    while order.len() < count {
+        let next = links.len()
+        for i in 0..links.len() {
+            if !pending[i] || indegree[i] != 0 { continue }
+            if selected.is_empty() || !selected[i] {
+                next = i
+                break
+            }
+            if next == links.len() { next = i }
+        }
+        if next == links.len() { fail .CycleDetected { path: cycle_path(links, indegree) } }
+        pending[next] = false
+        order.push(next)
+        for i in 0..links.len() {
+            if pending[i] && feeds(links[next], links[i]) { indegree[i] -= 1 }
+        }
+    }
+    order
+}
+
+priv struct CycleIndex {
+    first: Map<str, u64> = Map.new()
+    next: Vec<Option<u64>> = []
+}
+
+@derive(Copy)
+priv struct Visit { at: u64, candidate: Option<u64> }
+
+priv fn CycleIndex.extend(mut index: CycleIndex, links: Vec<LinkSpec>) fails { LinkRefusal } {
+    let start = index.next.len()
+    if start == links.len() { return }
+    for i in start..links.len() {
+        let link = links[i]
+        index.next.push(index.first.lookup(link.source.doc))
+        if link.enabled { index.first.insert(link.source.doc.clone(), i) }
+    }
+    if links.len() == start + 1 && !index.first.contains(links[start].target.doc) { return }
+    let active = std.Vec.filled(links.len(), false)
+    let done = std.Vec.filled(links.len(), false)
+    let stack: Vec<Visit> = []
+    for root in start..links.len() {
+        if !links[root].enabled || done[root] || !index.first.contains(links[root].target.doc) { continue }
+        active[root] = true
+        stack.push(Visit { at: root, candidate: index.first.lookup(links[root].target.doc) })
+        while !stack.is_empty() {
+            let top = stack.len() - 1
+            let at = stack[top].at
+            let .Some(i) = stack[top].candidate else {
+                active[at] = false
+                done[at] = true
+                let _ = stack.pop() catch { _ => fail .InvalidRegistry }
+                continue
+            }
+            stack[top].candidate = index.next[i]
+            if done[i] || !feeds(links[at], links[i]) { continue }
+            if active[i] {
+                let sorted = links.clone()
+                sorted.sort_by { a, b => a.id.cmp(b.id) }
+                let _ = topological_order(sorted, [])?
+                fail .InvalidRegistry
+            }
+            active[i] = true
+            stack.push(Visit { at: i, candidate: index.first.lookup(links[i].target.doc) })
+        }
+    }
+}
+
+pub fn validate_registry(registry: LinkRegistry, dependencies: Vec<Dependency> = []) fails { LinkRefusal } {
+    validate_shape(registry)?
+    let index = CycleIndex {}
+    index.extend(registry.links)?
+    check_dependencies(registry.links, dependencies, mut index)?
+}
+
+priv fn check_dependencies(links: Vec<LinkSpec>, dependencies: Vec<Dependency>, mut index: CycleIndex)
+    fails { LinkRefusal } {
+    if dependencies.is_empty() { return }
+    if dependencies.len() > LINK_LIMIT { fail .LimitExceeded }
+    let graph = links.clone()
+    for i in 0..dependencies.len() {
+        let dep = dependencies[i]
+        if !valid_doc(dep.doc) || !valid_element(dep.input) || !valid_element(dep.output) { fail .InvalidRequest }
+        graph.push(LinkSpec {
+            enabled: true, id: "~$i", mode: .Push, transform: "",
+            source: Endpoint { doc: dep.doc.clone(), element: canonical_element(dep.input) },
+            target: Endpoint { doc: dep.doc.clone(), element: canonical_element(dep.output) }
+        })
+    }
+    index.extend(graph)?
+}
+
+pub fn add_link(registry: LinkRegistry, link: LinkSpec, dependencies: Vec<Dependency> = [])
+    -> LinkRegistry fails { LinkRefusal } {
+    let builder = RegistryBuilder.new(registry)?
+    let next = RegistryBuilder.add(move builder, link)?
+    RegistryBuilder.finish(move next, dependencies)?
+}
+
+pub fn add_links(registry: LinkRegistry, links: Vec<LinkSpec>, dependencies: Vec<Dependency> = [])
+    -> LinkRegistry fails { LinkRefusal } {
+    if links.len() > LINK_LIMIT { fail .LimitExceeded }
+    let builder = RegistryBuilder.new(registry)?
+    for link in links { builder.append(link)? }
+    builder.index.extend(builder.state.links)?
+    RegistryBuilder.finish(move builder, dependencies)?
+}
+
+pub struct RegistryBuilder {
+    state: LinkRegistry
+    original: u64
+    ids: Set<str>
+    index: CycleIndex
+}
+
+pub fn RegistryBuilder.new(registry: LinkRegistry) -> RegistryBuilder fails { LinkRefusal } {
+    validate_shape(registry)?
+    let index = CycleIndex {}
+    index.extend(registry.links)?
+    RegistryBuilder { state: registry.clone(), original: registry.links.len(), ids: Set.new(), index }
+}
+
+priv fn RegistryBuilder.append(mut builder: RegistryBuilder, link: LinkSpec) fails { LinkRefusal } {
+    validate_link(link)?
+    let at = link_position(builder.state.links[..builder.original], link.id)
+    if at < builder.original && builder.state.links[at].id == link.id || !builder.ids.insert(link.id.clone()) {
+        fail .DuplicateLink { link_id: link.id.clone() }
+    }
+    if builder.state.links.len() >= LINK_LIMIT { fail .LimitExceeded }
+    builder.state.links.push(LinkSpec {
+        enabled: link.enabled, id: link.id.clone(), mode: link.mode,
+        source: canonical_endpoint(link.source), target: canonical_endpoint(link.target),
+        transform: link.transform.clone()
+    })
+}
+
+pub fn RegistryBuilder.add(move builder: RegistryBuilder, link: LinkSpec) -> RegistryBuilder fails { LinkRefusal } {
+    builder.append(link)?
+    builder.index.extend(builder.state.links)?
+    builder
+}
+
+pub fn RegistryBuilder.finish(move builder: RegistryBuilder, dependencies: Vec<Dependency> = [])
+    -> LinkRegistry fails { LinkRefusal } {
+    check_dependencies(builder.state.links, dependencies, mut builder.index)?
+    for i in builder.original..builder.state.links.len() {
+        if i > 0 && builder.state.links[i - 1].id > builder.state.links[i].id {
+            builder.state.links.sort_by { a, b => a.id.cmp(b.id) }
+            break
+        }
+    }
+    builder.state
+}
+
+priv fn known_link(registry: LinkRegistry, id: str) -> u64 fails { LinkRefusal } {
+    if !valid_id(id) { fail .InvalidRequest }
+    let at = link_position(registry.links, id)
+    if at == registry.links.len() || registry.links[at].id != id {
+        fail .UnknownLink { link_id: id.clone() }
+    }
+    at
+}
+
+pub fn remove_link(registry: LinkRegistry, id: str) -> LinkRegistry fails { LinkRefusal } {
+    validate_registry(registry)?
+    let at = known_link(registry, id)?
+    let next = registry.clone()
+    let _ = next.links.try_remove(at)
+    let cursor = cursor_position(next.cursors, id)
+    if cursor < next.cursors.len() && next.cursors[cursor].link_id == id {
+        let _ = next.cursors.try_remove(cursor)
+    }
+    next
+}
+
+pub fn set_enabled(registry: LinkRegistry, id: str, enabled: bool, dependencies: Vec<Dependency> = [])
+    -> LinkRegistry fails { LinkRefusal } {
+    validate_registry(registry)?
+    let at = known_link(registry, id)?
+    let next = registry.clone()
+    next.links[at].enabled = enabled
+    if enabled && !registry.links[at].enabled || !dependencies.is_empty() {
+        validate_registry(next, dependencies)?
+    }
+    next
+}
+
+pub fn links_from(registry: LinkRegistry, doc: str) -> Vec<LinkSpec> fails { LinkRefusal } {
+    if !valid_doc(doc) { fail .InvalidRequest }
+    validate_registry(registry)?
+    registry.links.filter { link => link.source.doc == doc }
+}
+
+pub fn links_to(registry: LinkRegistry, doc: str) -> Vec<LinkSpec> fails { LinkRefusal } {
+    if !valid_doc(doc) { fail .InvalidRequest }
+    validate_registry(registry)?
+    registry.links.filter { link => link.target.doc == doc }
+}

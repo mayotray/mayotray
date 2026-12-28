@@ -1,0 +1,1878 @@
+[
+  {
+    "name": "mayotray.sheet.inspect",
+    "description": "Validate the snapshot with SheetKit.validate, then summarize sparse stored cells, formulas and occupied dimensions per sheet. Page the sheet summaries in workbook order; dimensions are maxima of stored coordinates.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "additionalProperties": false,
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":4096},
+                "at": {
+                  "type": "object",
+                  "properties": {"kind":{"enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":1024}},
+                  "required": ["kind","id"],
+                  "additionalProperties": false
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":1024}
+              },
+              "required": ["kind","document","at","proofRef"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Addr": {
+          "type": "object",
+          "properties": {
+            "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+            "row": {"type":"integer","minimum":1,"maximum":1048576},
+            "col": {"type":"integer","minimum":1,"maximum":16384}
+          },
+          "required": ["sheetId","row","col"],
+          "additionalProperties": false
+        },
+        "Value": {
+          "oneOf": [
+            {"type":"array","prefixItems":[{"const":"blank"}],"items":false,"minItems":1,"maxItems":1},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"boolean"},{"type":"boolean"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"text"},{"type":"string","minLength":0,"maxLength":32767}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {"const":"error"},
+                {
+                  "enum": [
+                    "#REF!",
+                    "#NAME?",
+                    "#VALUE!",
+                    "#DIV/0!",
+                    "#N/A",
+                    "#NUM!",
+                    "#ERROR!",
+                    "#N/IMPL!",
+                    "#SPILL!",
+                    "#CALC!",
+                    "#CIRC!",
+                    "#NULL!"
+                  ]
+                }
+              ],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"number"},{"type":"string","pattern":"^[0-9a-f]{16}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "Sheet": {
+          "type": "object",
+          "properties": {
+            "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+            "name": {"type":"string","pattern":"^[^\\\\/*?:\\[\\]]{1,31}$"}
+          },
+          "required": ["sheetId","name"],
+          "additionalProperties": false
+        },
+        "Name": {
+          "type": "object",
+          "properties": {"name":{"type":"string","minLength":1},"formula":{"type":"string","minLength":1}},
+          "required": ["name","formula"],
+          "additionalProperties": false
+        },
+        "Cell": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+                "row": {"type":"integer","minimum":1,"maximum":1048576},
+                "col": {"type":"integer","minimum":1,"maximum":16384},
+                "kind": {"enum":["literal","formula"]},
+                "input": {"type":"string","minLength":1},
+                "value": {"$ref":"#/$defs/Value"},
+                "anchor": {"type":"null"}
+              },
+              "required": ["sheetId","row","col","kind","input","value","anchor"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+                "row": {"type":"integer","minimum":1,"maximum":1048576},
+                "col": {"type":"integer","minimum":1,"maximum":16384},
+                "kind": {"const":"spill"},
+                "input": {"type":"null"},
+                "value": {"$ref":"#/$defs/Value"},
+                "anchor": {"$ref":"#/$defs/Addr"}
+              },
+              "required": ["sheetId","row","col","kind","input","value","anchor"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Spill": {
+          "type": "object",
+          "properties": {
+            "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+            "row": {"type":"integer","minimum":1,"maximum":1048576},
+            "col": {"type":"integer","minimum":1,"maximum":16384},
+            "height": {"type":"integer","minimum":1,"maximum":1048576},
+            "width": {"type":"integer","minimum":1,"maximum":16384}
+          },
+          "required": ["sheetId","row","col","height","width"],
+          "additionalProperties": false
+        },
+        "Context": {
+          "type": "object",
+          "properties": {
+            "clockMs": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,18})$"},
+            "timeZone": {"type":"string","pattern":"^(?:[A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+)*|[+−-][0-9]{2}(?::?[0-9]{2})?)$"},
+            "tzVersion": {"const":"2026e"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"],
+          "additionalProperties": false
+        },
+        "Snapshot": {
+          "type": "object",
+          "properties": {
+            "schema": {"const":1},
+            "engine": {"const":"mayotray.sheet/1"},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "calcTx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "ctx": {"$ref":"#/$defs/Context"},
+            "locale": {"const":"en"},
+            "dateSystem": {"const":"1900"},
+            "sheets": {"type":"array","items":{"$ref":"#/$defs/Sheet"},"minItems":1},
+            "names": {"type":"array","items":{"$ref":"#/$defs/Name"}},
+            "cells": {"type":"array","items":{"$ref":"#/$defs/Cell"}},
+            "spills": {"type":"array","items":{"$ref":"#/$defs/Spill"}}
+          },
+          "required": ["schema","engine","tx","calcTx","ctx","locale","dateSystem","sheets","names","cells","spills"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "calcTx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "cells": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "formulas": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "names": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "spills": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+              "name": {"type":"string","pattern":"^[^\\\\/*?:\\[\\]]{1,31}$"},
+              "height": {"type":"integer","minimum":0,"maximum":1048576},
+              "width": {"type":"integer","minimum":0,"maximum":16384},
+              "cells": {"type":"integer","minimum":0,"maximum":9007199254740991},
+              "formulas": {"type":"integer","minimum":0,"maximum":9007199254740991}
+            },
+            "required": ["sheetId","name","height","width","cells","formulas"],
+            "additionalProperties": false
+          },
+          "maxItems": 256
+        }
+      },
+      "required": ["tx","calcTx","cells","formulas","names","spills","total","omitted","rows"],
+      "additionalProperties": false
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.sheet.audit",
+    "description": "Run SheetKit.validate and SheetKit.integrity and inspect every stored value for a tagged calculation error. Clean status covers the whole snapshot; page errors followed by cycle members grouped by cycle index. Return a structured SDK refusal if validation or integrity refuses.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "additionalProperties": false,
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":4096},
+                "at": {
+                  "type": "object",
+                  "properties": {"kind":{"enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":1024}},
+                  "required": ["kind","id"],
+                  "additionalProperties": false
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":1024}
+              },
+              "required": ["kind","document","at","proofRef"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Addr": {
+          "type": "object",
+          "properties": {
+            "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+            "row": {"type":"integer","minimum":1,"maximum":1048576},
+            "col": {"type":"integer","minimum":1,"maximum":16384}
+          },
+          "required": ["sheetId","row","col"],
+          "additionalProperties": false
+        },
+        "Value": {
+          "oneOf": [
+            {"type":"array","prefixItems":[{"const":"blank"}],"items":false,"minItems":1,"maxItems":1},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"boolean"},{"type":"boolean"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"text"},{"type":"string","minLength":0,"maxLength":32767}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {"const":"error"},
+                {
+                  "enum": [
+                    "#REF!",
+                    "#NAME?",
+                    "#VALUE!",
+                    "#DIV/0!",
+                    "#N/A",
+                    "#NUM!",
+                    "#ERROR!",
+                    "#N/IMPL!",
+                    "#SPILL!",
+                    "#CALC!",
+                    "#CIRC!",
+                    "#NULL!"
+                  ]
+                }
+              ],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"number"},{"type":"string","pattern":"^[0-9a-f]{16}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "Sheet": {
+          "type": "object",
+          "properties": {
+            "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+            "name": {"type":"string","pattern":"^[^\\\\/*?:\\[\\]]{1,31}$"}
+          },
+          "required": ["sheetId","name"],
+          "additionalProperties": false
+        },
+        "Name": {
+          "type": "object",
+          "properties": {"name":{"type":"string","minLength":1},"formula":{"type":"string","minLength":1}},
+          "required": ["name","formula"],
+          "additionalProperties": false
+        },
+        "Cell": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+                "row": {"type":"integer","minimum":1,"maximum":1048576},
+                "col": {"type":"integer","minimum":1,"maximum":16384},
+                "kind": {"enum":["literal","formula"]},
+                "input": {"type":"string","minLength":1},
+                "value": {"$ref":"#/$defs/Value"},
+                "anchor": {"type":"null"}
+              },
+              "required": ["sheetId","row","col","kind","input","value","anchor"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+                "row": {"type":"integer","minimum":1,"maximum":1048576},
+                "col": {"type":"integer","minimum":1,"maximum":16384},
+                "kind": {"const":"spill"},
+                "input": {"type":"null"},
+                "value": {"$ref":"#/$defs/Value"},
+                "anchor": {"$ref":"#/$defs/Addr"}
+              },
+              "required": ["sheetId","row","col","kind","input","value","anchor"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Spill": {
+          "type": "object",
+          "properties": {
+            "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+            "row": {"type":"integer","minimum":1,"maximum":1048576},
+            "col": {"type":"integer","minimum":1,"maximum":16384},
+            "height": {"type":"integer","minimum":1,"maximum":1048576},
+            "width": {"type":"integer","minimum":1,"maximum":16384}
+          },
+          "required": ["sheetId","row","col","height","width"],
+          "additionalProperties": false
+        },
+        "Context": {
+          "type": "object",
+          "properties": {
+            "clockMs": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,18})$"},
+            "timeZone": {"type":"string","pattern":"^(?:[A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+)*|[+−-][0-9]{2}(?::?[0-9]{2})?)$"},
+            "tzVersion": {"const":"2026e"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"],
+          "additionalProperties": false
+        },
+        "Snapshot": {
+          "type": "object",
+          "properties": {
+            "schema": {"const":1},
+            "engine": {"const":"mayotray.sheet/1"},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "calcTx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "ctx": {"$ref":"#/$defs/Context"},
+            "locale": {"const":"en"},
+            "dateSystem": {"const":"1900"},
+            "sheets": {"type":"array","items":{"$ref":"#/$defs/Sheet"},"minItems":1},
+            "names": {"type":"array","items":{"$ref":"#/$defs/Name"}},
+            "cells": {"type":"array","items":{"$ref":"#/$defs/Cell"}},
+            "spills": {"type":"array","items":{"$ref":"#/$defs/Spill"}}
+          },
+          "required": ["schema","engine","tx","calcTx","ctx","locale","dateSystem","sheets","names","cells","spills"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "$ref": "#/$defs/Audit",
+      "$defs": {
+        "Addr": {
+          "type": "object",
+          "properties": {
+            "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+            "row": {"type":"integer","minimum":1,"maximum":1048576},
+            "col": {"type":"integer","minimum":1,"maximum":16384}
+          },
+          "required": ["sheetId","row","col"],
+          "additionalProperties": false
+        },
+        "Refusal": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "enum": [
+                "InvalidRequest",
+                "UnsupportedVersion",
+                "InvalidContext",
+                "EngineMismatch",
+                "Conflict",
+                "InvalidEdit",
+                "FormulaNestingExceeded",
+                "LimitExceeded",
+                "CapabilityNotInstalled"
+              ]
+            },
+            "details": {
+              "type": "object",
+              "properties": {
+                "headTx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+                "editIndex": {"type":"integer","minimum":0,"maximum":4095},
+                "requiredTier": {"enum":["tier1_table","tier2_finance","tier3_full"]}
+              },
+              "additionalProperties": false
+            }
+          },
+          "required": ["code","details"],
+          "additionalProperties": false
+        },
+        "Audit": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+                "clean": {"type":"boolean"},
+                "errorCells": {"type":"integer","minimum":0,"maximum":9007199254740991},
+                "cycleGroups": {"type":"integer","minimum":0,"maximum":9007199254740991},
+                "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+                "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+                "rows": {
+                  "type": "array",
+                  "items": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "kind": {"const":"cellError"},
+                          "address": {"$ref":"#/$defs/Addr"},
+                          "value": {
+                            "type": "array",
+                            "prefixItems": [
+                              {"const":"error"},
+                              {
+                                "enum": [
+                                  "#REF!",
+                                  "#NAME?",
+                                  "#VALUE!",
+                                  "#DIV/0!",
+                                  "#N/A",
+                                  "#NUM!",
+                                  "#ERROR!",
+                                  "#N/IMPL!",
+                                  "#SPILL!",
+                                  "#CALC!",
+                                  "#CIRC!",
+                                  "#NULL!"
+                                ]
+                              }
+                            ],
+                            "items": false,
+                            "minItems": 2,
+                            "maxItems": 2
+                          }
+                        },
+                        "required": ["kind","address","value"],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "kind": {"const":"cycleMember"},
+                          "group": {"type":"integer","minimum":0,"maximum":9007199254740991},
+                          "address": {"$ref":"#/$defs/Addr"}
+                        },
+                        "required": ["kind","group","address"],
+                        "additionalProperties": false
+                      }
+                    ]
+                  },
+                  "maxItems": 256
+                }
+              },
+              "required": ["tx","clean","errorCells","cycleGroups","total","omitted","rows"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+                "clean": {"const":false},
+                "total": {"const":1},
+                "omitted": {"type":"integer","minimum":0,"maximum":1},
+                "rows": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {"kind":{"const":"refusal"},"refusal":{"$ref":"#/$defs/Refusal"}},
+                    "required": ["kind","refusal"],
+                    "additionalProperties": false
+                  },
+                  "maxItems": 1
+                }
+              },
+              "required": ["tx","clean","total","omitted","rows"],
+              "additionalProperties": false
+            }
+          ]
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.sheet.trace",
+    "description": "Use SheetKit.read and the sparse snapshot to show a cell's stored input and cached value. At depth 1 (the default), include its spill anchor when present; depth 0 shows only the target. This does not expose formula evaluation reads or infer a dependency graph.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "address": {"$ref":"#/$defs/Addr"},
+        "depth": {"type":"integer","minimum":0,"maximum":1}
+      },
+      "required": ["source","limit","skip","address"],
+      "additionalProperties": false,
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":4096},
+                "at": {
+                  "type": "object",
+                  "properties": {"kind":{"enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":1024}},
+                  "required": ["kind","id"],
+                  "additionalProperties": false
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":1024}
+              },
+              "required": ["kind","document","at","proofRef"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Addr": {
+          "type": "object",
+          "properties": {
+            "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+            "row": {"type":"integer","minimum":1,"maximum":1048576},
+            "col": {"type":"integer","minimum":1,"maximum":16384}
+          },
+          "required": ["sheetId","row","col"],
+          "additionalProperties": false
+        },
+        "Value": {
+          "oneOf": [
+            {"type":"array","prefixItems":[{"const":"blank"}],"items":false,"minItems":1,"maxItems":1},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"boolean"},{"type":"boolean"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"text"},{"type":"string","minLength":0,"maxLength":32767}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {"const":"error"},
+                {
+                  "enum": [
+                    "#REF!",
+                    "#NAME?",
+                    "#VALUE!",
+                    "#DIV/0!",
+                    "#N/A",
+                    "#NUM!",
+                    "#ERROR!",
+                    "#N/IMPL!",
+                    "#SPILL!",
+                    "#CALC!",
+                    "#CIRC!",
+                    "#NULL!"
+                  ]
+                }
+              ],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"number"},{"type":"string","pattern":"^[0-9a-f]{16}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "Sheet": {
+          "type": "object",
+          "properties": {
+            "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+            "name": {"type":"string","pattern":"^[^\\\\/*?:\\[\\]]{1,31}$"}
+          },
+          "required": ["sheetId","name"],
+          "additionalProperties": false
+        },
+        "Name": {
+          "type": "object",
+          "properties": {"name":{"type":"string","minLength":1},"formula":{"type":"string","minLength":1}},
+          "required": ["name","formula"],
+          "additionalProperties": false
+        },
+        "Cell": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+                "row": {"type":"integer","minimum":1,"maximum":1048576},
+                "col": {"type":"integer","minimum":1,"maximum":16384},
+                "kind": {"enum":["literal","formula"]},
+                "input": {"type":"string","minLength":1},
+                "value": {"$ref":"#/$defs/Value"},
+                "anchor": {"type":"null"}
+              },
+              "required": ["sheetId","row","col","kind","input","value","anchor"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+                "row": {"type":"integer","minimum":1,"maximum":1048576},
+                "col": {"type":"integer","minimum":1,"maximum":16384},
+                "kind": {"const":"spill"},
+                "input": {"type":"null"},
+                "value": {"$ref":"#/$defs/Value"},
+                "anchor": {"$ref":"#/$defs/Addr"}
+              },
+              "required": ["sheetId","row","col","kind","input","value","anchor"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Spill": {
+          "type": "object",
+          "properties": {
+            "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+            "row": {"type":"integer","minimum":1,"maximum":1048576},
+            "col": {"type":"integer","minimum":1,"maximum":16384},
+            "height": {"type":"integer","minimum":1,"maximum":1048576},
+            "width": {"type":"integer","minimum":1,"maximum":16384}
+          },
+          "required": ["sheetId","row","col","height","width"],
+          "additionalProperties": false
+        },
+        "Context": {
+          "type": "object",
+          "properties": {
+            "clockMs": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,18})$"},
+            "timeZone": {"type":"string","pattern":"^(?:[A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+)*|[+−-][0-9]{2}(?::?[0-9]{2})?)$"},
+            "tzVersion": {"const":"2026e"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"],
+          "additionalProperties": false
+        },
+        "Snapshot": {
+          "type": "object",
+          "properties": {
+            "schema": {"const":1},
+            "engine": {"const":"mayotray.sheet/1"},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "calcTx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "ctx": {"$ref":"#/$defs/Context"},
+            "locale": {"const":"en"},
+            "dateSystem": {"const":"1900"},
+            "sheets": {"type":"array","items":{"$ref":"#/$defs/Sheet"},"minItems":1},
+            "names": {"type":"array","items":{"$ref":"#/$defs/Name"}},
+            "cells": {"type":"array","items":{"$ref":"#/$defs/Cell"}},
+            "spills": {"type":"array","items":{"$ref":"#/$defs/Spill"}}
+          },
+          "required": ["schema","engine","tx","calcTx","ctx","locale","dateSystem","sheets","names","cells","spills"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "precision": {"const":"stored-input-and-spill-origin"},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "via": {"enum":["target","spillAnchor"]},
+              "address": {"$ref":"#/$defs/Addr"},
+              "cell": {"oneOf":[{"$ref":"#/$defs/Cell"},{"type":"null"}]},
+              "value": {"$ref":"#/$defs/Value"}
+            },
+            "required": ["via","address","cell","value"],
+            "additionalProperties": false
+          },
+          "maxItems": 256
+        }
+      },
+      "required": ["tx","precision","total","omitted","rows"],
+      "additionalProperties": false,
+      "$defs": {
+        "Addr": {
+          "type": "object",
+          "properties": {
+            "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+            "row": {"type":"integer","minimum":1,"maximum":1048576},
+            "col": {"type":"integer","minimum":1,"maximum":16384}
+          },
+          "required": ["sheetId","row","col"],
+          "additionalProperties": false
+        },
+        "Value": {
+          "oneOf": [
+            {"type":"array","prefixItems":[{"const":"blank"}],"items":false,"minItems":1,"maxItems":1},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"boolean"},{"type":"boolean"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"text"},{"type":"string","minLength":0,"maxLength":32767}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {"const":"error"},
+                {
+                  "enum": [
+                    "#REF!",
+                    "#NAME?",
+                    "#VALUE!",
+                    "#DIV/0!",
+                    "#N/A",
+                    "#NUM!",
+                    "#ERROR!",
+                    "#N/IMPL!",
+                    "#SPILL!",
+                    "#CALC!",
+                    "#CIRC!",
+                    "#NULL!"
+                  ]
+                }
+              ],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"number"},{"type":"string","pattern":"^[0-9a-f]{16}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "Cell": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+                "row": {"type":"integer","minimum":1,"maximum":1048576},
+                "col": {"type":"integer","minimum":1,"maximum":16384},
+                "kind": {"enum":["literal","formula"]},
+                "input": {"type":"string","minLength":1},
+                "value": {"$ref":"#/$defs/Value"},
+                "anchor": {"type":"null"}
+              },
+              "required": ["sheetId","row","col","kind","input","value","anchor"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+                "row": {"type":"integer","minimum":1,"maximum":1048576},
+                "col": {"type":"integer","minimum":1,"maximum":16384},
+                "kind": {"const":"spill"},
+                "input": {"type":"null"},
+                "value": {"$ref":"#/$defs/Value"},
+                "anchor": {"$ref":"#/$defs/Addr"}
+              },
+              "required": ["sheetId","row","col","kind","input","value","anchor"],
+              "additionalProperties": false
+            }
+          ]
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.sheet.impact",
+    "description": "Apply one supplied set edit to a detached snapshot with SheetKit.apply, using the source transaction as baseTx. Page native recomputedDependents for that concrete edit, not all possible dependencies or a static graph. No write is committed.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "address": {"$ref":"#/$defs/Addr"},
+        "input": {"type":"string"},
+        "ctx": {"$ref":"#/$defs/Context"}
+      },
+      "required": ["source","limit","skip","address","input","ctx"],
+      "additionalProperties": false,
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":4096},
+                "at": {
+                  "type": "object",
+                  "properties": {"kind":{"enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":1024}},
+                  "required": ["kind","id"],
+                  "additionalProperties": false
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":1024}
+              },
+              "required": ["kind","document","at","proofRef"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Addr": {
+          "type": "object",
+          "properties": {
+            "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+            "row": {"type":"integer","minimum":1,"maximum":1048576},
+            "col": {"type":"integer","minimum":1,"maximum":16384}
+          },
+          "required": ["sheetId","row","col"],
+          "additionalProperties": false
+        },
+        "Value": {
+          "oneOf": [
+            {"type":"array","prefixItems":[{"const":"blank"}],"items":false,"minItems":1,"maxItems":1},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"boolean"},{"type":"boolean"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"text"},{"type":"string","minLength":0,"maxLength":32767}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {"const":"error"},
+                {
+                  "enum": [
+                    "#REF!",
+                    "#NAME?",
+                    "#VALUE!",
+                    "#DIV/0!",
+                    "#N/A",
+                    "#NUM!",
+                    "#ERROR!",
+                    "#N/IMPL!",
+                    "#SPILL!",
+                    "#CALC!",
+                    "#CIRC!",
+                    "#NULL!"
+                  ]
+                }
+              ],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"number"},{"type":"string","pattern":"^[0-9a-f]{16}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "Sheet": {
+          "type": "object",
+          "properties": {
+            "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+            "name": {"type":"string","pattern":"^[^\\\\/*?:\\[\\]]{1,31}$"}
+          },
+          "required": ["sheetId","name"],
+          "additionalProperties": false
+        },
+        "Name": {
+          "type": "object",
+          "properties": {"name":{"type":"string","minLength":1},"formula":{"type":"string","minLength":1}},
+          "required": ["name","formula"],
+          "additionalProperties": false
+        },
+        "Cell": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+                "row": {"type":"integer","minimum":1,"maximum":1048576},
+                "col": {"type":"integer","minimum":1,"maximum":16384},
+                "kind": {"enum":["literal","formula"]},
+                "input": {"type":"string","minLength":1},
+                "value": {"$ref":"#/$defs/Value"},
+                "anchor": {"type":"null"}
+              },
+              "required": ["sheetId","row","col","kind","input","value","anchor"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+                "row": {"type":"integer","minimum":1,"maximum":1048576},
+                "col": {"type":"integer","minimum":1,"maximum":16384},
+                "kind": {"const":"spill"},
+                "input": {"type":"null"},
+                "value": {"$ref":"#/$defs/Value"},
+                "anchor": {"$ref":"#/$defs/Addr"}
+              },
+              "required": ["sheetId","row","col","kind","input","value","anchor"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Spill": {
+          "type": "object",
+          "properties": {
+            "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+            "row": {"type":"integer","minimum":1,"maximum":1048576},
+            "col": {"type":"integer","minimum":1,"maximum":16384},
+            "height": {"type":"integer","minimum":1,"maximum":1048576},
+            "width": {"type":"integer","minimum":1,"maximum":16384}
+          },
+          "required": ["sheetId","row","col","height","width"],
+          "additionalProperties": false
+        },
+        "Context": {
+          "type": "object",
+          "properties": {
+            "clockMs": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,18})$"},
+            "timeZone": {"type":"string","pattern":"^(?:[A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+)*|[+−-][0-9]{2}(?::?[0-9]{2})?)$"},
+            "tzVersion": {"const":"2026e"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"],
+          "additionalProperties": false
+        },
+        "Snapshot": {
+          "type": "object",
+          "properties": {
+            "schema": {"const":1},
+            "engine": {"const":"mayotray.sheet/1"},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "calcTx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "ctx": {"$ref":"#/$defs/Context"},
+            "locale": {"const":"en"},
+            "dateSystem": {"const":"1900"},
+            "sheets": {"type":"array","items":{"$ref":"#/$defs/Sheet"},"minItems":1},
+            "names": {"type":"array","items":{"$ref":"#/$defs/Name"}},
+            "cells": {"type":"array","items":{"$ref":"#/$defs/Cell"}},
+            "spills": {"type":"array","items":{"$ref":"#/$defs/Spill"}}
+          },
+          "required": ["schema","engine","tx","calcTx","ctx","locale","dateSystem","sheets","names","cells","spills"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "baseTx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "precision": {"const":"observed-for-edit"},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "rows": {"type":"array","items":{"$ref":"#/$defs/Change"},"maxItems":256}
+      },
+      "required": ["baseTx","tx","precision","total","omitted","rows"],
+      "additionalProperties": false,
+      "$defs": {
+        "Value": {
+          "oneOf": [
+            {"type":"array","prefixItems":[{"const":"blank"}],"items":false,"minItems":1,"maxItems":1},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"boolean"},{"type":"boolean"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"text"},{"type":"string","minLength":0,"maxLength":32767}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {"const":"error"},
+                {
+                  "enum": [
+                    "#REF!",
+                    "#NAME?",
+                    "#VALUE!",
+                    "#DIV/0!",
+                    "#N/A",
+                    "#NUM!",
+                    "#ERROR!",
+                    "#N/IMPL!",
+                    "#SPILL!",
+                    "#CALC!",
+                    "#CIRC!",
+                    "#NULL!"
+                  ]
+                }
+              ],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"number"},{"type":"string","pattern":"^[0-9a-f]{16}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "Change": {
+          "type": "object",
+          "properties": {
+            "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+            "row": {"type":"integer","minimum":1,"maximum":1048576},
+            "col": {"type":"integer","minimum":1,"maximum":16384},
+            "before": {"$ref":"#/$defs/Value"},
+            "after": {"$ref":"#/$defs/Value"},
+            "formulaHash": {"oneOf":[{"type":"string","pattern":"^[0-9a-f]{16}$"},{"type":"null"}]}
+          },
+          "required": ["sheetId","row","col","before","after","formulaHash"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.sheet.preview",
+    "description": "Run SheetKit.apply on a detached snapshot at its source transaction, return the unmodified native MutationDiff, and audit the entire resulting snapshot with SheetKit.validate, SheetKit.integrity and cached error inspection. Pagination applies only to audit evidence; nothing is persisted.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "edits": {"type":"array","items":{"$ref":"#/$defs/Edit"},"maxItems":4096},
+        "ctx": {"$ref":"#/$defs/Context"}
+      },
+      "required": ["source","limit","skip","edits","ctx"],
+      "additionalProperties": false,
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":4096},
+                "at": {
+                  "type": "object",
+                  "properties": {"kind":{"enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":1024}},
+                  "required": ["kind","id"],
+                  "additionalProperties": false
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":1024}
+              },
+              "required": ["kind","document","at","proofRef"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Addr": {
+          "type": "object",
+          "properties": {
+            "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+            "row": {"type":"integer","minimum":1,"maximum":1048576},
+            "col": {"type":"integer","minimum":1,"maximum":16384}
+          },
+          "required": ["sheetId","row","col"],
+          "additionalProperties": false
+        },
+        "Value": {
+          "oneOf": [
+            {"type":"array","prefixItems":[{"const":"blank"}],"items":false,"minItems":1,"maxItems":1},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"boolean"},{"type":"boolean"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"text"},{"type":"string","minLength":0,"maxLength":32767}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {"const":"error"},
+                {
+                  "enum": [
+                    "#REF!",
+                    "#NAME?",
+                    "#VALUE!",
+                    "#DIV/0!",
+                    "#N/A",
+                    "#NUM!",
+                    "#ERROR!",
+                    "#N/IMPL!",
+                    "#SPILL!",
+                    "#CALC!",
+                    "#CIRC!",
+                    "#NULL!"
+                  ]
+                }
+              ],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"number"},{"type":"string","pattern":"^[0-9a-f]{16}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "Sheet": {
+          "type": "object",
+          "properties": {
+            "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+            "name": {"type":"string","pattern":"^[^\\\\/*?:\\[\\]]{1,31}$"}
+          },
+          "required": ["sheetId","name"],
+          "additionalProperties": false
+        },
+        "Name": {
+          "type": "object",
+          "properties": {"name":{"type":"string","minLength":1},"formula":{"type":"string","minLength":1}},
+          "required": ["name","formula"],
+          "additionalProperties": false
+        },
+        "Cell": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+                "row": {"type":"integer","minimum":1,"maximum":1048576},
+                "col": {"type":"integer","minimum":1,"maximum":16384},
+                "kind": {"enum":["literal","formula"]},
+                "input": {"type":"string","minLength":1},
+                "value": {"$ref":"#/$defs/Value"},
+                "anchor": {"type":"null"}
+              },
+              "required": ["sheetId","row","col","kind","input","value","anchor"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+                "row": {"type":"integer","minimum":1,"maximum":1048576},
+                "col": {"type":"integer","minimum":1,"maximum":16384},
+                "kind": {"const":"spill"},
+                "input": {"type":"null"},
+                "value": {"$ref":"#/$defs/Value"},
+                "anchor": {"$ref":"#/$defs/Addr"}
+              },
+              "required": ["sheetId","row","col","kind","input","value","anchor"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Spill": {
+          "type": "object",
+          "properties": {
+            "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+            "row": {"type":"integer","minimum":1,"maximum":1048576},
+            "col": {"type":"integer","minimum":1,"maximum":16384},
+            "height": {"type":"integer","minimum":1,"maximum":1048576},
+            "width": {"type":"integer","minimum":1,"maximum":16384}
+          },
+          "required": ["sheetId","row","col","height","width"],
+          "additionalProperties": false
+        },
+        "Context": {
+          "type": "object",
+          "properties": {
+            "clockMs": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,18})$"},
+            "timeZone": {"type":"string","pattern":"^(?:[A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+)*|[+−-][0-9]{2}(?::?[0-9]{2})?)$"},
+            "tzVersion": {"const":"2026e"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"],
+          "additionalProperties": false
+        },
+        "Snapshot": {
+          "type": "object",
+          "properties": {
+            "schema": {"const":1},
+            "engine": {"const":"mayotray.sheet/1"},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "calcTx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "ctx": {"$ref":"#/$defs/Context"},
+            "locale": {"const":"en"},
+            "dateSystem": {"const":"1900"},
+            "sheets": {"type":"array","items":{"$ref":"#/$defs/Sheet"},"minItems":1},
+            "names": {"type":"array","items":{"$ref":"#/$defs/Name"}},
+            "cells": {"type":"array","items":{"$ref":"#/$defs/Cell"}},
+            "spills": {"type":"array","items":{"$ref":"#/$defs/Spill"}}
+          },
+          "required": ["schema","engine","tx","calcTx","ctx","locale","dateSystem","sheets","names","cells","spills"],
+          "additionalProperties": false
+        },
+        "Edit": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "op": {"const":"addSheet"},
+                "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+                "name": {"type":"string","pattern":"^[^\\\\/*?:\\[\\]]{1,31}$"}
+              },
+              "required": ["op","sheetId","name"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "op": {"const":"set"},
+                "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+                "row": {"type":"integer","minimum":1,"maximum":1048576},
+                "col": {"type":"integer","minimum":1,"maximum":16384},
+                "input": {"type":"string"}
+              },
+              "required": ["op","sheetId","row","col","input"],
+              "additionalProperties": false
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {"diff":{"$ref":"#/$defs/MutationDiff"},"audit":{"$ref":"#/$defs/Audit"}},
+      "required": ["diff","audit"],
+      "additionalProperties": false,
+      "$defs": {
+        "Addr": {
+          "type": "object",
+          "properties": {
+            "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+            "row": {"type":"integer","minimum":1,"maximum":1048576},
+            "col": {"type":"integer","minimum":1,"maximum":16384}
+          },
+          "required": ["sheetId","row","col"],
+          "additionalProperties": false
+        },
+        "Value": {
+          "oneOf": [
+            {"type":"array","prefixItems":[{"const":"blank"}],"items":false,"minItems":1,"maxItems":1},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"boolean"},{"type":"boolean"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"text"},{"type":"string","minLength":0,"maxLength":32767}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {"const":"error"},
+                {
+                  "enum": [
+                    "#REF!",
+                    "#NAME?",
+                    "#VALUE!",
+                    "#DIV/0!",
+                    "#N/A",
+                    "#NUM!",
+                    "#ERROR!",
+                    "#N/IMPL!",
+                    "#SPILL!",
+                    "#CALC!",
+                    "#CIRC!",
+                    "#NULL!"
+                  ]
+                }
+              ],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"number"},{"type":"string","pattern":"^[0-9a-f]{16}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "Sheet": {
+          "type": "object",
+          "properties": {
+            "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+            "name": {"type":"string","pattern":"^[^\\\\/*?:\\[\\]]{1,31}$"}
+          },
+          "required": ["sheetId","name"],
+          "additionalProperties": false
+        },
+        "Name": {
+          "type": "object",
+          "properties": {"name":{"type":"string","minLength":1},"formula":{"type":"string","minLength":1}},
+          "required": ["name","formula"],
+          "additionalProperties": false
+        },
+        "Change": {
+          "type": "object",
+          "properties": {
+            "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+            "row": {"type":"integer","minimum":1,"maximum":1048576},
+            "col": {"type":"integer","minimum":1,"maximum":16384},
+            "before": {"$ref":"#/$defs/Value"},
+            "after": {"$ref":"#/$defs/Value"},
+            "formulaHash": {"oneOf":[{"type":"string","pattern":"^[0-9a-f]{16}$"},{"type":"null"}]}
+          },
+          "required": ["sheetId","row","col","before","after","formulaHash"],
+          "additionalProperties": false
+        },
+        "MutationDiff": {
+          "type": "object",
+          "properties": {
+            "v": {"const":1},
+            "baseTx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "changedInputs": {"type":"array","items":{"$ref":"#/$defs/Change"}},
+            "recomputedDependents": {"type":"array","items":{"$ref":"#/$defs/Change"}},
+            "sheetsBefore": {"type":"array","items":{"$ref":"#/$defs/Sheet"},"minItems":1},
+            "sheetsAfter": {"type":"array","items":{"$ref":"#/$defs/Sheet"},"minItems":1},
+            "namesBefore": {"type":"array","items":{"$ref":"#/$defs/Name"}},
+            "namesAfter": {"type":"array","items":{"$ref":"#/$defs/Name"}}
+          },
+          "required": [
+            "v",
+            "baseTx",
+            "tx",
+            "changedInputs",
+            "recomputedDependents",
+            "sheetsBefore",
+            "sheetsAfter",
+            "namesBefore",
+            "namesAfter"
+          ],
+          "additionalProperties": false
+        },
+        "Refusal": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "enum": [
+                "InvalidRequest",
+                "UnsupportedVersion",
+                "InvalidContext",
+                "EngineMismatch",
+                "Conflict",
+                "InvalidEdit",
+                "FormulaNestingExceeded",
+                "LimitExceeded",
+                "CapabilityNotInstalled"
+              ]
+            },
+            "details": {
+              "type": "object",
+              "properties": {
+                "headTx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+                "editIndex": {"type":"integer","minimum":0,"maximum":4095},
+                "requiredTier": {"enum":["tier1_table","tier2_finance","tier3_full"]}
+              },
+              "additionalProperties": false
+            }
+          },
+          "required": ["code","details"],
+          "additionalProperties": false
+        },
+        "Audit": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+                "clean": {"type":"boolean"},
+                "errorCells": {"type":"integer","minimum":0,"maximum":9007199254740991},
+                "cycleGroups": {"type":"integer","minimum":0,"maximum":9007199254740991},
+                "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+                "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+                "rows": {
+                  "type": "array",
+                  "items": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "kind": {"const":"cellError"},
+                          "address": {"$ref":"#/$defs/Addr"},
+                          "value": {
+                            "type": "array",
+                            "prefixItems": [
+                              {"const":"error"},
+                              {
+                                "enum": [
+                                  "#REF!",
+                                  "#NAME?",
+                                  "#VALUE!",
+                                  "#DIV/0!",
+                                  "#N/A",
+                                  "#NUM!",
+                                  "#ERROR!",
+                                  "#N/IMPL!",
+                                  "#SPILL!",
+                                  "#CALC!",
+                                  "#CIRC!",
+                                  "#NULL!"
+                                ]
+                              }
+                            ],
+                            "items": false,
+                            "minItems": 2,
+                            "maxItems": 2
+                          }
+                        },
+                        "required": ["kind","address","value"],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "kind": {"const":"cycleMember"},
+                          "group": {"type":"integer","minimum":0,"maximum":9007199254740991},
+                          "address": {"$ref":"#/$defs/Addr"}
+                        },
+                        "required": ["kind","group","address"],
+                        "additionalProperties": false
+                      }
+                    ]
+                  },
+                  "maxItems": 256
+                }
+              },
+              "required": ["tx","clean","errorCells","cycleGroups","total","omitted","rows"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+                "clean": {"const":false},
+                "total": {"const":1},
+                "omitted": {"type":"integer","minimum":0,"maximum":1},
+                "rows": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {"kind":{"const":"refusal"},"refusal":{"$ref":"#/$defs/Refusal"}},
+                    "required": ["kind","refusal"],
+                    "additionalProperties": false
+                  },
+                  "maxItems": 1
+                }
+              },
+              "required": ["tx","clean","total","omitted","rows"],
+              "additionalProperties": false
+            }
+          ]
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.sheet.read",
+    "description": "Read cached tagged values from the requested rectangle with SheetKit.read; paginate by row inside the rectangle and split wide pages into SDK reads of at most 10,000 cells. The rectangle must fit on the addressed sheet.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "address": {"$ref":"#/$defs/Addr"},
+        "height": {"type":"integer","minimum":1,"maximum":1048576},
+        "width": {"type":"integer","minimum":1,"maximum":256}
+      },
+      "required": ["source","limit","skip","address","height","width"],
+      "additionalProperties": false,
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":4096},
+                "at": {
+                  "type": "object",
+                  "properties": {"kind":{"enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":1024}},
+                  "required": ["kind","id"],
+                  "additionalProperties": false
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":1024}
+              },
+              "required": ["kind","document","at","proofRef"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Addr": {
+          "type": "object",
+          "properties": {
+            "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+            "row": {"type":"integer","minimum":1,"maximum":1048576},
+            "col": {"type":"integer","minimum":1,"maximum":16384}
+          },
+          "required": ["sheetId","row","col"],
+          "additionalProperties": false
+        },
+        "Value": {
+          "oneOf": [
+            {"type":"array","prefixItems":[{"const":"blank"}],"items":false,"minItems":1,"maxItems":1},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"boolean"},{"type":"boolean"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"text"},{"type":"string","minLength":0,"maxLength":32767}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {"const":"error"},
+                {
+                  "enum": [
+                    "#REF!",
+                    "#NAME?",
+                    "#VALUE!",
+                    "#DIV/0!",
+                    "#N/A",
+                    "#NUM!",
+                    "#ERROR!",
+                    "#N/IMPL!",
+                    "#SPILL!",
+                    "#CALC!",
+                    "#CIRC!",
+                    "#NULL!"
+                  ]
+                }
+              ],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"number"},{"type":"string","pattern":"^[0-9a-f]{16}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "Sheet": {
+          "type": "object",
+          "properties": {
+            "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+            "name": {"type":"string","pattern":"^[^\\\\/*?:\\[\\]]{1,31}$"}
+          },
+          "required": ["sheetId","name"],
+          "additionalProperties": false
+        },
+        "Name": {
+          "type": "object",
+          "properties": {"name":{"type":"string","minLength":1},"formula":{"type":"string","minLength":1}},
+          "required": ["name","formula"],
+          "additionalProperties": false
+        },
+        "Cell": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+                "row": {"type":"integer","minimum":1,"maximum":1048576},
+                "col": {"type":"integer","minimum":1,"maximum":16384},
+                "kind": {"enum":["literal","formula"]},
+                "input": {"type":"string","minLength":1},
+                "value": {"$ref":"#/$defs/Value"},
+                "anchor": {"type":"null"}
+              },
+              "required": ["sheetId","row","col","kind","input","value","anchor"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+                "row": {"type":"integer","minimum":1,"maximum":1048576},
+                "col": {"type":"integer","minimum":1,"maximum":16384},
+                "kind": {"const":"spill"},
+                "input": {"type":"null"},
+                "value": {"$ref":"#/$defs/Value"},
+                "anchor": {"$ref":"#/$defs/Addr"}
+              },
+              "required": ["sheetId","row","col","kind","input","value","anchor"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Spill": {
+          "type": "object",
+          "properties": {
+            "sheetId": {"type":"integer","minimum":1,"maximum":4294967295},
+            "row": {"type":"integer","minimum":1,"maximum":1048576},
+            "col": {"type":"integer","minimum":1,"maximum":16384},
+            "height": {"type":"integer","minimum":1,"maximum":1048576},
+            "width": {"type":"integer","minimum":1,"maximum":16384}
+          },
+          "required": ["sheetId","row","col","height","width"],
+          "additionalProperties": false
+        },
+        "Context": {
+          "type": "object",
+          "properties": {
+            "clockMs": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,18})$"},
+            "timeZone": {"type":"string","pattern":"^(?:[A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+)*|[+−-][0-9]{2}(?::?[0-9]{2})?)$"},
+            "tzVersion": {"const":"2026e"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"],
+          "additionalProperties": false
+        },
+        "Snapshot": {
+          "type": "object",
+          "properties": {
+            "schema": {"const":1},
+            "engine": {"const":"mayotray.sheet/1"},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "calcTx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "ctx": {"$ref":"#/$defs/Context"},
+            "locale": {"const":"en"},
+            "dateSystem": {"const":"1900"},
+            "sheets": {"type":"array","items":{"$ref":"#/$defs/Sheet"},"minItems":1},
+            "names": {"type":"array","items":{"$ref":"#/$defs/Name"}},
+            "cells": {"type":"array","items":{"$ref":"#/$defs/Cell"}},
+            "spills": {"type":"array","items":{"$ref":"#/$defs/Spill"}}
+          },
+          "required": ["schema","engine","tx","calcTx","ctx","locale","dateSystem","sheets","names","cells","spills"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "rows": {
+          "type": "array",
+          "items": {"type":"array","items":{"$ref":"#/$defs/Value"},"maxItems":256,"minItems":1},
+          "maxItems": 256
+        }
+      },
+      "required": ["tx","total","omitted","rows"],
+      "additionalProperties": false,
+      "$defs": {
+        "Value": {
+          "oneOf": [
+            {"type":"array","prefixItems":[{"const":"blank"}],"items":false,"minItems":1,"maxItems":1},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"boolean"},{"type":"boolean"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"text"},{"type":"string","minLength":0,"maxLength":32767}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {"const":"error"},
+                {
+                  "enum": [
+                    "#REF!",
+                    "#NAME?",
+                    "#VALUE!",
+                    "#DIV/0!",
+                    "#N/A",
+                    "#NUM!",
+                    "#ERROR!",
+                    "#N/IMPL!",
+                    "#SPILL!",
+                    "#CALC!",
+                    "#CIRC!",
+                    "#NULL!"
+                  ]
+                }
+              ],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"number"},{"type":"string","pattern":"^[0-9a-f]{16}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        }
+      }
+    },
+    "mode": "read"
+  }
+]

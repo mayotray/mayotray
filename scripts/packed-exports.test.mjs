@@ -1,0 +1,63 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+const root = resolve(import.meta.dirname, "..");
+
+describe("installed package exports", () => {
+  let cwd;
+
+  beforeAll(() => {
+    cwd = mkdtempSync(join(tmpdir(), "mayotray-packed-exports-"));
+    for (const pkg of ["host", "brain", "sheet", "table"]) {
+      execFileSync("pnpm", ["-C", join(root, "packages", pkg), "pack", "--pack-destination", cwd]);
+    }
+    const tarballs = readdirSync(cwd).filter(file => file.endsWith(".tgz")).map(file => `./${file}`);
+    execFileSync("npm", ["install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund", ...tarballs], { cwd });
+  }, 30_000);
+
+  afterAll(() => {
+    if (cwd) rmSync(cwd, { recursive: true, force: true });
+  });
+
+  it("resolves SDKs, Node loaders and metadata from CommonJS", () => {
+    execFileSync(process.execPath, ["--input-type=commonjs", "-e", `
+      const assert = require("node:assert/strict");
+      for (const [pkg, factory] of [["brain", "createBrain"], ["sheet", "createWorkbook"], ["table", "createTable"]]) {
+        const name = "@mayotray/" + pkg;
+        assert.equal(typeof require(name)[factory], "function");
+        assert.ok(Object.keys(require(name + "/node")).length > 0);
+        const metadata = require(name + "/package.json");
+        assert.equal(metadata.name, name);
+        assert.equal(metadata.engines.node, ">=24");
+        assert.equal(metadata.repository.directory, "packages/" + pkg);
+      }
+      assert.equal(typeof require("@mayotray/sheet/xlsx").createXlsxCodec, "function");
+      assert.equal(typeof require("@mayotray/host").run, "function");
+    `], { cwd });
+  });
+
+  it("types Worker static Wasm imports without an ambient *.wasm shim", () => {
+    const worker = join(cwd, "worker.mts");
+    writeFileSync(worker, `
+      import brain from "@mayotray/brain/wasm/mayotray_brain.wasm";
+      import calc from "@mayotray/sheet/wasm/tier0_calc.wasm";
+      import csv from "@mayotray/table/wasm/csv.wasm";
+      export const modules: WebAssembly.Module[] = [brain, calc, csv];
+    `);
+    const config = join(cwd, "tsconfig.json");
+    writeFileSync(config, JSON.stringify({
+      compilerOptions: { module: "NodeNext", strict: true, noEmit: true, lib: ["ES2024", "DOM"], types: [] },
+      files: ["worker.mts"],
+    }));
+    execFileSync("pnpm", ["exec", "tsc", "-p", config], { cwd: root });
+  });
+
+  it("packs the Table CSV third-party notice", () => {
+    const relative = "packages/table/NOTICE";
+    expect(readFileSync(join(cwd, "node_modules/@mayotray/table/NOTICE"), "utf8"))
+      .toBe(readFileSync(join(root, relative), "utf8"));
+  });
+});

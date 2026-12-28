@@ -1,0 +1,178 @@
+namespace mayotray.sheet
+
+priv fn eng_test_value(name: str, inputs: Vec<Value>) -> Value fails { Refusal } {
+    let args: Vec<Arg> = []
+    for value in inputs { args.push(scalar_arg(value)) }
+    let work: u64 = 0
+    let elements: u64 = 0
+    let result = full_engineering(name, args, mut work, mut elements)?
+    result.values[0].clone()
+}
+
+priv fn eng_check(name: str, inputs: Vec<Value>, expected: Value) needs { std.r#test.Asserts } fails { Refusal } {
+    std.r#test.assert_eq(name, map_engineering(name), true)
+    check_scalar(name, eng_test_value(name, inputs)?, expected)
+}
+
+test "engineering M5 registration at negative ninety preserves numeric bits, text and error kinds" {
+    let values: Vec<Value> = [.Number(-90.0)]
+    let bad_arity: Vec<str> = [
+        "BESSELI", "BESSELJ", "BESSELK", "BESSELY", "BITAND", "BITOR", "BITXOR", "BITLSHIFT",
+        "BITRSHIFT", "COMPLEX", "CONVERT", "IMDIV", "IMPOWER", "IMPRODUCT", "IMSUB", "IMSUM",
+    ]
+    for name in bad_arity { eng_check(name, values, .Error("#ERROR!"))? }
+    let bad_digit: Vec<str> = ["BIN2DEC", "BIN2HEX", "BIN2OCT", "HEX2BIN", "HEX2DEC", "HEX2OCT", "OCT2BIN", "OCT2DEC", "OCT2HEX"]
+    for name in bad_digit { eng_check(name, values, .Error("#NUM!"))? }
+    eng_check("DEC2BIN", values, .Text("1110100110"))?
+    eng_check("DEC2OCT", values, .Text("7777777646"))?
+    eng_check("DEC2HEX", values, .Text("FFFFFFFFA6"))?
+    eng_check("ERF", values, .Number(-1.0))?
+    eng_check("ERF.PRECISE", values, .Number(-1.0))?
+    eng_check("ERFC", values, .Number(2.0))?
+    eng_check("ERFC.PRECISE", values, .Number(2.0))?
+    eng_check("DELTA", values, .Number(0.0))?
+    eng_check("GESTEP", values, .Number(0.0))?
+    eng_check("IMREAL", values, .Number(-90.0))?
+    eng_check("IMAGINARY", values, .Number(0.0))?
+    eng_check("IMABS", values, .Number(90.0))?
+    eng_check("IMARGUMENT", values, .Number(std.f64.PI))?
+    eng_check("IMCONJUGATE", values, .Text("-90"))?
+    eng_check("IMCOS", values, .Text("-0.44807361612917"))?
+    eng_check("IMCOSH", values, .Text("610201647158920000000000000000000000000"))?
+    eng_check("IMCOT", values, .Text("0.501202783380153"))?
+    eng_check("IMCSC", values, .Text("-1.11857240716371"))?
+    eng_check("IMCSCH", values, .Text("-1.6388025247981E-39"))?
+    eng_check("IMEXP", values, .Text("8.19401262399051E-40"))?
+    eng_check("IMLN", values, .Text("4.49980967033027+3.14159265358979i"))?
+    eng_check("IMLOG10", values, .Text("1.95424250943932+1.36437635384184i"))?
+    eng_check("IMLOG2", values, .Text("6.49185309632967+4.53236014182719i"))?
+    eng_check("IMSEC", values, .Text("-2.2317761278578"))?
+    eng_check("IMSECH", values, .Text("1.6388025247981E-39"))?
+    eng_check("IMSIN", values, .Text("-0.893996663600558"))?
+    eng_check("IMSINH", values, .Text("-610201647158920000000000000000000000000"))?
+    eng_check("IMSQRT", values, .Text("0.000000000000000580900982181058+9.48683298050514i"))?
+    eng_check("IMTAN", values, .Text("1.99520041220824"))?
+}
+
+test "engineering signed radices, truncation, padding and invalid digits" {
+    eng_check("BIN2DEC", [.Text("1000000000")], .Number(-512.0))?
+    eng_check("BIN2HEX", [.Number(101.0), .Number(3.9)], .Text("005"))?
+    eng_check("BIN2OCT", [.Text("1111111111")], .Text("7777777777"))?
+    eng_check("DEC2BIN", [.Number(-512.7), .Number(1.0)], .Text("1000000000"))?
+    eng_check("DEC2BIN", [.Number(512.0)], .Error("#NUM!"))?
+    eng_check("DEC2HEX", [.Number(549755813887.0)], .Text("7FFFFFFFFF"))?
+    eng_check("DEC2HEX", [.Number(549755813888.0)], .Error("#NUM!"))?
+    eng_check("DEC2OCT", [.Number(-536870912.0)], .Text("4000000000"))?
+    eng_check("HEX2DEC", [.Text("8000000000")], .Number(-549755813888.0))?
+    eng_check("HEX2OCT", [.Text("ff")], .Text("377"))?
+    eng_check("HEX2BIN", [.Text("FF"), .Number(4.0)], .Error("#NUM!"))?
+    eng_check("HEX2BIN", [.Text("200")], .Error("#NUM!"))?
+    eng_check("OCT2DEC", [.Text("7777777777")], .Number(-1.0))?
+    eng_check("OCT2HEX", [.Number(100.0), .Number(4.0)], .Text("0040"))?
+    eng_check("OCT2BIN", [.Number(77.0)], .Text("111111"))?
+    eng_check("OCT2DEC", [.Text("018")], .Error("#NUM!"))?
+    eng_check("DEC2BIN", [.Number(2.0), .Bool(true)], .Error("#VALUE!"))?
+    eng_check("BIN2DEC", [.Text("two")], .Error("#VALUE!"))?
+}
+
+test "engineering bits and comparisons enforce 48 bit bounds and scalar coercions" {
+    eng_check("BITAND", [.Bool(true), .Text("5")], .Number(1.0))?
+    eng_check("BITOR", [.Number(3.0), .Number(6.0)], .Number(7.0))?
+    eng_check("BITXOR", [.Number(3.0), .Number(6.0)], .Number(5.0))?
+    eng_check("BITAND", [.Number(3.5), .Number(2.0)], .Error("#NUM!"))?
+    eng_check("BITOR", [.Number(-1.0), .Number(5.0)], .Error("#NUM!"))?
+    eng_check("BITLSHIFT", [.Number(1.0), .Number(47.0)], .Number(140737488355328.0))?
+    eng_check("BITLSHIFT", [.Number(2.0), .Number(47.0)], .Error("#NUM!"))?
+    eng_check("BITLSHIFT", [.Number(12.0), .Number(-1.9)], .Number(6.0))?
+    eng_check("BITRSHIFT", [.Number(12.0), .Number(-1.9)], .Number(24.0))?
+    eng_check("BITRSHIFT", [.Number(12.0), .Number(53.0)], .Number(0.0))?
+    eng_check("BITRSHIFT", [.Number(12.0), .Number(53.5)], .Error("#NUM!"))?
+    eng_check("DELTA", [.Number(0.30000000000000004), .Number(0.3)], .Number(1.0))?
+    eng_check("GESTEP", [.Number(0.0)], .Number(1.0))?
+    eng_check("GESTEP", [.Bool(true)], .Error("#VALUE!"))?
+    eng_check("GESTEP", [.Error("#REF!")], .Error("#REF!"))?
+}
+
+test "engineering complex numbers parse exponents and preserve suffixes, branch cuts and errors" {
+    eng_check("COMPLEX", [.Number(3.0), .Number(-1.0), .Text("j")], .Text("3-j"))?
+    eng_check("COMPLEX", [.Number(0.0), .Number(1.0)], .Text("i"))?
+    eng_check("COMPLEX", [.Number(0.0), .Number(1.0), .Text("I")], .Error("#VALUE!"))?
+    eng_check("IMREAL", [.Text("-1.2E-2+3e+1i")], .Number(-0.012))?
+    eng_check("IMAGINARY", [.Text("-1.2E-2+3e+1i")], .Number(30.0))?
+    eng_check("IMAGINARY", [.Text("1++i")], .Error("#NUM!"))?
+    eng_check("IMABS", [.Text("3+4i")], .Number(5.0))?
+    eng_check("IMCONJUGATE", [.Text("12.7-32j")], .Text("12.7+32j"))?
+    eng_check("IMSUB", [.Text("3-2j"), .Text("1+j")], .Text("2-3j"))?
+    eng_check("IMSUM", [.Text("3-2j"), .Text("1+i")], .Error("#VALUE!"))?
+    eng_check("IMSUM", [.Text("3-2j"), .Text("-3+2j")], .Text("0"))?
+    eng_check("IMSUM", [.Number(1.0), .Number(2.0), .Number(3.0)], .Error("#ERROR!"))?
+    eng_check("IMPRODUCT", [.Text("2+i"), .Text("1-i")], .Text("3-i"))?
+    eng_check("IMDIV", [.Text("2+i"), .Text("1-i")], .Text("0.5+1.5i"))?
+    eng_check("IMDIV", [.Text("2+i"), .Blank], .Error("#NUM!"))?
+    eng_check("IMARGUMENT", [.Number(0.0)], .Error("#DIV/0!"))?
+    eng_check("IMPOWER", [.Text("4+3i"), .Number(3.0)], .Text("-44+117i"))?
+    eng_check("IMSQRT", [.Text("3-4i")], .Text("2-i"))?
+    eng_check("IMCOS", [.Blank], .Error("#NUM!"))?
+    eng_check("IMREAL", [.Blank], .Number(0.0))?
+    eng_check("IMLOG2", [.Error("#N/A")], .Error("#N/A"))?
+    eng_check("IMCOT", [.Number(0.0)], .Text("inf"))?
+    eng_check("IMCSC", [.Number(0.0)], .Text("NaNNaNi"))?
+    eng_check("IMLN", [.Number(0.0)], .Text("-inf"))?
+}
+
+test "engineering conversion respects dimensions, exact unit names and exponent-scaled prefixes" {
+    eng_check("CONVERT", [.Number(100.0), .Text("C"), .Text("F")], .Number(212.0))?
+    eng_check("CONVERT", [.Number(32.0), .Text("fah"), .Text("kel")], .Number(273.15))?
+    eng_check("CONVERT", [.Number(80.0), .Text("Reau"), .Text("cel")], .Number(100.0))?
+    eng_check("CONVERT", [.Number(900.0), .Text("Rank"), .Text("K")], .Number(500.0))?
+    eng_check("CONVERT", [.Number(1.0), .Text("km2"), .Text("m^2")], .Number(1e6))?
+    eng_check("CONVERT", [.Number(1.0), .Text("km^3"), .Text("m3")], .Number(1e9))?
+    eng_check("CONVERT", [.Number(1.0), .Text("kL"), .Text("m^3")], .Number(1.0))?
+    eng_check("CONVERT", [.Number(1.0), .Text("pc"), .Text("m")], .Number(30856775812815500.0))?
+    eng_check("CONVERT", [.Number(1.0), .Text("Mibyte"), .Text("kibit")], .Number(8192.0))?
+    eng_check("CONVERT", [.Number(2.0), .Text("hr"), .Text("min")], .Number(120.0))?
+    eng_check("CONVERT", [.Number(1.0), .Text("kC"), .Text("F")], .Error("#N/A"))?
+    eng_check("CONVERT", [.Number(1.0), .Text("m"), .Text("g")], .Error("#N/A"))?
+    eng_check("CONVERT", [.Number(1.0), .Text("🚉"), .Text("m")], .Error("#N/A"))?
+}
+
+priv fn eng_near(name: str, x: f64, n: f64, expected: f64, tolerance: f64) needs { std.r#test.Asserts } fails { Refusal } {
+    let actual = eng_test_value(name, [.Number(x), .Number(n)])?
+    let .Number(value) = actual else { fail .InvalidRequest }
+    std.r#test.assert_eq("$name($x,$n): $value", (value - expected).abs() <= tolerance * expected.abs(), true)
+}
+
+test "engineering cylindrical functions cover small, asymptotic, forward and reverse regimes" {
+    eng_near("BESSELJ", 0.5, 3.9, 0.002563729994587244, 1e-13)?
+    eng_near("BESSELJ", -0.5, 3.0, -0.002563729994587244, 1e-13)?
+    eng_near("BESSELJ", 2.4, 0.0, 0.002507683297243813, 1e-13)?
+    eng_near("BESSELJ", 30.0, 20.0, 0.0048310199934040645, 1e-13)?
+    eng_near("BESSELJ", 1e10, 0.0, 2.175591750246892e-6, 1e-13)?
+    eng_near("BESSELJ", 1e-64, 2.0, 1.25e-129, 1e-13)?
+    eng_near("BESSELY", 1e-300, 0.0, -439.8351636227653, 1e-13)?
+    eng_near("BESSELY", 0.5, 4.0, -499.2725608195123, 1e-13)?
+    eng_near("BESSELY", 35.0, 3.0, -0.13191405300596323, 1e-13)?
+    eng_near("BESSELI", 0.5, 3.0, 0.002645111968990286, 1e-6)?
+    eng_near("BESSELI", -0.5, 1.0, -0.2578943053908963, 1e-6)?
+    eng_near("BESSELI", 3.7501, 0.0, 9.119723897590003, 1e-6)?
+    eng_near("BESSELK", 0.5, 3.0, 62.05790952993026, 1e-6)?
+    eng_near("BESSELK", 4.0, 2.0, 0.01740142552948724, 1e-6)?
+    eng_near("ERF", -0.5, 0.5, 1.040999755626093, 1e-14)?
+    eng_check("BESSELJ", [.Number(0.0), .Number(0.0)], .Number(1.0))?
+    eng_check("BESSELI", [.Number(0.0), .Number(1.0)], .Number(0.0))?
+    eng_check("BESSELY", [.Number(0.0), .Number(0.0)], .Error("#NUM!"))?
+    eng_check("BESSELK", [.Number(-1.0), .Number(0.0)], .Error("#NUM!"))?
+    eng_check("BESSELI", [.Number(1.0), .Number(-1.0)], .Error("#NUM!"))?
+    eng_check("BESSELJ", [.Number(4.0), .Bool(true)], .Error("#VALUE!"))?
+    eng_check("BESSELJ", [.Number(2.0), .Number(1e16)], .Number(0.0))?
+    eng_check("ERF.PRECISE", [.Number(0.0), .Number(1.0)], .Error("#ERROR!"))?
+}
+
+test "engineering work is bounded for long recurrences and text" {
+    let work = SCALAR_OP_LIMIT - 5
+    let elements: u64 = 0
+    let order = try full_engineering("BESSELJ", [scalar_arg(.Number(2.0)), scalar_arg(.Number(20.0))], mut work, mut elements)
+    assert order is .Err(.LimitExceeded(.None))
+    let text = try full_engineering("IMREAL", [scalar_arg(.Text("12345678"))], mut work, mut elements)
+    assert text is .Err(.LimitExceeded(.None))
+}

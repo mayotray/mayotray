@@ -1,0 +1,19 @@
+# `mayotray.search`
+
+Headless, pure Blood full-text search. A snapshot contains the revision, search configuration, and source documents in UTF-8 ID order. Facets are ordered by name within each document. The engine derives query statistics from that canonical source rather than persisting postings or host-dependent caches. The query scans source text once for term statistics and once more only for the requested page's highlights; this is a bounded index, not a shard or a search server.
+
+`init`, `validate`, `fork`, `apply`, `transition`, and `query` are available as native functions. Mutations are atomic and use a base revision. `apply` processes edits in request order; replacing an ID replaces the document and its facets. Deleting an absent ID is a no-op. Successful transactions advance the revision and emit the net `config` and `document/<id>` changes, with no persisted dependents. `fork` resets a validated snapshot to revision zero; `transition` applies a validated target snapshot to the current revision history.
+
+## Matching and scoring
+
+Tokenization uses maximal runs of Unicode alphanumeric scalars and simple lowercase from pinned Blood 0.0.25. It is locale-independent and does not normalize accents, do multi-scalar case folding, stem words, or segment unspaced languages. Exact mode matches whole normalized tokens. Prefix mode matches the start of a token. Configured stop words are normalized, deduplicated and omitted from term matching and field lengths. A query with no lexical tokens browses the index; a query whose lexical tokens are all stop words has no hits. Other queries match at least one active term. Repeated terms count once in BM25; overlapping prefixes count as distinct terms.
+
+The score is a nonnegative integer in millionths. Statistics cover the whole snapshot, independently of filters and pagination. For each active term, let `N` be the number of documents and `df` the number of documents containing a match in any field. The IDF is a fixed-point approximation of `ln(2*(N+1)/(2*df+1))`:
+
+1. Double the denominator `d = 2*df+1` until `1 <= n/d < 2` with `n = 2*(N+1)`, counting the doublings `e`.
+2. With `Q = 1_000_000_000`, compute `z = floor((n-d)*Q/(n+d))`, `z2 = floor(z*z/Q)`. Start `p = z`. For `j = 0..9`, accumulate `floor(p/(2*j+1))` and replace `p` with `floor(p*z2/Q)`.
+3. IDF in millionths is `floor((e*693147180 + 2*sum)/1000)`.
+
+For each field and term with frequency `tf > 0`, let `len` be this document's field length and `S` the sum of that field's lengths across the corpus. The BM25 contribution (`k1 = 1.2`, `b = 0.75`) is `floor(idf*22*tf*S/(10*tf*S + 3*S + 9*len*N))`. The per-field sum gets `250_000` extra points once if the entire query is present as ordered adjacent tokens and at least two query tokens are not stop words. A phrase can span separators but cannot span fields; stop-word positions must match exactly. Multiply each field's subtotal by its integer weight, then sum the three weighted subtotals. All divisions truncate over nonnegative integers; caps bound 64-bit intermediates and keep final scores exactly representable in JavaScript. Order hits by descending score, then ascending UTF-8 ID.
+
+Filters use strict typed values. Integer facet values and range endpoints are canonical signed decimal strings; bounds are inclusive. An absent facet does not satisfy equality, membership, or range. Express missing-tolerant predicates explicitly with negation. Empty conjunctions are true and empty disjunctions or membership sets are false. Buckets count all matched and filtered documents before paging; missing values do not enter a bucket. A highlight is half-open in both UTF-8 bytes and Unicode scalar offsets of the original field. In prefix mode it covers the longest matching prefix of each matching token.

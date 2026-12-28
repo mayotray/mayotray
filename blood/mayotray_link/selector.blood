@@ -1,0 +1,79 @@
+namespace mayotray.link
+
+@derive(Copy)
+priv struct Rect { sheet_id: u32, r1: u32, c1: u32, r2: u32, c2: u32 }
+
+priv fn rectangle(element: ElementRef) -> Option<Rect> {
+    match element {
+        .SheetCell { sheet_id, row, col } => .Some(Rect { sheet_id, r1: row, c1: col, r2: row, c2: col })
+        .SheetRange { sheet_id, r1, c1, r2, c2 } => .Some(Rect { sheet_id, r1, c1, r2, c2 })
+        _ => .None
+    }
+}
+
+priv fn canonical_overlaps(a: ElementRef, b: ElementRef) -> bool {
+    if rectangle(a) is .Some(left) && rectangle(b) is .Some(right) {
+        return left.sheet_id == right.sheet_id && left.r1 <= right.r2 && right.r1 <= left.r2 &&
+            left.c1 <= right.c2 && right.c1 <= left.c2
+    }
+    a == b
+}
+
+pub fn selector_overlaps(subscription_selector: ElementRef, changed_selector: ElementRef) -> bool {
+    if subscription_selector is .SheetName { name: left } &&
+        changed_selector is .SheetName { name: right } {
+        return left == right || std.text.upper(left) == std.text.upper(right)
+    }
+    canonical_overlaps(subscription_selector, changed_selector)
+}
+
+priv fn canonical_element(element: ElementRef) -> ElementRef {
+    if element is .SheetName { name } { return .SheetName { name: std.text.upper(name) } }
+    element.clone()
+}
+
+priv fn valid_text(text: str, max: u64) -> bool {
+    if text.is_empty() || text.len() > max { return false }
+    let last = text.len() - 1
+    if text.byte(0) == ' ' || text.byte(last) == ' ' { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < 32 || c == 127 { return false }
+    }
+    true
+}
+
+priv fn valid_doc(doc: str) -> bool { valid_text(doc, 512) }
+
+priv fn ascii_lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+
+priv fn ascii_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn valid_namespace(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 || !ascii_lower(name.byte(0)) { return false }
+    for i in 1..name.len() {
+        let c = name.byte(i)
+        if !(ascii_lower(c) || ascii_digit(c) || c is '.' | '_' | '-') { return false }
+    }
+    true
+}
+
+priv fn valid_element(element: ElementRef) -> bool {
+    if rectangle(element) is .Some(rect) {
+        return rect.sheet_id > 0 && rect.r1 > 0 && rect.r1 <= rect.r2 && rect.r2 <= 1048576 &&
+            rect.c1 > 0 && rect.c1 <= rect.c2 && rect.c2 <= 16384
+    }
+    match element {
+        .SheetName { name } => valid_text(name, 1024) && std.text.upper(name).len() <= 1024
+        .Named { r#namespace: scope, key } => valid_namespace(scope) && valid_text(key, 1024)
+        _ => false
+    }
+}
+
+priv fn valid_endpoint(endpoint: Endpoint) -> bool {
+    valid_doc(endpoint.doc) && valid_element(endpoint.element)
+}
+
+priv fn canonical_endpoint(endpoint: Endpoint) -> Endpoint {
+    Endpoint { doc: endpoint.doc.clone(), element: canonical_element(endpoint.element) }
+}

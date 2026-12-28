@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: MIT
+namespace mayotray.abi
+
+@derive(Copy)
+pub enum FrameError {
+    InvalidRequest
+    InvalidContext
+    RejectedValue
+    LimitExceeded { edit_index: Option<u64> }
+}
+
+@derive(Copy)
+pub enum Numbers {
+    Raw
+    Unsigned32
+    Signed { min: i64 = std.i64.MIN, max: i64 = std.i64.MAX }
+    Canonical { min: i64, max: i64 }
+}
+
+@derive(Copy)
+pub enum Depth {
+    Values
+    Containers
+    InvalidContainers
+}
+
+@derive(Copy)
+pub enum SnapshotBudget {
+    None
+    Objects
+    RootObjects
+    Frame
+    Snapshot
+}
+
+pub struct Limits {
+    pub max_frame: u64 = FRAME_LIMIT
+    pub max_depth: u64 = MAX_DEPTH
+    pub max_nodes: u64 = MAX_NODES
+    pub max_string: u64 = FRAME_LIMIT
+    pub exempt_string_key: str = ""
+    pub exempt_string_limit: u64 = FRAME_LIMIT
+    pub root_binary_field: bool = false
+    pub max_fields: u64 = 16
+    pub max_key: u64 = 128
+    pub decoded_keys: bool = false
+    pub object_frame: bool = true
+    pub depth: Depth = .Values
+    pub numbers: Numbers = .Unsigned32
+    pub snapshot: SnapshotBudget = .None
+    pub max_snapshot: u64 = FRAME_LIMIT
+    pub array_limit: fn(str, u64) -> u64
+    pub check_kind: Option<fn(str, u64, std.json.Kind) -> Option<FrameError>> = .None
+    pub valid_text: Option<fn(str, str) -> bool> = .None
+}
+
+priv fn limit(index: Option<u64> = .None) -> FrameError {
+    .LimitExceeded { edit_index: index }
+}
+
+priv fn number(mut p: std.json.Pull, policy: Numbers) -> u64 fails { FrameError, std.json.Bad } {
+    let start = p.offset()
+    match policy {
+        .Raw => { let _ = p.read_raw()? }
+        .Unsigned32 => { if p.read_u64()? > std.u32.MAX.to_u64() { fail .InvalidRequest } }
+        .Signed { min, max } => {
+            let n = p.read_i64()?
+            if n < min || n > max { fail limit() }
+        }
+        .Canonical { min, max } => {
+            let raw = p.read_raw()?
+            let n = std.json.Cursor.new(raw).as_i64()?
+            if n < min || n > max || n == 0 && raw[0] == '-' { fail .InvalidRequest }
+        }
+    }
+    p.offset() - start
+}
+
+priv fn next_key(mut p: std.json.Pull, limits: Limits, mut scratch: std.bytes.Bytes) -> Option<str> fails { FrameError, std.json.Bad } {
+    if limits.decoded_keys {
+        let .Some(bytes) = p.next_field_key_bytes(mut scratch)? else { return .None }
+        if bytes.len() > limits.max_key { fail .InvalidRequest }
+        return .Some(std.text.from_utf8_slice(bytes) catch { _ => fail .InvalidRequest })
+    }
+    let .Some(raw) = p.next_field_key()? else { return .None }
+    if raw.len() > limits.max_key { fail .InvalidRequest }
+    .Some(std.json.key_str(raw)?)
+}
+
+priv fn measure(mut p: std.json.Pull, limits: Limits, mut nodes: u64, mut scratch: std.bytes.Bytes,
+    depth: u64, key: str, index: Option<u64>, snapshot: bool) -> u64 fails { FrameError, std.json.Bad } {
+    if nodes >= limits.max_nodes || depth > limits.max_depth { fail limit(index) }
+    nodes += 1
+    let kind = p.peek_kind()?
+    if depth == limits.max_depth && kind is .Object | .Array {
+        if limits.depth is .InvalidContainers { fail .InvalidRequest }
+        if limits.depth is .Containers { fail limit(index) }
+    }
+    if limits.check_kind is .Some(check) {
+        if check(key, depth, kind) is .Some(reason) { fail reason }
+    }
+    let measuring = !(limits.snapshot is .None)
+    let size = match kind {
+        .Object => {
+            p.enter_object()?
+            let keys: Vec<str> = []
+            let bytes: u64 = 2
+            while next_key(mut p, limits, mut scratch)? is .Some(name) {
+                if keys.len() >= limits.max_fields || keys.contains(name) { fail .InvalidRequest }
+                if measuring {
+                    if !keys.is_empty() { bytes += 1 }
+                    bytes += std.json.str_encoded_len(name) + 1
+                }
+                if limits.root_binary_field && depth == 0 && !limits.exempt_string_key.is_empty() && name == limits.exempt_string_key {
+                    let _ = p.read_str_bytes(mut scratch)?
+                } else {
+                    let child = snapshot || (limits.snapshot is .Frame && depth == 0 && name is "state" | "target")
+                    bytes += measure(mut p, limits, mut nodes, mut scratch, depth + 1, name, index, child)?
+                }
+                if snapshot && bytes > limits.max_snapshot { fail limit() }
+                keys.push(move name)
+            }
+            if key is "state" | "target" && bytes > limits.max_snapshot &&
+                (limits.snapshot is .Objects || limits.snapshot is .RootObjects && depth == 1) { fail limit() }
+            bytes
+        }
+        .Array => {
+            let bound = limits.array_limit
+            let max = bound(key, depth)
+            if max == 0 { fail .InvalidRequest }
+            p.enter_array()?
+            let count: u64 = 0
+            let bytes: u64 = 2
+            while p.next_elem_kind()?.is_some() {
+                if count >= max { fail limit(index) }
+                if count > 0 { bytes += 1 }
+                let item: Option<u64> = if depth == 1 && key == "edits" { .Some(count) } else { index }
+                bytes += measure(mut p, limits, mut nodes, mut scratch, depth + 1, "", item, snapshot)?
+                if snapshot && bytes > limits.max_snapshot { fail limit() }
+                count += 1
+            }
+            bytes
+        }
+        .Str => {
+            let text = p.read_str_bytes(mut scratch)?
+            let exempt = !limits.root_binary_field && !key.is_empty() && key == limits.exempt_string_key
+            let max = if exempt { limits.exempt_string_limit } else { limits.max_string }
+            if text.len() > max { fail limit(index) }
+            if limits.valid_text is .Some(valid) {
+                let value = std.text.from_utf8_slice(text) catch { _ => fail .InvalidRequest }
+                if !valid(key, value) { fail .RejectedValue }
+            }
+            if measuring { std.json.bytes_encoded_len(text) } else { 0 }
+        }
+        .Number => number(mut p, limits.numbers)?
+        .Bool | .Null => p.read_raw()?.len()
+    }
+    if snapshot && size > limits.max_snapshot { fail limit() }
+    size
+}
+
+pub fn preflight(input: [u8], limits: Limits) fails { FrameError, std.json.Bad } {
+    if input.len() > limits.max_frame { fail limit() }
+    if limits.object_frame && (input.len() < 2 || input[0] != '{' || input[input.len() - 1] != '}') { fail .InvalidRequest }
+    std.bytes.validate_utf8(input) catch { _ => fail .InvalidRequest }
+    let parser = std.json.Pull.with_surrogates(input, .Reject)
+    let nodes: u64 = 0
+    let scratch = std.bytes.Bytes.new()
+    let _ = measure(mut parser, limits, mut nodes, mut scratch, 0, "", .None, limits.snapshot is .Snapshot)?
+    if !parser.at_end() { fail .InvalidRequest }
+}

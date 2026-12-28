@@ -1,0 +1,146 @@
+namespace mayotray.sheet
+
+priv fn higher_frame(input: str) -> EvalFrame fails { Refusal } {
+    let compiled = compile_formula(input, [Sheet { sheet_id: 1, name: "Sheet1" }], [], "tier3_full")?
+    eval_start(compiled, sample_addr(12, 5))
+}
+
+priv fn higher_step(mut frame: EvalFrame, answer: Option<Value>) -> Step fails { Refusal } {
+    eval_next(mut frame, answer)?
+}
+
+priv fn expect_higher(input: str, expected: Value) needs { std.r#test.Asserts } fails { Refusal } {
+    let frame = higher_frame(input)?
+    let .Done(.Scalar(value)) = higher_step(mut frame, .None)? else { fail .InvalidRequest }
+    check_scalar(input, value, expected)
+}
+
+priv fn expect_higher_array(input: str, h: u32, w: u32, expected: Vec<Value>) needs { std.r#test.Asserts } fails { Refusal } {
+    let frame = higher_frame(input)?
+    let .Done(.Array { height, width, values }) = higher_step(mut frame, .None)? else { fail .InvalidRequest }
+    std.r#test.assert_eq(input, height, h)
+    std.r#test.assert_eq(input, width, w)
+    std.r#test.assert_eq(input, values.len(), expected.len())
+    for i in 0..values.len() { check_scalar(input, values[i], expected[i]) }
+}
+
+test "higher registration checks arity before reading arguments" {
+    for name in ["FALSE", "TRUE", "MAP", "BYROW", "BYCOL", "REDUCE", "SCAN", "MAKEARRAY", "IFNA", "IFS", "SWITCH", "CHOOSE"] {
+        expect_higher("=${name}(A1)", .Error("#ERROR!"))?
+    }
+    expect_higher("=TRUE()", .Bool(true))?
+    expect_higher("=FALSE()", .Bool(false))?
+    let frame = higher_frame("=XOR(A1)")?
+    assert higher_step(mut frame, .None)? is .NeedValue(a) && a == sample_addr(1, 1)
+    assert higher_step(mut frame, .Some(.Number(-90.0)))? is .Done(.Scalar(.Bool(true)))
+    for input in ["=XOR()", "=REDUCE(1,2,3,4)", "=SCAN(1,2,3,4)", "=IFS(1,2,3)", "=IFNA(1,2,3)",
+                  "=SWITCH(1,2)", "=BYROW(1,2,3)", "=BYCOL(1,2,3)", "=MAKEARRAY(1,2)"] {
+        expect_higher(input, .Error("#ERROR!"))?
+    }
+}
+
+test "higher logical branches schedule only the selected scalar expression" {
+    expect_higher("=IFS(FALSE,A1,1,7,B1,C1)", .Number(7.0))?
+    expect_higher("=IFS(0,A1,\"false\",B1)", .Error("#N/A"))?
+    expect_higher("=IFS(1/0,A1,TRUE,B1)", .Error("#DIV/0!"))?
+    expect_higher("=IFS(\" TRUE \",1)", .Error("#VALUE!"))?
+    expect_higher("=SWITCH(\"hello\",0,A1,\"HELLO\",7,B1,C1,D1)", .Number(7.0))?
+    expect_higher("=SWITCH(1,2,A1,3,B1,9)", .Number(9.0))?
+    expect_higher("=SWITCH(1,2,A1)", .Error("#N/A"))?
+    expect_higher("=SWITCH(1,1/0,A1,B1)", .Error("#DIV/0!"))?
+    expect_higher("=SWITCH(1/0,A1,B1)", .Error("#DIV/0!"))?
+    expect_higher("=SWITCH(1,A1:A3,0,1,7)", .Number(7.0))?
+    expect_higher("=IFNA(1/0,A1)", .Error("#DIV/0!"))?
+    expect_higher("=IFNA(3,A1)", .Number(3.0))?
+    expect_higher("=IFNA(#N/A,42)", .Number(42.0))?
+    expect_higher("=CHOOSE(2.9,A1,7,C1)", .Number(7.0))?
+    expect_higher("=CHOOSE(-1,A1)", .Error("#VALUE!"))?
+    expect_higher("=CHOOSE(1E100,A1)", .Error("#VALUE!"))?
+    expect_higher("=CHOOSE(1/0,A1)", .Error("#DIV/0!"))?
+}
+
+test "higher logical arrays broadcast IFNA and choose one arm per index" {
+    expect_higher_array("=IFNA({#N/A;3},{1,2})", 2, 2, [.Number(1.0), .Number(2.0), .Number(3.0), .Number(3.0)])?
+    expect_higher_array("=IFNA({#DIV/0!,#N/A},{1,2,3})", 1, 3, [.Error("#DIV/0!"), .Number(2.0), .Number(3.0)])?
+    expect_higher_array("=CHOOSE({2,1;5,#N/A},7,8,C1)", 2, 2, [.Number(8.0), .Number(7.0), .Error("#VALUE!"), .Error("#N/A")])?
+    expect_higher_array("=CHOOSE({TRUE;\"2\"},{1,2},3)", 2, 1, [.Error("#VALUE!"), .Number(3.0)])?
+    let frame = higher_frame("=INDEX(CHOOSE(2,C1,A1:A3),2)")?
+    assert higher_step(mut frame, .None)? is .NeedValue(a) && a == sample_addr(2, 1)
+    assert higher_step(mut frame, .Some(.Number(6.0)))? is .Done(.Scalar(.Number(n))) && n == 6.0
+}
+
+test "higher XOR computes parity, ignores nonlogical text, and propagates the first error" {
+    expect_higher("=XOR(TRUE,1,-1)", .Bool(true))?
+    expect_higher("=XOR(\"true\",{1,0,\"TRUE\"},\"other\")", .Bool(false))?
+    expect_higher("=XOR(\"other\",{\"FALSE\",\"TRUE\"})", .Error("#VALUE!"))?
+    expect_higher("=XOR(,)", .Bool(false))?
+    expect_higher("=XOR(1,1/0,A1)", .Error("#DIV/0!"))?
+    expect_higher("=XOR(LAMBDA(x,x))", .Error("#N/IMPL!"))?
+    let frame = higher_frame("=XOR(A1:B2,C1)")?
+    assert higher_step(mut frame, .None)? is .NeedValue(a) && a == sample_addr(1, 1)
+    assert higher_step(mut frame, .Some(.Text("TRUE")))? is .NeedValue(a) && a == sample_addr(1, 2)
+    assert higher_step(mut frame, .Some(.Error("#N/A")))? is .Done(.Scalar(.Error("#N/A")))
+}
+
+test "higher MAP preserves shape, lexical bindings and per-cell errors" {
+    expect_higher_array("=LET(z,4,f,LAMBDA(x,y,z+x*y),MAP({2;3},{4;5},f))", 2, 1, [.Number(12.0), .Number(19.0)])?
+    expect_higher_array("=MAP({2,0},LAMBDA(x,1/x))", 1, 2, [.Number(0.5), .Error("#DIV/0!")])?
+    expect_higher_array("=MAP({2,3},LAMBDA(x,{1,2}))", 1, 2, [.Error("#CALC!"), .Error("#CALC!")])?
+    expect_higher_array("=MAP({2,3},LAMBDA(x,A1:A2))", 1, 2, [.Error("#CALC!"), .Error("#CALC!")])?
+    expect_higher_array("=MAP({2,3},LAMBDA(x,y,x+y))", 1, 2, [.Error("#VALUE!"), .Error("#VALUE!")])?
+    expect_higher_array("=MAP(4,9)", 1, 1, [.Error("#VALUE!")])?
+    expect_higher("=MAP({1,2},{1;2},LAMBDA(x,y,x+y))", .Error("#VALUE!"))?
+    expect_higher("=MAP(A1,1/0)", .Error("#DIV/0!"))?
+    expect_higher("=MAP(1/0,A1,LAMBDA(x,y,x+y))", .Error("#DIV/0!"))?
+    expect_higher_array("=MAP({2,3},LAMBDA(x,_xlop.y,x+_xlop.y))", 1, 2, [.Number(2.0), .Number(3.0)])?
+    expect_higher("=LAMBDA(x,_xlop.y,x+_xlop.y)(2,3)", .Number(5.0))?
+    expect_higher("=LAMBDA(x,_xlop.y,x+_xlop.y)()", .Error("#VALUE!"))?
+}
+
+test "higher row, column and generated arrays use oriented slices and one-based coordinates" {
+    expect_higher_array("=BYROW({1,2;3,4},LAMBDA(r,SUM(r)))", 2, 1, [.Number(3.0), .Number(7.0)])?
+    expect_higher_array("=BYCOL({1,2;3,4},LAMBDA(c,SUM(c)))", 1, 2, [.Number(4.0), .Number(6.0)])?
+    expect_higher_array("=BYCOL({1,2},LAMBDA(c,c))", 1, 2, [.Number(1.0), .Number(2.0)])?
+    expect_higher_array("=BYROW({1,2},LAMBDA(r,r))", 1, 1, [.Error("#CALC!")])?
+    expect_higher_array("=MAKEARRAY(2.9,2,LAMBDA(r,c,10*r+c))", 2, 2,
+        [.Number(11.0), .Number(12.0), .Number(21.0), .Number(22.0)])?
+    expect_higher("=MAKEARRAY(0,A1,B1)", .Error("#VALUE!"))?
+    expect_higher("=MAKEARRAY(1,16385,B1)", .Error("#VALUE!"))?
+    expect_higher("=MAKEARRAY(1001,1000,B1)", .Error("#ERROR!"))?
+    let large = higher_frame("=MAKEARRAY(1001,100,LAMBDA(r,c,0))")?
+    assert (try higher_step(mut large, .None)) is .Err(.LimitExceeded(_))
+}
+
+test "higher folds seed from the first item or explicit initial value and stop on lambda error" {
+    expect_higher("=REDUCE({1,2;3,4},LAMBDA(a,x,10*a+x))", .Number(1234.0))?
+    expect_higher("=REDUCE(10,{1,2,3},LAMBDA(a,x,a-x))", .Number(4.0))?
+    expect_higher("=REDUCE(9,LAMBDA(a,x,A1))", .Number(9.0))?
+    expect_higher_array("=SCAN({1,2;3,4},LAMBDA(a,x,a+x))", 2, 2,
+        [.Number(1.0), .Number(3.0), .Number(6.0), .Number(10.0)])?
+    expect_higher_array("=SCAN(10,{1,2,3},LAMBDA(a,x,a-x))", 1, 3, [.Number(9.0), .Number(7.0), .Number(4.0)])?
+    expect_higher("=SCAN(1,{0,1},LAMBDA(a,x,IF(x,A1,a/x)))", .Error("#DIV/0!"))?
+    expect_higher("=REDUCE(1/0,1,LAMBDA(a,x,A1))", .Error("#DIV/0!"))?
+    expect_higher("=SUM(MAP({1,2},LAMBDA(x,REDUCE(x,{3,4},LAMBDA(a,y,a+y)))))", .Number(17.0))?
+    expect_higher("=LET(f,REDUCE(LAMBDA(t,t),{2,3},LAMBDA(g,x,LAMBDA(t,g(t)+x))),f(4))", .Number(9.0))?
+    expect_higher_array("=REDUCE({0,1},{2,3},LAMBDA(a,x,a+x))", 1, 2, [.Number(5.0), .Number(6.0)])?
+}
+
+test "higher MAP executes named lambdas in the defining formula" {
+    let compiled = compile_formula("=SUM(MAP({2,3},Inc))", [Sheet { sheet_id: 1, name: "Sheet1" }],
+        [Name { name: "Inc", formula: "=LAMBDA(x,x+5)" }], "tier3_full")?
+    let frame = eval_start(compiled, sample_addr(12, 5))
+    assert higher_step(mut frame, .None)? is .Done(.Scalar(.Number(n))) && n == 15.0
+    assert frame.names.is_empty() && frame.scope == 0
+}
+
+test "higher lambda calls can resume on reads and release nonescaping local bindings" {
+    let frame = higher_frame("=LET(z,2,MAP(A1:A2,LAMBDA(x,x*z+B1)))")?
+    assert higher_step(mut frame, .None)? is .NeedValue(a) && a == sample_addr(1, 1)
+    assert higher_step(mut frame, .Some(.Number(3.0)))? is .NeedValue(a) && a == sample_addr(2, 1)
+    assert higher_step(mut frame, .Some(.Number(4.0)))? is .NeedValue(a) && a == sample_addr(1, 2)
+    assert higher_step(mut frame, .Some(.Number(5.0)))? is .NeedValue(a) && a == sample_addr(1, 2)
+    let .Done(.Array { values, .. }) = higher_step(mut frame, .Some(.Number(5.0)))? else { fail Refusal.InvalidRequest }
+    check_scalar("first", values[0], .Number(11.0))
+    check_scalar("second", values[1], .Number(13.0))
+    assert frame.bindings.len() == 1 && frame.calls == 0
+}

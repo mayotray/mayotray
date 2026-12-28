@@ -1,0 +1,267 @@
+namespace mayotray.sheet
+
+priv fn arrays_bounds(name: str) -> (u64, u64) {
+    match name {
+        "CHOOSECOLS" | "CHOOSEROWS" | "SORTBY" => (2, std.u64.MAX)
+        "HSTACK" | "VSTACK" => (1, std.u64.MAX)
+        "DROP" | "TAKE" | "WRAPCOLS" | "WRAPROWS" | "LOOKUP" => (2, 3)
+        "EXPAND" | "XMATCH" => (2, 4)
+        "TOCOL" | "TOROW" | "TRIMRANGE" => (1, 3)
+        "TRANSPOSE" => (1, 1)
+        "SEQUENCE" => (1, 4)
+        _ => (0, 0)
+    }
+}
+
+priv fn is_arrays(name: str) -> bool {
+    let (minimum, _) = arrays_bounds(name)
+    minimum != 0
+}
+
+priv struct ArraysError { code: str }
+
+priv fn arrays_scalar(arg: Arg) -> view Value fails { ArraysError } {
+    if arg.closure.is_some() || (arg.values.len() != 1 && arg.ranged && arg.reference.is_none()) {
+        fail ArraysError { code: "#N/IMPL!" }
+    }
+    if arg.values.len() != 1 { fail ArraysError { code: "#VALUE!" } }
+    arg.values[0]
+}
+
+priv fn arrays_number(args: Vec<Arg>, index: u64, omitted: f64) -> f64 fails { ArraysError } {
+    if index >= args.len() { return omitted }
+    if !args[index].ranged && args[index].reference.is_none() && args[index].values[0] is .Blank {
+        return omitted
+    }
+    match to_number(arrays_scalar(args[index])?) {
+        .Number(n) => n
+        .Error(code) => fail ArraysError { code: code.clone() }
+        _ => fail ArraysError { code: "#VALUE!" }
+    }
+}
+
+priv fn arrays_output(height: u64, width: u64, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    if width == 0 || height > ARRAY_ELEMENT_LIMIT / width { fail .LimitExceeded(.None) }
+    let size = height * width
+    reserve_elements(mut elements, size)?
+    charge(mut work, size)?
+    Arg { height, width, ranged: true, values: Vec.with_capacity<Value>(size) }
+}
+
+priv fn arrays_copy(source: Arg, i: u64, mut work: u64) -> Value fails { Refusal } {
+    if !source.ranged && source.values[i] is .Blank { return .Number(0.0) }
+    if source.values[i] is .Text(s) { charge(mut work, s.len())? }
+    source.values[i].clone()
+}
+
+priv fn arrays_sequence(args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { ArraysError, Refusal } {
+    let rows = arrays_number(args, 0, 1.0)?.floor()
+    if rows < 0.0 { return scalar_arg(.Error("#VALUE!")) }
+    if rows == 0.0 { return scalar_arg(.Error("#CALC!")) }
+    let cols = arrays_number(args, 1, 1.0)?.floor()
+    if cols == 0.0 { return scalar_arg(.Error("#CALC!")) }
+    if cols < 0.0 || rows > 1_048_576.0 || cols > 16_384.0 { return scalar_arg(.Error("#VALUE!")) }
+    if rows * cols > 1_000_000.0 { return scalar_arg(.Error("#ERROR!")) }
+    let start = arrays_number(args, 2, 1.0)?
+    let step = arrays_number(args, 3, 1.0)?
+    let result = arrays_output(rows.to_u64(), cols.to_u64(), mut work, mut elements)?
+    for i in 0..result.height * result.width {
+        result.values.push(finite_number(start + i.to_f64() * step))
+    }
+    result
+}
+
+priv fn arrays_choose(args: Vec<Arg>, columns: bool, mut work: u64, mut elements: u64) -> Arg fails { ArraysError, Refusal } {
+    let count = if columns { args[0].width } else { args[0].height }
+    let indices = Vec.with_capacity<u64>(args.len() - 1)
+    for i in 1..args.len() {
+        let n = arrays_number(args, i, 0.0)?.trunc()
+        if n == 0.0 || n.abs() > count.to_f64() { return scalar_arg(.Error("#VALUE!")) }
+        indices.push(if n < 0.0 { count - n.abs().to_u64() } else { n.to_u64() - 1 })
+    }
+    let height = if columns { args[0].height } else { indices.len() }
+    let width = if columns { indices.len() } else { args[0].width }
+    let result = arrays_output(height, width, mut work, mut elements)?
+    for r in 0..height {
+        for c in 0..width {
+            let row = if columns { r } else { indices[r] }
+            let col = if columns { indices[c] } else { c }
+            result.values.push(arrays_copy(args[0], row * args[0].width + col, mut work)?)
+        }
+    }
+    result
+}
+
+priv fn arrays_axis(size: u64, n: f64, take: bool) -> (u64, u64) {
+    let amount = n.abs().min(size.to_f64()).to_u64()
+    let count = if take { amount } else { size - amount }
+    let from_end = if take { n < 0.0 } else { n > 0.0 }
+    (if from_end { size - count } else { 0 }, count)
+}
+
+priv fn arrays_slice(name: str, args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { ArraysError, Refusal } {
+    let height = args[0].height
+    let width = args[0].width
+    let bounds = if name == "TRIMRANGE" {
+        let trim_r = if args.len() < 2 { 3.0 } else { arrays_number(args, 1, 0.0)?.trunc() }
+        let trim_c = if args.len() < 3 { 3.0 } else { arrays_number(args, 2, 0.0)?.trunc() }
+        if trim_r < 0.0 || trim_r > 3.0 || trim_c < 0.0 || trim_c > 3.0 {
+            return scalar_arg(.Error("#VALUE!"))
+        }
+        let top = if trim_r == 1.0 || trim_r == 3.0 { height } else { 0 }
+        let left = if trim_c == 1.0 || trim_c == 3.0 { width } else { 0 }
+        let bottom = if trim_r >= 2.0 { 0 } else { height }
+        let right = if trim_c >= 2.0 { 0 } else { width }
+        charge(mut work, height * width)?
+        for i in 0..args[0].values.len() {
+            if args[0].ranged && args[0].values[i] is .Blank { continue }
+            top = std.num.min(top, i / width)
+            left = std.num.min(left, i % width)
+            bottom = std.num.max(bottom, i / width + 1)
+            right = std.num.max(right, i % width + 1)
+        }
+        if top >= bottom || left >= right { return scalar_arg(.Error("#REF!")) }
+        (top, left, bottom - top, right - left)
+    } else {
+        let take = name == "TAKE"
+        let rows = arrays_number(args, 1, 0.0)?.trunc()
+        if take && rows == 0.0 { return scalar_arg(.Error("#CALC!")) }
+        let cols = if args.len() == 3 { arrays_number(args, 2, 0.0)?.trunc() }
+            else if take { width.to_f64() } else { 0.0 }
+        let (r, h) = arrays_axis(height, rows, take)
+        let (c, w) = arrays_axis(width, cols, take)
+        if h == 0 || w == 0 { return scalar_arg(.Error("#CALC!")) }
+        (r, c, h, w)
+    }
+    let (r, c, h, w) = bounds
+    if h == 1 && w == 1 {
+        let cell = arrays_output(h, w, mut work, mut elements)?
+        cell.values.push(arrays_copy(args[0], r * width + c, mut work)?)
+        return cell
+    }
+    lookup_region(args[0], r, c, h, w, mut work, mut elements)?
+}
+
+priv fn arrays_flatten(name: str, args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { ArraysError, Refusal } {
+    let ignore = arrays_number(args, 1, 0.0)?.trunc()
+    if ignore < 0.0 || ignore > 3.0 { return scalar_arg(.Error("#VALUE!")) }
+    let scan = if args.len() == 3 { to_bool(arrays_scalar(args[2])?) } else { Value.Bool(false) }
+    let .Bool(by_col) = scan else { return scalar_arg(scan) }
+    let columns = by_col || name == "TRANSPOSE"
+    let count = args[0].values.len()
+    charge(mut work, count)?
+    let values: Vec<Value> = []
+    for i in 0..count {
+        let index = if columns { i % args[0].height * args[0].width + i / args[0].height } else { i }
+        if (ignore == 1.0 || ignore == 3.0) && args[0].ranged && args[0].values[index] is .Blank { continue }
+        if ignore >= 2.0 && args[0].values[index] is .Error(_) { continue }
+        reserve_elements(mut elements, 1)?
+        values.push(arrays_copy(args[0], index, mut work)?)
+    }
+    if values.is_empty() { return scalar_arg(.Error("#CALC!")) }
+    let height = match name {
+        "TRANSPOSE" => args[0].width
+        "TOCOL" => values.len()
+        _ => 1
+    }
+    Arg { height, width: values.len() / height, values, ranged: true }
+}
+
+priv fn arrays_stack(args: Vec<Arg>, horizontal: bool, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    let height: u64 = 0
+    let width: u64 = 0
+    for a in args {
+        if a.closure.is_some() { return scalar_arg(.Error("#VALUE!")) }
+        if !a.ranged && a.values[0] is .Error(_) { return scalar_arg(a.values[0]) }
+        if horizontal {
+            height = std.num.max(height, a.height)
+            width += a.width
+        } else {
+            height += a.height
+            width = std.num.max(width, a.width)
+        }
+    }
+    let result = arrays_output(height, width, mut work, mut elements)?
+    let outer = if horizontal { height } else { 1 }
+    for row in 0..outer {
+        for a in args {
+            let end = if horizontal { row + 1 } else { a.height }
+            let cols = if horizontal { a.width } else { width }
+            for r in row..end {
+                for c in 0..cols {
+                    if r >= a.height || c >= a.width { result.values.push(.Error("#N/A")) }
+                    else { result.values.push(arrays_copy(a, r * a.width + c, mut work)?) }
+                }
+            }
+        }
+    }
+    result
+}
+
+priv fn arrays_pad(name: str, args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { ArraysError, Refusal } {
+    let expand = name == "EXPAND"
+    if !expand && args[0].height > 1 && args[0].width > 1 { return scalar_arg(.Error("#VALUE!")) }
+    let size = arrays_number(args, 1, 0.0)?.trunc()
+    let (height, width) = if expand {
+        let cols = if args.len() >= 3 { arrays_number(args, 2, 0.0)?.trunc() } else { args[0].width.to_f64() }
+        if size < args[0].height.to_f64() || cols < args[0].width.to_f64() { return scalar_arg(.Error("#VALUE!")) }
+        if size > ARRAY_ELEMENT_LIMIT.to_f64() || cols > ARRAY_ELEMENT_LIMIT.to_f64() { fail .LimitExceeded(.None) }
+        (size.to_u64(), cols.to_u64())
+    } else {
+        if size < 1.0 { return scalar_arg(.Error("#NUM!")) }
+        if size > ARRAY_ELEMENT_LIMIT.to_f64() { fail .LimitExceeded(.None) }
+        let span = size.to_u64()
+        let lines = (args[0].values.len() - 1) / span + 1
+        if name == "WRAPCOLS" { (span, lines) } else { (lines, span) }
+    }
+    let pad_index: u64 = if expand { 3 } else { 2 }
+    let pad = if pad_index >= args.len() { Value.Error("#N/A") }
+        else if args[pad_index].ranged || args[pad_index].closure.is_some() { Value.Error("#VALUE!") }
+        else { arrays_copy(args[pad_index], 0, mut work)? }
+    let result = arrays_output(height, width, mut work, mut elements)?
+    for r in 0..height {
+        for c in 0..width {
+            let i = match name {
+                "EXPAND" => r * args[0].width + c
+                "WRAPCOLS" => c * height + r
+                _ => r * width + c
+            }
+            if i >= args[0].values.len() || (expand && c >= args[0].width) {
+                if pad is .Text(s) { charge(mut work, s.len())? }
+                result.values.push(pad.clone())
+            } else {
+                result.values.push(arrays_copy(args[0], i, mut work)?)
+            }
+        }
+    }
+    result
+}
+
+priv fn arrays_apply(name: str, args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { Refusal, ArraysError } {
+    if args[0].closure.is_some() { return scalar_arg(.Error(if name == "SEQUENCE" { "#N/IMPL!" } else { "#VALUE!" })) }
+    if !args[0].ranged && args[0].values[0] is .Error(_) { return scalar_arg(args[0].values[0]) }
+    match name {
+        "SEQUENCE" => arrays_sequence(args, mut work, mut elements)?
+        "CHOOSECOLS" | "CHOOSEROWS" => arrays_choose(args, name == "CHOOSECOLS", mut work, mut elements)?
+        "TAKE" | "DROP" | "TRIMRANGE" => arrays_slice(name, args, mut work, mut elements)?
+        "TOCOL" | "TOROW" | "TRANSPOSE" => arrays_flatten(name, args, mut work, mut elements)?
+        "HSTACK" | "VSTACK" => arrays_stack(args, name == "HSTACK", mut work, mut elements)?
+        "EXPAND" | "WRAPCOLS" | "WRAPROWS" => arrays_pad(name, args, mut work, mut elements)?
+        "SORTBY" => arrays_sort(args, mut work, mut elements)?
+        "XMATCH" => arrays_xmatch(args, mut work)?
+        _ => arrays_lookup(args, mut work)?
+    }
+}
+
+priv fn full_arrays(name: str, args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    let (minimum, maximum) = arrays_bounds(name)
+    let n = args.len()
+    if minimum == 0 || n < minimum || n > maximum || (name == "SORTBY" && n > 3 && n % 2 == 0) {
+        return scalar_arg(.Error("#ERROR!"))
+    }
+    if !table_shapes(args, mut work)? { return scalar_arg(.Error("#VALUE!")) }
+    arrays_apply(name, args, mut work, mut elements) catch {
+        ArraysError { code } => scalar_arg(.Error(code))
+        _ => ?
+    }
+}

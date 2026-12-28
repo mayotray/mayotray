@@ -1,0 +1,85 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { canonical } from "@mayotray/host";
+import { createPlan } from "@mayotray/plan";
+import { loadPlanWasm } from "@mayotray/plan/node";
+import { createInventory } from "@mayotray/inventory";
+import { loadInventoryWasm } from "@mayotray/inventory/node";
+
+const ctx = { clockMs: "0", seed: "0", timeZone: "UTC", tzVersion: "2026e" };
+const apply = (kit, state, ...edits) => kit.apply({ state, ctx, baseTx: state.tx, edits });
+
+export async function planning(run, save) {
+  function preview(kit, state, edit, status, ...flags) {
+    const file = save(`${state.engine.split("/")[0]}.json`, state);
+    const result = run(["preview", file, "--set", canonical(edit), ...flags], "", status);
+    assert.equal(readFileSync(file, "utf8"), canonical(state));
+    assert.deepEqual(result.diff, apply(kit, state, edit).diff);
+    return result.audit;
+  }
+  {
+    const kit = createPlan({ wasm: loadPlanWasm() });
+    const calendar = { start: { year: 2026, month: 3, day: 6 } };
+    const task = task => ({ op: "upsertTask", task });
+    const build = { id: "build", durationHours: 4, assignments: [{ resource: "crew", units: 1 }] };
+    const { state } = apply(kit, kit.init({ ctx, calendar }).state,
+      { op: "upsertResource", resource: { id: "crew", capacity: 1 } }, task(build),
+      task({ id: "check", durationHours: 1, dependencies: [{ from: "build", kind: "FS" }] }),
+      task({ id: "launch", dependencies: [{ from: "check", kind: "FS" }] }));
+    assert.equal(run(["inspect", "-"], state).counts.dependencies, 2);
+    assert.equal(run(["audit", "-"], state).counts.conflicts, 0);
+    const [trace] = run(["trace", "-", "--target", "check"], state).items;
+    assert.equal(trace.predecessors[0].timing.earlyFinish.hour, 4);
+    assert.equal(trace.timing.isCritical, true);
+    assert.deepEqual(trace.criticalEdges, kit.schedule({ state }).criticalEdges);
+    const readers = run(["impact", "-", "--target", "build", "--limit", "1"], state);
+    assert.deepEqual(readers.items, [{ taskId: "check" }]);
+    assert.equal(readers.omitted, 1);
+    const edit = task({ ...build, delayHours: 2 });
+    const impact = run(["impact", "-", "--target", "crew", "--set", canonical(edit)], state);
+    assert.deepEqual(impact.items.slice(1).map(i => i.taskId), ["build", "check", "launch"]);
+    assert.deepEqual(impact.items[0].comparison, kit.compare({ baseline: state, state: apply(kit, state, edit).state }));
+    const overlap = task({ ...build, id: "review" });
+    const audit = preview(kit, state, overlap, 2);
+    assert.deepEqual(audit.items, kit.schedule({ state: apply(kit, state, overlap).state }).conflicts);
+    const cycle = task({ ...build, dependencies: [{ from: "launch", kind: "FS" }] });
+    assert.equal(run(["preview", "-", "--set", canonical(cycle)], state, 2).summary, "CycleDetected");
+  }
+  {
+    const kit = createInventory({ wasm: loadInventoryWasm() });
+    const key = { sku: "bolt", location: "east" };
+    const assembly = { sku: "wheel", location: "east" };
+    const ship = { action: "ship", ...key, id: "sale", quantity: "2", method: "fifo", atUtc: "0",
+      cogsAccount: "cogs", inventoryAccount: "inventory" };
+    const { state, diff } = apply(kit, kit.init({ ctx }).state,
+      { action: "receive", ...key, location: "west", id: "lot", quantity: "9", currency: "USD", unitCost: "109" },
+      { action: "transfer", id: "move", lotId: "lot", from: "west", to: "east", quantity: "8" }, ship,
+      { action: "setRecipe", id: "recipe", sku: "wheel", components: [{ sku: "bolt", quantity: "4" }] },
+      { action: "setReorder", id: "policy", policy: { ...key, onOrder: "0", safetyStock: "1",
+        reorderPoint: "4", reorderQuantity: "10" } });
+    assert.equal(run(["inspect", "-"], state).counts.bins, 2);
+    assert.equal(run(["audit", "-"], state).counts.reorders, 0);
+    const demand = canonical({ ...assembly, units: "2" });
+    assert.equal(run(["audit", "-", "--query", demand], state, 2).items[0].shortage.shortage, "2");
+    const trace = run(["trace", "-", "--target", canonical({ ...key, lotId: "lot" })], state);
+    assert.deepEqual(trace.items.slice(1).map(i => i.event.id), ["move", "sale"]);
+    assert.deepEqual(trace.items[2].shipment, diff.shipments[0]);
+    const sale = { ...ship, id: "again", quantity: "3" };
+    const [impact] = run(["impact", "-", "--target", canonical(assembly), "--query", canonical({ units: "2" }),
+      "--set", canonical(sale)], state).items;
+    assert.equal(impact.before.bom.shortages[0].shortage, "2");
+    assert.equal(impact.after.bom.shortages[0].shortage, "5");
+    assert.equal(impact.shipments[0].total, "327");
+    const [bin] = run(["impact", "-", "--target", canonical(key), "--set", canonical(sale)], state).items;
+    assert.deepEqual(bin.before.usedBy, ["wheel"]);
+    assert.equal(bin.after.stock.available, "3");
+    assert.equal(bin.after.reorder.quantity, "10");
+    const hold = { action: "reserve", id: "hold", ...key, quantity: "7", allowBackorder: true };
+    const audit = preview(kit, state, hold, 2, "--query", demand);
+    assert.equal(audit.counts.negatives, 1);
+    assert.equal(audit.counts.reorders, 1);
+    assert.equal(audit.counts.shortages, 1);
+    const invalid = { ...hold, allowBackorder: false };
+    assert.equal(run(["preview", "-", "--set", canonical(invalid)], state, 2).summary, "Shortage");
+  }
+}

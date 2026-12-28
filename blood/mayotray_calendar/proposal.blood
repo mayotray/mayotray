@@ -1,0 +1,362 @@
+namespace mayotray.calendar
+
+priv const PPM: i64 = 1000000
+priv const PROPOSAL_LIMIT: u64 = 20
+priv const PEOPLE_LIMIT: u64 = 64
+priv const PROPOSAL_MINUTE: i64 = 60000
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct ProposalHours {
+    pub end_minute: i32
+    pub start_minute: i32
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct ProposalMultipliers {
+    pub back_to_back: i64 = PPM
+    pub busy: i64 = 0
+    pub closed: i64 = 0
+    pub dst_week: i64 = PPM
+    pub early_edge: i64 = PPM
+    pub late_edge: i64 = PPM
+    pub near_buffer: i64 = PPM
+    pub outside_hours: i64 = 0
+    pub tentative: Option<i64> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct ProposalParticipant {
+    pub base_ppm: i64 = PPM
+    pub burden_ppm: i64 = 0
+    pub calendar_id: str
+    pub hours: Option<ProposalHours> = .None
+    pub multipliers: ProposalMultipliers = ProposalMultipliers {}
+    pub optional: bool = false
+    pub schedule: Option<BusinessSchedule> = .None
+    pub zone: str = "UTC"
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct ProposalRoom {
+    pub calendar_id: str
+    pub capacity: i32
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct ProposeSlotsQuery {
+    pub allow_tentative: bool = false
+    pub distinct: bool = true
+    pub duration_ms: str
+    pub end_ms: str
+    pub headcount: Option<i32> = .None
+    pub max_results: u64 = 3
+    pub meeting_id: str
+    pub participants: Vec<ProposalParticipant>
+    pub rooms: Vec<ProposalRoom> = []
+    pub score_closures: bool = false
+    pub start_ms: str
+    pub step_ms: str
+    pub title: str = ""
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ProposalReason {
+    pub detail: str
+    pub factor_ppm: i64
+    pub feature: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ProposalPerson {
+    pub base_ppm: i64
+    pub calendar_id: str
+    pub optional: bool
+    pub ppm: i64
+    pub reasons: Vec<ProposalReason>
+    pub zone: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RoomFit {
+    pub calendar_id: str
+    pub capacity: i32
+    pub fit: str
+}
+
+@derive(std.Json)
+priv struct BookingEdit { event: WireEvent, op: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ProposedSlot<T> {
+    pub all_required_ppm: i64
+    pub burden: Vec<str>
+    pub burden_ppm: i64
+    pub edits: Vec<T>
+    pub end_ms: str
+    pub optional_expected_ppm: i64
+    pub people: Vec<ProposalPerson>
+    pub room: Option<RoomFit>
+    pub start_ms: str
+}
+
+@derive(std.Json)
+pub struct ProposeSlotsResult<T> {
+    pub feasible: u64
+    pub proposals: Vec<ProposedSlot<T>>
+    pub searched: u64
+}
+
+priv fn wire_proposals(move result: ProposeSlotsResult<Edit>) -> str {
+    let proposals: Vec<ProposedSlot<BookingEdit>> = []
+    for slot in move result.proposals {
+        let edits: Vec<BookingEdit> = []
+        for edit in slot.edits {
+            let .UpsertEvent { event } = edit else { return wire_refusal("InvalidRequest") }
+            edits.push(BookingEdit { event: to_wire_event(event), op: "upsertEvent" })
+        }
+        proposals.push(ProposedSlot {
+            all_required_ppm: slot.all_required_ppm, burden: slot.burden, burden_ppm: slot.burden_ppm,
+            edits, end_ms: slot.end_ms, optional_expected_ppm: slot.optional_expected_ppm,
+            people: slot.people, room: slot.room, start_ms: slot.start_ms
+        })
+    }
+    wire_success(ProposeSlotsResult { feasible: result.feasible, proposals, searched: result.searched })
+}
+
+priv fn ppm_product(factors: Vec<i64>) -> i64 {
+    if factors.len() == 1 { return std.num.min(PPM, factors[0]) }
+    if factors.len() == 2 { return std.num.min(PPM, (factors[0] * factors[1] + PPM / 2) / PPM) }
+    let digits: Vec<i64> = [1]
+    let scale: u64 = 0
+    for factor in factors {
+        if factor == 0 { return 0 }
+        if factor == PPM { continue }
+        let carry: i64 = 0
+        for digit in mut digits {
+            let product = digit * factor + carry
+            digit = product % PPM
+            carry = product / PPM
+        }
+        while carry > 0 {
+            digits.push(carry % PPM)
+            carry /= PPM
+        }
+        scale += 1
+    }
+    if scale == 0 || digits.len() > scale { return PPM }
+    let result = if digits.len() < scale { 0 } else { digits[scale - 1] }
+    if scale >= 2 && digits.len() >= scale - 1 && digits[scale - 2] >= PPM / 2 { result += 1 }
+    result
+}
+
+priv fn proposal_id(query: ProposeSlotsQuery, id: str) -> str { "${query.meeting_id}:$id" }
+
+priv fn check_booking(state: Snapshot, query: ProposeSlotsQuery, id: str, mut ids: Vec<str>) fails { CalendarError } {
+    if !calendar_exists(state, id) || ids.contains(id) { fail .InvalidRequest }
+    let event_id = proposal_id(query, id)
+    let at = event_index(state.events, event_id)
+    if !store_text(event_id, 128) || at < state.events.len() && state.events[at].id == event_id {
+        fail .InvalidRequest
+    }
+    ids.push(id.clone())
+}
+
+priv fn check_participant(person: ProposalParticipant) fails { CalendarError } {
+    if person.base_ppm < 0 || person.base_ppm > PPM || person.burden_ppm < 0 || person.burden_ppm > PPM {
+        fail .InvalidRequest
+    }
+    let m = person.multipliers
+    for factor in [m.back_to_back, m.busy, m.closed, m.dst_week, m.early_edge, m.late_edge,
+        m.near_buffer, m.outside_hours, m.tentative ?? PPM] {
+        if factor < 0 || factor > 10 * PPM { fail .InvalidRequest }
+    }
+    if person.hours is .Some(h) {
+        if h.start_minute < 0 || h.end_minute > 1440 || h.start_minute >= h.end_minute { fail .InvalidRequest }
+    }
+}
+
+@derive(Copy)
+priv struct ProposalHold {
+    start: i64
+    end: i64
+    tentative: bool
+}
+
+priv struct ProposalProfile {
+    zone: TimeZone
+    closed: Vec<i64>
+    holds: Vec<ProposalHold>
+}
+
+priv fn prepare_profiles(state: Snapshot, catalog: StoreCatalog, query: ProposeSlotsQuery, window: Interval,
+    mut work: u64) -> Vec<ProposalProfile> fails { CalendarError } {
+    let ids: Vec<str> = []
+    let result: Vec<ProposalProfile> = []
+    let required = false
+    for person in query.participants {
+        check_participant(person)?
+        check_booking(state, query, person.calendar_id, mut ids)?
+        if !person.optional { required = true }
+        let zone = resolve_zone(state, person.zone)?
+        let closed: Vec<i64> = []
+        if person.schedule is .Some(schedule) {
+            let holidays = business_holidays(state, schedule)?
+            let (low, high) = offset_bounds(zone)
+            let first = floor_div(window.start_ms + low.to_i64() * 1000, DAY_MS)
+            let last = floor_div(window.end_ms - 1 + high.to_i64() * 1000, DAY_MS)
+            spend(mut work, holidays.len() + (last - first + 1).to_u64())?
+            for day in first..=last {
+                if !working_day(schedule.workweek, holidays, day) { closed.push(day) }
+            }
+        }
+        result.push(ProposalProfile { zone, closed, holds: [] })
+    }
+    if !required { fail .InvalidRequest }
+    for room in query.rooms {
+        check_booking(state, query, room.calendar_id, mut ids)?
+        if room.capacity < 1 { fail .InvalidRequest }
+        result.push(ProposalProfile { zone: fixed_zone(0), closed: [], holds: [] })
+    }
+    let extended = Interval { start_ms: window.start_ms - DAY_MS, end_ms: window.end_ms + DAY_MS }
+    let occurrences = query_occurrences(state, catalog, extended, .Some(ids.clone()), .None, true, mut work)?
+    for item in occurrences {
+        let tentative = state.events[event_index(state.events, item.event_id)].tentative
+        for i in 0..ids.len() {
+            if ids[i] == item.calendar_id {
+                result[i].holds.push(ProposalHold { start: item.start_ms, end: item.end_ms, tentative })
+                break
+            }
+        }
+    }
+    result
+}
+
+priv fn choose_room(query: ProposeSlotsQuery, profiles: Vec<ProposalProfile>, slot: Interval, headcount: i32,
+    mut work: u64) -> Option<u64> fails { CalendarError } {
+    let choice: Option<u64> = .None
+    for i in 0..query.rooms.len() {
+        let room = query.rooms[i]
+        if room.capacity < headcount { continue }
+        if choice is .Some(previous) {
+            let other = query.rooms[previous]
+            if room.capacity > other.capacity ||
+                room.capacity == other.capacity && room.calendar_id > other.calendar_id { continue }
+        }
+        let free = true
+        for hold in profiles[query.participants.len() + i].holds {
+            spend(mut work)?
+            if hold.start >= slot.end_ms { break }
+            if hold.end > slot.start_ms {
+                free = false
+                break
+            }
+        }
+        if free { choice = .Some(i) }
+    }
+    choice
+}
+
+priv fn booking(state: Snapshot, query: ProposeSlotsQuery, id: str, tentative: bool, start: LocalDateTime, duration_ms: i64,
+    mut weight: u64) -> Edit fails { CalendarError } {
+    let event = Event {
+        busy: true, calendar_id: id.clone(), duration_ms, exdates: [], id: proposal_id(query, id),
+        overrides: [], policy: .Reject, rdates: [], rrule: .None, start, tentative, title: query.title.clone(), zone: "UTC"
+    }
+    validate_event(state, event)?
+    update_weight(mut weight, 0, event_weight(event))?
+    .UpsertEvent { event }
+}
+
+priv fn booked_slot(state: Snapshot, catalog: StoreCatalog, query: ProposeSlotsQuery, score: SlotScore,
+    move people: Vec<ProposalPerson>, move burden: Vec<str>, headcount: i32) -> ProposedSlot<Edit> fails { CalendarError } {
+    let edits: Vec<Edit> = []
+    let start = local_from_millis(score.slot.start_ms)?
+    let duration = score.slot.end_ms - score.slot.start_ms
+    let weight = catalog.weight
+    for person in query.participants {
+        edits.push(booking(state, query, person.calendar_id, person.optional, start, duration, mut weight)?)
+    }
+    let room: Option<RoomFit> = .None
+    if score.room is .Some(index) {
+        let chosen = query.rooms[index]
+        edits.push(booking(state, query, chosen.calendar_id, false, start, duration, mut weight)?)
+        let fit = if chosen.capacity == headcount { "exact" } else if chosen.capacity / 2 >= headcount &&
+            chosen.capacity - headcount >= 4 { "oversized" } else { "fits" }
+        room = .Some(RoomFit { calendar_id: chosen.calendar_id.clone(), capacity: chosen.capacity, fit })
+    }
+    if state.events.len() + edits.len() > EVENT_LIMIT { fail .LimitExceeded }
+    check_snapshot_weight(state, weight, wire_snapshot_header_size(state.ctx, state.tx + 1))?
+    ProposedSlot {
+        all_required_ppm: score.required, burden, burden_ppm: score.burden, edits,
+        end_ms: "${score.slot.end_ms}", optional_expected_ppm: score.optional, people,
+        room, start_ms: "${score.slot.start_ms}"
+    }
+}
+
+@derive(Copy)
+priv struct SlotScore {
+    slot: Interval
+    required: i64
+    optional: i64
+    burden: i64
+    room: Option<u64>
+}
+
+priv fn compare_score(a: SlotScore, b: SlotScore) -> Ordering {
+    Ord.cmp(b.required, a.required).then(Ord.cmp(b.optional, a.optional))
+        .then(Ord.cmp(a.burden, b.burden)).then(Ord.cmp(a.slot.start_ms, b.slot.start_ms))
+}
+
+pub fn propose_slots(state: Snapshot, query: ProposeSlotsQuery) -> ProposeSlotsResult<Edit> fails { CalendarError } {
+    let catalog = open_calendar(state)?
+    let window = query_window(wire_signed(query.start_ms)?, wire_signed(query.end_ms)?)?
+    let duration = wire_signed(query.duration_ms)?
+    let step = wire_signed(query.step_ms)?
+    if duration <= 0 || step <= 0 || query.participants.is_empty() || query.max_results == 0 ||
+        !store_text(query.meeting_id, 128) || !query.title.is_empty() && !store_text(query.title, 512) {
+        fail .InvalidRequest
+    }
+    if state.tx == std.u64.MAX || query.max_results > PROPOSAL_LIMIT || query.participants.len() > PEOPLE_LIMIT ||
+        query.rooms.len() > PEOPLE_LIMIT || window.end_ms - window.start_ms > 31 * DAY_MS || duration > DAY_MS {
+        fail .LimitExceeded
+    }
+    check_event_date(local_from_millis(window.start_ms)?)?
+    check_event_date(local_from_millis(window.end_ms - 1)?)?
+    let count = if duration > window.end_ms - window.start_ms { 0 } else {
+        ((window.end_ms - window.start_ms - duration) / step + 1).to_u64()
+    }
+    if count > MAX_OCCURRENCES { fail .LimitExceeded }
+    let headcount = query.headcount ?? query.participants.len().to_i32()
+    if headcount <= 0 { fail .InvalidRequest }
+    let work = MAX_QUERY_WORK
+    let profiles = prepare_profiles(state, catalog, query, window, mut work)?
+    let ranked: Vec<SlotScore> = []
+    for i in 0..count {
+        let start_ms = window.start_ms + i.to_i64() * step
+        let slot = Interval { start_ms, end_ms: start_ms + duration }
+        let room = choose_room(query, profiles, slot, headcount, mut work)?
+        if room.is_none() && !query.rooms.is_empty() { continue }
+        let (score, _, _) = score_slot(query, profiles, slot, room, false, mut work)?
+        if score is .Some(candidate) { ranked.push(candidate) }
+    }
+    ranked.sort_by(compare_score)
+    let chosen: Vec<Interval> = []
+    let proposals: Vec<ProposedSlot<Edit>> = []
+    for score in ranked {
+        if proposals.len() >= query.max_results { break }
+        if query.distinct && (chosen.any { other => overlaps(other.start_ms, other.end_ms, score.slot) }) { continue }
+        chosen.push(score.slot)
+        let (_, people, burden) = score_slot(query, profiles, score.slot, score.room, true, mut work)?
+        proposals.push(booked_slot(state, catalog, query, score, move people, move burden, headcount)?)
+    }
+    ProposeSlotsResult { feasible: ranked.len(), proposals, searched: count }
+}

@@ -1,0 +1,207 @@
+namespace mayotray.link
+
+priv fn cell(sheet_id: u32, row: u32, col: u32) -> ElementRef { .SheetCell { sheet_id, row, col } }
+
+priv fn area(sheet_id: u32, r1: u32, c1: u32, r2: u32, c2: u32) -> ElementRef {
+    .SheetRange { sheet_id, r1, c1, r2, c2 }
+}
+
+priv fn named(key: str, scope: str = "table") -> ElementRef { .Named { key: key.clone(), r#namespace: scope.clone() } }
+
+priv fn ep(doc: str, move element: ElementRef) -> Endpoint { Endpoint { doc: doc.clone(), element } }
+
+priv fn link(id: str, move source: Endpoint, move target: Endpoint, enabled: bool = true, mode: Mode = .Push) -> LinkSpec {
+    LinkSpec { enabled, id: id.clone(), mode, source, target, transform: "" }
+}
+
+priv fn edge(id: str, a: str, b: str, enabled: bool = true) -> LinkSpec {
+    link(id, ep(a, cell(1, 1, 1)), ep(b, cell(1, 1, 1)), enabled)
+}
+
+test "geometric overlap is inclusive and symmetric, bounded to one sheet" {
+    let watched = area(1, 1, 1, 10, 5)
+    assert selector_overlaps(watched, cell(1, 3, 2))
+    assert selector_overlaps(cell(1, 10, 5), watched)
+    assert selector_overlaps(watched, area(1, 10, 5, 20, 10))
+    assert selector_overlaps(watched, area(1, 4, 2, 4, 2))
+    assert !selector_overlaps(watched, area(1, 10, 6, 20, 10))
+    assert !selector_overlaps(watched, cell(2, 3, 2))
+    assert !selector_overlaps(watched, cell(1, 11, 2))
+    assert selector_overlaps(cell(1, 3, 2), cell(1, 3, 2))
+    assert !selector_overlaps(cell(1, 3, 2), cell(1, 2, 3))
+}
+
+test "names overlap only in their own selector kind and namespace" {
+    assert selector_overlaps(.SheetName { name: "résUmé" }, .SheetName { name: "RÉSUMÉ" })
+    assert !selector_overlaps(.SheetName { name: "Revenue" }, named("Revenue", "sheet"))
+    assert !selector_overlaps(.SheetName { name: "Revenue" }, cell(1, 1, 1))
+    assert selector_overlaps(named("Array/1"), named("Array/1"))
+    assert !selector_overlaps(named("Array/1"), named("array/1"))
+    assert !selector_overlaps(named("Array/1"), named("Array/1", "facts"))
+}
+
+test "registry sorts IDs, canonicalizes sheet names and lists disabled links too" {
+    let state = add_link(empty_registry(), edge("z", "a", "c", false))?
+    let name_link = link("a", ep("a", .SheetName { name: "Revenue" }), ep("c", named("revenue")), true, .Pull)
+    let state = add_link(state, name_link)?
+    let selected = links_from(state, "a")?
+    assert selected.map { l => l.id.clone() } == ["a", "z"]
+    assert selected[0].source.element == .SheetName { name: "REVENUE" }
+    assert selected[0].mode is .Pull
+    assert !selected[1].enabled
+    assert selected == links_to(state, "c")?
+    assert links_to(state, "c2")?.is_empty()
+    assert (try add_link(state, name_link)) == .Err(LinkRefusal.DuplicateLink { link_id: "a" })
+    assert (try remove_link(state, "missing")) == .Err(LinkRefusal.UnknownLink { link_id: "missing" })
+    let empty = remove_link(remove_link(state, "a")?, "z")?
+    assert empty == empty_registry()
+}
+
+test "link validation rejects malformed IDs, docs, selector bounds and namespaces" {
+    for invalid in [
+        edge("", "a", "b"), edge("illegal/id", "a", "b"),
+        edge(std.text.repeat("x", 86), "a", "b"), edge("id", " a", "b"),
+        edge("id", "a", ""), edge("id", "a\nb", "b"),
+        link("id", ep("a", cell(0, 1, 1)), ep("b", cell(1, 1, 1))),
+        link("id", ep("a", cell(1, 1048577, 1)), ep("b", cell(1, 1, 1))),
+        link("id", ep("a", area(1, 1, 1, 2, 16385)), ep("b", cell(1, 1, 1))),
+        link("id", ep("a", cell(1, 1, 1)), ep("b", area(1, 2, 2, 1, 2))),
+        link("id", ep("a", cell(1, 1, 1)), ep("b", .SheetName { name: "" })),
+        link("id", ep("a", named("key", "Table")), ep("b", cell(1, 1, 1)))
+    ] {
+        let result = try add_link(empty_registry(), invalid)
+        assert result is .Err(LinkRefusal.InvalidLink { .. })
+    }
+    let valid = link("id", ep("[\"tenant\",\"table\",\"Ω\",1]", named("a/b")), ep("b", cell(1, 1048576, 16384)))
+    assert add_link(empty_registry(), valid)?.links.len() == 1
+}
+
+test "add and enable reject closed multihop cycles in dependency order without mutation" {
+    let first = add_link(empty_registry(), edge("b", "A", "B"))?
+    let state = add_link(first, edge("a", "B", "C"))?
+    let refused = LinkRefusal.CycleDetected { path: ["a", "c", "b", "a"] }
+    assert (try add_link(state, edge("c", "C", "A"))) == .Err(refused.clone())
+    let disabled = add_link(state, edge("c", "C", "A", false))?
+    assert (try set_enabled(disabled, "c", true)) == .Err(refused)
+    assert !disabled.links[2].enabled
+    let broken = set_enabled(disabled, "a", false)?
+    assert set_enabled(broken, "c", true)?.links[2].enabled
+    assert (try add_link(empty_registry(), edge("self", "A", "A"))) ==
+        .Err(LinkRefusal.CycleDetected { path: ["self", "self"] })
+}
+
+test "cycles use actual selector intersection on both joins, not document equality" {
+    let src = ep("book", area(1, 1, 1, 10, 5))
+    let a = link("a", src.clone(), ep("doc", named("total", "doc")))
+    let state = add_link(empty_registry(), a)?
+    let b = link("b", ep("doc", named("total", "doc")), ep("book", cell(1, 10, 5)), true, .Pull)
+    assert (try add_link(state, b)) == .Err(LinkRefusal.CycleDetected { path: ["a", "b", "a"] })
+    let nonoverlap = link("b", ep("doc", named("total", "doc")), ep("book", cell(1, 11, 5)))
+    assert add_link(state, nonoverlap)?.links.len() == 2
+    let self_link = link("self", src, ep("book", cell(1, 3, 2)))
+    assert (try add_link(state, self_link)) == .Err(LinkRefusal.CycleDetected { path: ["self", "self"] })
+    let names = link("names", ep("book", .SheetName { name: "Revenue" }), ep("book", .SheetName { name: "revenue" }))
+    assert (try add_link(state, names)) == .Err(LinkRefusal.CycleDetected { path: ["names", "names"] })
+}
+
+test "imported registry must have sorted unique links and known nonempty cursors" {
+    let invalid = LinkRegistry { schema: 2, links: [], cursors: [] }
+    assert (try validate_registry(invalid)) == .Err(LinkRefusal.UnsupportedVersion)
+    let state = LinkRegistry { schema: SCHEMA, links: [edge("b", "B", "C"), edge("a", "A", "B")], cursors: [] }
+    assert (try validate_registry(state)) == .Err(LinkRefusal.InvalidRegistry)
+    state.links[1].id = "b"
+    assert (try validate_registry(state)) == .Err(LinkRefusal.InvalidRegistry)
+    state.links[0].id = "a"
+    state.cursors.push(LinkCursor { last_applied: .None, link_id: "a", retry: .None })
+    assert (try validate_registry(state)) == .Err(LinkRefusal.InvalidRegistry)
+    state.cursors[0].link_id = "z"
+    assert (try validate_registry(state)) == .Err(LinkRefusal.InvalidRegistry)
+}
+
+test "deep cycle witness is iterative and walks actual dependency edges" {
+    let state = empty_registry()
+    for i in 0..LINK_LIMIT {
+        let id = std.text.fmt_hex_u64(i, 4)
+        state.links.push(edge(id, "$i", "${(i + 1) % LINK_LIMIT}"))
+    }
+    let result = try validate_registry(state)
+    let .Err(LinkRefusal.CycleDetected { path }) = result else { assert false }
+    assert path.len() == LINK_LIMIT + 1
+    assert path[0] == "0000"
+    assert path[path.len() - 1] == path[0]
+    for i in 1..LINK_LIMIT { assert path[i] == std.text.fmt_hex_u64(i, 4) }
+}
+
+test "incremental additions match the planner for every subgraph of a small directed graph" {
+    let edges = [edge("a", "A", "B"), edge("b", "B", "C"), edge("c", "C", "A"),
+        edge("d", "A", "C"), edge("e", "C", "B"), edge("f", "B", "A")]
+    for mask in 0..64 {
+        let imported = empty_registry()
+        let additions: Vec<LinkSpec> = []
+        let bit: u64 = 1
+        for spec in edges {
+            if mask & bit != 0 {
+                if spec.id <= "b" { imported.links.push(spec.clone()) } else { additions.push(spec.clone()) }
+            }
+            bit *= 2
+        }
+        let all = imported.links.clone()
+        for spec in additions { all.push(spec.clone()) }
+        let expected = try topological_order(all, [])
+        let actual = try add_links(imported, additions)
+        match expected {
+            .Ok(_) => {
+                let .Ok(result) = actual else { assert false }
+                assert result.links == all
+            }
+            .Err(reason) => assert actual == .Err(reason.clone())
+        }
+    }
+}
+
+test "untrusted imports cannot smuggle disconnected cycles into the fast path" {
+    let state = empty_registry()
+    state.links = [edge("a", "A", "B"), edge("b", "B", "A")]
+    assert (try add_link(state, edge("z", "C", "D"))) ==
+        .Err(LinkRefusal.CycleDetected { path: ["a", "b", "a"] })
+    assert (try add_links(empty_registry(), [edge("a", "A", "B"), edge("a", "B", "C")])) ==
+        .Err(LinkRefusal.DuplicateLink { link_id: "a" })
+}
+
+test "the sequential builder checks every addition before finish and keeps canonical ordering" {
+    let start = add_link(empty_registry(), edge("b", "A", "B"))?
+    let batch = RegistryBuilder.new(start)?
+    let batch = RegistryBuilder.add(move batch, edge("a", "B", "C"))?
+    assert (try RegistryBuilder.add(move batch, edge("c", "C", "A"))) is .Err(.CycleDetected { .. })
+    let batch = RegistryBuilder.new(start)?
+    let batch = RegistryBuilder.add(move batch, edge("a", "B", "C"))?
+    assert RegistryBuilder.finish(move batch)?.links[0].id == "a"
+    let batch = RegistryBuilder.new(empty_registry())?
+    for i in 0..LINK_LIMIT {
+        batch = RegistryBuilder.add(move batch, edge(std.text.fmt_hex_u64(i, 4), "A", "B$i"))?
+    }
+    let full = RegistryBuilder.finish(move batch)?
+    assert full.links.len() == LINK_LIMIT
+    validate_registry(full)?
+}
+
+test "formula dependencies are transitive preflight edges only and respect selector overlap" {
+    let start = add_link(empty_registry(), edge("ad", "A", "D"))?
+    let back = link("da", ep("D", cell(1, 1, 3)), ep("A", cell(1, 1, 1)))
+    let deps: Vec<Dependency> = [
+        Dependency { doc: "D", input: area(1, 1, 1, 1, 2), output: cell(1, 2, 1) },
+        Dependency { doc: "D", input: cell(1, 2, 1), output: cell(1, 1, 3) }
+    ]
+    let expected = LinkRefusal.CycleDetected { path: ["ad", "~0", "~1", "da", "ad"] }
+    let state = add_link(start, back)?
+    assert (try validate_registry(state, deps)) == .Err(expected.clone())
+    assert (try add_link(start, back, deps)) == .Err(expected.clone())
+    back.enabled = false
+    let disabled = add_link(start, back, deps)?
+    assert disabled.links.len() == 2 && disabled.cursors.is_empty()
+    assert (try set_enabled(disabled, "da", true, deps)) == .Err(expected)
+    deps[0].input = cell(1, 1, 2)
+    assert set_enabled(disabled, "da", true, deps)? == state
+    deps[0].doc = ""
+    assert (try validate_registry(state, deps)) is .Err(.InvalidRequest)
+}

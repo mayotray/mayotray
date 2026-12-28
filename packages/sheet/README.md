@@ -1,0 +1,243 @@
+# @mayotray/sheet
+
+**Role:** Sheet is a spreadsheet calculation primitive (`kind: "primitive"`
+in the MIT npm package manifest). XLSX is a separate format codec, not a
+calculation tier or a composed application.
+
+The browser-clean root takes preloaded Wasm bytes or a `WebAssembly.Module`.
+Serve `@mayotray/sheet/wasm/<tier>.wasm` as an asset and choose the tier you
+need; no lower-tier modules or host imports are needed. In Node or Bun, the
+separate `/node` entrypoint reads the installed binary.
+
+## Install
+
+```sh
+pnpm add @mayotray/sheet
+# or
+npm install @mayotray/sheet
+```
+
+## Calculate a workbook
+
+```ts
+import { createWorkbook } from "@mayotray/sheet";
+import { loadSheetWasm } from "@mayotray/sheet/node";
+
+const ctx = { clockMs: "0", seed: "1", timeZone: "UTC", tzVersion: "2026e" };
+const book = createWorkbook({ module: loadSheetWasm("tier0_calc"), sampleContext: () => ctx });
+await book.create({ requestId: "create" });
+await book.apply({
+  requestId: "calculate", baseTx: "0", edits: [
+    { op: "set", sheetId: 1, row: 1, col: 1, input: "2" },
+    { op: "set", sheetId: 1, row: 1, col: 2, input: "=A1*2" },
+  ],
+});
+console.log((await book.read({ sheetId: 1, row: 1, col: 2, height: 1, width: 1 })).rows);
+// [[["number", "4010000000000000"]]] (IEEE-754 bits for 4)
+const { state: snapshot } = await book.snapshot();
+```
+
+Use `createSheetKit(bytesOrModule)` instead for stateless operations over
+caller-owned snapshots. `createWorkbook` defaults to in-memory storage and a
+permissive local policy; supply production storage and authorization explicitly.
+
+## Import and export XLSX
+
+`@mayotray/sheet/xlsx` has no filesystem, network or platform-specific
+dependencies. Pass `createXlsxCodec` the compiled
+`@mayotray/sheet/wasm/sheet_xlsx.wasm` asset, or compile bytes your application
+loads from `xlsxWasmUrl`. In Node or Bun:
+
+```ts
+import { createXlsxCodec } from "@mayotray/sheet/xlsx";
+import { loadXlsxWasm } from "@mayotray/sheet/xlsx/node";
+
+const codec = createXlsxCodec(new WebAssembly.Module(loadXlsxWasm()));
+const xlsx = codec.export(snapshot);
+const { snapshot: imported, losses } = codec.import({ bytes: xlsx, ctx: snapshot.ctx, partial: true });
+```
+
+Import returns a detached snapshot and never commits or recalculates. By default
+it refuses a missing or stale formula cache (`XlsxRefusal` with code
+`StaleFormulaCache`). With `{ partial: true }`, it retains the formula with a
+blank cache, reports the address in `staleFormulaCells`, and returns a loss
+with `code`, `location` (`sheet:<id>/R<row>C<col>`, one-based), and `detail`.
+Malformed archives, resource-limit failures, and unsupported constructs refused
+by the guest (for example, the 1904 date system or shared formula records)
+are never salvaged. Workbook presentation and embedded artifacts are outside
+this calculation snapshot projection. The guest does not expose an inventory
+of ignored parts or worksheet-scoped defined names to the SDK, so `losses`
+cannot report them. This boundary is not a lossless workbook archive.
+
+The existing `export(snapshot)` returns an `ArrayBuffer`;
+`export(snapshot, {})` or `export(snapshot, { partial: true })` returns
+`{ bytes, losses }`. Export does not salvage any refusals today. A clean
+`import(bytes, ctx)` retains its original return shape. Both
+`import({ bytes, ctx, partial? })` and `import(bytes, ctx, { partial? })`
+return structured `losses` and default to strict mode.
+
+`@mayotray/sheet/xlsx/tools.json` describes the boundary for hosts. Resolve
+artifact and history references in the host, use the codec methods above, and
+page only the reported losses. Keep raw XLSX bytes out of native history.
+
+## Calculation tiers
+
+| Module | Cumulative function names |
+| --- | ---: |
+| `tier0_calc` | 6 |
+| `tier1_table` | 48 |
+| `tier2_finance` | 105 |
+| `tier3_full` | 497 |
+
+The [independent catalog](https://github.com/mayotray/mayotray/blob/main/packages/sheet/test/m5/fixtures/catalog.jsonl) gives the minimum
+tier for each spelling. Tier 3 adds 392 names: 16 date/time, 5 clock and
+random, 31 text, 69 math/trig, 54 engineering, 60 statistical, 70 distribution,
+14 matrix/regression, 12 database, 17 array/lookup, 13 logical/lambda and 31
+information/reference functions. These groups follow the Blood dispatch
+modules; compatibility aliases count as separate names.
+
+**Use the packaged Wasm as the canonical Brain revision writer.** The native
+peer is a test referee, not an interchangeable writer. Native and Wasm keep
+their respective IronCalc rounding (including the two power paths in
+`fn/power.blood`), but `INFO("system")` always returns `browser`. Snapshot validation
+does not establish evaluator provenance. The [M5 gate](https://github.com/mayotray/mayotray/blob/main/packages/sheet/test/m5/README.md)
+pins every observed target difference, not an epsilon or a choice of answers.
+
+To promote, reopen the same storage and document with a higher-tier module.
+Opening and reading do not migrate or recalculate history. After a
+`CapabilityNotInstalled` refusal, retry the unchanged command, including its
+request ID and base transaction. The first successful higher-tier edit writes
+the new revision. Earlier snapshots and receipts remain unchanged.
+
+For strict replay, pass `module: compileBuild(bytes)` from `@mayotray/host`
+and `requireBuild: true` to `createWorkbook`. Use `workbook.reexecute(slice,
+{ start, end })` with trusted pins to replay using the workbook's journal kit.
+Pass `resolveKit` when replay spans builds, and `archive` to configure
+`seal()` and `compact()`.
+
+## Clock and randomness
+
+The default host samples UTC, an integer millisecond clock and a seed. A caller
+can pass an explicit `ctx` or install `sampleContext`. Tier 3 additionally
+accepts named zones and fixed offsets with `tzVersion: "2026e"`. `NOW()` and
+`TODAY()` use the context zone unless given a zone argument. The module embeds
+deduplicated [TZif data](https://github.com/mayotray/mayotray/blob/main/blood/mayotray_sheet/zone-data/README.md) and
+resolves offsets through the public `mayotray.calendar` API. Unknown context zones
+refuse the transaction; unknown formula zones produce `#VALUE!` in the cell.
+Random draws depend on seed, calculation transaction, stable cell address and
+draw ordinal. They are for workbook replay, not security.
+
+## Install the Blood libraries
+
+Run from a Blood 0.0.25 consumer once `v0.1.0` is published. With repository
+access, you can substitute an accessible tag or full commit. Add Sheet for
+calculation and the optional XLSX library when calling its codec. These source
+packages do not install the npm Wasm assets.
+
+```sh
+blood pkg add --path blood/mayotray_sheet --name mayotray.sheet github:mayotray/mayotray@v0.1.0
+blood pkg add --path blood/mayotray_sheet_xlsx --name mayotray.sheet.xlsx github:mayotray/mayotray@v0.1.0
+blood pkg fetch && blood check
+```
+
+## Trust Boundary
+
+Sheet computes supported formulas against an explicit snapshot and context.
+XLSX converts the supported workbook data; imported cached values are not
+evidence that formulas were recalculated or that the file is trustworthy. The
+host owns trusted build and commit pins, authenticated authorization, durable
+storage and transport, including which exports may be distributed.
+
+## Verification
+
+Run from the repository root after `pnpm install --frozen-lockfile`:
+
+```sh
+pnpm build && pnpm typecheck && pnpm test
+node packages/sheet/scripts/check-zones.mjs
+```
+
+The build checks imports, exports, raw bytes and Brotli q11 (lgwin 24) bytes
+for each release `--opt z` artifact. The separate zone check compares 637
+spellings at ten instants against Node 24.22.3's pinned ICU. To compare
+canonical response bytes for all four packaged engines, including durable
+retries and the complete frozen M5 suite:
+
+```sh
+tmp=$(mktemp -d)
+mkdir "$tmp/sdk"
+pnpm -C packages/host pack --pack-destination "$tmp/sdk"
+pnpm -C packages/sheet pack --pack-destination "$tmp/sdk"
+(cd "$tmp/sdk" && npm install --offline --ignore-scripts --no-fund --no-audit ./*.tgz)
+npm install --prefix "$tmp/runtimes" --ignore-scripts --no-fund --no-audit \
+  @cloudflare/workerd-linux-64@1.20261223.1 @oven/bun-linux-x64@1.4.4
+node packages/sheet/scripts/tier3-parity.mjs "$tmp/sdk" "$tmp/runtimes"
+```
+
+The frozen suite measures parity on those histories, not unrestricted Excel
+compatibility. Some registration probes intentionally have invalid arity.
+IronCalc's four `FORECAST.ETS` spellings return `#N/IMPL!`. The bounded
+regex implementation does not cover every native Unicode property or set
+operation. Extreme distribution tails and large shape parameters use
+approximations. The sparse schema does not carry row visibility or formatting;
+large materialized arrays and costly calculations are subject to the engine's
+work and element limits.
+
+## Import and export CSV
+
+Use the optional `@mayotray/sheet/csv` codec for a single sheet. The browser
+entrypoint accepts preloaded Wasm; Node and Bun can load the packaged asset:
+
+```ts
+import { createSheetCsvCodec } from "@mayotray/sheet/csv";
+import { loadSheetCsvWasm } from "@mayotray/sheet/csv/node";
+
+const csv = createSheetCsvCodec({ wasm: loadSheetCsvWasm() });
+const { snapshot: orders } = csv.import("id,item\r\n001,Tea\r\n", { sheetName: "Orders" });
+const { bytes, losses } = csv.export(orders, { sheetName: "Orders", delimiter: ";" });
+```
+
+Import keeps the first record as row 1, not column metadata. Nonempty fields
+become literal text, including `001`, `TRUE`, `=1/0` and `#DIV/0!`. Empty
+fields are sparse blanks; when trailing blank rows or columns would otherwise
+disappear, one empty text cell records the bottom-right corner. The detached
+snapshot starts at transaction `0`, with one tab (`Sheet1` by default).
+Pass `ctx` to pin a Sheet context. Export selects the first tab by default or
+an exact `sheetName`, and writes the rectangle from A1 through the last used
+row and column. Numbers and booleans become decimal text and `TRUE`/`FALSE`;
+CSV carries no type tags. The grid is bounded to 10,000 rows, 256 columns and
+32,768 fields, subject to the 1 MiB CSV and 2 MiB native snapshot limits.
+Export checks up to 256 tabs and limits defined-name expansion work to 16 MiB
+(total name and definition bytes times the number of definitions and formulas).
+
+For inspection, `csv.scan(bytes, { offset: 100, limit: 10 })` validates every
+record but retains only the requested rows, returning `header`, `rows`,
+`width`, `total` and `losses`. The zero-based offset excludes an optional
+header (`header: true`); limit is 0–256 (default 50). Scan is not subject to
+the native snapshot or 32,768-field materialization limit. All operations
+cap a decoded field at 32,767 UTF-8 bytes. The default delimiter is comma;
+semicolon and tab are also supported. Export uses CRLF.
+
+**CSV trust boundary.** Strict export refuses formulas, tagged errors,
+spills, defined names and additional sheets. With `{ partial: true }`, inspect
+`losses` before sharing: `FormulaCache` uses a stored result without running
+or verifying the formula, `CellError` blanks the field and records the error
+code, `Spill` flattens an array, and `DefinedName` and `OmittedSheet` identify
+excluded data. Cell locations are one-based, e.g. `sheet:1/R2C3`. Export also
+guards against spreadsheet formula injection, even in the first row. Invalid
+snapshots and resource-limit failures are never salvaged. The host decides
+whether to accept losses and publish the file. Keep native snapshots, not CSV,
+for history and replay.
+
+`CsvRefusal` carries `code`, `location` and `detail`. Partial import or scan
+discloses UTF-8 BOM removal and every row padded with empty fields or
+truncated to the first row's width, including off-page rows. Partial export
+prefixes risky fields with an apostrophe and reports each correction.
+Malformed quotes, NULs and invalid UTF-8 always refuse. See the data-only
+catalog at `@mayotray/sheet/csv/tools.json`.
+
+To add the Blood codec once `v0.1.0` is published:
+
+```sh
+blood pkg add --path blood/mayotray_csv --name mayotray.csv github:mayotray/mayotray@v0.1.0
+```

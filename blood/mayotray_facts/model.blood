@@ -1,0 +1,120 @@
+namespace mayotray.facts
+
+pub const ENGINE: str = "mayotray.facts/1"
+pub const SCHEMA: u32 = 1
+pub const TZ_VERSION: str = "2026e"
+pub const SNAPSHOT_LIMIT: u64 = 2097152
+pub const EDIT_LIMIT: u64 = 4096
+pub const MAX_TEXT_BYTES: u64 = 32767
+pub const MAX_FACTS: u64 = 50000
+pub const MAX_RULES: u64 = 256
+pub const MAX_ARITY: u64 = 32
+pub const MAX_LITERALS: u64 = 32
+pub const MAX_DERIVED_FACTS: u64 = 50000
+pub const MAX_ITERATIONS: u64 = 1024
+pub const MAX_ROWS: u64 = 10000
+
+@derive(Eq, Ord, Hash, Show)
+pub enum AtomVal { Str(str), Int(i64), Bool(bool), Entity(str) }
+
+@derive(Eq, Hash, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Fact { pub args: Vec<AtomVal>, pub predicate: str }
+
+impl Ord for Fact {
+    fn cmp(a: Fact, b: Fact) -> Ordering {
+        std.text.cmp(a.predicate, b.predicate).then(Ord.cmp(a.args, b.args))
+    }
+    fn unordered(_a: Fact) -> bool { false }
+}
+
+@derive(Eq, Show)
+pub enum Term { Var(str), Const(AtomVal) }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AtomPattern { pub args: Vec<Term>, pub predicate: str }
+
+@derive(Eq, Show)
+pub enum Literal { Pos(AtomPattern), Neg(AtomPattern) }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase", deny_unknown_fields)
+pub enum ComparisonOp { Eq, Ne, Lt, Lte, Gt, Gte }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Comparison { pub left: Term, pub op: ComparisonOp, pub right: Term }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Rule {
+    pub body: Vec<Literal>
+    pub filters: Vec<Comparison>
+    pub head: AtomPattern
+    pub id: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "op", rename_all: "camelCase", deny_unknown_fields)
+pub enum Edit {
+    Assert { fact: Fact }
+    Retract { fact: Fact }
+    AddRule { rule: Rule }
+    RemoveRule { id: str }
+}
+
+@derive(Eq, Show)
+pub struct Ctx { pub clock_ms: i64, pub seed: u64, pub time_zone: str, pub tz_version: str }
+
+@derive(Eq, Show)
+pub struct Snapshot {
+    pub engine: str
+    pub facts: Vec<Fact>
+    pub rules: Vec<Rule>
+    pub schema: u32
+    pub tx: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Changes<T> { pub added: Vec<T>, pub removed: Vec<T> }
+
+@derive(Eq, Show)
+pub struct MutationDiff {
+    pub base_tx: u64
+    pub changed_assertions: Changes<Fact>
+    pub changed_derived: Changes<Fact>
+    pub changed_rules: Changes<Rule>
+    pub tx: u64
+    pub v: u32
+}
+
+@derive(Eq, Show)
+pub struct Mutation { pub diff: MutationDiff, pub state: Snapshot }
+
+@derive(Eq, Show, std.Json)
+pub struct Binding { pub name: str, pub value: AtomVal }
+
+@derive(Eq, Show, std.Json)
+pub struct BindingRow { pub bindings: Vec<Binding> }
+
+@derive(Eq, Show)
+pub enum Explanation {
+    NotDerived { fact: Fact }
+    Asserted { fact: Fact }
+    Derived { fact: Fact, premises: Vec<Explanation>, rule_id: str }
+}
+
+@derive(Eq, Show)
+pub enum FactsRefusal {
+    InvalidRequest
+    InvalidContext
+    UnsupportedVersion
+    EngineMismatch
+    Conflict { head_tx: u64 }
+    InvalidEdit { edit_index: u64 }
+    ArityMismatch { edit_index: Option<u64>, predicate: str }
+    UnsafeRule { edit_index: Option<u64>, variable: str }
+    Unstratifiable { edit_index: Option<u64>, predicates: Vec<str> }
+    LimitExceeded { edit_index: Option<u64> }
+}

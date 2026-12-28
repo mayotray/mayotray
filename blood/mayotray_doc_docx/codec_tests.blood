@@ -1,0 +1,90 @@
+namespace mayotray.doc.docx
+
+priv fn sample() -> mayotray.doc.Snapshot {
+    let state = mayotray.doc.init()
+    state.doc_root.title = "Budget & <headcount>"
+    state.doc_root.theme = [
+        mayotray.doc.Token { key: "docx.list.todo", value: "decimal" },
+        mayotray.doc.Token { key: "docx.run.text.0.1", value: "bold italic underline" },
+        mayotray.doc.Token { key: "unit", value: "Sales: " }
+    ]
+    state.doc_slots = [mayotray.doc.Slot {
+        slot_key: "sales", source_doc: "sheet",
+        source_rev: mayotray.doc.Revision { engine: "mayotray.sheet/1", tx: "9", digest: std.text.repeat("a", 64) },
+        value: .I64Decimal { value: "9007199254740993" }
+    }]
+    state.doc_nodes = [mayotray.doc.Node {
+        id: "section", kind: .Section, title: "Quarterly", blocks: [
+            mayotray.doc.Block { id: "header", kind: .Heading, rows: [[.Literal { text: "Revenue" }]] },
+            mayotray.doc.Block { id: "text", kind: .Paragraph, rows: [[
+                .Token { token: "unit" }, .Slot { slot: mayotray.doc.Binding { slot_key: "sales", expected: .CurrencyMinor, format: .Some("USD") } }
+            ]] },
+            mayotray.doc.Block { id: "todo", kind: .Bullets, rows: [[.Literal { text: "Read" }], [.Literal { text: "Approve" }]] },
+            mayotray.doc.Block { id: "note", kind: .Callout, rows: [[.Literal { text: "Draft" }]] },
+            mayotray.doc.Block { id: "table", kind: .Table, rows: [[.Literal { text: "Item" }], [.Literal { text: "A" }]] }
+        ]
+    }]
+    state
+}
+
+test "DOCX native provenance survives recompression but every uncompressed part must match" {
+    let state = sample()
+    let bytes = export_docx(state)?.bytes
+    assert bytes == export_docx(state)?.bytes
+    let frame = dispatch("{\"op\":\"export\",\"snapshot\":${std.json.encode(state)},\"v\":1}")
+    assert frame == "{\"ok\":true,\"v\":1,\"value\":{\"docxBase64\":\"${std.enc.base64_str(bytes, .Standard)}\",\"losses\":[]}}"
+    let parts = open_parts(bytes)?
+    let archive = zip.Archive.new()
+    for path in parts.keys_view() {
+        let .Some(data) = parts.get_view(path) else { fail DocxError.MissingPart }
+        archive.put(path, data.view_of(), .Stored)?
+    }
+    let result = import_docx(archive.to_bytes())?
+    assert result.snapshot == state && result.losses.is_empty()
+    let body = std.text.from_utf8(parts.get("word/document.xml")?)?
+    assert body.contains("Budget &amp; &lt;headcount&gt;") && body.contains("USD 90071992547409.93")
+    assert body.contains("<w:b/><w:i/><w:u") && body.contains("ListNumber")
+    for path in parts.keys_view() {
+        let content = std.text.from_utf8(parts.get(path)?)?
+        archive.put(path, "$content ", .Deflated)?
+        assert (try import_docx(archive.to_bytes())) is .Err(.Unsupported)
+        let stale = import_docx(archive.to_bytes(), true)?
+        assert stale.losses.len() == 1 && stale.losses[0].code == "StaleSnapshot"
+        assert stale.snapshot.doc_slots.is_empty()
+        archive.put(path, content, .Stored)?
+    }
+    archive.put("word/document.xml", body.replace("Revenue", "External edit"), .Deflated)?
+    let updated = import_docx(archive.to_bytes(), true)?
+    assert mayotray.doc.render_markdown(updated.snapshot)?.contains("External edit")
+    assert updated.snapshot.doc_nodes[0].blocks[2].rows.len() == 2
+    assert updated.snapshot.doc_root.theme[0].value == "decimal"
+    assert updated.snapshot.doc_root.theme[1].value == "bold italic underline"
+}
+
+test "publication refuses structured errors and does not confuse unsupported assets with Link failures" {
+    let state = sample()
+    state.doc_nodes[0].blocks.push(mayotray.doc.Block { id: "logo", kind: .AssetRef, rows: [[.Literal { text: "brand:logo" }]] })
+    let partial = export_docx(state, true)?
+    assert partial.losses.len() == 1 && partial.losses[0].code == "AssetRef"
+    assert (try import_docx(partial.bytes)) is .Err(.Unsupported)
+    assert import_docx(partial.bytes, true)?.losses == partial.losses
+    for code in ["#DIV/0!", "#REF!", "#N/A"] {
+        state.doc_slots[0].value = .ErrorCode { value: code.clone() }
+        let data = std.json.encode(state)
+        for mode in ["true", "false"] {
+            let result = dispatch("{\"op\":\"export\",\"v\":1,\"snapshot\":$data,\"partial\":$mode}")
+            assert result.contains("ErrorValueBlocked") && result.contains(code) && result.contains("\"blockId\":\"text\"")
+        }
+    }
+}
+
+test "codec ABI rejects extra fields, repeated keys, malformed base64, null options and unsupported versions" {
+    assert dispatch(r#"{"op":"import","docxBase64":"YWJj","v":1}"#).contains("InvalidZip")
+    assert dispatch(r#"{"op":"info","v":2}"#).contains("UnsupportedVersion")
+    for bad in [
+        r#"{"op":"info","v":1,"kind":"codec"}"#,
+        r#"{"op":"info","op":"info","v":1}"#,
+        r#"{"op":"import","docxBase64":"?","v":1}"#,
+        r#"{"op":"import","docxBase64":"YWJj","v":1,"partial":null}"#
+    ] { assert dispatch(bad).contains("InvalidRequest") }
+}

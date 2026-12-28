@@ -1,0 +1,48 @@
+namespace mayotray.facts
+
+priv fn witness(
+    db: Database, rules: Vec<Rule>, id: u64, mut work: Budget
+) -> Explanation fails { FactsRefusal } {
+    let proof = db.proofs[id]
+    if proof.depth > 64 { fail .LimitExceeded { edit_index: .None } }
+    let fact = db.facts[id]
+    spend(mut work, 1)?
+    reserve_result(mut work, json_size(fact) + 64)?
+    if proof.depth == 0 { return .Asserted { fact: fact.clone() } }
+    let rule = rules[proof.rule]
+    let env = Bindings { values: [], names: [] }
+    let pos: u64 = 0
+    for literal in rule.body {
+        if literal is .Pos(pattern) {
+            let child = proof.premises[pos]
+            if !unify(pattern, db.facts[child], mut env, mut work)? { fail .InvalidRequest }
+            pos += 1
+        }
+    }
+    pos = 0
+    let premises: Vec<Explanation> = []
+    for literal in rule.body {
+        match literal {
+            .Pos(_) => {
+                let child = proof.premises[pos]
+                if db.proofs[child].depth >= proof.depth { fail .InvalidRequest }
+                premises.push(witness(db, rules, child, mut work)?)
+                pos += 1
+            }
+            .Neg(pattern) => {
+                let absent = ground(pattern, env, mut work)?
+                reserve_result(mut work, json_size(absent) + 64)?
+                premises.push(.NotDerived { fact: absent })
+            }
+        }
+    }
+    .Derived { fact: fact.clone(), rule_id: rule.id.clone(), premises }
+}
+
+pub fn explain(state: Snapshot, fact: Fact) -> Explanation fails { FactsRefusal } {
+    let opened = open_state(state)?
+    check_fact(mut opened.signatures, fact, .None)?
+    let .Some(id) = opened.db.ids.lookup(fact) else { return .NotDerived { fact: fact.clone() } }
+    let work = Budget { steps: 50000 }
+    witness(opened.db, state.rules, id, mut work)?
+}

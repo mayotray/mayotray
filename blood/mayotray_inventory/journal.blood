@@ -1,0 +1,167 @@
+namespace mayotray.inventory
+
+pub fn init() -> Snapshot {
+    Snapshot { engine: ENGINE, events: [], schema: SCHEMA, tx: "0" }
+}
+
+priv fn unsigned(text: str) -> u64 fails { Refusal } {
+    let n = std.num.parse_u64(text) catch { _ => fail .InvalidRequest }
+    if "$n" != text { fail .InvalidRequest }
+    n
+}
+
+priv fn event_id(edit: Edit) -> view str {
+    match edit {
+        .Receive { id, .. } | .Transfer { id, .. } | .Adjust { id, .. } |
+        .Reserve { id, .. } | .Release { id, .. } | .Ship { id, .. } |
+        .SetRecipe { id, .. } | .SetReorder { id, .. } => id
+    }
+}
+
+priv struct Effects {
+    inputs: Set<str> = []
+    dependents: Set<str> = []
+    shipments: Vec<Shipment> = []
+}
+
+priv fn invalidate(mut effects: Effects, bin: Bin) {
+    let _ = effects.dependents.insert("stock/${bin.sku}/${bin.location}")
+    let _ = effects.dependents.insert("explode")
+    let _ = effects.dependents.insert("checkReorders")
+}
+
+priv fn stage(mut book: Book, edit: Edit, mut details: Details, mut effects: Effects) fails { Refusal } {
+    let _ = effects.inputs.insert("event/${event_id(edit)}")
+    match edit {
+        .Receive { currency, expires_utc, id, location, quantity, serial, sku, unit_cost } => {
+            let i = bin_index(mut book, sku, location)?
+            receive(mut book, i, Lot {
+                currency: currency.clone(), expires_utc, lot_id: id.clone(), quantity, serial: serial.clone(), unit_cost
+            })?
+            invalidate(mut effects, book.bins[i])
+        }
+        .Transfer { from, lot_id, quantity, to, .. } => {
+            positive(quantity.value)?
+            if from == to { fail .InvalidRequest }
+            let (origin, layer) = book.origins.get(lot_id) catch { _ => fail .UnknownLot }
+            let sku = book.bins[origin].sku.clone()
+            let source = bin_index(mut book, sku, from)?
+            let target = bin_index(mut book, sku, to)?
+            remove_free(mut book.bins[source], layer, quantity.value, mut details)?
+            change(mut book.bins[target], layer, quantity.value)?
+            invalidate(mut effects, book.bins[source])
+            invalidate(mut effects, book.bins[target])
+        }
+        .Adjust { delta, location, lot_id, .. } => {
+            if delta.value == 0 || delta.value == std.i64.MIN { fail .InvalidQuantity }
+            let (origin, layer) = book.origins.get(lot_id) catch { _ => fail .UnknownLot }
+            let sku = book.bins[origin].sku.clone()
+            let i = bin_index(mut book, sku, location)?
+            if delta.value < 0 {
+                remove_free(mut book.bins[i], layer, -delta.value, mut details)?
+            } else {
+                if book.layers[layer].serial.is_some() { fail .InvalidQuantity }
+                change(mut book.bins[i], layer, delta.value)?
+            }
+            invalidate(mut effects, book.bins[i])
+        }
+        .Reserve { allow_backorder, id, location, quantity, sku } => {
+            let i = bin_index(mut book, sku, location)?
+            reserve(mut book.bins[i], id, quantity.value, allow_backorder ?? false, mut details)?
+            book.orders.insert(id.clone(), i)
+            invalidate(mut effects, book.bins[i])
+        }
+        .Release { quantity, reservation_id, .. } => {
+            let i = book.orders.get(reservation_id) catch { _ => fail .UnknownReservation }
+            draw(mut book.bins[i], reservation_id, quantity.value, false, mut details)?
+            invalidate(mut effects, book.bins[i])
+        }
+        .Ship { at_utc, cogs_account, id, inventory_account, location, method, quantity, reservation_id, sku } => {
+            let i = bin_index(mut book, sku, location)?
+            effects.shipments.push(ship(
+                mut book.bins[i], book.layers, id, quantity.value, reservation_id, method, at_utc,
+                cogs_account, inventory_account, mut details
+            )?)
+            invalidate(mut effects, book.bins[i])
+        }
+        .SetRecipe { components, sku, .. } => {
+            define(mut book, sku, components, mut details)?
+            let _ = effects.dependents.insert("explode")
+        }
+        .SetReorder { policy, .. } => {
+            set_policy(mut book, policy)?
+            let _ = effects.dependents.insert("checkReorders")
+        }
+    }
+}
+
+priv fn open_state(state: Snapshot) -> Book fails { Refusal } {
+    if state.engine != ENGINE { fail .EngineMismatch }
+    if state.schema != SCHEMA { fail .UnsupportedVersion }
+    let _ = unsigned(state.tx)?
+    if state.events.len() > MAX_EVENTS { fail .LimitExceeded }
+    let book = Book {}
+    let details = Details {}
+    for i in 0..state.events.len() {
+        let edit = state.events[i]
+        let id = event_id(edit)
+        identify(id)?
+        if book.ids.contains(id) { fail .IdMismatch }
+        book.ids.insert(id.to_owned(), i)
+        let ignored = Effects {}
+        stage(mut book, edit, mut details, mut ignored)?
+    }
+    book
+}
+
+pub fn validate(state: Snapshot) fails { Refusal } {
+    let _ = open_state(state)?
+}
+
+pub fn fork(state: Snapshot) -> Snapshot fails { Refusal } {
+    validate(state)?
+    Snapshot { engine: ENGINE, events: state.events.clone(), schema: SCHEMA, tx: "0" }
+}
+
+priv fn changes(keys: Set<str>) -> Vec<Change> {
+    let ordered = keys.items()
+    ordered.sort()
+    let list: Vec<Change> = []
+    for key in move ordered {
+        list.push(Change { element: Element { named: Named { key, r#namespace: "mayotray.inventory" } } })
+    }
+    list
+}
+
+pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>, mut details: Details) -> Mutation fails { Refusal } {
+    details = Details {}
+    if edits.len() > MAX_EDITS { fail .LimitExceeded }
+    let book = open_state(state)?
+    if state.tx != "$base_tx" {
+        details.head_tx = .Some(state.tx.clone())
+        fail .Conflict
+    }
+    if base_tx == std.u64.MAX { fail .LimitExceeded }
+    let next = state.clone()
+    let effects = Effects {}
+    for i in 0..edits.len() {
+        details.edit_index = .Some(i)
+        let id = event_id(edits[i])
+        identify(id)?
+        if book.ids.lookup(id) is .Some(offset) {
+            if next.events[offset] != edits[i] { fail .IdMismatch }
+            continue
+        }
+        if next.events.len() >= MAX_EVENTS { fail .LimitExceeded }
+        stage(mut book, edits[i], mut details, mut effects)?
+        book.ids.insert(id.to_owned(), next.events.len())
+        next.events.push(edits[i].clone())
+    }
+    next.tx = "${base_tx + 1}"
+    let diff = MutationDiff {
+        base_tx: state.tx.clone(), changed_inputs: changes(effects.inputs),
+        recomputed_dependents: changes(effects.dependents), shipments: effects.shipments,
+        tx: next.tx.clone(), v: mayotray.abi.VERSION
+    }
+    Mutation { diff, state: next }
+}

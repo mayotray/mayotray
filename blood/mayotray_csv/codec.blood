@@ -1,0 +1,169 @@
+namespace mayotray.csv
+
+pub const MAX_BYTES: u64 = 1048576
+pub const MAX_ROWS: u64 = 10000
+pub const MAX_COLS: u64 = 256
+pub const MAX_CELLS: u64 = 32768
+pub const MAX_FIELD: u64 = 32767
+pub const MAX_WINDOW: u64 = 256
+
+@derive(std.Json, Eq, Show)
+pub struct Loss { pub code: str, pub detail: str, pub location: str }
+
+@derive(Show)
+pub struct Error { pub code: str, pub location: str, pub detail: str }
+
+pub struct Grid { pub rows: Vec<Vec<str>>, pub losses: Vec<Loss> }
+
+pub struct Options { pub delimiter: str = ",", pub header: bool = true, pub partial: bool = false }
+
+@derive(std.Json)
+pub struct Window {
+    pub header: Vec<str>
+    pub losses: Vec<Loss>
+    pub rows: Vec<Vec<str>>
+    pub total: u64
+    pub width: u64
+}
+
+pub fn invalid(code: str) -> Error {
+    Error { code: code.clone(), location: "/", detail: code.clone() }
+}
+
+pub fn disclose(mut losses: Vec<Loss>, partial: bool, code: str, location: str, detail: str) fails { Error } {
+    if !partial { fail Error { code: code.clone(), location: location.clone(), detail: detail.clone() } }
+    if losses.len() >= MAX_CELLS { fail invalid("LimitExceeded") }
+    losses.push(Loss { code: code.clone(), location: location.clone(), detail: detail.clone() })
+}
+
+priv fn dialect(delimiter: str) -> csv.Options fails { Error } {
+    if delimiter != "," && delimiter != ";" && delimiter != "\t" { fail invalid("InvalidRequest") }
+    csv.Options {
+        delimiter: delimiter.byte(0), strict_quotes: true,
+        max_field_bytes: MAX_FIELD * 2, max_fields_per_row: MAX_COLS
+    }
+}
+
+priv fn parse_error(error: csv.Error) -> Error {
+    match error {
+        .FieldTooLarge { .. } | .TooManyFields { .. } => invalid("LimitExceeded")
+        .BareQuote { offset, .. } => Error { code: "MalformedCsv", location: "/bytes/$offset", detail: "Bare quote" }
+        .TrailingAfterQuote { offset, .. } => Error { code: "MalformedCsv", location: "/bytes/$offset", detail: "Trailing text after quote" }
+        .UnclosedQuote { offset, .. } => Error { code: "MalformedCsv", location: "/bytes/$offset", detail: "Unclosed quote" }
+    }
+}
+
+priv fn read_rows(data: [u8], delimiter: str, header: bool, partial: bool, offset: u64, limit: u64, full: bool) -> Window fails { Error } {
+    if data.len() > MAX_BYTES || offset > MAX_ROWS || (!full && limit > MAX_WINDOW) { fail invalid("LimitExceeded") }
+    std.bytes.validate_utf8(data) catch { _ => fail invalid("InvalidUtf8") }
+    for byte in data { if byte == 0 { fail invalid("MalformedCsv") } }
+    let options = dialect(delimiter)?
+    let bom = csv.bom_len(data)
+    let window = Window { header: [], rows: [], losses: [], total: 0, width: 0 }
+    if bom > 0 { disclose(mut window.losses, partial, "Utf8Bom", "/bytes/1", "Removed UTF-8 BOM")? }
+    let cursor = csv.Cursor.new(bom, 1)
+    let record = csv.OwnedRecord.new()
+    let count: u64 = 0
+    while (cursor.next_record(data, options, mut record) catch { e => fail parse_error(e) }) is .Some(row) {
+        count += 1
+        if count > MAX_ROWS || row.fields > MAX_COLS { fail invalid("LimitExceeded") }
+        for i in 0..row.fields {
+            if record.field(i).len() > MAX_FIELD { fail invalid("LimitExceeded") }
+        }
+        let width = std.num.max(row.fields, 1)
+        if count == 1 { window.width = width }
+        if width != window.width {
+            let action = if width < window.width { "Padded" } else { "Truncated" }
+            disclose(mut window.losses, partial, "RaggedRow", "/rows/$count", "$action from $width to ${window.width} fields")?
+        }
+        let label = header && count == 1
+        if full && count * window.width > MAX_CELLS { fail invalid("LimitExceeded") }
+        if label || (window.total >= offset && window.total < offset + limit) {
+            let fields: Vec<str> = []
+            for i in 0..window.width {
+                let value = std.text.from_utf8_slice(record.field(i)) catch { _ => fail invalid("InvalidUtf8") }
+                if label && (value.trim().is_empty() || fields.contains(value)) {
+                    fail Error { code: "InvalidHeader", location: "/rows/1/${i + 1}", detail: "Empty or duplicate header" }
+                }
+                fields.push(move value)
+            }
+            if label && !full { window.header = move fields } else { window.rows.push(move fields) }
+        }
+        if !label { window.total += 1 }
+    }
+    if count == 0 { fail invalid("MalformedCsv") }
+    window
+}
+
+pub fn scan(data: [u8], options: Options, offset: u64, limit: u64) -> Window fails { Error } {
+    read_rows(data, options.delimiter, options.header, options.partial, offset, limit, false)?
+}
+
+pub fn parse(data: [u8], options: Options) -> Grid fails { Error } {
+    let window = read_rows(data, options.delimiter, options.header, options.partial, 0, MAX_ROWS, true)?
+    Grid { rows: window.rows, losses: window.losses }
+}
+
+priv fn signed_number(text: str) -> bool {
+    let i: u64 = 1
+    while i < text.len() && std.text.is_ascii_digit(text.byte(i)) { i += 1 }
+    if i == 1 { return false }
+    if i < text.len() && text.byte(i) == '.' {
+        i += 1
+        let start = i
+        while i < text.len() && std.text.is_ascii_digit(text.byte(i)) { i += 1 }
+        if i == start { return false }
+    }
+    if i < text.len() && (text.byte(i) == 'e' || text.byte(i) == 'E') {
+        i += 1
+        if i < text.len() && (text.byte(i) == '+' || text.byte(i) == '-') { i += 1 }
+        let start = i
+        while i < text.len() && std.text.is_ascii_digit(text.byte(i)) { i += 1 }
+        if i == start { return false }
+    }
+    i == text.len()
+}
+
+priv fn unsafe_prefix(text: str) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        let ch = std.text.decode_char(text, at)
+        if ch.c < 32 || ch.c == 0xfeff { return true }
+        if !std.text.is_whitespace(ch.c) && ch.c != 0x200b { break }
+        at += ch.len
+    }
+    let s = text[at..].trim()
+    if s.starts_with("+") || s.starts_with("-") { return !signed_number(s) }
+    s.starts_with("=") || s.starts_with("@") || s.starts_with("＝") || s.starts_with("＋") ||
+        s.starts_with("－") || s.starts_with("＠")
+}
+
+pub fn emit(rows: Vec<Vec<str>>, delimiter: str, partial: bool, mut losses: Vec<Loss>) -> str fails { Error } {
+    let options = dialect(delimiter)?
+    if rows.is_empty() || rows[0].is_empty() { fail invalid("MalformedCsv") }
+    let width = rows[0].len()
+    if width > MAX_COLS || rows.len() > MAX_ROWS || width * rows.len() > MAX_CELLS { fail invalid("LimitExceeded") }
+    let out = std.bytes.Bytes.new()
+    for r in 0..rows.len() {
+        if rows[r].len() != width { fail invalid("RaggedRow") }
+        for c in 0..width {
+            if c > 0 { out.push_byte(options.delimiter) }
+            let value = rows[r][c]
+            if value.len() > MAX_FIELD { fail invalid("LimitExceeded") }
+            if value.contains("\u{0}") { fail invalid("MalformedCsv") }
+            if unsafe_prefix(value) {
+                disclose(mut losses, partial, "FormulaInjection", "/rows/${r + 1}/${c + 1}", "Prefixed an apostrophe to prevent formula interpretation")?
+                if value.len() == MAX_FIELD { fail invalid("LimitExceeded") }
+                csv.write_field(mut out, "'$value", options)
+            } else if width == 1 && value.is_empty() {
+                out.push_str("\"\"")
+            } else {
+                csv.write_field(mut out, value, options)
+            }
+            if out.len() > MAX_BYTES { fail invalid("LimitExceeded") }
+        }
+        out.push_str("\r\n")
+    }
+    if out.len() > MAX_BYTES { fail invalid("LimitExceeded") }
+    out.to_str() catch { _ => fail invalid("InvalidUtf8") }
+}

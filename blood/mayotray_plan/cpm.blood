@@ -1,0 +1,187 @@
+namespace mayotray.plan
+
+@derive(Copy)
+priv struct Window { duration: i64, earliest: i64, latest: i64 }
+
+@derive(Copy)
+priv struct Arc { from: u64, weight: i64 }
+
+priv struct Network { incoming: Vec<Vec<Arc>>, order: Vec<graph.NodeId> }
+
+priv fn task_window(axis: Axis, task: Task) -> Window fails { PlanError } {
+    if task.progress > 100 { fail .InvalidTask }
+    let duration = task.duration_days.to_i64() * axis.hours + task.duration_hours.to_i64()
+    let delay = task.delay_hours.to_i64()
+    if duration > DAY_LIMIT * axis.hours || delay > DAY_LIMIT * axis.hours { fail .LimitExceeded }
+    let actual: Option<i64> = .None
+    if task.actual_start is .Some(start) { actual = .Some(work_hour(axis, start, false)?) }
+    if task.actual_finish is .Some(end) {
+        let finish = work_hour(axis, end, duration > 0)?
+        if actual is .Some(start) {
+            if (duration == 0 && finish != start) || (duration > 0 && finish <= start) { fail .InvalidTask }
+            duration = finish - start
+        } else { actual = .Some(finish - duration) }
+    }
+    let earliest: i64 = 0
+    let latest = std.i64.MAX
+    if task.constraint is .Some(rule) {
+        if rule.kind == "ASAP" {
+            if rule.at.is_some() { fail .InvalidTask }
+        } else {
+            let .Some(at) = rule.at else { fail .InvalidTask }
+            let finish = rule.kind == "FNLT" || rule.kind == "MFO"
+            let bound = work_hour(axis, at, finish && duration > 0)? - (if finish { duration } else { 0 })
+            match rule.kind {
+                "SNET" => earliest = bound
+                "FNLT" => latest = bound
+                "MSO" | "MFO" => { earliest = std.num.max(0, bound); latest = bound }
+                _ => fail .InvalidTask
+            }
+        }
+    }
+    earliest += delay
+    if actual is .Some(start) {
+        earliest = std.num.max(earliest, start)
+        latest = std.num.min(latest, start)
+    }
+    Window { duration, earliest, latest }
+}
+
+priv fn witness(g: graph.DiGraph<(), ()>, tasks: Vec<Task>) -> Vec<str> fails { PlanError } {
+    let parts = g.tarjan_scc()
+    let first = tasks.len()
+    let component: u64 = 0
+    for i in 0..parts.len() {
+        let nodes = parts.component(i)
+        if nodes.len() == 1 && !g.contains_edge(nodes[0], nodes[0]) { continue }
+        for node in nodes {
+            if node.index() < first { first = node.index(); component = i }
+        }
+    }
+    if first == tasks.len() { return [] }
+    let members = parts.component(component)
+    let root = members[0]
+    for node in members { if node.index() == first { root = node } }
+    let next = root
+    let found = false
+    for node in members {
+        if g.contains_edge(root, node) && (!found || node.index() < next.index()) {
+            next = node
+            found = true
+        }
+    }
+    let tree = g.bfs_tree(next) catch { _ => fail .InvalidDependency }
+    let .Some(path) = tree.path_to(root) else { fail .InvalidDependency }
+    let result = [tasks[first].id.clone()]
+    for node in path { result.push(tasks[node.index()].id.clone()) }
+    result
+}
+
+priv fn dependency_order(a: Dependency, b: Dependency) -> Ordering {
+    Ord.cmp(a.from, b.from).then(Ord.cmp(a.kind, b.kind))
+}
+
+priv fn network(tasks: Vec<Task>, windows: Vec<Window>) -> Network fails { PlanError } {
+    let g: graph.DiGraph<(), ()> = graph.DiGraph.new()
+    let nodes: Vec<graph.NodeId> = []
+    for _ in tasks { nodes.push(g.add_node(()) catch { _ => fail .LimitExceeded }) }
+    let incoming = Vec.filled<Vec<Arc>>(tasks.len(), [])
+    let count: u64 = 0
+    for i in 0..tasks.len() {
+        let links = tasks[i].dependencies
+        count += links.len()
+        if count > EDGE_LIMIT { fail .LimitExceeded }
+        for k in 0..links.len() {
+            let link = links[k]
+            if k > 0 && dependency_order(links[k - 1], link) != .Less { fail .InvalidDependency }
+            let j = task_index(tasks, link.from)
+            if j == tasks.len() || tasks[j].id != link.from { fail .InvalidDependency }
+            let delta = match link.kind {
+                "FS" => windows[j].duration
+                "SS" => 0
+                "FF" => windows[j].duration - windows[i].duration
+                "SF" => -windows[i].duration
+                _ => fail .InvalidDependency
+            }
+            let weight = delta + link.lag.to_i64() + tasks[i].delay_hours.to_i64()
+            incoming[i].push(Arc { from: j, weight })
+            let _ = g.add_edge(nodes[j], nodes[i], ()) catch { _ => fail .LimitExceeded }
+        }
+    }
+    let cycle = witness(g, tasks)?
+    if !cycle.is_empty() { fail .CycleDetected { witness: cycle } }
+    let order = g.toposort() catch { _ => fail .InvalidDependency }
+    Network { incoming, order }
+}
+
+priv fn solve(tasks: Vec<Task>, net: Network, mut windows: Vec<Window>) -> (i64, Vec<i64>) fails { PlanError } {
+    let makespan: i64 = 0
+    for node in net.order {
+        let i = node.index()
+        let start = windows[i].earliest
+        for arc in net.incoming[i] { start = std.num.max(start, windows[arc.from].earliest + arc.weight) }
+        if start > windows[i].latest { fail .InfeasibleConstraint { task: tasks[i].id.clone() } }
+        windows[i].earliest = start
+        makespan = std.num.max(makespan, start + windows[i].duration)
+    }
+    let free: Vec<i64> = []
+    for w in mut windows {
+        w.latest = std.num.min(w.latest, makespan - w.duration)
+        free.push(w.latest - w.earliest)
+    }
+    for k in 0..net.order.len() {
+        let i = net.order[net.order.len() - 1 - k].index()
+        let target = windows[i]
+        for arc in net.incoming[i] {
+            let j = arc.from
+            let latest = std.num.min(windows[j].latest, target.latest - arc.weight)
+            windows[j].latest = latest
+            let slack = target.earliest - arc.weight - windows[j].earliest
+            let available = std.num.min(free[j], slack)
+            free[j] = available
+        }
+    }
+    (makespan, free)
+}
+
+pub fn schedule(state: Snapshot) -> Schedule fails { PlanError } {
+    check_snapshot(state)?
+    let axis = open_axis(state.ctx, state.calendar)?
+    let windows: Vec<Window> = []
+    for task in state.tasks { windows.push(task_window(axis, task)?) }
+    let net = network(state.tasks, windows)?
+    let (makespan, free) = solve(state.tasks, net, mut windows)?
+    if makespan > DAY_LIMIT * axis.hours { fail .LimitExceeded }
+    let tasks: Vec<Timing> = []
+    let critical_tasks: Vec<str> = []
+    let critical_edges: Vec<CriticalEdge> = []
+    let finish = epoch(mut axis, 0, false)?
+    for i in 0..windows.len() {
+        let w = windows[i]
+        let task = state.tasks[i]
+        let total = w.latest - w.earliest
+        if total == 0 {
+            critical_tasks.push(task.id.clone())
+            for k in 0..net.incoming[i].len() {
+                let arc = net.incoming[i][k]
+                let prev = windows[arc.from]
+                if prev.earliest == prev.latest && prev.earliest + arc.weight == w.earliest {
+                    let link = task.dependencies[k]
+                    critical_edges.push(CriticalEdge { from: link.from.clone(), kind: link.kind.clone(), to: task.id.clone() })
+                }
+            }
+        }
+        let end = w.earliest + w.duration
+        let ms = epoch(mut axis, end, w.duration > 0)?
+        finish = std.num.max(finish, ms)
+        tasks.push(Timing {
+            early_finish: Instant { hour: end, ms: "$ms" },
+            early_start: instant(mut axis, w.earliest, false)?,
+            free_float: free[i], id: task.id.clone(), is_critical: total == 0,
+            late_finish: instant(mut axis, w.latest + w.duration, w.duration > 0)?,
+            late_start: instant(mut axis, w.latest, false)?, total_float: total
+        })
+    }
+    let conflicts = overloads(state, windows, mut axis)?
+    Schedule { conflicts, critical_edges, critical_tasks, finish_ms: "$finish", makespan, tasks }
+}

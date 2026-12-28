@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: MIT
+namespace mayotray.ooxml
+
+@derive(Copy)
+pub enum Error {
+    InvalidZip
+    InvalidPath
+    LimitExceeded
+    MissingPart
+    InvalidXml
+    InvalidPackage
+    Unsupported
+}
+
+@derive(Copy)
+pub enum PathPolicy { Spreadsheet, Strict }
+
+pub const MAX_XML_BYTES: u64 = 8388608
+pub const MAX_ENTRIES: u64 = 1024
+pub const MAX_SHEET_PATH: u64 = 1024
+priv const MAX_PATH: u64 = 384
+
+pub fn zip_error(e: zip.Error) -> Error {
+    match e {
+        .DuplicateEntry => .InvalidPath
+        .TooManyEntries { .. } | .ArchiveTooLarge { .. } | .EntryTooLarge { .. } |
+        .AggregateTooLarge { .. } | .InflatedTooLarge { .. } => .LimitExceeded
+        .Unsupported { .. } => .Unsupported
+        _ => .InvalidZip
+    }
+}
+
+pub fn check_path(path: str, policy: PathPolicy, directory: bool = false) fails { Error } {
+    let strict = policy is .Strict
+    if path.len() > (if strict { MAX_PATH } else { MAX_SHEET_PATH }) { fail .LimitExceeded }
+    let end = path.len()
+    if directory && path.ends_with("/") { end -= 1 }
+    let start: u64 = 0
+    for i in 0..end {
+        let b = path.byte(i)
+        if b < ' ' || (strict && b == ' ') || b is '\x7f' | '\\' | ':' | '%' | '?' | '#' { fail .InvalidPath }
+        if b == '/' {
+            if i == start || invalid_segment(path[start..i], strict) { fail .InvalidPath }
+            start = i + 1
+        }
+    }
+    if end == start || invalid_segment(path[start..end], strict) { fail .InvalidPath }
+}
+
+priv fn invalid_segment(segment: str, strict: bool) -> bool {
+    segment is "." | ".." || strict && segment.ends_with(".")
+}
+
+pub fn open_parts(bytes: [u8]) -> Map<str, Vec<u8>> fails { Error } {
+    read_archive(bytes, zip.Options {
+        max_entries: MAX_ENTRIES, max_archive_bytes: MAX_XML_BYTES, max_entry_bytes: MAX_XML_BYTES,
+        max_inflated_bytes: 33554432, max_inflate_bytes: MAX_XML_BYTES
+    }, .Strict)?
+}
+
+pub fn read_archive(bytes: [u8], opts: zip.Options, policy: PathPolicy) -> Map<str, Vec<u8>> fails { Error } {
+    if bytes.len() > opts.max_archive_bytes { fail .LimitExceeded }
+    if !std.bytes.starts_with(bytes, b"PK\x03\x04") { fail .InvalidZip }
+    let archive = zip.Archive.from_bytes_with(bytes, opts) catch { e => fail zip_error(e) }
+    let paths: Set<str> = []
+    for entry in archive.entries() {
+        let directory = entry.path.ends_with("/")
+        check_path(entry.path, policy, directory)?
+        if !paths.insert(std.text.ascii_lower_str(entry.path)) { fail .InvalidPath }
+        if directory && entry.uncompressed_size != 0 { fail .InvalidPath }
+    }
+    let files: Map<str, Vec<u8>> = Map.new()
+    let scratch = zip.DecodeScratch.new()
+    let remaining = opts.max_inflated_bytes
+    let decode = opts
+    for i in 0..archive.entries().len() {
+        let path = archive.entries()[i].path
+        let data: Vec<u8> = []
+        decode.max_inflate_bytes = std.num.min(opts.max_inflate_bytes, remaining)
+        let written = archive.bytes_at_into(i, decode, mut scratch, mut data) catch { e => fail zip_error(e) }
+        if written > remaining { fail .LimitExceeded }
+        remaining -= written
+        if !path.ends_with("/") { files.insert(path.clone(), move data) }
+    }
+    files
+}

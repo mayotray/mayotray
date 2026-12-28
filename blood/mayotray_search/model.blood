@@ -1,0 +1,154 @@
+namespace mayotray.search
+
+pub const KIT: str = "mayotray.search"
+pub const ENGINE: str = "mayotray.search/1"
+pub const SCHEMA: u32 = 1
+pub const MAX_DOCUMENTS: u64 = 4096
+pub const MAX_DOCUMENT_BYTES: u64 = 8192
+pub const MAX_SOURCE_BYTES: u64 = 1048576
+pub const MAX_SNAPSHOT_BYTES: u64 = 3145728
+pub const MAX_EDITS: u64 = 4096
+pub const MAX_FACETS: u64 = 16
+pub const MAX_FACET_ENTRIES: u64 = 32768
+pub const MAX_STOP_WORDS: u64 = 128
+pub const MAX_QUERY_TERMS: u64 = 16
+pub const MAX_FILTER_DEPTH: u64 = 8
+pub const MAX_FILTER_NODES: u64 = 64
+
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Weights {
+    pub body: u32
+    pub tags: u32
+    pub title: u32
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct Config { pub stop_words: Vec<str>, pub weights: Weights }
+
+@derive(Eq, std.Json)
+@std.Json(tag: "kind", rename_all: "lowercase", deny_unknown_fields)
+pub enum FacetValue {
+    String { value: str }
+    Keyword { value: str }
+    I64 { value: str }
+    Bool { value: bool }
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Facet { pub name: str, pub value: FacetValue }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Document {
+    pub body: str
+    pub facets: Vec<Facet>
+    pub id: str
+    pub tags: str
+    pub title: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Snapshot {
+    pub engine: str
+    pub schema: u32
+    pub search_config: Config
+    pub search_documents: Vec<Document>
+    pub tx: str
+}
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "lowercase", deny_unknown_fields)
+pub enum Edit {
+    Upsert { document: Document }
+    Delete { id: str }
+    Configure { config: Config }
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Mode { Exact, Prefix }
+
+pub enum Filter {
+    Eq { name: str, value: FacetValue }
+    In { name: str, values: Vec<FacetValue> }
+    Range {
+        max: Option<str>
+        min: Option<str>
+        name: str
+    }
+    And { filters: Vec<Filter> }
+    Or { filters: Vec<Filter> }
+    Not { filter: Box<Filter> }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Query {
+    pub facets: Vec<str> = []
+    @std.Json(omit_empty) pub filter: Option<Filter> = .None
+    pub limit: u32 = 20
+    pub mode: Mode = .Exact
+    pub offset: u32 = 0
+    pub text: str
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Field { Title, Body, Tags }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Highlight {
+    pub byte_end: u64
+    pub byte_start: u64
+    pub char_end: u64
+    pub char_start: u64
+    pub field: Field
+}
+
+@derive(std.Json)
+pub struct Hit { pub highlights: Vec<Highlight>, pub id: str, pub score: u64 }
+
+@derive(std.Json)
+pub struct Bucket { pub count: u64, pub value: FacetValue }
+
+@derive(std.Json)
+pub struct FacetCounts { pub buckets: Vec<Bucket>, pub name: str }
+
+@derive(std.Json)
+pub struct Results { pub facets: Vec<FacetCounts>, pub hits: Vec<Hit>, pub total: u64, pub tx: str }
+
+@derive(std.Json)
+pub struct Named { pub key: str, pub r#namespace: str }
+
+@derive(std.Json)
+pub struct Element { pub named: Named }
+
+@derive(std.Json)
+pub struct Change { pub element: Element }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MutationDiff {
+    pub base_tx: str
+    pub changed_inputs: Vec<Change>
+    pub recomputed_dependents: Vec<Change>
+    pub tx: str
+    pub v: u32 = 1
+}
+
+@derive(std.Json)
+pub struct Mutation { pub diff: MutationDiff, pub state: Snapshot }
+
+pub enum Refusal {
+    InvalidRequest
+    UnsupportedVersion
+    InvalidContext
+    EngineMismatch
+    LimitExceeded
+    Conflict { head_tx: str }
+}

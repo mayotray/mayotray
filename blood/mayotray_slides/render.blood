@@ -1,0 +1,186 @@
+namespace mayotray.slides
+
+priv const SVG_LIMIT: u64 = mayotray.abi.FRAME_LIMIT / 2 - 8192
+
+@derive(Copy)
+priv struct Span { run: u64, start: u64, end: u64, size: i64 }
+
+priv struct TextLine {
+    spans: Vec<Span> = []
+    width: i64 = 0
+    baseline: i64 = 0
+}
+
+priv fn text_transform(x: i64, y: i64) -> str {
+    "translate($x $y) scale(10000)"
+}
+
+priv fn font_size(emu: i64) -> str {
+    let fraction = "${10000 + emu % 10000}"
+    "${emu / 10000}.${fraction[1..5]}"
+}
+
+priv fn text_lines(state: Snapshot, runs: Vec<Run>) -> Vec<TextLine> fails { Refusal } {
+    let lines: Vec<TextLine> = []
+    let line = TextLine {}
+    let top: i64 = 0
+    for i in 0..runs.len() {
+        let run = runs[i]
+        let size = std.num.parse_i64(resolve(state, run.size, .Size)) catch { _ => fail .InvalidRequest }
+        if run.text.is_empty() { continue }
+        let start: u64 = 0
+        loop {
+            let end = run.text.find_from("\n", start) ?? run.text.len()
+            let chars = std.text.char_count(run.text[start..end]).to_i64()
+            line.width += chars * std.num.max(1, size * 3 / 5)
+            line.baseline = std.num.max(line.baseline, top + size)
+            if start < end { line.spans.push(Span { run: i, start, end, size }) }
+            if end == run.text.len() { break }
+            if lines.len() >= MAX_TEXT { fail .LimitExceeded }
+            top = line.baseline + (line.baseline - top) / 5
+            lines.push(move line)
+            line = TextLine {}
+            start = end + 1
+        }
+    }
+    lines.push(move line)
+    lines
+}
+
+priv fn draw_text(mut out: std.bytes.Bytes, state: Snapshot, b: Bounds, runs: Vec<Run>, align: Align) fails { Refusal } {
+    let x = match align { .Left => 0, .Center => b.width / 2, .Right => b.width }
+    let anchor = match align { .Left => "start", .Center => "middle", .Right => "end" }
+    for line in text_lines(state, runs)? {
+        if line.spans.is_empty() { continue }
+        out.push_str("<text transform=\"${text_transform(x, line.baseline)}\" text-anchor=\"$anchor\" xml:space=\"preserve\">")
+        for span in line.spans {
+            let run = runs[span.run]
+            let color = resolve(state, run.color, .Color)
+            out.push_str("<tspan fill=\"$color\" font-size=\"${font_size(span.size)}\" font-family=\"")
+            xml.escape_attr(mut out, resolve(state, run.font, .Font))
+            out.push_str("\"")
+            if run.bold { out.push_str(" font-weight=\"bold\"") }
+            if run.italic { out.push_str(" font-style=\"italic\"") }
+            out.push_str(">")
+            xml.escape_text(mut out, run.text[span.start..span.end])
+            out.push_str("</tspan>")
+            if out.len() > SVG_LIMIT { fail .LimitExceeded }
+        }
+        out.push_str("</text>")
+    }
+}
+
+priv fn draw_shape(mut out: std.bytes.Bytes, state: Snapshot, b: Bounds, paint: Paint, shape: Shape) {
+    let w = b.width
+    let h = b.height
+    let fill = resolve(state, paint.fill, .Color)
+    let stroke = resolve(state, paint.stroke, .Color)
+    out.push_str("<g fill=\"$fill\" stroke=\"$stroke\" stroke-width=\"${paint.stroke_width}\">")
+    match shape {
+        .Rect | .RoundRect => {
+            out.push_str("<rect width=\"$w\" height=\"$h\"")
+            if shape is .RoundRect { out.push_str(" rx=\"${std.num.min(w, h) / 8}\"") }
+            out.push_str("/>")
+        }
+        .Ellipse => out.push_str("<ellipse cx=\"${w / 2}\" cy=\"${h / 2}\" rx=\"${w / 2}\" ry=\"${h / 2}\"/>")
+        .Line => out.push_str("<line x1=\"0\" y1=\"0\" x2=\"$w\" y2=\"$h\"/>")
+        .Arrow => {
+            let neck = w * 2 / 3
+            let upper = h / 4
+            let lower = h * 3 / 4
+            out.push_str("<path d=\"M0 $upper H$neck V0 L$w ${h / 2} L$neck $h V$lower H0 Z\"/>")
+        }
+    }
+    out.push_str("</g>")
+}
+
+priv fn draw_table(mut out: std.bytes.Bytes, b: Bounds, rows: Vec<Vec<mayotray.link.Scalar>>) fails { Refusal } {
+    let count = rows.len().to_i64()
+    for i in 0..rows.len() {
+        let y = b.height * i.to_i64() / count
+        let height = b.height * (i + 1).to_i64() / count - y
+        let fill = if i == 0 { "#1e3a5f" } else if i % 2 == 1 { "#f1f5f9" } else { "#ffffff" }
+        let color = if i == 0 { "#ffffff" } else { "#162d46" }
+        let cols = rows[i].len().to_i64()
+        for j in 0..rows[i].len() {
+            let x = b.width * j.to_i64() / cols
+            let width = b.width * (j + 1).to_i64() / cols - x
+            let text = scalar_text(rows[i][j])
+            let chars = std.text.char_count(text).to_i64()
+            let size = std.num.max(1, std.num.min(std.num.min(203200, height / 2), width * 3 / (2 * chars + 3)))
+            out.push_str("<rect x=\"$x\" y=\"$y\" width=\"$width\" height=\"$height\" fill=\"$fill\" stroke=\"#cbd5e1\" stroke-width=\"${size / 40}\"/>")
+            let transform = text_transform(x + size / 2, y + height / 2 + size / 3)
+            out.push_str("<text transform=\"$transform\" font-size=\"${font_size(size)}\" fill=\"$color\"")
+            if i == 0 { out.push_str(" font-weight=\"bold\"") }
+            out.push_str(">")
+            xml.escape_text(mut out, text)
+            out.push_str("</text>")
+            if out.len() > SVG_LIMIT { fail .LimitExceeded }
+        }
+    }
+}
+
+priv fn draw_asset(mut out: std.bytes.Bytes, b: Bounds, key: str) {
+    let w = b.width
+    let h = b.height
+    let side = std.num.min(w, h)
+    out.push_str("<title>Asset: $key</title><rect width=\"$w\" height=\"$h\" fill=\"#e2e8f0\"/>")
+    out.push_str("<circle cx=\"${w * 2 / 3}\" cy=\"${h / 3}\" r=\"${side / 10}\" fill=\"#94a3b8\"/>")
+    out.push_str("<path d=\"M0 $h L${w / 3} ${h / 3} L${w * 3 / 5} ${h * 2 / 3} L${w * 4 / 5} ${h / 2} L$w $h Z\" fill=\"#64748b\"/>")
+}
+
+priv fn draw_element(mut out: std.bytes.Bytes, state: Snapshot, slide: Slide, e: Element) fails { Refusal } {
+    let b = geometry(state, slide, e)
+    if b.width < 0 || b.height < 0 { return }
+    if (b.width == 0 || b.height == 0) && !(e.content is .Shape { shape: .Line, .. }) { return }
+    out.push_str("<g data-element-id=\"${e.id}\" transform=\"translate(${b.x} ${b.y})\">")
+    match e.content {
+        .TextBox { runs, text_align } => draw_text(mut out, state, b, runs, text_align)?
+        .Shape { paint, shape } => draw_shape(mut out, state, b, paint, shape)
+        .Table { rows } => draw_table(mut out, b, rows)?
+        .ChartSpec { plot, series } => draw_chart(mut out, b, plot, series)?
+        .AssetSlot { slot_key } => draw_asset(mut out, b, slot_key)
+        .LinkSlot { slot_key } => {
+            let .Some(value) = slot_value(state, slot_key) else { fail .UnboundSlot { slot_key: slot_key.clone() } }
+            draw_text(mut out, state, b, [Run { text: scalar_text(value) }], .Left)?
+        }
+    }
+    out.push_str("</g>")
+}
+
+priv fn slide_svg(state: Snapshot, slide: Slide) -> str fails { Refusal } {
+    let out = std.bytes.Bytes.new()
+    let w = state.deck.width
+    let h = state.deck.height
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $w $h\" font-family=\"Arial, sans-serif\" role=\"img\">")
+    out.push_str("<title>")
+    xml.escape_text(mut out, state.deck.title)
+    out.push_str(" · ${slide.id}</title><rect width=\"$w\" height=\"$h\" fill=\"${background(state, slide)}\"/>")
+    for e in slide.elements {
+        draw_element(mut out, state, slide, e)?
+        if out.len() > SVG_LIMIT { fail .LimitExceeded }
+    }
+    out.push_str("</svg>")
+    out.to_str() catch { _ => fail .InvalidRequest }
+}
+
+pub fn render_slide_svg(state: Snapshot, slide_id: str) -> str fails { Refusal } {
+    publication(state)?
+    for slide in state.slides {
+        if slide.id == slide_id { return slide_svg(state, slide)? }
+    }
+    fail .InvalidRequest
+}
+
+pub fn render_deck_svg(state: Snapshot) -> Vec<str> fails { Refusal } {
+    publication(state)?
+    let previews: Vec<str> = []
+    let total: u64 = 0
+    for slide in state.slides {
+        let svg = slide_svg(state, slide)?
+        total += svg.len()
+        if total > SVG_LIMIT { fail .LimitExceeded }
+        previews.push(move svg)
+    }
+    previews
+}

@@ -1,0 +1,73 @@
+namespace mayotray.config
+
+@derive(Copy, std.Json)
+priv struct Success<T> { ok: bool, v: u32, value: T }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Details {
+    @std.Json(omit_empty) head_tx: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct Failure { code: str, details: Details, ok: bool, v: u32 }
+
+priv fn refusal(code: str, move details: Details = Details {}) -> str {
+    std.json.encode(Failure { code: code.clone(), details, ok: false, v: mayotray.abi.VERSION })
+}
+
+pub fn error_frame(move reason: Refusal) -> str {
+    match move reason {
+        .InvalidRequest => refusal("InvalidRequest")
+        .UnsupportedVersion => refusal("UnsupportedVersion")
+        .InvalidContext => refusal("InvalidContext")
+        .EngineMismatch => refusal("EngineMismatch")
+        .LimitExceeded => refusal("LimitExceeded")
+        .Conflict { head_tx } => refusal("Conflict", head_tx: .Some(head_tx))
+        .InvalidConfig => refusal("InvalidConfig")
+        .UnknownMember => refusal("UnknownMember")
+        .UnsafeSecret => refusal("UnsafeSecret")
+    }
+}
+
+pub fn success_frame<T: std.Json>(move value: T) -> str {
+    let result = std.json.encode(Success { ok: true, v: mayotray.abi.VERSION, value })
+    if result.len() > mayotray.abi.FRAME_LIMIT { return refusal("LimitExceeded") }
+    result
+}
+
+priv fn array_limit(key: str, _depth: u64) -> u64 {
+    match key {
+        "assignments" => MAX_ASSIGNMENTS
+        "layers" => MAX_LAYERS
+        "keys" => MAX_KEYS
+        "enums" => MAX_ENUMS
+        "allowedValues" | "members" => MAX_MEMBERS
+        "edits" => MAX_EDITS
+        _ => 0
+    }
+}
+
+priv fn frame_kind(_key: str, _depth: u64, kind: std.json.Kind) -> Option<mayotray.abi.FrameError> {
+    if kind is .Null { return .Some(.InvalidRequest) }
+    .None
+}
+
+priv fn safe_text(_key: str, text: str) -> bool {
+    !credential(text)
+}
+
+priv fn check_frame(input: [u8]) fails { Refusal, std.json.Bad } {
+    mayotray.abi.preflight(input, mayotray.abi.Limits {
+        max_depth: 16, max_fields: 12, max_string: 256, numbers: .Signed {},
+        exempt_string_key: "value", exempt_string_limit: 4096,
+        array_limit, check_kind: .Some(frame_kind), valid_text: .Some(safe_text)
+    }) catch {
+        mayotray.abi.FrameError.LimitExceeded { .. } => fail .LimitExceeded
+        mayotray.abi.FrameError.RejectedValue => fail .UnsafeSecret
+        _ => fail .InvalidRequest
+    }
+    if std.json.Cursor.new(input).field("v")?.as_u64()? != mayotray.abi.VERSION.to_u64() {
+        fail .UnsupportedVersion
+    }
+}

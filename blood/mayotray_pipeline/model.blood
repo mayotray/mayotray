@@ -1,0 +1,190 @@
+namespace mayotray.pipeline
+
+pub const ENGINE: str = "mayotray.pipeline/1"
+pub const SCHEMA: u32 = 1
+pub const MAX_NODES: u64 = 128
+pub const MAX_EDGES: u64 = 512
+pub const MAX_RESULTS: u64 = 256
+pub const MAX_EVENTS: u64 = 768
+priv const SAFE: i64 = 9007199254740991
+priv const MAX_DELAY: i64 = 31536000000
+priv const MAX_TEXT: u64 = 4096
+priv const MAX_SNAPSHOT: u64 = 2097152
+
+pub enum Refusal {
+    InvalidRequest
+    InvalidContext
+    InvalidSnapshot
+    InvalidDefinition
+    InvalidResult
+    UnknownRun
+    UnsupportedVersion
+    EngineMismatch
+    LimitExceeded
+    Conflict { head_tx: str }
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Field { pub key: str, pub value: mayotray.link.Scalar }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Predicate { pub field: str, pub op: str, pub port: str, pub value: mayotray.link.Scalar }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Mapping {
+    pub key: str
+    pub prefix: str = ""
+    pub source: str = ""
+    pub suffix: str = ""
+    pub value: Option<mayotray.link.Scalar> = .None
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Retry {
+    pub backoff_ms: i64 = 0
+    pub fallback_port: str = ""
+    pub max_attempts: u32 = 1
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Node {
+    pub delay_ms: i64 = 0
+    pub id: str
+    pub keep_input: bool = false
+    pub kind: str
+    pub mappings: Vec<Mapping> = []
+    pub method: str = ""
+    pub mode: str = "all"
+    pub name: str = ""
+    pub position: Vec<i64> = []
+    pub retry: Retry = Retry {}
+    pub rules: Vec<Predicate> = []
+    pub target: str = ""
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Edge { pub from: str, pub input: u32 = 0, pub port: str = "main", pub to: str }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Definition { pub edges: Vec<Edge>, pub name: str, pub nodes: Vec<Node>, pub version: u32 }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct HostCommand {
+    pub command_id: str
+    pub idempotency_key: str
+    pub kind: str
+    pub method: str
+    pub node_id: str
+    pub payload: Vec<Field>
+    pub target: str
+    pub wake_at_utc: i64
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct StepResult {
+    pub at_utc: i64
+    pub command_id: str
+    pub error: str = ""
+    pub ok: bool
+    pub output: Vec<Field> = []
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Step {
+    pub attempts: u32 = 0
+    pub node_id: str
+    pub output: Vec<Field> = []
+    pub port: str = ""
+    pub status: str = "pending"
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Event {
+    pub at_utc: i64
+    pub attempt: u32
+    pub command: Option<HostCommand> = .None
+    pub error: str = ""
+    pub input: Vec<Field>
+    pub node_id: str
+    pub parents: Vec<str>
+    pub port: str
+    pub reason: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct DeadLetter { pub at_utc: i64, pub attempts: u32, pub error: str, pub node_id: str }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Run {
+    pub commands: Vec<HostCommand> = []
+    pub dead_letters: Vec<DeadLetter> = []
+    pub id: str
+    pub payload: Vec<Field>
+    pub results: Vec<StepResult> = []
+    pub started_at_utc: i64
+    pub status: str = "running"
+    pub steps: Vec<Step> = []
+    pub trace: Vec<Event> = []
+    pub version: u32
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Snapshot {
+    pub definition: Option<Definition>
+    pub engine: str
+    pub runs: Vec<Run>
+    pub schema: u32
+    pub tx: str
+}
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
+pub enum Edit {
+    SetDefinition { definition: Definition }
+    StartRun { run_id: str, at_utc: i64, payload: Vec<Field> }
+    Advance { run_id: str, result: StepResult }
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MutationDiff {
+    pub base_tx: str
+    pub changed_inputs: Vec<mayotray.link.ChangedElement>
+    pub recomputed_dependents: Vec<mayotray.link.ChangedElement>
+    pub runs: Vec<str>
+    pub tx: str
+    pub v: u32 = 1
+}
+
+@derive(Eq, std.Json)
+pub struct Mutation { pub diff: MutationDiff, pub state: Snapshot }
+
+@derive(std.Json)
+pub struct Preview {
+    pub audit: Vec<Finding>
+    pub diff: MutationDiff
+    pub state: Snapshot
+    pub trace: Vec<Event>
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Finding { pub code: str, pub node_id: str = "", pub run_id: str = "", pub witness: Vec<str> = [] }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Impact { pub active_runs: Vec<str> = [], pub nodes: Vec<str> = [], pub sinks: Vec<str> = [] }

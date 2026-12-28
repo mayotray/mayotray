@@ -1,0 +1,97 @@
+namespace mayotray.calendar
+
+@derive(Copy, Eq, Show)
+pub enum SolarInstant { At { ms: i64 }, AlwaysAbove, AlwaysBelow }
+
+priv fn solar_angles(at: str) -> (f64, f64) fails { CalendarError } {
+    match at {
+        "sunrise" => (90.833, -1.0)
+        "sunset" => (90.833, 1.0)
+        "civilDawn" => (96.0, -1.0)
+        "civilDusk" => (96.0, 1.0)
+        "nauticalDawn" => (102.0, -1.0)
+        "nauticalDusk" => (102.0, 1.0)
+        "astronomicalDawn" => (108.0, -1.0)
+        "astronomicalDusk" => (108.0, 1.0)
+        "solarNoon" => (0.0, 0.0)
+        _ => fail .InvalidRequest
+    }
+}
+
+priv fn solar_position(day: i64, minutes: f64) -> (f64, f64) {
+    let rad = std.f64.PI / 180.0
+    let t = (day.to_f64() - 10957.5 + minutes / 1440.0) / 36525.0
+    let longitude = (280.46646 + t * (36000.76983 + 0.0003032 * t)).rem_euclid(360.0)
+    let anomaly = (357.52911 + t * (35999.05029 - 0.0001537 * t)) * rad
+    let eccentricity = 0.016708634 - t * (0.000042037 + 0.0000001267 * t)
+    let sin_m = anomaly.sin()
+    let sin_2m = (2.0 * anomaly).sin()
+    let center = sin_m * (1.914602 - t * (0.004817 + 0.000014 * t)) +
+        sin_2m * (0.019993 - 0.000101 * t) + (3.0 * anomaly).sin() * 0.000289
+    let (sin_node, cos_node) = ((125.04 - 1934.136 * t) * rad).sin_cos()
+    let apparent = (longitude + center - 0.00569 - 0.00478 * sin_node) * rad
+    let seconds = 21.448 - t * (46.815 + t * (0.00059 - t * 0.001813))
+    let tilt = (23.0 + (26.0 + seconds / 60.0) / 60.0 + 0.00256 * cos_node) * rad
+    let sin_declination = tilt.sin() * apparent.sin()
+    let half_tan = (tilt / 2.0).tan()
+    let y = half_tan * half_tan
+    let (sin_2l, cos_2l) = (2.0 * rad * longitude).sin_cos()
+    let equation = y * sin_2l - 2.0 * eccentricity * sin_m +
+        4.0 * eccentricity * y * sin_m * cos_2l - y * y * sin_2l * cos_2l -
+        1.25 * eccentricity * eccentricity * sin_2m
+    (4.0 * equation / rad, sin_declination)
+}
+
+priv fn solar_ms(day: i64, minutes: f64) -> i64 {
+    day * DAY_MS + (minutes * 60.0).round().to_i64() * 1000
+}
+
+priv fn solar_day(zone: TimeZone, date: CivilDate, mean_noon: f64) -> (i64, f64, f64) fails { CalendarError } {
+    let requested = days_from_civil(date)?
+    let day = requested
+    for _ in 0..3 {
+        let (estimate, _) = solar_position(day, mean_noon)
+        let (equation, declination) = solar_position(day, mean_noon - estimate)
+        let noon = mean_noon - equation
+        let local = local_at(zone, solar_ms(day, noon))?.date
+        if local == date { return (day, noon, declination) }
+        day += requested - days_from_civil(local)?
+    }
+    fail .NonexistentLocalTime
+}
+
+priv fn solar_hour_cosine(altitude: f64, sin_lat: f64, cos_lat: f64, sin_dec: f64) -> f64 {
+    (altitude - sin_lat * sin_dec) / (cos_lat * (1.0 - sin_dec * sin_dec).sqrt())
+}
+
+pub fn solar_instant(
+    zone: TimeZone, date: CivilDate, lat: f64, lon: f64, at: str
+) -> SolarInstant fails { CalendarError } {
+    if date.year < 1 || date.year > 9999 { fail .InvalidDate }
+    if !lat.is_finite() || !lon.is_finite() || lat.abs() > 90.0 || lon.abs() > 180.0 {
+        fail .InvalidRequest
+    }
+    let (zenith, direction) = solar_angles(at)?
+    let mean_noon = 720.0 - 4.0 * lon
+    let (day, noon, sin_dec) = solar_day(zone, date, mean_noon)?
+    if direction == 0.0 { return .At { ms: solar_ms(day, noon) } }
+    let rad = std.f64.PI / 180.0
+    let (sin_lat, cos_lat) = (lat * rad).sin_cos()
+    let altitude = (zenith * rad).cos()
+    if lat.abs() == 90.0 {
+        return if sin_lat * sin_dec >= altitude { .AlwaysAbove } else { .AlwaysBelow }
+    }
+    let first = solar_hour_cosine(altitude, sin_lat, cos_lat, sin_dec)
+    let scale = direction * 4.0 / rad
+    let estimate = noon + scale * std.num.clamp(first, -1.0, 1.0).acos()
+    for _ in 0..4 {
+        let (equation, refined) = solar_position(day, estimate)
+        let cosine = solar_hour_cosine(altitude, sin_lat, cos_lat, refined)
+        if cosine < -1.0 { return .AlwaysAbove }
+        if cosine > 1.0 { return .AlwaysBelow }
+        let next = mean_noon - equation + scale * cosine.acos()
+        if solar_ms(day, next) == solar_ms(day, estimate) { break }
+        estimate = next
+    }
+    .At { ms: solar_ms(day, estimate) }
+}

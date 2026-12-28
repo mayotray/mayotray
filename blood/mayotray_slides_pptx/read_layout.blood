@@ -1,0 +1,161 @@
+namespace mayotray.slides.pptx
+
+priv struct LayoutInfo {
+    id: str = ""
+    background: str = ""
+    bounds: Map<str, mayotray.slides.Bounds> = Map.new()
+    styles: Map<str, TextStyle> = Map.new()
+    default_style: TextStyle = TextStyle {}
+}
+
+priv fn shape_bounds(doc: mayotray.ooxml.Document, i: u64) -> Option<mayotray.slides.Bounds> fails { PptxError } {
+    let transform = if doc.nodes[i].name == "p:graphicFrame" {
+        child(doc, i, "p:xfrm")?
+    } else {
+        child(doc, need(doc, i, "p:spPr")?, "a:xfrm")?
+    }
+    let .Some(xfrm) = transform else { return .None }
+    let origin = need(doc, xfrm, "a:off")?
+    let size = need(doc, xfrm, "a:ext")?
+    let bounds = mayotray.slides.Bounds {
+        x: numeric(doc, origin, "x")?, y: numeric(doc, origin, "y")?,
+        width: numeric(doc, size, "cx")?, height: numeric(doc, size, "cy")?
+    }
+    if bounds.width < 0 || bounds.height < 0 { fail .InvalidPresentation }
+    .Some(bounds)
+}
+
+priv fn placeholder(doc: mayotray.ooxml.Document, i: u64) -> Option<u64> fails { PptxError } {
+    let nonvisual = match doc.nodes[i].name {
+        "p:graphicFrame" => "p:nvGraphicFramePr"
+        "p:cxnSp" => "p:nvCxnSpPr"
+        _ => "p:nvSpPr"
+    }
+    let .Some(parent) = child(doc, i, nonvisual)? else { return .None }
+    let .Some(props) = child(doc, parent, "p:nvPr")? else { return .None }
+    child(doc, props, "p:ph")?
+}
+
+priv fn place_id(doc: mayotray.ooxml.Document, ph: u64) -> str fails { PptxError } {
+    let raw = doc.nodes[ph].attrs.lookup("idx") ?? "0"
+    let n = std.num.parse_u64(raw) catch { _ => fail .InvalidPresentation }
+    if n > 4294967295 { fail .InvalidPresentation }
+    "ph$n"
+}
+
+priv fn place_role(doc: mayotray.ooxml.Document, ph: u64) -> str {
+    let raw = doc.nodes[ph].attrs.lookup("type") ?? "obj"
+    match raw {
+        "ctrTitle" => "title"
+        "obj" | "subTitle" | "pic" | "chart" | "tbl" => "body"
+        _ => raw.clone()
+    }
+}
+
+priv fn master_info(doc: mayotray.ooxml.Document, common: u64, mut policy: ImportPolicy) -> LayoutInfo fails { PptxError } {
+    let info = LayoutInfo {}
+    if child(doc, 0, "p:txStyles")? is .Some(styles) {
+        for name in ["title", "body", "other"] {
+            let .Some(group) = child(doc, styles, "p:${name}Style")? else { continue }
+            let .Some(level) = child(doc, group, "a:lvl1pPr")? else { continue }
+            let style = TextStyle {}
+            read_paragraph_style(doc, level, mut style, mut policy)?
+            if name == "other" { info.default_style = style.clone() }
+            info.styles.insert(name.clone(), move style)
+        }
+    }
+    let tree = need(doc, common, "p:spTree")?
+    for i in children(doc, tree, "") {
+        if doc.nodes[i].name is "p:nvGrpSpPr" | "p:grpSpPr" { continue }
+        if doc.nodes[i].name == "p:sp" {
+            if placeholder(doc, i)? is .Some(ph) {
+                if shape_bounds(doc, i)? is .Some(bounds) { info.bounds.insert(place_role(doc, ph), bounds) }
+                continue
+            }
+        }
+        dropped(mut policy, "MasterArtwork", "${doc.path}#$i", "Dropped non-placeholder master artwork")?
+    }
+    info
+}
+
+priv fn read_layout(doc: mayotray.ooxml.Document, master: LayoutInfo, mut layout: mayotray.slides.Layout, mut policy: ImportPolicy) -> LayoutInfo fails { PptxError } {
+    let common = need(doc, 0, "p:cSld")?
+    layout.name = doc.nodes[common].attrs.lookup("name") ?? layout.id.clone()
+    let info = LayoutInfo {
+        id: layout.id.clone(), default_style: master.default_style.clone(),
+        background: read_background(doc, common, mut policy)?
+    }
+    let tree = need(doc, common, "p:spTree")?
+    for i in children(doc, tree, "") {
+        if doc.nodes[i].name is "p:nvGrpSpPr" | "p:grpSpPr" { continue }
+        let .Some(ph) = placeholder(doc, i)? else {
+            dropped(mut policy, "LayoutArtwork", "${doc.path}#$i", "Dropped non-placeholder layout artwork")?
+            continue
+        }
+        let id = place_id(doc, ph)?
+        let kind = place_role(doc, ph)
+        let position = shape_bounds(doc, i)?
+        if position.is_none() { position = master.bounds.lookup(kind) }
+        let .Some(bounds) = position else {
+            dropped(mut policy, "MissingGeometry", "${doc.path}#$i", "Layout placeholder has no bounds")?
+            continue
+        }
+        let style = master.styles.lookup(kind) ?? master.default_style.clone()
+        if child(doc, i, "p:txBody")? is .Some(body) {
+            if child(doc, body, "a:lstStyle")? is .Some(list) {
+                if child(doc, list, "a:lvl1pPr")? is .Some(level) {
+                    read_paragraph_style(doc, level, mut style, mut policy)?
+                }
+            }
+        }
+        info.bounds.insert(id.clone(), bounds)
+        info.styles.insert(id.clone(), move style)
+        layout.placeholders.push(mayotray.slides.Placeholder { id, bounds })
+    }
+    info
+}
+
+priv fn read_templates(parts: Map<str, Vec<u8>>, index: mayotray.ooxml.PackageIndex, main: mayotray.ooxml.Document, mut deck: mayotray.slides.Deck,
+    mut policy: ImportPolicy) -> Map<str, LayoutInfo> fails { PptxError } {
+    let theme = related(index, main.path, "theme")? ?? ""
+    let layouts: Map<str, LayoutInfo> = Map.new()
+    let master_paths = references(index, main, "p:sldMasterId", "slideMaster")?
+    if master_paths.len() > 256 { fail .LimitExceeded }
+    for path in master_paths {
+        let doc = document(parts, path, "p:sldMaster")?
+        inspect_markup(doc, mut policy)?
+        if related(index, path, "theme")? is .Some(link) {
+            if theme.is_empty() { theme = link.clone() }
+            if theme != link { dropped(mut policy, "MultipleThemes", path, "Used primary presentation theme")? }
+        }
+        let common = need(doc, 0, "p:cSld")?
+        let id = "master${deck.masters.len() + 1}"
+        let name = doc.nodes[common].attrs.lookup("name") ?? id.clone()
+        let background = read_background(doc, common, mut policy)?
+        if background.is_empty() { background = "#ffffff" }
+        deck.masters.push(mayotray.slides.Master { id: id.clone(), name, background })
+        let master = master_info(doc, common, mut policy)?
+        for target in references(index, doc, "p:sldLayoutId", "slideLayout")? {
+            if layouts.contains(target) { fail .InvalidPresentation }
+            if layouts.len() >= 256 { fail .LimitExceeded }
+            if related(index, target, "slideMaster")? is .Some(back) {
+                if back != path { fail .InvalidPresentation }
+            }
+            let template = document(parts, target, "p:sldLayout")?
+            inspect_markup(template, mut policy)?
+            let layout = mayotray.slides.Layout { id: "layout${layouts.len() + 1}", master_id: id.clone(), name: "" }
+            let info = read_layout(template, master, mut layout, mut policy)?
+            layouts.insert(target.clone(), move info)
+            deck.layouts.push(move layout)
+        }
+    }
+    if !theme.is_empty() { deck.theme = read_theme(parts, theme, mut policy)? }
+    for path in index.roles.keys_view() {
+        let role_name = index.roles.get(path) ?? ""
+        if role_name == "slideMaster" && !master_paths.contains(path) || role_name == "slideLayout" && !layouts.contains(path) {
+            dropped(mut policy, "UnlistedTemplate", path, "Template missing from presentation catalog")?
+            let _ = document(parts, path, "")?
+        }
+    }
+    layouts
+}

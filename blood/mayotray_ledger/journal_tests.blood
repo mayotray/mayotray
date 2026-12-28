@@ -1,0 +1,184 @@
+namespace mayotray.ledger
+
+priv fn create(id: str, kind: Kind, currency: str = "USD") -> Edit {
+    .CreateAccount { id: id.clone(), kind, currency: currency.clone() }
+}
+
+priv fn line(id: str, side: Side, amount: i64, currency: str = "USD") -> Line {
+    Line { account_id: id.clone(), side, amount: minor(amount), currency: currency.clone() }
+}
+
+priv fn post(id: str, date: str, move lines: Vec<Line>, move rate: Option<Rate> = .None) -> Edit {
+    .Post { id: id.clone(), date: date.clone(), lines, rate }
+}
+
+priv fn payment(id: str = "cash-in", date: str = "2026-01-17", amount: i64 = 10000) -> Edit {
+    post(id, date, [line("cash", .Debit, amount), line("ar", .Credit, amount)])
+}
+
+priv fn reverse_entry(entry_id: str = "cash-in", id: str = "returned", date: str = "2026-01-23") -> Edit {
+    .Reverse { id: id.clone(), date: date.clone(), entry_id: entry_id.clone() }
+}
+
+priv fn balance(state: Snapshot, id: str) -> i64 fails { Refusal } {
+    explain_balance(state, id)?.balance.value
+}
+
+test "the penny that balanced: verify the receipt and realized gain against independent expectations" {
+    let issued = apply(init(), 0, [
+        create("cash", .Asset), create("ar", .Asset), create("sales", .Income), create("gain", .Income),
+        post("invoice", "2026-01-01", [line("ar", .Debit, 11000), line("sales", .Credit, 11000)])
+    ])?.state
+    for i in 0..2 {
+        let penny = i.to_i64()
+        let settled = apply(issued, 1, [post("settle", "2026-01-17", [
+            line("cash", .Debit, 11200 + penny), line("ar", .Credit, 11000), line("gain", .Credit, 200 + penny)
+        ])])?.state
+        let totals = trial_balance(settled)?.totals[0]
+        assert totals.debits == totals.credits
+        assert balance(settled, "ar")? == 0
+        assert balance(settled, "cash")? - 11200 == penny
+        assert balance(settled, "gain")? - 200 == penny
+        assert balance_sheet(settled)?.totals[0].earnings.value == 11200 + penny
+    }
+}
+
+test "day 17 payment returned on day 23: reverse interim interest and replace at one basis point per day" {
+    let paid = apply(init(), 0, [
+        create("ar", .Asset), create("cash", .Asset), create("capital", .Equity), create("interest", .Income),
+        post("principal", "2026-01-01", [line("ar", .Debit, 20000), line("capital", .Credit, 20000)]),
+        payment(), post("interim", "2026-01-22", [line("ar", .Debit, 6), line("interest", .Credit, 6)]),
+        .ClosePeriod { through: "2026-01-22" }
+    ])?.state
+    let corrected = apply(paid, 1, [
+        reverse_entry(), reverse_entry("interim", "undo-interest"),
+        post("corrected", "2026-01-23", [line("ar", .Debit, 12), line("interest", .Credit, 12)])
+    ])?.state
+    assert validate(corrected)? == 2
+    assert corrected.entries.slice(0, 3) == paid.entries
+    assert balance(paid, "ar")? == 10006
+    assert balance(corrected, "cash")? == 0
+    let trace = explain_balance(corrected, "ar")?
+    assert trace.balance.value == 20012
+    assert trace.postings == account_ledger(corrected, "ar")?
+    let running: Vec<i64> = [20000, 10000, 10006, 20006, 20000, 20012]
+    for i in 0..running.len() {
+        assert trace.postings[i].entry == corrected.entries[i]
+        assert trace.postings[i].balance.value == running[i]
+    }
+    assert trace.postings[1].reversed_by == .Some("returned")
+    assert trace.postings[3].entry.reverses == .Some("cash-in")
+    assert trace.postings[2].reversed_by == .Some("undo-interest")
+    assert trace.postings[4].entry.reverses == .Some("interim")
+    assert balance_sheet(corrected, .Some("2026-01-22"))?.totals[0].assets.value == 20006
+    assert income_statement(corrected, "2026-01-23", "2026-01-23")?.totals[0].net_income.value == 6
+    assert income_statement(corrected, "2026-01-01", "2026-01-23")?.totals[0].net_income.value == 12
+    assert (try apply(corrected, 2, [reverse_entry("cash-in", "again")])) == .Err(.AlreadyReversed)
+    assert (try apply(paid, 1, [payment("late", "2026-01-22")])) == .Err(.PeriodClosed)
+    assert (try apply(paid, 1, [reverse_entry("cash-in", "returned", "2026-01-19")])) == .Err(.PeriodClosed)
+    assert (try apply(paid, 1, [.ClosePeriod { through: "2026-01-21" }])) == .Err(.PeriodClosed)
+    let forged = corrected.clone()
+    forged.entries[3].lines[0].amount = minor(9999)
+    forged.entries[3].lines[1].amount = minor(9999)
+    assert (try validate(forged)) == .Err(.InvalidReversal)
+    let backdated = corrected.clone()
+    backdated.entries[5].date = "2026-01-22"
+    assert (try validate(backdated)) == .Err(.PeriodClosed)
+}
+
+test "explicit FX clearing preserves both currencies; a rate never excuses an imbalance" {
+    let chart = apply(init(), 0, [
+        create("cash", .Asset), create("usd", .Liability), create("eur", .Liability, "EUR"), create("ar", .Asset, "EUR")
+    ])?.state
+    let rate = Rate { base: "EUR", quote: "USD", numerator: minor(112), denominator: minor(100) }
+    let lines: Vec<Line> = [
+        line("cash", .Debit, 11200), line("usd", .Credit, 11200),
+        line("eur", .Debit, 10000, "EUR"), line("ar", .Credit, 10000, "EUR")
+    ]
+    let date = "2026-02-14"
+    assert (try apply(chart, 1, [post("missing", date, lines.clone())])) == .Err(.InvalidRate)
+    let settled = apply(chart, 1, [post("fx", date, lines.clone(), .Some(rate.clone()))])?.state
+    let trial = trial_balance(settled)?
+    assert trial.totals == [
+        Trial { currency: "EUR", debits: minor(10000), credits: minor(10000) },
+        Trial { currency: "USD", debits: minor(11200), credits: minor(11200) }
+    ]
+    let undone = apply(settled, 2, [reverse_entry("fx", "undo-fx", date)])?.state
+    assert undone.entries[1].rate == .Some(rate.clone())
+    for row in trial_balance(undone)?.rows { assert row.balance.value == 0 }
+    lines[0].amount = minor(11201)
+    lines[3].amount = minor(10001)
+    assert (try apply(chart, 1, [post("fx", date, lines, .Some(rate))])) == .Err(.UnbalancedEntry)
+}
+
+test "FX checks exact aggregate minor-unit ratios across the full positive i64 range" {
+    let chart = apply(init(), 0, [
+        create("cash", .Asset), create("usd", .Liability), create("eur", .Liability, "EUR"), create("ar", .Asset, "EUR")
+    ])?.state
+    let date = "2026-02-14"
+    let base: i64 = 4611686018427387904
+    let lines: Vec<Line> = [
+        line("cash", .Debit, std.i64.MAX - 1), line("cash", .Debit, 1), line("usd", .Credit, std.i64.MAX),
+        line("eur", .Debit, base, "EUR"), line("ar", .Credit, base, "EUR")
+    ]
+    let rate = Rate { base: "EUR", quote: "USD", numerator: minor(std.i64.MAX), denominator: minor(base) }
+    let state = apply(chart, 1, [post("fx", date, lines.clone(), .Some(rate.clone()))])?.state
+    assert validate(state)? == 2
+    rate.numerator = minor(std.i64.MAX - 4)
+    assert (try apply(chart, 1, [post("fx", date, lines, .Some(rate.clone()))])) == .Err(.InvalidRate)
+    state.entries[0].rate = .Some(rate)
+    assert (try validate(state)) == .Err(.InvalidRate)
+}
+
+test "account hierarchy, normal signs, immutable ids, and archive cutoffs survive forks" {
+    let chart = apply(init(), 0, [
+        create("cash", .Asset), create("cash.bank", .Asset), create("fee", .Expense), create("ar", .Asset)
+    ])?.state
+    assert (try apply(chart, 1, [create("cash.bad", .Income)])) == .Err(.InvalidAccount)
+    assert (try apply(chart, 1, [create("cash.bad", .Asset, "EUR")])) == .Err(.CurrencyMismatch)
+    assert (try apply(chart, 1, [create("missing.sub", .Asset)])) == .Err(.UnknownAccount)
+    assert (try apply(chart, 1, [create("ar", .Asset)])) == .Err(.DuplicateAccount)
+    let paid = apply(chart, 1, [
+        payment(), post("fees", "2026-01-14", [line("fee", .Debit, 42), line("cash", .Credit, 42)]),
+        .ArchiveAccount { account_id: "cash" }
+    ])?.state
+    assert (try apply(paid, 2, [payment()])) == .Err(.DuplicateEntry)
+    assert (try apply(paid, 2, [payment("another")])) == .Err(.ArchivedAccount)
+    assert account_ledger(paid, "cash")?[0].entry.id == "fees"
+    assert balance_sheet(paid)?.totals[0].earnings.value == -42
+    let branch = fork(paid)?
+    assert branch.entries == paid.entries && branch.tx == "0"
+    let undone = apply(branch, 0, [reverse_entry()])?
+    assert balance(undone.state, "cash")? == -42
+    assert balance(paid, "cash")? == 9958
+    assert undone.diff.changed_inputs == changes_for_test(["entry/returned"])
+    assert undone.diff.recomputed_dependents == changes_for_test([
+        "balance/ar", "balance/cash", "balanceSheet", "reversedBy/cash-in", "trialBalance"
+    ])
+}
+
+priv fn changes_for_test(keys: Vec<str>) -> Vec<Change> {
+    let result: Vec<Change> = []
+    for key in keys {
+        result.push(Change { element: Element { named: Named { r#namespace: "mayotray.ledger", key: key.clone() } } })
+    }
+    result
+}
+
+test "invalid and excessive amounts, dates, and edits fail atomically without wrapping" {
+    let chart = apply(init(), 0, [create("cash", .Asset), create("ar", .Asset)])?.state
+    assert (try apply(chart, 0, [])) == .Err(.Conflict)
+    assert (try apply(chart, 1, [payment(), payment("bad", "2026-01-17", 0)])) == .Err(.InvalidAmount)
+    assert (try apply(chart, 1, [payment("bad", "2026-01-17", -1)])) == .Err(.InvalidAmount)
+    assert (try apply(chart, 1, [payment("bad", "2026-02-29")])) == .Err(.InvalidDate)
+    assert (try apply(chart, 1, [reverse_entry()])) == .Err(.UnknownEntry)
+    assert (try apply(chart, 1, [payment(), reverse_entry("cash-in", "early", "2026-01-16")])) == .Err(.InvalidReversal)
+    assert (try apply(chart, 1, [post("wrong", "2026-01-01", [
+        line("cash", .Debit, 1, "EUR"), line("ar", .Credit, 1)
+    ])])) == .Err(.CurrencyMismatch)
+    let full = apply(chart, 1, [payment("max", "2026-01-17", std.i64.MAX)])?.state
+    assert balance(full, "cash")? == std.i64.MAX
+    assert (try apply(full, 2, [payment("extra", "2026-01-17", 1)])) == .Err(.LimitExceeded)
+    assert (try apply(chart, 1, Vec.filled(MAX_EDITS + 1, payment()))) == .Err(.LimitExceeded)
+    assert chart.entries.is_empty()
+}

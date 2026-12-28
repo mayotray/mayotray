@@ -1,0 +1,97 @@
+namespace mayotray.slides
+
+pub fn resolve(state: Snapshot, raw: str, kind: TokenKind) -> str {
+    if !raw.starts_with("@") { return raw.clone() }
+    let key = raw[1..raw.len()]
+    for token in state.deck.theme {
+        if token.key == key && token.kind == kind { return token.value.clone() }
+    }
+    match kind {
+        .Color => "#000000"
+        .Font => "Arial"
+        .Size => "228600"
+    }
+}
+
+pub fn geometry(state: Snapshot, slide: Slide, element: Element) -> Bounds {
+    if !element.placeholder.is_empty() {
+        for layout in state.deck.layouts {
+            if layout.id != slide.layout_id { continue }
+            for place in layout.placeholders {
+                if place.id == element.placeholder { return place.bounds }
+            }
+        }
+    }
+    element.bounds
+}
+
+pub fn background(state: Snapshot, slide: Slide) -> str {
+    if !slide.background.is_empty() { return resolve(state, slide.background, .Color) }
+    for layout in state.deck.layouts {
+        if layout.id != slide.layout_id { continue }
+        for master in state.deck.masters {
+            if master.id == layout.master_id { return resolve(state, master.background, .Color) }
+        }
+    }
+    "#ffffff"
+}
+
+pub fn scalar_text(value: mayotray.link.Scalar) -> str {
+    match value {
+        .Blank | .ErrorCode { .. } => ""
+        .Text { value: text } | .I64Decimal { value: text } => text.clone()
+        .Bool { value: flag } => if flag { "true" } else { "false" }
+        .FloatBits { value: bits } => {
+            if bits.len() != 16 { return "" }
+            let bytes = std.enc.hex_decode_vec(bits) catch { std.Malformed { .. } => return "" }
+            let n = std.f64.from_bits(std.bytes.load_u64_be(bytes, 0))
+            if !std.f64.is_finite(n) { return "0x$bits" }
+            let result = ""
+            std.text.push_f64_shortest_compact(mut result, n)
+            result
+        }
+    }
+}
+
+pub fn slot_value(state: Snapshot, key: str) -> Option<mayotray.link.Scalar> {
+    for slot in state.slots {
+        if slot.slot_key == key { return .Some(slot.value.clone()) }
+    }
+    .None
+}
+
+priv fn publishable(value: mayotray.link.Scalar, key: str) fails { Refusal } {
+    if value is .ErrorCode { value: code } {
+        fail .ErrorValueBlocked { slot_key: key.clone(), error_code: code.clone() }
+    }
+}
+
+pub fn publication(state: Snapshot) fails { Refusal } {
+    let _ = validate(state)?
+    let missing = ""
+    let bytes: u64 = 0
+    for slide in state.slides {
+        for e in slide.elements {
+            match e.content {
+                .AssetSlot { slot_key } | .LinkSlot { slot_key } => {
+                    if slot_value(state, slot_key) is .Some(value) {
+                        publishable(value, slot_key)?
+                        if value is .Text { value: text } {
+                            bytes += text.len()
+                            if (e.content is .LinkSlot { .. }) || !text.trim().is_empty() { continue }
+                        } else if e.content is .LinkSlot { .. } { continue }
+                    }
+                    if missing.is_empty() { missing = slot_key.clone() }
+                }
+                .Table { rows } => {
+                    for row in rows {
+                        for value in row { publishable(value, e.id)? }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if !missing.is_empty() { fail .UnboundSlot { slot_key: missing } }
+    if bytes > 2097152 { fail .LimitExceeded }
+}

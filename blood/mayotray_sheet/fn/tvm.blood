@@ -1,0 +1,166 @@
+namespace mayotray.sheet
+
+priv fn tvm_payment(rate: f64, periods: f64, present: f64, future: f64, due: bool) -> Value {
+    if periods == 0.0 || rate <= -1.0 { return .Error("#NUM!") }
+    if rate == 0.0 { return finite_number(-(present + future) / periods) }
+    let growth = finance_pow(1.0 + rate, periods)
+    if due {
+        return finite_number(-(present * growth + future) * rate / ((growth - 1.0) * (1.0 + rate)))
+    }
+    finite_number(-(present * rate * growth + future * rate) / (growth - 1.0))
+}
+
+priv fn tvm_future(rate: f64, periods: f64, payment: f64, present: f64, due: bool) -> f64 {
+    if rate == 0.0 { return -present - payment * periods }
+    let growth = finance_pow(1.0 + rate, periods)
+    let amount = if due { payment * (1.0 + rate) } else { payment }
+    -present * growth - amount * (growth - 1.0) / rate
+}
+
+priv fn tvm_present(rate: f64, periods: f64, payment: f64, future: f64, due: bool) -> Value {
+    if rate == -1.0 { return .Error("#DIV/0!") }
+    if rate == 0.0 { return finite_number(-future - payment * periods) }
+    let growth = finance_pow(1.0 + rate, periods)
+    let amount = if due { payment * (1.0 + rate) } else { payment }
+    finite_number((-future * rate - amount * (growth - 1.0)) / (growth * rate))
+}
+
+priv fn tvm_periods(rate: f64, payment: f64, present: f64, future: f64, due: bool) -> Value {
+    if rate == 0.0 {
+        if payment == 0.0 { return .Error("#DIV/0!") }
+        return finite_number(-(present + future) / payment)
+    }
+    let ratio = if payment == 0.0 {
+        -future / present
+    } else {
+        let annuity = if due { payment * (1.0 + rate) / rate } else { payment / rate }
+        (1.0 - future / annuity) / (1.0 + present / annuity)
+    }
+    finite_number(ratio.ln() / (1.0 + rate).ln())
+}
+
+priv fn tvm_rate(periods: f64, payment: f64, present: f64, future: f64, due: bool, guess: f64, mut work: u64) -> Value fails { Refusal } {
+    if guess <= -1.0 { return .Error("#VALUE!") }
+    let rate = guess
+    for _ in 0..50 {
+        charge(mut work, 1)?
+        let correction = if rate == 0.0 {
+            let midpoint = if due { (periods + 1.0) / 2.0 } else { (periods - 1.0) / 2.0 }
+            (present + payment * periods + future) / (periods * (present + payment * midpoint))
+        } else {
+            let prior = finance_pow(1.0 + rate, periods - 1.0)
+            let growth = prior * (1.0 + rate)
+            let amount = if due { payment * (1.0 + rate) } else { payment }
+            let residual = present * growth + amount * (growth - 1.0) / rate + future
+            let slope = periods * present * prior - payment * (growth - 1.0) / (rate * rate) +
+                amount * prior * periods / rate
+            residual / slope
+        }
+        let next = rate - correction
+        if !next.is_finite() || next <= -1.0 { return .Error("#NUM!") }
+        if (next - rate).abs() < 1e-7 { return .Number(next) }
+        rate = next
+    }
+    .Error("#NUM!")
+}
+
+priv fn tvm_part(principal: bool, rate: f64, period: f64, present: f64, payment: f64, due: bool) -> f64 {
+    let interest = if period == 1.0 {
+        if due { 0.0 } else { (0.0 - present) * rate }
+    } else if due {
+        (tvm_future(rate, period - 2.0, payment, present, true) - payment) * rate
+    } else {
+        tvm_future(rate, period - 1.0, payment, present, false) * rate
+    }
+    if principal { payment - interest } else { interest }
+}
+
+priv fn tvm_cumulative(principal: bool, values: [f64; 6], mut work: u64) -> Value fails { Refusal } {
+    let rate = values[0]
+    let periods = values[1]
+    let present = values[2]
+    let first = values[3].ceil()
+    let last = values[4].floor()
+    if rate <= 0.0 || present <= 0.0 || first < 1.0 || first > last || last > periods ||
+        (values[5] != 0.0 && values[5] != 1.0) {
+        return .Error("#NUM!")
+    }
+    if last - first >= SCALAR_OP_LIMIT.to_f64() { fail .LimitExceeded(.None) }
+    let count = (last - first).to_u64() + 1
+    charge(mut work, count)?
+    let due = values[5] == 1.0
+    let .Number(payment) = tvm_payment(rate, periods, present, 0.0, due) else { return .Error("#NUM!") }
+    let total = 0.0
+    for i in 0..count {
+        total += tvm_part(principal, rate, first + i.to_f64(), present, payment, due)
+    }
+    finite_number(total)
+}
+
+priv fn tvm_function(name: str, args: Vec<Arg>, mut work: u64) -> Arg fails { Refusal } {
+    let valid = match name {
+        "EFFECT" | "NOMINAL" => args.len() == 2
+        "PDURATION" | "RRI" => args.len() == 3
+        "ISPMT" => args.len() == 4
+        "FV" | "NPER" | "PMT" | "PV" => args.len() >= 3 && args.len() <= 5
+        "RATE" => args.len() >= 3 && args.len() <= 6
+        "IPMT" | "PPMT" => args.len() >= 4 && args.len() <= 6
+        "CUMIPMT" | "CUMPRINC" => args.len() == 6
+        _ => false
+    }
+    if !valid { return scalar_arg(.Error("#ERROR!")) }
+    charge(mut work, args.len())?
+    let strict = name == "CUMIPMT" || name == "CUMPRINC" || name == "EFFECT" || name == "NOMINAL"
+    let values: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    if name == "RATE" { values[5] = 0.1 }
+    for i in 0..args.len() {
+        let value = finance_number(args[i], strict, false)
+        let .Number(n) = value else { return scalar_arg(value) }
+        values[i] = n
+    }
+    let rate = values[0]
+    let due = values[4] != 0.0
+    let result: Value = match name {
+        "PMT" => tvm_payment(rate, values[1], values[2], values[3], due)
+        "PV" => tvm_present(rate, values[1], values[2], values[3], due)
+        "FV" => {
+            if rate == -1.0 && values[1] < 0.0 { return scalar_arg(.Error("#DIV/0!")) }
+            finite_number(tvm_future(rate, values[1], values[2], values[3], due))
+        }
+        "NPER" => tvm_periods(rate, values[1], values[2], values[3], due)
+        "RATE" => tvm_rate(values[0], values[1], values[2], values[3], due, values[5], mut work)?
+        "ISPMT" => {
+            if values[2] == 0.0 { return scalar_arg(.Error("#DIV/0!")) }
+            finite_number(values[3] * rate * (values[1] / values[2] - 1.0))
+        }
+        "IPMT" | "PPMT" => {
+            if values[1] < 1.0 || values[1] > values[2] { return scalar_arg(.Error("#NUM!")) }
+            let advance = values[5] != 0.0
+            let amount = tvm_payment(rate, values[2], values[3], values[4], advance)
+            let .Number(payment) = amount else { return scalar_arg(amount) }
+            finite_number(tvm_part(name == "PPMT", rate, values[1], values[3], payment, advance))
+        }
+        "CUMIPMT" | "CUMPRINC" => tvm_cumulative(name == "CUMPRINC", values, mut work)?
+        "PDURATION" => {
+            if rate <= 0.0 || values[1] <= 0.0 || values[2] <= 0.0 { return scalar_arg(.Error("#NUM!")) }
+            let growth = (1.0 + rate).ln()
+            if growth == 0.0 { return scalar_arg(.Error("#DIV/0!")) }
+            finite_number((values[2].ln() - values[1].ln()) / growth)
+        }
+        "RRI" => {
+            if values[0] <= 0.0 { return scalar_arg(.Error("#NUM!")) }
+            if values[1] == 0.0 && values[2] == 0.0 { return scalar_arg(.Number(0.0)) }
+            finite_number(finance_pow(values[2] / values[1], 1.0 / values[0]) - 1.0)
+        }
+        _ => {
+            let frequency = values[1].trunc()
+            if rate <= 0.0 || frequency < 1.0 { return scalar_arg(.Error("#NUM!")) }
+            if name == "EFFECT" {
+                finite_number(finance_pow(1.0 + rate / frequency, frequency) - 1.0)
+            } else {
+                finite_number((finance_pow(1.0 + rate, 1.0 / frequency) - 1.0) * frequency)
+            }
+        }
+    }
+    scalar_arg(result)
+}

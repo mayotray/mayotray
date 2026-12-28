@@ -1,0 +1,119 @@
+namespace mayotray.slides
+
+priv fn chart_color(index: u64) -> str {
+    match index % 6 {
+        0 => "#2563eb"
+        1 => "#0d9488"
+        2 => "#ea580c"
+        3 => "#7c3aed"
+        4 => "#db2777"
+        _ => "#ca8a04"
+    }
+}
+
+priv fn billionths(raw: str) -> std.bigint.BigInt fails { Refusal } {
+    let parts = raw.split(".")
+    let fraction = if parts.len() == 2 { parts[1].clone() } else { "" }
+    let digits = "${parts[0]}$fraction"
+    for _ in fraction.len()..9 { digits.push("0") }
+    std.bigint.BigInt.parse(digits) catch { _ => fail .InvalidRequest }
+}
+
+priv fn scaled(n: std.bigint.BigInt, total: std.bigint.BigInt, extent: i64) -> i64 fails { Refusal } {
+    if total.is_zero() { return 0 }
+    let product = n.mul(std.bigint.BigInt.from_i64(extent))
+    let quotient = product.div(total) catch { _ => fail .InvalidRequest }
+    quotient.to_i64_checked() catch { _ => fail .LimitExceeded }
+}
+
+priv fn draw_pie(mut out: std.bytes.Bytes, x: i64, y: i64, radius: i64, data: Series) fails { Refusal } {
+    let total = std.bigint.BigInt.zero()
+    for raw in data.values { total = total.add(billionths(raw)?.abs()) }
+    out.push_str("<g transform=\"translate($x $y) rotate(-90)\">")
+    if total.is_zero() {
+        out.push_str("<circle r=\"${radius * 2}\" fill=\"#e2e8f0\"/>")
+    } else {
+        let sum = std.bigint.BigInt.zero()
+        let start: i64 = 0
+        for j in 0..data.values.len() {
+            sum = sum.add(billionths(data.values[j])?.abs())
+            let end = scaled(sum, total, 1000000)?
+            if end > start {
+                out.push_str("<circle r=\"$radius\" fill=\"none\" pathLength=\"1000000\" stroke=\"${chart_color(j)}\" stroke-width=\"${radius * 2}\" ")
+                out.push_str("stroke-dasharray=\"${end - start} 1000000\" stroke-dashoffset=\"${-start}\"><title>${data.values[j]}</title></circle>")
+                if out.len() > SVG_LIMIT { fail .LimitExceeded }
+            }
+            start = end
+        }
+    }
+    out.push_str("</g>")
+}
+
+priv fn draw_plot(mut out: std.bytes.Bytes, w: i64, h: i64, plot: Plot, series: Vec<Series>) fails { Refusal } {
+    let low = std.bigint.BigInt.zero()
+    let high = std.bigint.BigInt.zero()
+    for data in series {
+        for raw in data.values {
+            let n = billionths(raw)?
+            if n < low { low = n.clone() }
+            if n > high { high = n.clone() }
+        }
+    }
+    let range = high.sub(low)
+    let baseline = scaled(high, range, h)?
+    let stroke = std.num.max(1, std.num.min(w, h) / 120)
+    out.push_str("<path d=\"M0 $baseline H$w\" stroke=\"#94a3b8\" stroke-width=\"${stroke / 2}\"/>")
+    let count = series[0].values.len().to_i64()
+    let group = series.len().to_i64()
+    for i in 0..series.len() {
+        let color = chart_color(i)
+        let points = ""
+        out.push_str("<g fill=\"$color\">")
+        for j in 0..series[i].values.len() {
+            let raw = series[i].values[j]
+            let y = scaled(high.sub(billionths(raw)?), range, h)?
+            let left = w * j.to_i64() / count
+            let width = w * (j + 1).to_i64() / count - left
+            if plot is .Bar {
+                let bar = width * 4 / (5 * group)
+                let x = left + width / 10 + i.to_i64() * bar
+                let top = std.num.min(y, baseline)
+                let height = std.num.max(y, baseline) - top
+                out.push_str("<rect x=\"$x\" y=\"$top\" width=\"${bar * 9 / 10}\" height=\"$height\"><title>$raw</title></rect>")
+            } else {
+                let x = left + width / 2
+                points.push("$x,$y ")
+                out.push_str("<circle cx=\"$x\" cy=\"$y\" r=\"${stroke * 2}\"><title>$raw</title></circle>")
+            }
+            if out.len() > SVG_LIMIT { fail .LimitExceeded }
+        }
+        if plot is .Line {
+            out.push_str("<polyline points=\"$points\" fill=\"none\" stroke=\"$color\" stroke-width=\"$stroke\" stroke-linejoin=\"round\"/>")
+        }
+        out.push_str("</g>")
+    }
+}
+
+priv fn draw_chart(mut out: std.bytes.Bytes, b: Bounds, plot: Plot, series: Vec<Series>) fails { Refusal } {
+    let margin = std.num.min(b.width, b.height) / 20
+    let w = b.width - 2 * margin
+    let h = b.height - 4 * margin
+    let column = w / series.len().to_i64()
+    for i in 0..series.len() {
+        let x = margin + i.to_i64() * column + column / 2
+        let chars = std.text.char_count(series[i].name).to_i64()
+        let size = std.num.max(1, std.num.min(margin, column / (chars + 1)))
+        let ink = if plot is .Pie { "#162d46" } else { chart_color(i) }
+        out.push_str("<text transform=\"${text_transform(x, margin * 2)}\" text-anchor=\"middle\" fill=\"$ink\" font-size=\"${font_size(size)}\" font-weight=\"bold\">")
+        xml.escape_text(mut out, series[i].name)
+        out.push_str("</text>")
+        if plot is .Pie {
+            draw_pie(mut out, x, margin * 3 + h / 2, std.num.min(column, h) / 4, series[i])?
+        }
+    }
+    if !(plot is .Pie) {
+        out.push_str("<g transform=\"translate($margin ${margin * 3})\">")
+        draw_plot(mut out, w, h, plot, series)?
+        out.push_str("</g>")
+    }
+}

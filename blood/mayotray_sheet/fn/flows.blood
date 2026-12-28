@@ -1,0 +1,191 @@
+namespace mayotray.sheet
+
+priv fn flows_scalar(arg: Arg) -> Value {
+    finance_number(arg, false, false)
+}
+
+priv fn flows_numbers(name: str, arg: Arg, dates: bool, mut work: u64) -> Result<Vec<f64>, Value> fails { Refusal } {
+    charge(mut work, arg.values.len())?
+    if name == "XIRR" && !arg.ranged {
+        if arg.values[0] is .Error(_) { return .Err(arg.values[0].clone()) }
+        return .Err(.Error("#VALUE!"))
+    }
+    let numbers = Vec.with_capacity<f64>(arg.values.len())
+    for v in arg.values {
+        match v {
+            .Number(x) if !x.is_finite() => return .Err(.Error("#NUM!"))
+            .Number(x) => numbers.push(x)
+            .Error(_) => return .Err(v.clone())
+            .Blank if name == "XIRR" => numbers.push(0.0)
+            .Blank if name == "XNPV" && arg.ranged => return .Err(.Error("#NUM!"))
+            _ if dates || name == "XIRR" => return .Err(.Error("#VALUE!"))
+            _ if name == "XNPV" => return .Err(.Error("#NUM!"))
+            _ => ()
+        }
+    }
+    .Ok(numbers)
+}
+
+priv fn flows_mirr(cash: Vec<f64>, finance: f64, reinvest: f64, mut work: u64) -> Value fails { Refusal } {
+    charge(mut work, cash.len())?
+    let costs = 0.0
+    let income = 0.0
+    let funding = 1.0 + finance
+    let growth = 1.0 + reinvest
+    for i in 0..cash.len() {
+        if cash[i] < 0.0 {
+            if funding == 0.0 {
+                if i > 0 { return .Number(-1.0) }
+                costs = -cash[i]
+            } else {
+                costs -= cash[i] / period_power(funding, i + 1)
+            }
+        } else if cash[i] > 0.0 && growth != 0.0 {
+            income += cash[i] / period_power(growth, i + 1)
+        }
+    }
+    if costs == 0.0 { return .Error("#DIV/0!") }
+    if cash.len() < 2 { return .Number(-1.0) }
+    if funding != 0.0 { costs *= funding }
+    let future = if growth == 0.0 {
+        -cash[cash.len() - 1].max(0.0)
+    } else {
+        income * finance_pow(growth, cash.len().to_f64())
+    }
+    finite_number(finance_pow(future / costs, 1.0 / (cash.len() - 1).to_f64()) - 1.0)
+}
+
+priv fn flows_discount(cash: Vec<f64>, years: Vec<f64>, rate: f64, slope: bool, mut work: u64) -> (f64, f64) fails { Refusal } {
+    charge(mut work, if slope { 2 * cash.len() } else { cash.len() })?
+    let base = 1.0 + rate
+    let value = 0.0
+    let derivative = 0.0
+    for i in 0..cash.len() {
+        if years.is_empty() {
+            value += cash[i] / period_power(base, i + 1)
+            if slope { derivative -= (i + 1).to_f64() * cash[i] / period_power(base, i + 2) }
+        } else {
+            value += cash[i] / finance_pow(base, years[i])
+            if slope { derivative -= years[i] * cash[i] / finance_pow(base, years[i] + 1.0) }
+        }
+    }
+    (value, derivative)
+}
+
+priv fn flows_newton(cash: Vec<f64>, years: Vec<f64>, guess: f64, mut work: u64) -> Option<f64> fails { Refusal } {
+    let periodic = years.is_empty()
+    let tolerance = if periodic { 1e-8 } else { 1e-7 }
+    let iterations: u64 = if periodic { 50 } else { 100 }
+    let rate = guess
+    for _ in 0..iterations {
+        let (value, slope) = flows_discount(cash, years, rate, true, mut work)?
+        if slope == 0.0 || !slope.is_finite() || !value.is_finite() { break }
+        let next = rate - value / slope
+        if !next.is_finite() { break }
+        if (next - rate).abs() < tolerance {
+            if periodic && next <= -1.0 { break }
+            return .Some(next)
+        }
+        rate = next
+    }
+    .None
+}
+
+priv fn flows_irr(cash: Vec<f64>, years: Vec<f64>, guess: f64, mut work: u64) -> Value fails { Refusal } {
+    charge(mut work, cash.len())?
+    let positive = false
+    let negative = false
+    for x in cash {
+        if x > 0.0 { positive = true }
+        if x < 0.0 { negative = true }
+    }
+    if !positive || !negative { return .Error("#NUM!") }
+    if flows_newton(cash, years, guess, mut work)? is .Some(rate) { return finite_number(rate) }
+    let low = if years.is_empty() { -0.99999 } else { -0.9999 }
+    let high = 100.0
+    let (left, _) = flows_discount(cash, years, low, false, mut work)?
+    let (right, _) = flows_discount(cash, years, high, false, mut work)?
+    if !years.is_empty() && (!left.is_finite() || !right.is_finite()) { return .Error("#NUM!") }
+    if left * right > 0.0 {
+        if flows_newton(cash, years, 200.0, mut work)? is .Some(rate) { return finite_number(rate) }
+        return .Error("#NUM!")
+    }
+    let tolerance = if years.is_empty() { 1e-10 } else { 1e-8 }
+    let anchor = if left < 0.0 { low } else { high }
+    let step = if left < 0.0 { high - low } else { low - high }
+    for _ in 0..64 {
+        step *= 0.5
+        let rate = anchor + step
+        let (value, _) = flows_discount(cash, years, rate, false, mut work)?
+        if value.abs() < tolerance || step.abs() < tolerance { return finite_number(rate) }
+        if value < 0.0 { anchor = rate }
+    }
+    .Error("#NUM!")
+}
+
+priv fn flows_function(name: str, args: Vec<Arg>, mut work: u64) -> Arg fails { Refusal } {
+    let valid = match name {
+        "FVSCHEDULE" => args.len() == 2
+        "IRR" => args.len() == 1 || args.len() == 2
+        "MIRR" | "XNPV" => args.len() == 3
+        "XIRR" => args.len() == 2 || args.len() == 3
+        _ => false
+    }
+    if !valid { return scalar_arg(.Error("#ERROR!")) }
+    if !table_shapes(args, mut work)? { return scalar_arg(.Error("#VALUE!")) }
+    if name == "FVSCHEDULE" {
+        let principal = flows_scalar(args[0])
+        let .Number(amount) = principal else { return scalar_arg(principal) }
+        charge(mut work, args[1].values.len())?
+        let result = amount
+        for v in args[1].values {
+            if v is .Error(_) { return scalar_arg(v) }
+            if v is .Number(rate) { result *= 1.0 + rate }
+        }
+        return scalar_arg(finite_number(result))
+    }
+    let index: u64 = if name == "XNPV" { 1 } else { 0 }
+    let rate = if name == "XNPV" { flows_scalar(args[0]) } else { Value.Number(0.1) }
+    let .Number(initial) = rate else { return scalar_arg(rate) }
+    let cash = match flows_numbers(name, args[index], false, mut work)? {
+        .Err(e) => return scalar_arg(e)
+        .Ok(xs) => xs
+    }
+    if name == "MIRR" {
+        let funding = flows_scalar(args[1])
+        let .Number(finance) = funding else { return scalar_arg(funding) }
+        let growth = flows_scalar(args[2])
+        let .Number(reinvest) = growth else { return scalar_arg(growth) }
+        return scalar_arg(flows_mirr(cash, finance, reinvest, mut work)?)
+    }
+    let years: Vec<f64> = []
+    if name == "XIRR" || name == "XNPV" {
+        years = match flows_numbers(name, args[index + 1], true, mut work)? {
+            .Err(e) => return scalar_arg(e)
+            .Ok(xs) => xs
+        }
+    }
+    let guess = initial
+    if name == "IRR" && args.len() == 2 || name == "XIRR" && args.len() == 3 {
+        let option = flows_scalar(args[args.len() - 1])
+        let .Number(x) = option else { return scalar_arg(option) }
+        if x <= -1.0 { return scalar_arg(.Error("#VALUE!")) }
+        guess = x
+    }
+    if !years.is_empty() {
+        if years.len() != cash.len() { return scalar_arg(.Error("#NUM!")) }
+        charge(mut work, years.len())?
+        let first = years[0].floor()
+        for t in mut years {
+            let day = t.floor()
+            if day < first || day > LAST_DATE_SERIAL.to_f64() { return scalar_arg(.Error("#NUM!")) }
+            t = (day - first) / 365.0
+        }
+    }
+    if name == "XNPV" {
+        if initial <= 0.0 { return scalar_arg(.Error("#NUM!")) }
+        let (value, _) = flows_discount(cash, years, initial, false, mut work)?
+        return scalar_arg(finite_number(value))
+    }
+    scalar_arg(flows_irr(cash, years, guess, mut work)?)
+}

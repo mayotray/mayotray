@@ -1,0 +1,12 @@
+namespace mayotray.calendar_wasm
+
+test "calendar guest serves state reads through the v1 short-buffer contract" {
+    let request = r#"{"op":"activeAt","query":{"defaults":{"porch":"off"},"instantMs":"0"},"sources":[],"state":{"calendars":[],"ctx":{"clockMs":"0","seed":"1","timeZone":"UTC","tzVersion":"fixed"},"engine":"mayotray.calendar/1","events":[],"holidaySets":[],"schema":1,"tx":"0","zones":[]},"v":1}"#
+    let expected = r#"{"ok":true,"v":1,"value":{"active":[],"count":0,"instantMs":"0","state":{"porch":{"by":null,"contenders":[],"decidedBy":"default","value":"off"}}}}"#
+    let short: [u8; 1] = [42]
+    assert run(request, mut short).to_u64() == expected.len()
+    assert short[0] == 42
+    let bytes: [u8; 256] = [255; 256]
+    let length = run(request, mut bytes).to_u64()
+    assert std.bytes.eq(bytes[0..length], expected)
+}

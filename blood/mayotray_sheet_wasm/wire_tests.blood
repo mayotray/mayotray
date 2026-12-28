@@ -1,0 +1,109 @@
+namespace mayotray.sheet_wasm
+
+test "info is canonical and reads only the linked manifest" {
+    let reply = dispatch(r#"{"v":1,"op":"info"}"#)
+    let prefix = r#"{"ok":true,"v":1,"value":{"abi":1,"engine":"mayotray.sheet/1","schema":1,"tier":""#
+    let expected = prefix
+    expected.push(mayotray.sheet.TIER)
+    expected.push(r#"","tzVersion":"2026e"}}"#)
+    assert reply == expected
+}
+
+test "strict frames reject malformed bytes and escaped duplicate keys" {
+    let invalid: [u8; 3] = [123, 255, 125]
+    assert dispatch(invalid) == refuse("InvalidRequest")
+    for raw in [
+        r#"{"op":"info","v":1,"\u0076":1}"#,
+        r#"{"op":"info","v":1,"a":true}"#,
+        r#"{"op":"\udfff","v":1}"#,
+        r#"{"op":"info","v":1}{}"#,
+        r#"{"op":"info","v":1.0}"#,
+        r#"{"op":"info","v":1,}"#
+    ] { assert dispatch(raw) == refuse("InvalidRequest") }
+    assert dispatch(r#"{"op":"info","v":2}"#) == refuse("UnsupportedVersion")
+}
+
+test "context and tx never pass through floating point" {
+    assert unsigned("18446744073709551615")? == std.u64.MAX
+    for bad in ["+1", "-0", "00", "01", "18446744073709551616", " 1", ""] {
+        assert (try unsigned(bad)).is_err()
+    }
+    let request = r#"{"op":"init","v":1,"names":[],"ctx":{"clockMs":"-9223372036854775808","seed":"9007199254740993","timeZone":"UTC","tzVersion":"2026e"}}"#
+    assert dispatch(request) == r#"{"ok":true,"v":1,"value":{"state":{"calcTx":"0","cells":[],"ctx":{"clockMs":"-9223372036854775808","seed":"9007199254740993","timeZone":"UTC","tzVersion":"2026e"},"dateSystem":"1900","engine":"mayotray.sheet/1","locale":"en","names":[],"schema":1,"sheets":[{"name":"Sheet1","sheetId":1}],"spills":[],"tx":"0"}}}"#
+    assert dispatch(request.replace("9007199254740993", "9223372036854775808")) == refuse("InvalidContext")
+    assert dispatch(request.replace("-9223372036854775808", "-0")) == refuse("InvalidContext")
+    if mayotray.sheet.TIER == "tier3_full" {
+        assert dispatch(request.replace("UTC", "America/Chicago")).contains(r#""ok":true"#)
+        assert dispatch(request.replace("UTC", "America/Unknown")) == refuse("InvalidContext")
+    } else {
+        assert dispatch(request.replace("UTC", "GMT")) == refuse("InvalidContext")
+    }
+    assert dispatch(request.replace("UTC", r#"UTC","extra":"x"#)) == refuse("InvalidRequest")
+}
+
+test "signed-zero payload and tagged cell cardinality" {
+    let .Number(n) = value(r#"["number","8000000000000000"]"#)? else { fail std.Malformed { at: 0 } }
+    assert std.f64.to_bits(n) == 9223372036854775808
+    for raw in [r#"["blank",0]"#, r#"["text"]"#, r#"["number","ABC"]"#, r#"["error","other"]"#] {
+        let parsed = try { let _ = value(raw)?; true } catch {
+            Invalid.Frame | std.json.Bad { .. } => false
+            _ => ?
+        }
+        assert !parsed
+    }
+}
+
+test "sheet edits respect lexical order and preserve canonical refusal details" {
+    let request = r#"{"op":"apply","v":1,"baseTx":"0","ctx":{"clockMs":"0","seed":"0","timeZone":"UTC","tzVersion":"2026e"},"state":{"calcTx":"0","cells":[],"ctx":{"clockMs":"0","seed":"0","timeZone":"UTC","tzVersion":"2026e"},"dateSystem":"1900","engine":"mayotray.sheet/1","locale":"en","names":[],"schema":1,"sheets":[{"name":"Sheet1","sheetId":1}],"spills":[],"tx":"0"},"edits":[{"op":"set","sheetId":1,"row":1,"col":1,"input":"=IF(FALSE,RAND(),1)"},{"op":"set","sheetId":1,"row":0,"col":1,"input":"2"}]}"#
+    if mayotray.sheet.TIER == "tier3_full" {
+        assert dispatch(request) == r#"{"code":"InvalidEdit","details":{"editIndex":1},"ok":false,"v":1}"#
+    } else {
+        assert dispatch(request) == r#"{"code":"CapabilityNotInstalled","details":{"editIndex":0,"requiredTier":"tier3_full"},"ok":false,"v":1}"#
+    }
+    assert dispatch(request.replace("RAND()", "1")) == r#"{"code":"InvalidEdit","details":{"editIndex":1},"ok":false,"v":1}"#
+    assert dispatch(request.replace(r#""baseTx":"0""#, r#""baseTx":"1""#)) == r#"{"code":"Conflict","details":{"headTx":"0"},"ok":false,"v":1}"#
+    assert dispatch(request.replace(r#""calcTx":"0""#, r#""calcTx":"00""#)) == refuse("InvalidRequest")
+    assert dispatch(request.replace(r#""input":"2""#, r#""input":"2","extra":1"#)) == refuse("InvalidRequest")
+}
+
+test "brain facts have exact fields even for null evidence" {
+    let request = r#"{"op":"brain.plan","v":1,"method":"create","head":null,"baseTx":null,"at":null,"sourceHead":null,"fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","prior":null}"#
+    assert dispatch(request) == r#"{"ok":true,"v":1,"value":{"action":"stage","at":null,"baseTx":null,"checkpoint":true,"tx":"0"}}"#
+    for bad in [
+        request.replace(r#","at":null"#, ""),
+        request.replace(r#""at":null"#, r#""at":null,"\u0061t":null"#),
+        request.replace(r#""at":null"#, r#""at":null,"extra":0"#),
+        request.replace("aaaa", "Aaaa"),
+        request.replace("aaaa", "aaa"),
+        request.replace("create", "Create")
+    ] { assert dispatch(bad) == refuse("InvalidRequest") }
+}
+
+test "brain receipts precede stale base and reply with canonical unsigned tx" {
+    let request = r#"{"op":"brain.plan","v":1,"method":"apply","head":null,"baseTx":"1","at":null,"sourceHead":null,"fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","prior":{"fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tx":"18446744073709551615"}}"#
+    assert dispatch(request) == r#"{"ok":true,"v":1,"value":{"action":"reuse","tx":"18446744073709551615"}}"#
+    assert dispatch(request.replace("18446744073709551615", "18446744073709551616")) == refuse("InvalidRequest")
+    assert dispatch(request.replace(r#""tx":"18446744073709551615""#, r#""tx":"1","extra":0"#)) == refuse("InvalidRequest")
+    assert dispatch(request.replace(r#","prior":{"fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tx":"18446744073709551615"}"#, r#","prior":null"#))
+        == r#"{"code":"Conflict","details":{"headTx":null},"ok":false,"v":1}"#
+}
+
+test "brain windows enforce canonical tx and exact public gap limit" {
+    let request = r#"{"op":"brain.window","v":1,"after":"9007199254740993","through":"9007199254741993"}"#
+    assert dispatch(request) == r#"{"ok":true,"v":1,"value":{"after":"9007199254740993","count":1000,"through":"9007199254741993"}}"#
+    assert dispatch(request.replace("9007199254741993", "9007199254741994"))
+        == r#"{"code":"ChangesUnavailable","details":{"reason":"gap"},"ok":false,"v":1}"#
+    for bad in ["02", "-0", "+1", "1", "18446744073709551616"] {
+        assert dispatch(request.replace("9007199254741993", bad)) == refuse("InvalidRequest")
+    }
+    assert dispatch(request.replace(r#""9007199254741993""#, "9007199254741993")) == refuse("InvalidRequest")
+}
+
+test "brain verify rejects malformed and noncontiguous evidence" {
+    let request = r#"{"op":"brain.verify","v":1,"start":{"tx":"1","digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","engine":"mayotray.sheet/1"},"links":[{"base":{"tx":"1","digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","engine":"mayotray.sheet/1"},"revision":{"tx":"2","digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","engine":"mayotray.sheet/1"}}],"end":{"tx":"2","digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","engine":"mayotray.sheet/1"}}"#
+    assert dispatch(request) == r#"{"ok":true,"v":1,"value":{"tx":"2"}}"#
+    assert dispatch(request.replace(r#""tx":"2""#, r#""tx":"3""#)) == refuse("CorruptHistory")
+    assert dispatch(request.replace(r#""revision":{"tx":"2""#, r#""revision":{"tx":"2","extra":true"#)) == refuse("InvalidRequest")
+    assert dispatch(request.replace(r#"bb","engine":"mayotray.sheet/1"}}"#, r#"bb","engine":"mayotray.sheet/2"}}"#))
+        == refuse("EngineMismatch")
+}

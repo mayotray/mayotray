@@ -1,0 +1,110 @@
+namespace mayotray.graph
+
+priv fn context() -> Context {
+    Context { clock_ms: "0", seed: "1", time_zone: "UTC", tz_version: "2026e" }
+}
+
+priv fn add_node(id: str, kind: str = "component") -> Edit {
+    .AddNode { node: Node { id: id.clone(), kind: kind.clone() } }
+}
+
+priv fn add_edge(id: str, from: str, to: str, kind: str = "uses") -> Edit {
+    .AddEdge { edge: Edge { from: from.clone(), id: id.clone(), kind: kind.clone(), to: to.clone() } }
+}
+
+test "canonical sparse snapshots normalize properties and reject invalid atomic edits" {
+    let ctx = context()
+    let empty = init(ctx)?
+    let node = Node { id: "b", kind: "component", properties: [
+        Property { key: "shown", value: .Bool { value: true } },
+        Property { key: "none", value: .Null },
+        Property { key: "label", value: .Text { value: "résumé" } },
+        Property { key: "count", value: .Int { value: -7 } }
+    ] }
+    let mutation = apply(empty, 0, ctx, [.AddNode { node }, add_node("a"), add_edge("ab", "a", "b")])?
+    let state = mutation.state
+    assert state.nodes[0].id == "a"
+    assert state.nodes[1].properties[0].key == "count"
+    assert state.nodes[1].properties[1].key == "label"
+    assert state.nodes[1].properties[2].value is .Null
+    let wire = to_wire(state.clone())
+    assert snapshot_size(state) == std.json.encode(wire).len()
+    assert from_wire(std.json.decode<WireState>(std.json.encode(wire))?)? == state
+    assert (try apply(state, 1, ctx, [add_node("a")])).err() is .Some(.DuplicateNode { id: "a" })
+    assert (try apply(state, 1, ctx, [add_edge("ab", "a", "b")])).err() is .Some(.DuplicateEdge { id: "ab" })
+    assert (try apply(state, 1, ctx, [add_edge("absent", "a", "missing")])).err() is .Some(.UnknownNode { id: "missing" })
+    let negative = Edge { from: "a", id: "negative", kind: "uses", to: "b", weight: .Some(-1) }
+    assert (try apply(state, 1, ctx, [.AddEdge { edge: negative }])).err() is .Some(.NegativeWeight { id: "negative" })
+    assert (try apply(state, 0, ctx, [])).err() is .Some(.Conflict { head_tx: 1 })
+    assert empty.nodes.is_empty() && state.edges.len() == 1
+}
+
+test "edge kind constraints are scoped, atomic, and revalidated on node kind changes" {
+    let ctx = context()
+    let rule = EdgeConstraint { kind: "uses", source_kinds: ["component"], target_kinds: ["component"], acyclic: true }
+    let initial = apply(init(ctx)?, 0, ctx, [
+        .SetConstraint { constraint: rule.clone() }, add_node("a"), add_node("b"), add_node("bad", "team"),
+        add_edge("ab", "a", "b"), add_edge("ba-other", "b", "a", "reference")
+    ])?
+    let state = initial.state
+    assert topological_sort(state, .Some(["uses"]))? == ["a", "b", "bad"]
+    assert (try topological_sort(state)).err() is .Some(.CycleDetected)
+    assert (try apply(state, 1, ctx, [add_edge("ba", "b", "a")])).err() is .Some(.CycleDetected)
+    assert (try apply(state, 1, ctx, [add_edge("loop", "a", "a")])).err() is .Some(.CycleDetected)
+    assert (try apply(state, 1, ctx, [add_edge("wrong", "a", "bad")])).err() is .Some(.ConstraintViolation { id: "wrong" })
+    assert (try apply(state, 1, ctx, [.UpdateNode { node: Node { id: "b", kind: "team" } }])).err()
+        is .Some(.ConstraintViolation { id: "ab" })
+    let rewired = apply(state, 1, ctx, [add_edge("ba", "b", "a"), .DeleteEdge { id: "ab" }])?
+    assert topological_sort(rewired.state)? == ["b", "a", "bad"]
+    assert rewired.diff.changed_inputs.len() == 2
+    let relaxed = apply(state, 1, ctx, [.DeleteConstraint { kind: "uses" }, add_edge("ba", "b", "a")])?
+    assert strongly_connected_components(relaxed.state)? == [["a", "b"], ["bad"]]
+    assert (try apply(relaxed.state, 2, ctx, [.SetConstraint { constraint: rule }])).err() is .Some(.CycleDetected)
+}
+
+test "refused deletion preserves the graph; cascade and transition include the old dependency closure" {
+    let ctx = context()
+    let first = apply(init(ctx)?, 0, ctx, [
+        add_node("a"), add_node("b"), add_node("c"), add_node("d"), add_node("untouched"),
+        add_edge("ab", "a", "b"), add_edge("bc", "b", "c"), add_edge("cd", "c", "d"), add_edge("bb", "b", "b")
+    ])?
+    let state = first.state
+    assert (try apply(state, 1, ctx, [.DeleteNode { id: "b", cascade: .None }])).err()
+        is .Some(.ConstraintViolation { id: "b" })
+    let second = apply(state, 1, ctx, [.DeleteNode { id: "b", cascade: .Some(true) }])?
+    assert second.state.edges.len() == 1 && second.state.edges[0].id == "cd"
+    assert second.diff.edges.len() == 3 && second.diff.nodes.len() == 1
+    assert second.diff.recomputed_dependents == [
+        invalidation("mayotray.graph.node", "a"), invalidation("mayotray.graph.node", "c"),
+        invalidation("mayotray.graph.node", "d")
+    ]
+    let restored = transition(second.state, 2, ctx, state)?
+    assert restored.state.tx == 3 && restored.state.edges == state.edges
+    assert restored.diff.recomputed_dependents == second.diff.recomputed_dependents
+    let unchanged = apply(restored.state, 3, ctx, [add_node("temp"), .DeleteNode { id: "temp", cascade: .None }])?
+    assert unchanged.diff.changed_inputs.is_empty() && unchanged.diff.recomputed_dependents.is_empty()
+}
+
+test "bounded expansion refuses oversized materialized paths without limiting shortest path" {
+    let ctx = context()
+    let edits: Vec<Edit> = []
+    for i in 0..160 {
+        edits.push(add_node("$i"))
+        if i > 0 { edits.push(add_edge("e$i", "${i - 1}", "$i")) }
+    }
+    let mutation = apply(init(ctx)?, 0, ctx, move edits)?
+    let state = mutation.state
+    assert bfs(state, "0", 1, .Downstream)?.len() == 2
+    assert (try bfs(state, "0", MAX_DEPTH + 1, .Downstream)).err() is .Some(.LimitExceeded)
+    assert (try bfs(state, "0", MAX_DEPTH, .Downstream)).err() is .Some(.LimitExceeded)
+    let .Some(path) = shortest_path(state, "0", "159")? else { assert false; return }
+    assert path.cost == 159 && path.path.nodes.len() == 160
+}
+
+test "wire preflight rejects duplicates, unknown fields, and lone surrogates" {
+    let invalid = r#"{"code":"InvalidRequest","details":{},"ok":false,"v":1}"#
+    assert dispatch(r#"{"op":"info","v":1,"v":1}"#) == invalid
+    assert dispatch(r#"{"op":"info","v":1,"extra":"\ud800"}"#) == invalid
+    assert dispatch(r#"{"op":"info","v":1,"extra":0}"#) == invalid
+    assert dispatch(r#"{"op":"info","v":2}"#) == r#"{"code":"UnsupportedVersion","details":{},"ok":false,"v":1}"#
+}

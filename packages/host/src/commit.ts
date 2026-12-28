@@ -1,0 +1,465 @@
+import { fields, HostError, isDigest, isRevision, isTx } from "./brain.js";
+import { canonical, parseCanonical } from "./canonical.js";
+import { diffCodec, total } from "./diff.js";
+import { capture } from "./build.js";
+import { createCommit, legacyCommitDigest, pinOf, validMeta, verifyEntry } from "./evidence.js";
+import {
+  readSeal, reexecuteSlice, restoreSlice, sealSlice,
+  type ExecutableSlice, type ResolveKit, type SliceArchive, type SliceBounds,
+} from "./slice.js";
+import {
+  byteLength, codeOf, corrupt, createHistory, responseLimit, sameRevision, sha256, snapshotLimit, stagePatch, stageRows,
+  verifyEntries, type Recovered,
+} from "./history.js";
+import type {
+  BaseDiff, BrainPort, CommitPin, Ctx, Doc, Entry, JsonText, Kit, Plan, PlanRequest, Proposal, Receipt, Revision, StorageAdapter, Tx, TxMeta,
+} from "./types.js";
+import { EngineError } from "./wasm.js";
+
+export type Continuation<S, E, D> = {
+  anchor: Revision;
+  revision: Revision;
+  state: S;
+  diff: D | null;
+  withEdits(input: { edits: E[]; ctx: Ctx }): Promise<Continuation<S, E, D>>;
+};
+
+type Action = PlanRequest["method"] | "head" | "read" | "changesSince" | "seal" | "compact";
+type Authorization = { doc: Doc; actor: string; action: Action };
+
+export type DurableHostOptions<S, E, D extends BaseDiff, N = unknown> = {
+  doc: Doc;
+  actor: string;
+  brain: BrainPort;
+  kit: Kit<S, E, D, N>;
+  storage: StorageAdapter;
+  engine: string;
+  build: string;
+  requireBuild?: boolean;
+  archive?: SliceArchive<S>;
+  resolveKit?: ResolveKit<S, E, D>;
+  tier: string;
+  authorize(input: Authorization): boolean | Promise<boolean>;
+  sampleContext(): Ctx | Promise<Ctx>;
+};
+
+type Request = { requestId: string; txMeta?: Partial<TxMeta> };
+type Create<N> = Request & { names?: N[]; ctx?: Ctx };
+type Apply<E> = Request & { baseTx: Tx; edits: E[]; diffLimit?: number; ctx?: Ctx };
+type Revert = Request & { baseTx: Tx; tx: Tx; ctx?: Ctx };
+type Fork = Request & { at: Tx; target: Doc };
+type Mutation<E, N> =
+  | { method: "create"; input: Create<N> }
+  | { method: "apply"; input: Apply<E> }
+  | { method: "revertTo"; input: Revert }
+  | { method: "fork"; input: Fork };
+
+function invalid(): never {
+  throw new HostError("InvalidRequest");
+}
+
+function conflict(head: Revision | null): never {
+  throw new HostError("Conflict", { headTx: head?.tx ?? null });
+}
+
+function userCopy<T>(input: T): T {
+  try {
+    return parseCanonical(canonical(input)) as T;
+  } catch {
+    return invalid();
+  }
+}
+
+function receiptBytes(codec: ReturnType<typeof diffCodec>, engine: string, receipt: Receipt, requestId: string, fingerprint: string, tx?: Tx): string {
+  if (receipt?.requestId !== requestId || receipt.fingerprint !== fingerprint ||
+      !isTx(receipt.tx) || (tx !== undefined && receipt.tx !== tx) || typeof receipt.result !== "string") corrupt();
+  let response: unknown;
+  try {
+    response = parseCanonical(receipt.result);
+  } catch {
+    corrupt();
+  }
+  if (!fields(response, "ok", "value") || response.ok !== true) corrupt();
+  const { value } = response;
+  const keys = ["tx", "digest", "engine", "changes", "counts", "truncated"];
+  if ((!fields(value, ...keys) && !fields(value, ...keys, "sourceTx")) || value.tx !== receipt.tx ||
+      !isDigest(value.digest) || value.engine !== engine ||
+      !codec.validCounts(value.counts) || typeof value.truncated !== "boolean" ||
+      (Object.hasOwn(value, "sourceTx") && (value.tx !== "0" || !isTx(value.sourceTx)))) corrupt();
+  if (value.tx === "0") {
+    if (value.changes !== null || value.truncated || canonical(value.counts) !== canonical(codec.empty)) corrupt();
+  } else if (value.truncated) {
+    if (value.changes !== null || total(value.counts) === 0) corrupt();
+  } else {
+    const counts = codec.measure(value.changes, String(BigInt(receipt.tx) - 1n), receipt.tx);
+    if (!counts || canonical(counts) !== canonical(value.counts)) corrupt();
+  }
+  return receipt.result;
+}
+
+export function createDurableHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E, D, N>) {
+  const { doc, actor, brain, kit, storage, engine, tier, build, sampleContext } = options;
+  if (typeof brain?.plan !== "function" || typeof brain?.verify !== "function" || typeof brain?.window !== "function") {
+    throw new HostError("InvalidRequest", { field: "store.brain", expected: "BrainPort" });
+  }
+  const resolveKit: ResolveKit<S, E, D> = options.resolveKit ?? (() => kit);
+  const history = createHistory(storage, brain, kit, engine);
+  const codec = diffCodec(kit, engine);
+  const pending = new Map<Doc, Promise<void>>();
+  if (!doc || !actor || !engine || !tier || !build) invalid();
+
+  async function authorize(action: Action, target = doc) {
+    const allowed = await options.authorize({ actor, doc: target, action });
+    if (allowed !== true) throw new HostError("Forbidden");
+  }
+
+  async function current(): Promise<Revision> {
+    const revision = await storage.head(doc);
+    if (!revision) conflict(null);
+    history.checkEngine(revision);
+    return revision;
+  }
+
+  async function resolvedCommit(target: Doc, proposal: Proposal, error: unknown): Promise<JsonText> {
+    history.forget(target);
+    const { receipt: proposed } = proposal;
+    let winner: Receipt | null;
+    try {
+      winner = await storage.receipt(target, proposed.requestId);
+    } catch {
+      throw new HostError("CommitUnknown", { requestId: proposed.requestId }, { cause: error });
+    }
+    if (!winner) throw new HostError("CommitUnknown", { requestId: proposed.requestId }, { cause: error });
+    if (winner.fingerprint !== proposed.fingerprint) throw new HostError("RequestMismatch");
+    return receiptBytes(codec, engine, winner, proposed.requestId, proposed.fingerprint);
+  }
+
+  async function evaluate(
+    previous: Recovered<S> | null, plan: Extract<Plan, { action: "stage" }>, state: S, diff: D | null,
+  ) {
+    const base = previous?.revision ?? null;
+    const counts = base ? codec.measure(diff, base.tx, plan.tx) : codec.empty;
+    if (!counts) throw new EngineError("EngineProtocol");
+    try {
+      const text = canonical(state);
+      if (byteLength(text) > snapshotLimit) throw new HostError("LimitExceeded");
+      if (kit.validate({ state }).tx !== plan.tx || canonical(state) !== text) throw new EngineError("EngineProtocol");
+      const projected = previous && diff !== null && !plan.checkpoint
+        ? kit.projectPatch?.({ before: previous.state, state, diff })
+        : undefined;
+      const { rows, patch } = projected === undefined
+        ? stageRows(previous?.rows ?? [], kit.toRows(state)) : stagePatch(previous!.rows, projected);
+      if (canonical(kit.fromRows(rows.map(row => ({ ...row })))) !== text) throw new EngineError("EngineProtocol");
+      const revision = { tx: plan.tx, engine, digest: await sha256(text) };
+      return { revision, text, rows, patch, counts, diffText: diff === null ? null : canonical(diff) };
+    } catch (error) {
+      if (error instanceof EngineError || codeOf(error) === "LimitExceeded" || codeOf(error) === "CapabilityNotInstalled") {
+        throw error;
+      }
+      throw new EngineError("EngineProtocol");
+    }
+  }
+
+  async function stage(target: Doc, mutation: Mutation<E, N>): Promise<JsonText> {
+    const { method, input } = mutation;
+    const cause = method === "revertTo" ? "revert" : "decision";
+    const txMeta: TxMeta = { actor, cause, ...input.txMeta };
+    if (!validMeta(txMeta) || txMeta.actor !== actor || (txMeta.cause === "revert") !== (method === "revertTo")) invalid();
+    const { requestId, ...intent } = input;
+    const baseTx = "baseTx" in input ? input.baseTx : null;
+    const at = "at" in input ? input.at : "tx" in input ? input.tx : null;
+    const request = {
+      doc: target, actor, method,
+      input: method === "fork" ? { ...intent, source: doc } : intent,
+    };
+    const fingerprint = await sha256(canonical({ ...request, engine }));
+    const head = await storage.head(target);
+    const prior = await storage.receipt(target, requestId);
+    const sourceHead = method === "fork" ? await storage.head(doc) : null;
+    if ((head !== null && !isRevision(head)) || (sourceHead !== null && !isRevision(sourceHead)) ||
+        (prior && (!isDigest(prior.fingerprint) || !isTx(prior.tx)))) corrupt();
+    const retryFingerprint = prior && head?.engine === engine && prior.fingerprint !== fingerprint &&
+      prior.fingerprint === await sha256(canonical(request)) ? prior.fingerprint : fingerprint;
+    const plan = brain.plan({
+      method, head, baseTx, at, sourceHead: sourceHead?.tx ?? null, fingerprint: retryFingerprint,
+      prior: prior && { fingerprint: prior.fingerprint, tx: prior.tx },
+    });
+    if (plan.action === "reuse") {
+      if (!prior) corrupt();
+      return receiptBytes(codec, engine, prior, requestId, retryFingerprint, plan.tx);
+    }
+    if (plan.baseTx !== baseTx || plan.at !== at || !isTx(plan.tx) ||
+        (head === null ? plan.tx !== "0" || !plan.checkpoint : head.tx !== baseTx)) {
+      throw new EngineError("EngineProtocol");
+    }
+
+    const previous = head ? await history.recover(target, head.tx, head) : null;
+    const ctx = mutation.method === "fork" ? null : userCopy(mutation.input.ctx ?? await sampleContext());
+    let state: S;
+    let diff: D | null = null;
+    let operation: unknown;
+    let targetState: string | undefined;
+    let measured: ReturnType<typeof capture>["build"];
+    function execute<T>(call: () => T) {
+      const observed = capture(call);
+      measured = observed.build;
+      return observed.result;
+    }
+    let sourceTx: Tx | undefined;
+    let diffLimit: number | undefined;
+    switch (mutation.method) {
+      case "create": {
+        const names = mutation.input.names ?? [];
+        if (!Array.isArray(names)) invalid();
+        operation = { op: "init", names };
+        ({ state } = execute(() => kit.init({ names: userCopy(names), ctx: userCopy(ctx!) })));
+        break;
+      }
+      case "apply": {
+        const { edits } = mutation.input;
+        diffLimit = mutation.input.diffLimit;
+        if (!Array.isArray(edits) || (diffLimit !== undefined && (!Number.isSafeInteger(diffLimit) || diffLimit < 0))) invalid();
+        operation = { op: "apply", edits };
+        ({ state, diff } = execute(() => kit.apply({
+          state: previous!.state, baseTx: plan.baseTx!, ctx: userCopy(ctx!), edits: userCopy(edits),
+        })));
+        break;
+      }
+      case "revertTo": {
+        const historical = await history.recover(doc, plan.at!, head!);
+        operation = { op: "transition", target: historical.revision };
+        targetState = canonical(historical.state);
+        ({ state, diff } = execute(() => kit.transition({
+          state: previous!.state, baseTx: plan.baseTx!, ctx: userCopy(ctx!), target: historical.state,
+        })));
+        break;
+      }
+      case "fork": {
+        if (target === doc) invalid();
+        const source = await history.recover(doc, plan.at!, sourceHead!);
+        sourceTx = source.revision.tx;
+        operation = { op: "fork", source: doc, revision: source.revision };
+        ({ state } = execute(() => kit.fork({ state: source.state })));
+        break;
+      }
+    }
+
+    const { revision, text, rows, patch, counts, diffText } = await evaluate(previous, plan, state, diff);
+    const truncated = diffLimit !== undefined && total(counts) > diffLimit;
+    const entry: Entry = {
+      base: head, revision, build, tier, operation: canonical(operation), context: canonical(ctx),
+      patch, diff: diffText, ...(targetState && { targetState }),
+    };
+    const buildDigest = await measured?.digest ?? null;
+    if (!buildDigest && (options.requireBuild || previous?.commit?.header.buildDigest)) throw new HostError("BuildUnavailable");
+    const parent = previous?.commit?.commitDigest ?? (head && await legacyCommitDigest(target, head));
+    entry.commit = await createCommit(target, entry, parent, buildDigest, txMeta);
+    if (head) verifyEntries(brain, head, [entry], revision);
+    const result = canonical({
+      ok: true, value: {
+        ...revision, changes: truncated ? null : diff, counts, truncated,
+        ...(sourceTx === undefined ? {} : { sourceTx }),
+      },
+    });
+    if (byteLength(result) > responseLimit) throw new HostError("LimitExceeded");
+    const receipt: Receipt = { requestId, fingerprint, tx: revision.tx, result };
+    const proposal: Proposal = { entry, receipt, ...(plan.checkpoint ? { checkpoint: { revision, rows } } : {}) };
+
+    const generation = storage.generation;
+    let decision;
+    try {
+      decision = await storage.commit(target, structuredClone(proposal));
+      if (decision.kind === "committed") {
+        if (receiptBytes(codec, engine, decision.receipt, requestId, fingerprint, revision.tx) !== result) corrupt();
+        history.remember(target, revision, rows, text, entry.commit, generation);
+        return result;
+      }
+      if (decision.kind === "duplicate") return receiptBytes(codec, engine, decision.receipt, requestId, fingerprint);
+      if (decision.kind !== "conflict" && decision.kind !== "mismatch") corrupt();
+    } catch (error) {
+      return resolvedCommit(target, proposal, error);
+    }
+    if (decision.kind === "conflict") conflict(decision.head);
+    throw new HostError("RequestMismatch");
+  }
+
+  async function mutate(raw: Mutation<E, N>) {
+    const requestId = raw.input?.requestId;
+    if (typeof requestId !== "string" || !requestId.length || requestId.length > 128 || /[^A-Za-z0-9_-]/.test(requestId)) {
+      throw new HostError("InvalidRequest", {
+        field: "requestId", expected: "1–128 ASCII letters, digits, underscores or hyphens", actual: requestId ?? null,
+      });
+    }
+    const mutation = userCopy(raw);
+    const target = mutation.method === "fork" ? mutation.input.target : doc;
+    if (typeof target !== "string" || !target.length) invalid();
+    await authorize(mutation.method);
+    if (mutation.method === "fork" && target !== doc) await authorize("fork", target);
+
+    const job = (pending.get(target) ?? Promise.resolve()).then(() => stage(target, mutation));
+    const settled = job.then(() => {}, () => {});
+    pending.set(target, settled);
+    try {
+      return await job;
+    } finally {
+      if (pending.get(target) === settled) pending.delete(target);
+    }
+  }
+
+  function continuation(anchor: Revision, basis: Recovered<S>, diff: D | null): Continuation<S, E, D> {
+    const head = basis.revision;
+    return {
+      anchor: { ...anchor }, revision: { ...head }, state: structuredClone(basis.state), diff,
+      async withEdits(raw) {
+        const input = userCopy(raw);
+        if (!fields(input, "edits", "ctx") || !Array.isArray(input.edits) || !input.ctx) invalid();
+        const plan = brain.plan({
+          method: "apply", head, baseTx: head.tx, at: null, sourceHead: null, prior: null,
+          fingerprint: await sha256(canonical(input)),
+        });
+        if (plan.action !== "stage" || plan.baseTx !== head.tx || plan.at !== null || !isTx(plan.tx)) {
+          throw new EngineError("EngineProtocol");
+        }
+        const previous = { ...basis, state: structuredClone(basis.state) };
+        const next = kit.apply({ ...input, state: previous.state, baseTx: head.tx });
+        const { revision, rows, text } = await evaluate(previous, plan, next.state, next.diff);
+        if (brain.verify({ start: head, links: [{ base: head, revision }], end: revision }).tx !== revision.tx) corrupt();
+        return continuation(anchor, { revision, rows, state: JSON.parse(text) as S }, next.diff);
+      },
+    };
+  }
+
+  async function slice(fromTx: Tx, toTx?: Tx, trustedEnd?: CommitPin): Promise<ExecutableSlice<S>> {
+    const pin = trustedEnd && userCopy(trustedEnd);
+    await authorize("read");
+    const head = await current();
+    const through = toTx ?? head.tx;
+    if (!isTx(fromTx) || !isTx(through) || BigInt(through) > BigInt(head.tx) || BigInt(fromTx) > BigInt(through)) invalid();
+    const floor = await history.checkRead(doc, fromTx, head.tx);
+    const { count } = brain.window({ after: fromTx, through });
+    const start = await history.recover(doc, fromTx, head, floor);
+    if (!start.commit) throw new HostError("BuildUnavailable");
+    const entries = await history.range(doc, fromTx, through, start.commit);
+    if (entries.length !== count) corrupt();
+    const tail = entries.map(entry => {
+      if (!entry.commit) corrupt();
+      return { ...entry, commit: entry.commit };
+    });
+    const last = tail.at(-1);
+    const end = pinOf(last?.commit ?? start.commit);
+    const final = last?.revision ?? start.revision;
+    if (final.tx !== through || (through === head.tx && !sameRevision(final, head))) corrupt();
+    verifyEntries(brain, start.revision, tail, final);
+    const result: ExecutableSlice<S> = {
+      schema: "mayotray.slice/1", anchor: { state: start.state, commit: start.commit }, tail, end,
+    };
+    await restoreSlice(result, pin ?? end, kit);
+    return structuredClone(result);
+  }
+
+  return {
+    slice,
+    reexecute(slice: ExecutableSlice<S>, bounds: SliceBounds) {
+      return reexecuteSlice(slice, bounds, resolveKit);
+    },
+    async seal(toTx?: Tx, archive = options.archive) {
+      await authorize("seal");
+      if (!archive) throw new HostError("ArchiveRequired");
+      const floor = await storage.floor?.(doc) ?? "0";
+      const prefix = await slice(floor, toTx);
+      const key = await sealSlice(archive, prefix, resolveKit);
+      return { key, start: pinOf(prefix.anchor.commit), end: prefix.end };
+    },
+    async compact(newFloor: Tx, archive = options.archive) {
+      await authorize("compact");
+      if (!archive) throw new HostError("ArchiveRequired");
+      if (!storage.compact || !storage.floor) throw new HostError("CapabilityNotInstalled");
+      const floor = await storage.floor(doc);
+      if (!isTx(newFloor) || BigInt(newFloor) <= BigInt(floor)) invalid();
+      const prefix = await slice(floor, newFloor);
+      const { state, revision } = await readSeal(archive, pinOf(prefix.anchor.commit), prefix.end, kit);
+      const base = prefix.tail.at(-1)!.base;
+      await storage.compact(doc, floor, { revision, rows: kit.toRows(state), header: { base, revision } }, prefix.end.commitDigest);
+      history.forget(doc);
+      return prefix.end;
+    },
+    async pin(at?: Tx) {
+      await authorize("read");
+      const head = await current();
+      return pinOf((await history.recover(doc, at ?? head.tx, head)).commit);
+    },
+    async branchAt(revision: Revision) {
+      const anchor = userCopy(revision);
+      await authorize("read");
+      const head = await current();
+      if (!isRevision(anchor) || BigInt(anchor.tx) > BigInt(head.tx)) invalid();
+      const basis = await history.recover(doc, anchor.tx, head);
+      if (!sameRevision(basis.revision, anchor)) conflict(head);
+      return continuation(anchor, basis, null);
+    },
+    async head() {
+      await authorize("head");
+      return current();
+    },
+    async read(input: { at?: Tx } = {}): Promise<{ revision: Revision; state: S }> {
+      const at = input.at;
+      await authorize("read");
+      const revision = await current();
+      if (at !== undefined && (!isTx(at) || BigInt(at) > BigInt(revision.tx))) invalid();
+      const target = at ?? revision.tx;
+      const recovered = await history.recover(doc, target, revision);
+      return { revision: recovered.revision, state: recovered.state };
+    },
+    async changesSince({ tx }: { tx: Tx }): Promise<{ tx: Tx; changes: { tx: Tx; diff: D }[] }> {
+      await authorize("changesSince");
+      const head = await current();
+      const floor = await history.checkRead(doc, tx, head.tx);
+      let window;
+      try {
+        window = brain.window({ after: tx, through: head.tx });
+      } catch (error) {
+        if (codeOf(error) !== "ChangesUnavailable") throw error;
+        throw new HostError("ChangesUnavailable", { headTx: head.tx, reason: "gap" });
+      }
+      if (window.count === 0) return { tx: head.tx, changes: [] };
+      const start = await history.recover(doc, window.after, head, floor);
+      let entries: Entry[];
+      try {
+        entries = await history.range(doc, window.after, window.through, start.commit);
+      } catch (error) {
+        if (codeOf(error) === "BelowFloor") throw error;
+        corrupt();
+      }
+      if (!Array.isArray(entries) || entries.length !== window.count) corrupt();
+      verifyEntries(brain, start.revision, entries, head);
+      let parent = start.commit;
+      for (const entry of entries) {
+        await verifyEntry(doc, entry, parent);
+        parent = entry.commit;
+      }
+      const changes = entries.map(entry => {
+        let diff: unknown;
+        try {
+          diff = entry.diff === null ? null : parseCanonical(entry.diff);
+        } catch {
+          corrupt();
+        }
+        if (!entry.base || !codec.measure(diff, entry.base.tx, entry.revision.tx)) corrupt();
+        return { tx: entry.revision.tx, diff: diff as D };
+      });
+      const result = { tx: head.tx, changes };
+      if (byteLength(canonical(result)) > responseLimit) {
+        throw new HostError("ChangesUnavailable", { headTx: head.tx, reason: "response" });
+      }
+      return result;
+    },
+    create: (input: Create<N>) => mutate({ method: "create", input }),
+    apply: (input: Apply<E>) => mutate({ method: "apply", input }),
+    revertTo: (input: Revert) => mutate({ method: "revertTo", input }),
+    async undo(input: Omit<Revert, "tx">) {
+      if (!isTx(input.baseTx) || input.baseTx === "0") invalid();
+      return mutate({ method: "revertTo", input: { ...input, tx: String(BigInt(input.baseTx) - 1n) } });
+    },
+    fork: (input: Fork) => mutate({ method: "fork", input }),
+  };
+}

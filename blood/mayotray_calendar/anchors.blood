@@ -1,0 +1,136 @@
+namespace mayotray.calendar
+
+priv fn coordinate(text: str, limit: f64) -> f64 fails { CalendarError } {
+    if text.is_empty() || text.len() > 11 { fail .InvalidRequest }
+    let start: u64 = if text.starts_with("-") { 1 } else { 0 }
+    let decimal = text.find(".") ?? text.len()
+    if decimal <= start || decimal - start > 3 || decimal + 1 == text.len() ||
+        text.len() > decimal + 7 || (decimal > start + 1 && text.byte(start) == '0') { fail .InvalidRequest }
+    for i in start..text.len() {
+        if i != decimal && !tz_digit(text.byte(i)) { fail .InvalidRequest }
+    }
+    let value = std.num.parse_f64(text) catch { _ => fail .InvalidRequest }
+    if value.abs() > limit { fail .InvalidRequest }
+    value
+}
+
+priv fn check_solar(solar: Solar) fails { CalendarError } {
+    let _ = coordinate(solar.lat, 90.0) catch { _ => fail .InvalidEvent }
+    let _ = coordinate(solar.lon, 180.0) catch { _ => fail .InvalidEvent }
+    let _ = solar_angles(solar.at) catch { _ => fail .InvalidEvent }
+    if solar.offset_minutes < -720 || solar.offset_minutes > 720 { fail .InvalidEvent }
+    if solar.duration_minutes is .Some(minutes) {
+        if minutes <= 0 || minutes.to_i64() * 60000 > MAX_DURATION_MS { fail .InvalidEvent }
+    }
+}
+
+priv fn event_sun(zone: TimeZone, date: CivilDate, solar: Solar) -> SolarInstant fails { CalendarError } {
+    solar_instant(zone, date, coordinate(solar.lat, 90.0)?, coordinate(solar.lon, 180.0)?, solar.at)?
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SolarQuery {
+    pub date: CivilDate
+    pub days: u32 = 1
+    pub events: Vec<str> = ["sunrise", "sunset", "solarNoon", "civilDawn", "civilDusk",
+        "nauticalDawn", "nauticalDusk", "astronomicalDawn", "astronomicalDusk"]
+    pub lat: str
+    pub lon: str
+    pub zone: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SolarTime {
+    pub at: str
+    pub date: CivilDate
+    pub instant_ms: Option<str> = .None
+    pub local: Option<LocalDateTime> = .None
+    pub none: Option<str> = .None
+}
+
+priv fn solar_time(zone: TimeZone, date: CivilDate, at: str, instant: SolarInstant)
+    -> SolarTime fails { CalendarError } {
+    let result = SolarTime { date, at: at.clone() }
+    match instant {
+        .At { ms } => {
+            result.instant_ms = .Some("$ms")
+            result.local = .Some(local_at(zone, ms)?)
+        }
+        .AlwaysAbove => { result.none = .Some("alwaysAbove") }
+        .AlwaysBelow => { result.none = .Some("alwaysBelow") }
+    }
+    result
+}
+
+pub fn solar_times(state: Snapshot, query: SolarQuery) -> Vec<SolarTime> fails { CalendarError } {
+    validate(state)?
+    if query.days == 0 || query.events.is_empty() { fail .InvalidRequest }
+    if query.days > 366 || query.events.len() > 9 { fail .LimitExceeded }
+    let zone = resolve_zone(state, query.zone)?
+    let lat = coordinate(query.lat, 90.0)?
+    let lon = coordinate(query.lon, 180.0)?
+    let first = days_from_civil(query.date)?
+    let times: Vec<SolarTime> = []
+    for day in first..first + query.days.to_i64() {
+        let date = civil_from_days(day)?
+        for at in query.events {
+            times.push(solar_time(zone, date, at, solar_instant(zone, date, lat, lon, at)?)?)
+        }
+    }
+    times
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct InstanceTrace {
+    pub end_ms: Option<str> = .None
+    pub exists: bool = false
+    pub reason: str
+    pub solar: Option<SolarTime> = .None
+    pub start_ms: Option<str> = .None
+}
+
+priv fn traced_interval(start: i64, duration: i64, reason: str, move solar: Option<SolarTime> = .None)
+    -> InstanceTrace {
+    InstanceTrace { exists: true, start_ms: .Some("$start"), end_ms: .Some("${start + duration}"),
+        reason: reason.clone(), solar }
+}
+
+pub fn trace(state: Snapshot, event_id: str, recurrence_id: LocalDateTime) -> InstanceTrace fails { CalendarError } {
+    validate(state)?
+    check_event_date(recurrence_id)?
+    let event = state.events[existing_event(state.events, event_id)?]
+    let zone = resolve_zone(state, event.zone)?
+    let rule = event.rrule.clone().map { move text => parse_rrule(text)? }
+    let work = MAX_QUERY_WORK
+    if !includes_recurrence(event, rule, zone, recurrence_id, mut work)? {
+        if event.gap == .Skip && event.solar.is_none() &&
+            (try resolve_local(zone, recurrence_id, .First)) is .Err(.NonexistentLocalTime) {
+            if has_local_date(event.rdates, recurrence_id) { return InstanceTrace { reason: "nonexistentLocalTime" } }
+            if rule is .Some(parsed) {
+                let day = days_from_civil(recurrence_id.date)?
+                let candidates = rule_occurrences(parsed, event, zone, day, day, mut work, .Some(recurrence_id))?
+                if candidates.any({ row => row.local == recurrence_id }) {
+                    return InstanceTrace { reason: "nonexistentLocalTime" }
+                }
+            }
+        }
+        return InstanceTrace { reason: "notInSeries" }
+    }
+    if has_local_date(event.exdates, recurrence_id) { return InstanceTrace { reason: "excluded" } }
+    for instance in event.overrides {
+        if instance.recurrence_id != recurrence_id { continue }
+        let .Some(item) = instance.replacement else { return InstanceTrace { reason: "cancelled" } }
+        return traced_interval(resolve_scheduled(zone, item.start, event.policy, event.gap)?, item.duration_ms, "override")
+    }
+    if event.solar is .Some(solar) {
+        let sun = event_sun(zone, recurrence_id.date, solar)?
+        let detail = solar_time(zone, recurrence_id.date, solar.at, sun)?
+        let .At { ms } = sun else { return InstanceTrace { reason: "noSolarEvent", solar: .Some(detail) } }
+        return traced_interval(ms + solar.offset_minutes.to_i64() * 60000, base_duration(event), "solar", .Some(detail))
+    }
+    let start = resolve_scheduled(zone, recurrence_id, event.policy, event.gap)?
+    traced_interval(start, event.duration_ms, if local_at(zone, start)? == recurrence_id { "scheduled" } else { "shifted" })
+}

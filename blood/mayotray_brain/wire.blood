@@ -1,0 +1,195 @@
+namespace mayotray.brain
+
+pub fn describe() -> mayotray.abi.Info {
+    mayotray.abi.Info {
+        kit: "mayotray.brain", schema: 1,
+        capabilities: ["brain.checkRead", "brain.plan", "brain.verify", "brain.verifyRetained", "brain.window"]
+    }
+}
+
+priv fn array_limit(_key: str, _depth: u64) -> u64 {
+    VERIFY_LIMIT + 1
+}
+
+priv fn check_frame(input: [u8]) fails { Refusal } {
+    mayotray.abi.preflight(input, mayotray.abi.Limits {
+        max_fields: 10, numbers: .Raw,
+        array_limit
+    }) catch {
+        mayotray.abi.FrameError.LimitExceeded { .. } => fail .LimitExceeded
+        _ => fail .InvalidRequest
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireRevision { digest: str, engine: str, tx: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireLink { base: WireRevision, revision: WireRevision }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+priv struct WireHistoryEntry {
+    @std.Json(raw) base: str
+    revision: WireRevision
+    receipt_id: Option<str> = .None
+    actor: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WirePrior { engine: Option<str> = .None, fingerprint: str, tx: str }
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all_fields: "camelCase", deny_unknown_fields)
+priv enum WireRequest {
+    @std.Json(rename: "info")
+    Info { v: u32 }
+    @std.Json(rename: "brain.plan")
+    Plan {
+        v: u32, engine: Option<str>, method: Method, @std.Json(raw) head: str, @std.Json(raw) base_tx: str,
+        @std.Json(raw) at: str, @std.Json(raw) source_head: str, fingerprint: str, @std.Json(raw) prior: str
+    }
+    @std.Json(rename: "brain.window")
+    Window { v: u32, after: str, through: str }
+    @std.Json(rename: "brain.verify")
+    Verify { v: u32, start: WireRevision, links: Vec<WireLink>, end: WireRevision }
+    @std.Json(rename: "brain.checkRead")
+    CheckRead { v: u32, floor: str, at: str, head: str }
+    @std.Json(rename: "brain.verifyRetained")
+    VerifyRetained { v: u32, anchor: WireRevision, entries: Vec<WireHistoryEntry>, end: WireRevision }
+}
+
+@derive(Copy, std.Json)
+priv struct Success<T> { ok: bool, v: u32, value: T }
+
+@derive(std.Json)
+priv struct Reuse { action: str, tx: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WireStage { action: str, at: Option<str>, base_tx: Option<str>, checkpoint: bool, tx: str }
+
+@derive(std.Json)
+priv struct WireWindow { after: str, count: u32, through: str }
+
+@derive(std.Json)
+priv struct Verified { tx: str }
+
+@derive(std.Json)
+priv struct Failure { code: str, details: Details, ok: bool, v: u32 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Details {
+    @std.Json(omit_empty) floor: Option<str> = .None
+    @std.Json(omit_empty) head_tx: Option<Option<str>> = .None
+    @std.Json(omit_empty) reason: Option<str> = .None
+}
+
+priv fn success<T: std.Json>(move value: T) -> str {
+    std.json.encode(Success { ok: true, v: mayotray.abi.VERSION, value })
+}
+
+priv fn refusal(code: str, move details: Details = Details {}) -> str {
+    std.json.encode(Failure { code: code.clone(), details, ok: false, v: mayotray.abi.VERSION })
+}
+
+priv fn digest(text: str) -> str fails { Refusal } {
+    if text.len() != 64 || !std.enc.is_lower_hex(text) { fail .InvalidRequest }
+    text.clone()
+}
+
+priv fn unsigned(text: str) -> u64 fails { Refusal } {
+    let tx = std.num.parse_u64(text) catch { _ => fail .InvalidRequest }
+    if "$tx" != text { fail .InvalidRequest }
+    tx
+}
+
+priv fn optional(raw: str) -> Option<u64> fails { Refusal, std.json.Bad } {
+    if raw == "null" { return .None }
+    .Some(unsigned(std.json.decode<str>(raw)?)?)
+}
+
+priv fn decode_revision(wire: WireRevision) -> Revision fails { Refusal } {
+    if wire.engine.is_empty() { fail .InvalidRequest }
+    Revision { digest: digest(wire.digest)?, engine: wire.engine.clone(), tx: unsigned(wire.tx)? }
+}
+
+priv fn frame(input: [u8]) -> str fails { Refusal, ReadRefusal, std.json.Bad } {
+    check_frame(input)?
+    if std.json.Cursor.new(input).field("v")?.as_u64()? != mayotray.abi.VERSION.to_u64() {
+        return refusal("UnsupportedVersion")
+    }
+    let request = std.json.decode_bytes<WireRequest>(input)?
+    match move request {
+        .Info { .. } => success(describe())
+        .Plan { engine, method, head, base_tx, at, source_head, fingerprint, prior, .. } => {
+            let destination: Option<Revision> = match std.json.decode<Option<WireRevision>>(head)? {
+                .None => .None
+                .Some(r) => .Some(decode_revision(r)?)
+            }
+            let receipt: Option<Prior> = match std.json.decode<Option<WirePrior>>(prior)? {
+                .None => .None
+                .Some(p) => .Some(Prior { engine: p.engine, fingerprint: digest(p.fingerprint)?, tx: unsigned(p.tx)? })
+            }
+            let decision = plan(Request {
+                engine, method, head: destination, base_tx: optional(base_tx)?, at: optional(at)?,
+                source_head: optional(source_head)?, fingerprint: digest(fingerprint)?, prior: receipt
+            })?
+            match decision {
+                .Reuse { tx } => success(Reuse { action: "reuse", tx: "$tx" })
+                .Stage { base_tx, tx, at, checkpoint } => success(WireStage {
+                    action: "stage", at: at.map { move n => "$n" },
+                    base_tx: base_tx.map { move n => "$n" }, checkpoint, tx: "$tx"
+                })
+            }
+        }
+        .Window { after, through, .. } => {
+            let w = window(unsigned(after)?, unsigned(through)?)?
+            success(WireWindow { after: "${w.after}", count: w.count, through: "${w.through}" })
+        }
+        .Verify { start, links, end, .. } => {
+            let evidence: Vec<Link> = []
+            for link in links {
+                evidence.push(Link { base: decode_revision(link.base)?, revision: decode_revision(link.revision)? })
+            }
+            let tx = verify(decode_revision(start)?, evidence, decode_revision(end)?)?
+            success(Verified { tx: "$tx" })
+        }
+        .CheckRead { floor, at, head, .. } => {
+            check_read(unsigned(floor)?, unsigned(at)?, unsigned(head)?)?
+            success(Verified { tx: at })
+        }
+        .VerifyRetained { anchor, entries, end, .. } => {
+            let evidence: Vec<HistoryEntry> = []
+            for entry in entries {
+                let base: Option<Revision> = match std.json.decode<Option<WireRevision>>(entry.base)? {
+                    .None => .None
+                    .Some(r) => .Some(decode_revision(r)?)
+                }
+                evidence.push(HistoryEntry {
+                    base, revision: decode_revision(entry.revision)?, actor: entry.actor.clone(), receipt_id: entry.receipt_id.clone()
+                })
+            }
+            let _ = verify_retained(decode_revision(anchor)?, move evidence, decode_revision(end)?)?
+            success(Verified { tx: end.tx })
+        }
+    }
+}
+
+pub fn dispatch(input: [u8]) -> str {
+    frame(input) catch {
+        std.json.Bad { .. } | Refusal.InvalidRequest |
+            ReadRefusal.InvalidRequest => refusal("InvalidRequest")
+        Refusal.EngineMismatch => refusal("EngineMismatch")
+        Refusal.Conflict { head_tx } => refusal("Conflict", head_tx: .Some(head_tx.map { move n => "$n" }))
+        Refusal.LimitExceeded => refusal("LimitExceeded")
+        Refusal.RequestMismatch => refusal("RequestMismatch")
+        Refusal.ChangesUnavailable { reason } => refusal("ChangesUnavailable", reason: .Some(reason))
+        ReadRefusal.BelowFloor { floor } => refusal("BelowFloor", floor: .Some("$floor"))
+        Refusal.CorruptHistory | ReadRefusal.CorruptHistory => refusal("CorruptHistory")
+    }
+}

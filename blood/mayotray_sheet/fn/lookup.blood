@@ -1,0 +1,172 @@
+namespace mayotray.sheet
+
+priv fn index_region(args: Vec<Arg>) -> Result<(u64, u64, u64, u64), Value> {
+    if args.len() < 2 || args.len() > 3 { return .Err(.Error("#ERROR!")) }
+    let height = args[0].height
+    let width = args[0].width
+    if height == 0 || width == 0 { return .Err(.Error("#REF!")) }
+    let row_arg = table_option(args, 1, .Number(0.0))
+    let .Number(row) = row_arg else { return .Err(row_arg) }
+    let col_arg = table_option(args, 2, .Number(0.0))
+    let .Number(col) = col_arg else { return .Err(col_arg) }
+    if row < 0.0 || col < 0.0 { return .Err(.Error("#VALUE!")) }
+    let horizontal = args.len() == 2 && height == 1 && width > 1
+    let r = if horizontal { 1 } else { row.to_u64() }
+    let c = if horizontal { row.to_u64() } else { col.to_u64() }
+    if r > height || c > width { return .Err(.Error("#REF!")) }
+    .Ok((if r == 0 { 0 } else { r - 1 }, if c == 0 { 0 } else { c - 1 },
+         if r == 0 { height } else { 1 }, if c == 0 { width } else { 1 }))
+}
+
+priv fn lookup_region(source: Arg, row: u64, col: u64, height: u64, width: u64, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    charge(mut work, height * width)?
+    if height == 1 && width == 1 { return scalar_arg(source.values[row * source.width + col]) }
+    reserve_elements(mut elements, height * width)?
+    let values = Vec.with_capacity<Value>(height * width)
+    for r in row..row + height {
+        for c in col..col + width { values.push(source.values[r * source.width + c].clone()) }
+    }
+    Arg { height, width, values, ranged: true }
+}
+
+@derive(Copy)
+priv struct Lookup {
+    columns: bool
+    mode: i64 = 0
+    search: i64 = 1
+    last_equal: bool = false
+}
+
+priv fn binary_lookup(keys: Arg, key: Value, count: u64, plan: Lookup, mut work: u64) -> Result<Option<u64>, Value> fails { Refusal } {
+    let descending = plan.search < 0
+    let lo: u64 = 0
+    let hi = count
+    while lo < hi {
+        charge(mut work, 1)?
+        let mid = lo + (hi - lo) / 2
+        let i = table_offset(keys, plan.columns, mid, 0)
+        if keys.values[i] is .Error(_) { return .Err(keys.values[i].clone()) }
+        let cmp = value_cmp(keys.values[i], key)
+        let order = if descending { cmp.reverse() } else { cmp }
+        if order is .Less || (plan.last_equal && order is .Equal) { lo = mid + 1 }
+        else { hi = mid }
+    }
+    if !plan.last_equal && lo < count {
+        charge(mut work, 1)?
+        let i = table_offset(keys, plan.columns, lo, 0)
+        if value_cmp(keys.values[i], key) is .Equal { return .Ok(.Some(lo)) }
+    }
+    if plan.mode == 0 { return .Ok(.None) }
+    if (plan.mode < 0) != descending {
+        return if lo > 0 { .Ok(.Some(lo - 1)) } else { .Ok(.None) }
+    }
+    if lo < count { .Ok(.Some(lo)) } else { .Ok(.None) }
+}
+
+priv fn lookup_position(keys: Arg, key: Value, plan: Lookup, mut work: u64) -> Result<Option<u64>, Value> fails { Refusal } {
+    let count = if plan.columns { keys.width } else { keys.height }
+    if plan.search == 2 || plan.search == -2 { return binary_lookup(keys, key, count, plan, mut work)? }
+    let pattern = if plan.mode == 2 { table_pattern(key, mut work)? } else { [] }
+    let best: Option<u64> = .None
+    for step in 0..count {
+        charge(mut work, 1)?
+        let pos = if plan.search < 0 { count - step - 1 } else { step }
+        let i = table_offset(keys, plan.columns, pos, 0)
+        if keys.values[i] is .Error(_) { return .Err(keys.values[i].clone()) }
+        if !pattern.is_empty() {
+            if table_wildcard(pattern, keys.values[i], mut work)? { return .Ok(.Some(pos)) }
+            continue
+        }
+        let order = value_cmp(keys.values[i], key)
+        if order is .Equal { return .Ok(.Some(pos)) }
+        if (plan.mode == -1 && order is .Less) || (plan.mode == 1 && order is .Greater) {
+            if best is .Some(previous) {
+                charge(mut work, 1)?
+                let j = table_offset(keys, plan.columns, previous, 0)
+                let better = value_cmp(keys.values[i], keys.values[j])
+                if (plan.mode == -1 && better is .Greater) || (plan.mode == 1 && better is .Less) {
+                    best = .Some(pos)
+                }
+            } else { best = .Some(pos) }
+        }
+    }
+    .Ok(best)
+}
+
+priv fn lookup_function(name: str, args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    let valid = match name {
+        "INDEX" | "MATCH" => args.len() >= 2 && args.len() <= 3
+        "XLOOKUP" => args.len() >= 3 && args.len() <= 6
+        "VLOOKUP" | "HLOOKUP" => args.len() >= 3 && args.len() <= 4
+        _ => false
+    }
+    if !valid { return scalar_arg(.Error("#ERROR!")) }
+    if !table_shapes(args, mut work)? { return scalar_arg(.Error("#VALUE!")) }
+    if name == "INDEX" {
+        return match index_region(args) {
+            .Err(e) => scalar_arg(e)
+            .Ok((r, c, h, w)) => lookup_region(args[0], r, c, h, w, mut work, mut elements)?
+        }
+    }
+    if args[0].values.len() != 1 { return scalar_arg(.Error("#VALUE!")) }
+    if args[0].values[0] is .Error(_) { return scalar_arg(args[0].values[0]) }
+    let plan = Lookup { columns: name == "HLOOKUP" }
+    let field: u64 = 0
+    if name == "MATCH" || name == "XLOOKUP" {
+        if args[1].width > 1 && args[1].height > 1 {
+            return scalar_arg(.Error(if name == "MATCH" { "#N/A" } else { "#VALUE!" }))
+        }
+        plan.columns = args[1].width > 1
+    }
+    if name == "XLOOKUP" {
+        if args[1].height == 1 && args[2].height > 1 { plan.columns = true }
+        if (plan.columns && args[1].width != args[2].width) ||
+            (!plan.columns && args[1].height != args[2].height) { return scalar_arg(.Error("#VALUE!")) }
+        let match_arg = table_option(args, 4, .Number(0.0))
+        let .Number(mode) = match_arg else { return scalar_arg(match_arg) }
+        let search_arg = table_option(args, 5, .Number(1.0))
+        let .Number(search) = search_arg else { return scalar_arg(search_arg) }
+        if (mode != 0.0 && mode != -1.0 && mode != 1.0 && mode != 2.0) ||
+            (search != -1.0 && search != 1.0 && search != -2.0 && search != 2.0) ||
+            (mode == 2.0 && (search == 2.0 || search == -2.0)) { return scalar_arg(.Error("#VALUE!")) }
+        plan.mode = mode.to_i64()
+        plan.search = search.to_i64()
+    } else if name == "MATCH" {
+        let match_arg = table_option(args, 2, .Number(1.0))
+        let .Number(mode) = match_arg else { return scalar_arg(match_arg) }
+        if mode != 0.0 && mode != 1.0 && mode != -1.0 { return scalar_arg(.Error("#N/A")) }
+        plan.mode = if mode == 0.0 { 2 } else { -mode.to_i64() }
+        plan.search = if mode == 0.0 { 1 } else { 2 * mode.to_i64() }
+        plan.last_equal = mode != 0.0
+    } else {
+        let field_arg = table_option(args, 2, .Number(0.0))
+        let .Number(index) = field_arg else { return scalar_arg(field_arg) }
+        if index.to_u64() == 0 { return scalar_arg(.Error("#VALUE!")) }
+        let size = if plan.columns { args[1].height } else { args[1].width }
+        if index.to_u64() > size { return scalar_arg(.Error("#REF!")) }
+        field = index.to_u64() - 1
+        let range_arg = table_option(args, 3, .Bool(true))
+        let .Bool(approx) = range_arg else { return scalar_arg(range_arg) }
+        plan.mode = if approx { -1 } else { 2 }
+        plan.search = if approx { 2 } else { 1 }
+        plan.last_equal = approx
+    }
+    let pos = match lookup_position(args[1], args[0].values[0], plan, mut work)? {
+        .Err(e) => return scalar_arg(e)
+        .Ok(.None) => {
+            if name == "XLOOKUP" && args.len() > 3 {
+                if args[3].ranged { reserve_elements(mut elements, args[3].values.len())? }
+                charge(mut work, args[3].values.len())?
+                return args[3].clone()
+            }
+            return scalar_arg(.Error("#N/A"))
+        }
+        .Ok(.Some(n)) => n
+    }
+    if name == "MATCH" { return scalar_arg(.Number((pos + 1).to_f64())) }
+    if name == "XLOOKUP" {
+        if plan.columns { return lookup_region(args[2], 0, pos, args[2].height, 1, mut work, mut elements)? }
+        return lookup_region(args[2], pos, 0, 1, args[2].width, mut work, mut elements)?
+    }
+    scalar_arg(args[1].values[table_offset(args[1], plan.columns, pos, field)])
+}

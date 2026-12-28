@@ -1,0 +1,66 @@
+namespace mayotray.sheet
+
+@overflow(wrap)
+priv fn formula_hash(input: str) -> Option<u64> {
+    if !input.starts_with("=") { return .None }
+    let hash: u64 = 0xcbf29ce484222325
+    for byte in std.bytes.of_str(input) {
+        hash = (hash ^ byte.to_u64()) * 0x100000001b3
+    }
+    .Some(hash)
+}
+
+priv fn same_value(a: Value, b: Value) -> bool {
+    match a {
+        .Blank => b is .Blank
+        .Bool(x) => b is .Bool(y) && x == y
+        .Text(x) => b is .Text(y) && x == y
+        .Error(x) => b is .Error(y) && x == y
+        .Number(x) => b is .Number(y) && std.f64.to_bits(x) == std.f64.to_bits(y)
+    }
+}
+
+priv fn stored_cell(state: Snapshot, key: Addr) -> Option<view Cell> {
+    let index = std.slice.binary_search_by<Cell>(state.cells, { cell => Ord.cmp(cell_key(cell), key) }) catch {
+        std.NotFound { .. } => return .None
+    }
+    state.cells.get_view(index)
+}
+
+priv fn stored_value(state: Snapshot, key: Addr) -> Value {
+    if stored_cell(state, key) is .Some(cell) { return cell.value.clone() }
+    .Blank
+}
+
+priv fn authored_input(state: Snapshot, key: Addr) -> Option<str> {
+    if stored_cell(state, key) is .Some(cell) { return cell.input.clone() }
+    .None
+}
+
+priv fn workbook_diff(before: Snapshot, after: Snapshot, touched: Set<Addr>, restoring: bool) -> MutationDiff {
+    let keys = touched.clone()
+    for cell in before.cells { let _ = keys.insert(cell_key(cell)) }
+    for cell in after.cells { let _ = keys.insert(cell_key(cell)) }
+    let ordered = keys.items()
+    ordered.sort()
+    let inputs: Vec<Change> = []
+    let dependents: Vec<Change> = []
+    for key in ordered {
+        let input = authored_input(after, key)
+        let edited = if restoring { authored_input(before, key) != input } else { touched.contains(key) }
+        let old = stored_value(before, key)
+        let value = stored_value(after, key)
+        if !edited && same_value(old, value) { continue }
+        let hash: Option<u64> = if input is .Some(raw) { formula_hash(raw) } else { .None }
+        let change = Change {
+            sheet_id: key.sheet_id, row: key.row, col: key.col,
+            before: old, after: value, formula_hash: hash
+        }
+        if edited { inputs.push(move change) } else { dependents.push(move change) }
+    }
+    MutationDiff {
+        v: 1, base_tx: before.tx, tx: after.tx, changed_inputs: inputs, recomputed_dependents: dependents,
+        sheets_before: before.sheets.clone(), sheets_after: after.sheets.clone(),
+        names_before: before.names.clone(), names_after: after.names.clone()
+    }
+}

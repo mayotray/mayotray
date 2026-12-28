@@ -1,0 +1,85 @@
+namespace mayotray.slides
+
+pub fn fork(state: Snapshot) -> Snapshot fails { Refusal } {
+    let _ = validate(state)?
+    let next = state.clone()
+    next.tx = "0"
+    next
+}
+
+priv fn next_tx(state: Snapshot, base_tx: u64) -> str fails { Refusal } {
+    if validate(state)? != base_tx { fail .Conflict { head_tx: state.tx.clone() } }
+    if base_tx == std.u64.MAX { fail .LimitExceeded }
+    "${base_tx + 1}"
+}
+
+priv fn bind(mut slots: Vec<Slot>, slot: Slot) fails { Refusal } {
+    check_slot(slot)?
+    let i: u64 = 0
+    while i < slots.len() && (std.text.cmp(slots[i].slot_key, slot.slot_key) is .Less) { i += 1 }
+    if i == slots.len() || slots[i].slot_key != slot.slot_key {
+        if slots.len() >= MAX_SLOTS { fail .LimitExceeded }
+        slots.insert(i, slot.clone()) catch { _ => fail .InvalidRequest }
+        return
+    }
+    let old = slots[i]
+    if old.source_doc != slot.source_doc || old.source_rev.engine != slot.source_rev.engine ||
+        unsigned(old.source_rev.tx)? > unsigned(slot.source_rev.tx)? ||
+        old.source_rev.tx == slot.source_rev.tx && old != slot {
+        fail .StaleRevision { slot_key: slot.slot_key.clone() }
+    }
+    slots[i] = slot.clone()
+}
+
+priv fn slide_index(slides: Vec<Slide>, id: str) -> u64 {
+    for i in 0..slides.len() {
+        if slides[i].id == id { return i }
+    }
+    slides.len()
+}
+
+pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Mutation fails { Refusal } {
+    if edits.is_empty() { fail .InvalidRequest }
+    if edits.len() > MAX_EDITS { fail .LimitExceeded }
+    let next = state.clone()
+    next.tx = next_tx(state, base_tx)?
+    let touched: Set<str> = Set.new()
+    for edit in edits {
+        match edit {
+            .SetDeck { deck, slides } => {
+                if !touched.insert("deck") { fail .InvalidRequest }
+                next.deck = deck.clone()
+                next.slides = slides.clone()
+            }
+            .SetSlide { slide } => {
+                let i = slide_index(next.slides, slide.id)
+                if i == next.slides.len() {
+                    if i >= MAX_SLIDES { fail .LimitExceeded }
+                    next.slides.push(slide.clone())
+                } else { next.slides[i] = slide.clone() }
+            }
+            .RemoveSlide { slide_id } => {
+                let i = slide_index(next.slides, slide_id)
+                let _ = next.slides.remove(i) catch { _ => fail .InvalidRequest }
+            }
+            .Bind { slot } => {
+                if !touched.insert("slot/${slot.slot_key}") { fail .InvalidRequest }
+                bind(mut next.slots, slot)?
+            }
+            .Unbind { slot_key } => {
+                if !touched.insert("slot/$slot_key") { fail .InvalidRequest }
+                let i: u64 = 0
+                while i < next.slots.len() && next.slots[i].slot_key != slot_key { i += 1 }
+                let _ = next.slots.remove(i) catch { _ => fail .InvalidRequest }
+            }
+        }
+    }
+    Mutation { diff: diff_revisions(state, next)?, state: next }
+}
+
+pub fn transition(state: Snapshot, base_tx: u64, target: Snapshot) -> Mutation fails { Refusal } {
+    let _ = validate(target)?
+    let next = target.clone()
+    next.tx = next_tx(state, base_tx)?
+    Mutation { diff: diff_revisions(state, next)?, state: next }
+}

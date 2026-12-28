@@ -1,0 +1,218 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  abi-v1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24.22.3
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check:fast
+      - name: Install Blood and linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/427981f4d5a53da52eaa1f70b75170bd23c2de46/tools/install/install.sh -o "$RUNNER_TEMP/install-blood.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: |
+          blood --version | grep -Fx 'blood 0.0.25 (store vintage #e480e909)'
+          blood pkg fetch
+      - run: blood check && blood lint && blood test
+      - run: pnpm build && pnpm typecheck
+      - name: Verify two-path Wasm reproducibility against the release build
+        run: |
+          pnpm wasm:manifest
+          pnpm wasm:verify-repro --quick --against-manifest dist/wasm-manifest.json
+      - name: Run all suites and require zero skipped tests
+        run: |
+          pnpm test --reporter=json --outputFile.json="$RUNNER_TEMP/tests.json"
+          jq -e '.numTotalTests > 0 and .numPassedTests == .numTotalTests' "$RUNNER_TEMP/tests.json"
+      - name: Require the wander differential suite and report its timing
+        run: |
+          jq -e '
+            .testResults[]
+            | select((.name | endswith("/packages/stress-tear/test/wander.test.ts"))
+              and .status == "passed" and (.assertionResults | length == 6))
+            | {wanderWallMs: (.endTime - .startTime),
+              cases: [.assertionResults[] | {title, milliseconds: .duration}]}
+          ' "$RUNNER_TEMP/tests.json"
+      - name: Require all contract-conformance checks
+        run: |
+          for suite in blood-wasm.test.mjs boundary-codecs.test.mjs brain-history.test.ts durable.test.mjs link-seams.test.ts sdk.test.mjs tools.test.mjs wasm-manifest.test.mjs; do
+            jq -e --arg file "/packages/conformance/test/$suite" \
+              'any(.testResults[]; (.name | endswith($file)) and .status == "passed" and (.assertionResults | length > 0))' \
+              "$RUNNER_TEMP/tests.json"
+          done
+      - name: m5-t0
+        run: |
+          jq -e '[.testResults[].assertionResults[] | select(.ancestorTitles[0] == "m5-t0" and .status == "passed")] | length == 9' "$RUNNER_TEMP/tests.json"
+      - name: m5-t1
+        run: |
+          jq -e '[.testResults[].assertionResults[] | select(.ancestorTitles[0] == "m5-t1" and .status == "passed")] | length == 9' "$RUNNER_TEMP/tests.json"
+      - name: m5-t2
+        run: |
+          jq -e '[.testResults[].assertionResults[] | select(.ancestorTitles[0] == "m5-t2" and .status == "passed")] | length == 9' "$RUNNER_TEMP/tests.json"
+      - name: m5-t3
+        run: |
+          jq -e '[.testResults[].assertionResults[] | select(.ancestorTitles[0] == "m5-t3" and .status == "passed")] | length == 9' "$RUNNER_TEMP/tests.json"
+      - name: brain-durable-v1
+        run: |
+          for suite in brain-parity durable; do
+            jq -e --arg file "/packages/sheet/test/$suite.test.ts" \
+              'any(.testResults[]; (.name | endswith($file)) and .status == "passed" and (.assertionResults | length > 0))' "$RUNNER_TEMP/tests.json"
+          done
+      - name: Install packed SDK outside the workspace
+        run: |
+          mkdir "$RUNNER_TEMP/sdk"
+          pnpm -C packages/host pack --pack-destination "$RUNNER_TEMP/sdk"
+          pnpm -C packages/sheet pack --pack-destination "$RUNNER_TEMP/sdk"
+          cd "$RUNNER_TEMP/sdk"
+          npm install --offline --ignore-scripts --no-fund --no-audit ./*.tgz
+          npm install --prefix "$RUNNER_TEMP/runtimes" --ignore-scripts --no-fund --no-audit \
+            @cloudflare/workerd-linux-64@1.20261223.1 @oven/bun-linux-x64@1.4.4
+      - name: Stress host CAS and Link delivery schedules on Bun
+        run: PATH="$RUNNER_TEMP/runtimes/node_modules/@oven/bun-linux-x64/bin:$PATH" pnpm -C packages/stress-tear test:models
+      - name: Compare composed scenarios on Node and Bun
+        run: pnpm examples:verify-parity "$RUNNER_TEMP/runtimes/node_modules/@oven/bun-linux-x64/bin/bun"
+      - name: Verify packed Brain on Node, Bun and in a browser bundle
+        run: MAYOTRAY_BUN="$RUNNER_TEMP/runtimes/node_modules/@oven/bun-linux-x64/bin/bun" pnpm --filter @mayotray/brain test:packed
+      - name: Verify packed XLSX and Link on Node, Bun and in a browser bundle
+        run: MAYOTRAY_BUN="$RUNNER_TEMP/runtimes/node_modules/@oven/bun-linux-x64/bin/bun" pnpm --filter @mayotray/link test:packed
+      - name: Verify packed workflow on Node, Bun and in a browser bundle
+        run: MAYOTRAY_BUN="$RUNNER_TEMP/runtimes/node_modules/@oven/bun-linux-x64/bin/bun" pnpm --filter @mayotray/workflow test:packed
+      - name: Verify packed slides and PowerPoint on Node, Bun and in a browser bundle
+        run: MAYOTRAY_BUN="$RUNNER_TEMP/runtimes/node_modules/@oven/bun-linux-x64/bin/bun" pnpm --filter @mayotray/slides test:packed
+      - name: Verify packed policy on Node, Bun and in a browser bundle
+        run: MAYOTRAY_BUN="$RUNNER_TEMP/runtimes/node_modules/@oven/bun-linux-x64/bin/bun" pnpm --filter @mayotray/policy test:packed
+      - name: Verify packed config on Node, Bun and in a browser bundle
+        run: MAYOTRAY_BUN="$RUNNER_TEMP/runtimes/node_modules/@oven/bun-linux-x64/bin/bun" pnpm --filter @mayotray/config test:packed
+      - name: Verify packed CSV on Node, Bun, a browser bundle and Python csv
+        run: MAYOTRAY_BUN="$RUNNER_TEMP/runtimes/node_modules/@oven/bun-linux-x64/bin/bun" pnpm --filter @mayotray/conformance test:packed:csv
+      - name: Verify packed doc and Word on Node, Bun and in a browser bundle
+        run: MAYOTRAY_BUN="$RUNNER_TEMP/runtimes/node_modules/@oven/bun-linux-x64/bin/bun" pnpm --filter @mayotray/doc test:packed
+      - name: Verify packed pipeline and n8n on Node, Bun and in a browser bundle
+        run: MAYOTRAY_BUN="$RUNNER_TEMP/runtimes/node_modules/@oven/bun-linux-x64/bin/bun" pnpm --filter @mayotray/pipeline test:packed
+      - name: Verify packed emulate on Node, Bun and in a browser bundle
+        run: MAYOTRAY_BUN="$RUNNER_TEMP/runtimes/node_modules/@oven/bun-linux-x64/bin/bun" pnpm --filter @mayotray/emulate test:packed
+      - name: Verify packed CLI, inventory, ledger and search
+        env:
+          MAYOTRAY_BUN: ${{ runner.temp }}/runtimes/node_modules/@oven/bun-linux-x64/bin/bun
+          MAYOTRAY_WORKERD: ${{ runner.temp }}/runtimes/node_modules/@cloudflare/workerd-linux-64/bin/workerd
+        run: |
+          pnpm --filter @mayotray/cli --fail-if-no-match test:packed
+          pnpm --filter @mayotray/inventory --fail-if-no-match test:packed
+          pnpm --filter @mayotray/ledger --fail-if-no-match test:packed
+          pnpm --filter @mayotray/search --fail-if-no-match test:packed
+      - name: Run all four packed Sheet tiers on Node, Bun and workerd
+        run: |
+          fixtures="$PWD/packages/sheet/test/m5/fixtures"
+          cd "$RUNNER_TEMP/sdk"
+          cat > replay.mjs <<'JS'
+          import { canonical, run } from "@mayotray/host"
+          import { createWorkbook } from "@mayotray/sheet"
+          const encode = new TextEncoder()
+          const decode = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+          export async function replay(modules, corpus) {
+            const histories = corpus.trimEnd().split("\n").map(JSON.parse)
+            const replies = []
+            for (const [tier, module] of modules.entries()) {
+              const book = createWorkbook({ module })
+              const info = book.info()
+              if (info.tier !== ["tier0_calc", "tier1_table", "tier2_finance", "tier3_full"][tier] ||
+                  info.abi !== 1 || info.engine !== "mayotray.sheet/1") throw Error("Wrong packaged engine")
+              await book.create({ requestId: "create" })
+              const command = {
+                requestId: "write", baseTx: "0", ctx: histories[0].initial.request.ctx,
+                edits: ["2", "=A1*2"].map((input, i) => ({ op: "set", sheetId: 1, row: 1, col: i + 1, input })),
+              }
+              const receipt = await book.apply(command)
+              if (await book.apply(command) !== receipt) throw Error("Retry receipt drift")
+              const result = await book.read({ sheetId: 1, row: 1, col: 2, height: 1, width: 1 })
+              if (result.tx !== "1" || result.rows[0][0][1] !== "4010000000000000") throw Error("Wrong durable value")
+              function call(input, expected) {
+                const reply = decode.decode(run(module, encode.encode(canonical(input))))
+                if (reply !== canonical(expected)) throw Error(`${info.tier} ${input.op} drift`)
+                replies.push(reply)
+                return JSON.parse(reply)
+              }
+              call({ v: 1, op: "info" }, { v: 1, ok: true, value: info })
+              call({ v: 1, op: "brain.window", after: "0", through: "1" },
+                { v: 1, ok: true, value: { after: "0", through: "1", count: 1 } })
+              for (const { tier: exact, minTier, initial, prefixes } of histories) {
+                if (exact !== undefined ? exact !== tier : minTier > tier) continue
+                let { state } = call(initial.request, initial.resp).value
+                for (const { request, expected } of prefixes) {
+                  const resp = call({ ...request, state }, expected.resp)
+                  if (resp.ok) state = resp.value.state
+                  if (state.tx !== expected.headTx) throw Error("Wrong head")
+                  call({ v: 1, op: "validate", state }, { v: 1, ok: true, value: { tx: state.tx } })
+                  call({ v: 1, op: "integrity", state }, expected.integrity)
+                }
+              }
+            }
+            return replies.join("\n") + "\n"
+          }
+          JS
+          cat > packed.mjs <<'JS'
+          import { readFileSync } from "node:fs"
+          import { replay } from "./replay.mjs"
+          const modules = ["tier0_calc", "tier1_table", "tier2_finance", "tier3_full"].map(tier => {
+            const path = import.meta.resolve(`@mayotray/sheet/wasm/${tier}.wasm`)
+            return new WebAssembly.Module(readFileSync(new URL(path)))
+          })
+          process.stdout.write(await replay(modules, readFileSync("corpus.jsonl", "utf8")))
+          JS
+          bun="$RUNNER_TEMP/runtimes/node_modules/@oven/bun-linux-x64/bin/bun"
+          "$bun" build replay.mjs --target=browser --outfile=replay.js
+          cat > worker.js <<'JS'
+          import { replay } from "./replay.js"
+          import calc from "./calc.wasm"
+          import table from "./table.wasm"
+          import finance from "./finance.wasm"
+          import full from "./full.wasm"
+          import corpus from "./corpus.jsonl"
+          import expected from "./node.txt"
+          export default { async test() {
+            if (await replay([calc, table, finance, full], corpus) !== expected) throw Error("workerd ABI drift")
+          }}
+          JS
+          cat > test.capnp <<'CAPNP'
+          using Workerd = import "/workerd/workerd.capnp";
+          const config :Workerd.Config = (services = [(name = "abi", worker = (
+            compatibilityDate = "2026-12-09",
+            modules = [
+              (name = "worker.js", esModule = embed "worker.js"),
+              (name = "node.txt", text = embed "node.txt"),
+              (name = "replay.js", esModule = embed "replay.js"),
+              (name = "corpus.jsonl", text = embed "corpus.jsonl"),
+              (name = "calc.wasm", wasm = embed "node_modules/@mayotray/sheet/dist/wasm/tier0_calc.wasm"),
+              (name = "table.wasm", wasm = embed "node_modules/@mayotray/sheet/dist/wasm/tier1_table.wasm"),
+              (name = "finance.wasm", wasm = embed "node_modules/@mayotray/sheet/dist/wasm/tier2_finance.wasm"),
+              (name = "full.wasm", wasm = embed "node_modules/@mayotray/sheet/dist/wasm/tier3_full.wasm")
+            ]
+          ))]);
+          CAPNP
+          for suite in registration refinement wasm-corpus acyclic admission cancellation cycles cycle-graphs depth; do
+            echo "$suite"
+            cp "$fixtures/$suite.jsonl" corpus.jsonl
+            node packed.mjs > node.txt
+            "$bun" packed.mjs > bun.txt
+            cmp node.txt bun.txt
+            wc -lc node.txt
+            "$RUNNER_TEMP/runtimes/node_modules/@cloudflare/workerd-linux-64/bin/workerd" test test.capnp
+          done

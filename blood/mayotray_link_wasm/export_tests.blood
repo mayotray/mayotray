@@ -1,0 +1,12 @@
+namespace mayotray.link_wasm
+
+test "link wasm export reports required bytes without touching short output" {
+    let request = r#"{"op":"info","v":1}"#
+    let expected = r#"{"ok":true,"v":1,"value":{"abi":1,"engine":"mayotray.link/1","schema":1}}"#
+    let short: Vec<u8> = std.Vec.filled(expected.len() - 1, 255)
+    assert run(request, mut short) == expected.len().to_u32()
+    assert short.all { b => b == 255 }
+    let exact: Vec<u8> = std.Vec.filled(expected.len(), 255)
+    assert run(request, mut exact) == expected.len().to_u32()
+    assert std.bytes.eq(exact, expected)
+}

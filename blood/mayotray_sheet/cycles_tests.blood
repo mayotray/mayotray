@@ -1,0 +1,103 @@
+namespace mayotray.sheet
+
+priv fn probe_value(state: Snapshot, row: u32, col: u32, value: Value) -> bool {
+    same_value(stored_value(state, probe_addr(row, col)), value)
+}
+
+test "member-pin oracle: static self edge survives dormant, pinned and recovered prefixes" {
+    let one = probe_apply(probe_init()?, [probe_set(1, 1, "=IF(FALSE,A1,7)"), probe_set(1, 2, "=IFERROR(A1,42)")])?
+    assert snapshot_size(one.state)? == 502
+    let expected: Vec<Vec<Addr>> = [[probe_addr(1, 1)]]
+    assert store_integrity(Probe {}, one.state)? == expected
+    assert probe_value(one.state, 1, 1, .Number(7.0))
+    assert probe_value(one.state, 1, 2, .Number(7.0))
+    let two = probe_apply(one.state, [probe_set(1, 1, "=IFERROR(A1,7)")])?
+    assert store_integrity(Probe {}, two.state)? == expected
+    assert probe_value(two.state, 1, 1, .Error("#CIRC!"))
+    assert probe_value(two.state, 1, 2, .Number(42.0))
+    let three = probe_apply(two.state, [probe_set(1, 1, "=IF(FALSE,A1,7)")])?
+    assert store_integrity(Probe {}, three.state)? == expected
+    assert probe_value(three.state, 1, 1, .Number(7.0))
+    assert probe_value(three.state, 1, 2, .Number(7.0))
+    let four = probe_apply(three.state, [probe_set(1, 1, "=7")])?
+    assert store_integrity(Probe {}, four.state)?.is_empty()
+    assert four.diff.recomputed_dependents.is_empty()
+}
+
+test "only the active segment pins, and pending catchers see a pinned parent" {
+    let result = probe_apply(probe_init()?, [
+        probe_set(1, 4, "=IFERROR(B1,99)"), probe_set(1, 3, "=B1"),
+        probe_set(1, 2, "=IFERROR(C1,D1)"), probe_set(1, 1, "=IFERROR(B1,42)")
+    ])?
+    let expected: Vec<Vec<Addr>> = [[probe_addr(1, 2), probe_addr(1, 3), probe_addr(1, 4)]]
+    assert store_integrity(Probe {}, result.state)? == expected
+    assert probe_value(result.state, 1, 1, .Number(42.0))
+    assert probe_value(result.state, 1, 2, .Error("#CIRC!"))
+    assert probe_value(result.state, 1, 3, .Error("#CIRC!"))
+    assert probe_value(result.state, 1, 4, .Number(99.0))
+}
+
+test "metadata and SUM ranges are static edges but only row-major reads through first error can pin" {
+    let one = probe_apply(probe_init()?, [
+        probe_set(2, 1, "=SUM(A1:B2)"), probe_set(1, 2, "#N/A"), probe_set(3, 1, "=META(A3)"),
+        probe_set(1, 1, "=IFERROR(5,A1)"), probe_set(4, 1, "=SUM(B4:B5)"), probe_set(5, 2, "=A4")
+    ])?
+    let expected: Vec<Vec<Addr>> = [
+        [probe_addr(1, 1)], [probe_addr(2, 1)], [probe_addr(3, 1)], [probe_addr(4, 1), probe_addr(5, 2)]
+    ]
+    assert store_integrity(Probe {}, one.state)? == expected
+    assert probe_value(one.state, 1, 1, .Number(5.0))
+    assert probe_value(one.state, 2, 1, .Error("#N/A"))
+    assert probe_value(one.state, 3, 1, .Number(3.0))
+    assert probe_value(one.state, 4, 1, .Error("#CIRC!"))
+    let two = probe_apply(one.state, [probe_set(1, 2, "2")])?
+    assert store_integrity(Probe {}, two.state)? == expected
+    assert probe_value(two.state, 2, 1, .Error("#CIRC!"))
+}
+
+test "cross-tab conditional cycles follow numeric IDs rather than tab or edit order" {
+    let high = Addr { sheet_id: 7701, row: 1, col: 1 }
+    let one = probe_apply(probe_init()?, [
+        .AddSheet { sheet_id: 7701, name: "West" }, .AddSheet { sheet_id: 7, name: "East" },
+        .Set { sheet_id: 7701, row: 1, col: 1, input: "=Sheet1!A1" },
+        probe_set(1, 1, "=IF(B1,West!A1,9)"), probe_set(1, 2, "FALSE")
+    ])?
+    let expected: Vec<Vec<Addr>> = [[probe_addr(1, 1), high]]
+    assert store_integrity(Probe {}, one.state)? == expected
+    assert same_value(stored_value(one.state, high), .Number(9.0))
+    let two = probe_apply(one.state, [probe_set(1, 2, "TRUE")])?
+    assert probe_value(two.state, 1, 1, .Error("#CIRC!"))
+    assert same_value(stored_value(two.state, high), .Error("#CIRC!"))
+    let three = probe_apply(two.state, [probe_set(1, 2, "FALSE")])?
+    assert store_integrity(Probe {}, three.state)? == expected
+    assert same_value(stored_value(three.state, high), .Number(9.0))
+}
+
+test "1024-member continuation ring: dormant then active then broken" {
+    let edits: Vec<Edit> = []
+    for i in 1..1024 {
+        edits.push(probe_set(i.to_u32(), 1, "=A${i + 1}"))
+    }
+    edits.push(probe_set(1024, 1, "=IF(FALSE,A1,7)"))
+    edits.push(probe_set(1, 3, "=IFERROR(A1,42)"))
+    edits.push(probe_set(1, 4, "=IF(FALSE,A1,11)"))
+    let one = probe_apply(probe_init()?, edits)?
+    let groups = store_integrity(Probe {}, one.state)?
+    assert groups.len() == 1 && groups[0].len() == 1024
+    for i in 0..1024 {
+        assert groups[0][i] == probe_addr((i + 1).to_u32(), 1)
+        assert probe_value(one.state, (i + 1).to_u32(), 1, .Number(7.0))
+    }
+    let two = probe_apply(one.state, [probe_set(1024, 1, "=IF(TRUE,A1,7)")])?
+    assert store_integrity(Probe {}, two.state)? == groups
+    for i in 1..=1024 {
+        assert probe_value(two.state, i.to_u32(), 1, .Error("#CIRC!"))
+    }
+    assert probe_value(two.state, 1, 3, .Number(42.0))
+    assert probe_value(two.state, 1, 4, .Number(11.0))
+    assert two.diff.recomputed_dependents.len() == 1024
+    let three = probe_apply(two.state, [probe_set(1024, 1, "8")])?
+    assert store_integrity(Probe {}, three.state)?.is_empty()
+    assert probe_value(three.state, 1, 1, .Number(8.0))
+    assert probe_value(three.state, 1, 3, .Number(8.0))
+}

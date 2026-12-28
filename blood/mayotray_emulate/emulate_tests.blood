@@ -1,0 +1,94 @@
+namespace mayotray.emulate
+
+priv fn context(clock: str = "0") -> Context {
+    Context { clock_ms: clock.clone(), seed: "0", time_zone: "UTC", tz_version: "2026e" }
+}
+
+priv fn demo() -> Blueprint {
+    Blueprint { services: [Service {
+        id: "demo", version: 1, collections: [], sequences: ["serial"], inputs: ["amount"], ttl_ms: 10,
+        subscriptions: [Subscription { id: "hook", events: ["paid"], target: "sink" }],
+        routes: [Route {
+            id: "pay", method: "POST", path: "/pay/:id", idempotent: true,
+            steps: [
+                Step { op: "increment", sequence: "serial" },
+                Step { op: "emit", event: "paid", fields: [Term { key: "total", source: "input.amount" }] },
+                Step { op: "respond", fields: [Term { key: "serial", source: "seq.serial" }] }
+            ]
+        }]
+    }] }
+}
+
+priv fn pay(path: str = "/pay/a") -> Edit {
+    .Request { request: HttpRequest {
+        service: "demo", method: "POST", path: path.clone(), headers: [Pair { key: "Idempotency-Key", value: "abc" }]
+    } }
+}
+
+priv fn start() -> Snapshot fails { Refusal } {
+    init(context(), demo(), Seed { inputs: [Binding {
+        service: "demo", name: "amount", value: .I64Decimal { value: "9223372036854775807" }
+    }] })?
+}
+
+test "request replay and conflict preserve bytes until the explicit expiry boundary" {
+    let state = start()?
+    let result = preview(state, context(), [pay()])?
+    assert result.state == apply(state, 0, context(), [pay()])?.state
+    assert result.events[0].payload[0].value == state.world.inputs[0].value
+    assert result.audit.is_empty() && result.response.status == 200
+    let hit = apply(result.state, 1, context("9"), [pay()])?
+    assert hit.response == result.response && hit.state == result.state && hit.events.is_empty()
+    assert hit.diff.changed_inputs.is_empty() && hit.diff.recomputed_dependents.is_empty()
+    let conflict = apply(hit.state, 1, context("9"), [pay("/pay/b")])?
+    assert conflict.response.status == 409 && conflict.state == result.state
+    let after = apply(hit.state, 1, context("10"), [pay("/pay/b")])?
+    assert after.events[0].id == "evt_2" && after.state.world.sequences[0].value == "2"
+    assert validate(after.state)? == 2
+}
+
+test "error bindings fail after speculative increment without leaking a single effect" {
+    let bound_state = apply(start()?, 0, context(), [.BindInput {
+        service: "demo", name: "amount", value: .ErrorCode { value: "#DIV/0!" }
+    }])?.state.clone()
+    assert audit(bound_state)?[0].code == "InputError"
+    let denied = apply(bound_state, 1, context(), [pay()])?
+    assert denied.response.error == "InputError" && denied.events.is_empty()
+    assert denied.state == bound_state && denied.state.world.sequences.is_empty()
+    assert impact(bound_state, "input/demo/amount")?.subscriptions == ["hook"]
+}
+
+test "refuse ambiguous paths and duplicate bindings before evaluation" {
+    let state = start()?
+    for path in ["/pay/.", "/pay/..", "/pay/%2f", "/pay//a", "/pay/a?", "/pay/a/", "/pay/a\\b"] {
+        let result = apply(state, 0, context(), [pay(path)])?
+        assert result.response.status == 400 && result.state == state
+    }
+    let bad = state.clone()
+    bad.blueprint.services[0].routes.push(state.blueprint.services[0].routes[0].clone())
+    assert audit(bad)?.len() == 2
+    assert (try validate(bad)).is_err()
+    assert (try init(context(), demo(), Seed { sequences: [Counter { service: "demo", name: "wrong", value: "1" }] })).is_err()
+}
+
+test "sequence overflow, stale tx and forged delivery results are refused" {
+    let state = start()?
+    state.world.sequences.push(Counter { service: "demo", name: "serial", value: "9223372036854775807" })
+    let failed = apply(state, 0, context(), [pay()])?
+    assert failed.response.error == "SequenceOverflow" && failed.state == state
+    assert (try apply(state, 1, context(), [pay()])).err() is .Some(.Conflict { head_tx: "0" })
+    let sent = apply(start()?, 0, context(), [pay()])?
+    let bad = sent.state.clone()
+    bad.world.deliveries[0].target = "other"
+    assert (try validate(bad)).is_err()
+    let reset = apply(sent.state, 1, context(), [.Reset { seed: .None }])?
+    assert reset.state.world.outbox.is_empty() && reset.state.tx == "2"
+    assert transition(reset.state, 2, sent.state)?.state.tx == "3"
+}
+
+test "strict ABI dispatch bounds and rejects duplicate keys" {
+    assert dispatch(r#"{"op":"info","v":1,"kind":"primitive"}"#).contains("InvalidRequest")
+    assert dispatch(r#"{"op":"info","v":1,"\u0076":1}"#).contains("InvalidRequest")
+    assert dispatch(r#"{"op":"info","v":2}"#).contains("UnsupportedVersion")
+    assert dispatch(r#"{"op":"info","v":1,"x":[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]}"#).contains("LimitExceeded")
+}

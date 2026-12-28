@@ -1,0 +1,229 @@
+namespace mayotray.search
+
+priv const SCORE_SCALE: u64 = 1000000
+priv const LOG_SCALE: u64 = 1000000000
+priv const LN_TWO: u64 = 693147180
+priv const PHRASE_BOOST: u64 = 250000
+priv const MAX_HIGHLIGHTS: u64 = 16384
+
+priv struct Term { key: str, chars: u64, positions: u64, active: bool }
+
+priv struct Terms { words: Vec<Term>, count: u64, active: u64, prefix: bool }
+
+priv fn is_stopped(stop_words: Vec<str>, key: str) -> bool {
+    let low: u64 = 0
+    let high = stop_words.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        match std.text.cmp(stop_words[mid], key) {
+            .Less => { low = mid + 1 }
+            .Greater => { high = mid }
+            .Equal => return true
+        }
+    }
+    false
+}
+
+priv fn make_terms(spec: Query, stop_words: Vec<str>) -> Terms fails { Refusal } {
+    if spec.text.len() > 1024 { fail .LimitExceeded }
+    let terms = Terms { words: [], count: 0, active: 0, prefix: spec.mode is .Prefix }
+    let cursor = Scanner {}
+    while next_token(spec.text, mut cursor) is .Some(token) {
+        if terms.count >= MAX_QUERY_TERMS { fail .LimitExceeded }
+        let bit: u64 = 1u64 << terms.count
+        terms.count += 1
+        let at: u64 = 0
+        while at < terms.words.len() && terms.words[at].key != token.key { at += 1 }
+        if at < terms.words.len() {
+            terms.words[at].positions |= bit
+            if terms.words[at].active { terms.active += 1 }
+        } else {
+            let active = !is_stopped(stop_words, token.key)
+            if active { terms.active += 1 }
+            terms.words.push(Term { key: token.key.clone(), chars: token.char_end - token.char_start, positions: bit, active })
+        }
+    }
+    terms
+}
+
+priv fn matches_term(token: Token, term: Term, prefix: bool) -> bool {
+    if prefix && term.active { token.key.starts_with(term.key) } else { token.key == term.key }
+}
+
+priv struct FieldStats { length: u64, frequency: Vec<u64>, phrase: bool }
+
+priv fn field_stats(text: str, terms: Terms, stop_words: Vec<str>) -> FieldStats {
+    let stats = FieldStats { length: 0, frequency: Vec.filled(terms.words.len(), 0u64), phrase: false }
+    let cursor = Scanner {}
+    let positions: u64 = 0
+    let last: u64 = 1u64 << (terms.count - 1)
+    while next_token(text, mut cursor) is .Some(token) {
+        let stopped = is_stopped(stop_words, token.key)
+        if !stopped { stats.length += 1 }
+        let mask: u64 = 0
+        for i in 0..terms.words.len() {
+            let term = terms.words[i]
+            if term.active && stopped { continue }
+            if matches_term(token, term, terms.prefix) {
+                mask |= term.positions
+                if term.active { stats.frequency[i] += 1 }
+            }
+        }
+        positions = ((positions << 1u64) | 1u64) & mask
+        if terms.active > 1 && (positions & last) != 0 { stats.phrase = true }
+    }
+    stats
+}
+
+priv struct MatchStats { at: u64, title: FieldStats, body: FieldStats, tags: FieldStats }
+@derive(Copy)
+priv struct FieldLengths { title: u64 = 0, body: u64 = 0, tags: u64 = 0 }
+@derive(Copy)
+priv struct Ranked { at: u64, score: u64 }
+
+priv fn compare_hits(left: Ranked, right: Ranked) -> Ordering {
+    if left.score != right.score { return if left.score > right.score { .Less } else { .Greater } }
+    if left.at < right.at { .Less } else if left.at > right.at { .Greater } else { .Equal }
+}
+
+priv fn inverse_frequency(documents: u64, frequency: u64) -> u64 {
+    let numerator = 2 * (documents + 1)
+    let denominator = 2 * frequency + 1
+    let shifts: u64 = 0
+    while numerator >= 2 * denominator {
+        denominator *= 2
+        shifts += 1
+    }
+    let z = (numerator - denominator) * LOG_SCALE / (numerator + denominator)
+    let square = z * z / LOG_SCALE
+    let power = z
+    let sum: u64 = 0
+    for i in 0..10 {
+        sum += power / (2 * i + 1)
+        power = power * square / LOG_SCALE
+    }
+    (shifts * LN_TWO + 2 * sum) / (LOG_SCALE / SCORE_SCALE)
+}
+
+priv fn field_score(field: FieldStats, idf: Vec<u64>, length_sum: u64, count: u64, weight: u32) -> u64 {
+    let score = if field.phrase { PHRASE_BOOST } else { 0u64 }
+    for i in 0..idf.len() {
+        let tf = field.frequency[i]
+        if tf != 0 {
+            let normal = 10 * tf * length_sum + 3 * length_sum + 9 * field.length * count
+            score += idf[i] * 22 * tf * length_sum / normal
+        }
+    }
+    score * weight.to_u64()
+}
+
+priv fn may_match(spec: Query, document: Document) -> bool {
+    if spec.filter is .Some(filter) { matches_filter(document.facets, filter) } else { true }
+}
+
+priv fn rank(state: Snapshot, spec: Query, terms: Terms) -> Vec<Ranked> {
+    let hits: Vec<Ranked> = []
+    let documents = state.search_documents
+    if terms.active == 0 {
+        if terms.count != 0 { return hits }
+        for at in 0..documents.len() {
+            if may_match(spec, documents[at]) { hits.push(Ranked { at, score: 0 }) }
+        }
+        return hits
+    }
+    let frequency = Vec.filled(terms.words.len(), 0u64)
+    let lengths = FieldLengths {}
+    let candidates: Vec<MatchStats> = []
+    let config = state.search_config
+    for at in 0..documents.len() {
+        let document = documents[at]
+        let title = field_stats(document.title, terms, config.stop_words)
+        let body = field_stats(document.body, terms, config.stop_words)
+        let tags = field_stats(document.tags, terms, config.stop_words)
+        lengths.title += title.length
+        lengths.body += body.length
+        lengths.tags += tags.length
+        let found = false
+        for i in 0..terms.words.len() {
+            if title.frequency[i] != 0 || body.frequency[i] != 0 || tags.frequency[i] != 0 {
+                frequency[i] += 1
+                found = true
+            }
+        }
+        if found && may_match(spec, document) { candidates.push(MatchStats { at, title, body, tags }) }
+    }
+    let idf: Vec<u64> = []
+    for count in frequency { idf.push(inverse_frequency(documents.len(), count)) }
+    for stats in candidates {
+        let score = field_score(stats.title, idf, lengths.title, documents.len(), config.weights.title)
+            + field_score(stats.body, idf, lengths.body, documents.len(), config.weights.body)
+            + field_score(stats.tags, idf, lengths.tags, documents.len(), config.weights.tags)
+        hits.push(Ranked { at: stats.at, score })
+    }
+    hits.sort_by(compare_hits)
+    hits
+}
+
+priv fn highlight_field(text: str, field: Field, terms: Terms, stop_words: Vec<str>,
+    mut result: Vec<Highlight>, mut budget: u64) fails { Refusal } {
+    let cursor = Scanner {}
+    while next_token(text, mut cursor) is .Some(token) {
+        if is_stopped(stop_words, token.key) { continue }
+        let chars: u64 = 0
+        for term in terms.words {
+            if term.active && term.chars > chars && matches_term(token, term, terms.prefix) { chars = term.chars }
+        }
+        if chars == 0 { continue }
+        if budget == 0 { fail .LimitExceeded }
+        budget -= 1
+        let byte_end = token.byte_end
+        if chars < token.char_end - token.char_start {
+            byte_end = token.byte_start
+            for _i in 0..chars { byte_end += std.text.decode_char(text, byte_end).len }
+        }
+        result.push(Highlight { byte_end, byte_start: token.byte_start, char_end: token.char_start + chars,
+            char_start: token.char_start, field })
+    }
+}
+
+pub fn query(state: Snapshot, spec: Query) -> Results fails { Refusal } {
+    let _ = validate(state)?
+    if spec.limit > 100 || spec.facets.len() > MAX_FACETS { fail .LimitExceeded }
+    let names = spec.facets.clone()
+    names.sort()
+    let previous = ""
+    for name in names {
+        check_key(name)?
+        if name == previous { fail .InvalidRequest }
+        previous = name.clone()
+    }
+    if spec.filter is .Some(filter) {
+        let nodes: u64 = 0
+        check_filter(filter, 1, mut nodes)?
+    }
+    let terms = make_terms(spec, state.search_config.stop_words)?
+    let ranked = rank(state, spec, terms)
+    let hits: Vec<Hit> = []
+    let budget = MAX_HIGHLIGHTS
+    let start = std.num.min(spec.offset.to_u64(), ranked.len())
+    let end = std.num.min(start + spec.limit.to_u64(), ranked.len())
+    let documents = state.search_documents
+    for i in start..end {
+        let entry = ranked[i]
+        let document = documents[entry.at]
+        let highlights: Vec<Highlight> = []
+        if terms.active != 0 {
+            let stop_words = state.search_config.stop_words
+            highlight_field(document.title, .Title, terms, stop_words, mut highlights, mut budget)?
+            highlight_field(document.body, .Body, terms, stop_words, mut highlights, mut budget)?
+            highlight_field(document.tags, .Tags, terms, stop_words, mut highlights, mut budget)?
+        }
+        hits.push(Hit { id: document.id.clone(), highlights, score: entry.score })
+    }
+    let facets: Vec<FacetCounts> = []
+    for name in move names {
+        let buckets = facet_buckets(documents, ranked, name)
+        facets.push(FacetCounts { buckets, name })
+    }
+    Results { facets, hits, total: ranked.len(), tx: state.tx.clone() }
+}

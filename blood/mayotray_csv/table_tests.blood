@@ -1,0 +1,104 @@
+namespace mayotray.csv
+
+priv const TABLE_CTX: str = r#"{"clockMs":"-1","seed":"9007199254740993","timeZone":"UTC","tzVersion":"2026e"}"#
+
+test "CSV column scale is optional and column options are closed" {
+    let plain = std.json.decode<Column>(r#"{"kind":"text","name":"memo"}"#)?
+    assert plain.scale == 0
+    assert (try std.json.decode<Column>(r#"{"kind":"text","name":"memo","extra":1}"#)).is_err()
+}
+
+test "Table CSV stores sparse native values and restores the declared order without floating point" {
+    let schema: Vec<Column> = [
+        Column { name: "units", kind: "int64" },
+        Column { name: "cents", kind: "decimal", scale: 2 },
+        Column { name: "posted", kind: "date" },
+        Column { name: "ok", kind: "bool" },
+        Column { name: "stamp", kind: "timestamp" },
+        Column { name: "memo", kind: "text" }
+    ]
+    let rows: Vec<Vec<str>> = [
+        ["units", "cents", "posted", "ok", "stamp", "memo"],
+        ["9007199254740993", "-92233720368547758.08", "2024-02-29", "true", "2024-02-29T04:05:06.123456+01:00", "a,b"],
+        ["-9223372036854775808", "0.01", "", "false", "", ""]
+    ]
+    let raw = import_table(rows, TABLE_CTX, "sales", true, schema)?
+    let state = mayotray.table.decode_snapshot(raw)?
+    assert state.tx == 0
+    assert state.ctx.seed == 9007199254740993
+    assert mayotray.table.encode_snapshot(state)? == raw
+    let table = state.tables[0]
+    assert table.name == "sales"
+    assert table.rows[0].cells[0].column == "cents"
+    assert table.rows[0].cells[0].value == .Int64(std.i64.MIN)
+    assert table.rows[0].cells[5].value == .Int64(9007199254740993)
+    assert table.rows[1].cells.len() == 3
+    let grid = export_table(raw, "sales", true, schema, false)?
+    assert grid.losses.is_empty()
+    assert grid.rows == rows
+    assert import_table(grid.rows, TABLE_CTX, "sales", true, schema)? == raw
+}
+
+test "Table CSV headerless rows stay in source order even beyond nine records" {
+    let rows: Vec<Vec<str>> = []
+    for n in 1..=12 { rows.push(["$n", "000$n"]) }
+    let raw = import_table(rows, TABLE_CTX, "t", false, [])?
+    let grid = export_table(raw, "", true, [], false)?
+    assert grid.rows[0] == ["C1", "C2"]
+    assert grid.rows[10] == ["10", "00010"]
+    assert export_table(raw, "", false, [], false)?.rows == rows
+    let wide: Vec<Vec<str>> = [["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"]]
+    let wide_state = import_table(wide, TABLE_CTX, "t", false, [])?
+    assert export_table(wide_state, "", false, [], false)?.rows == wide
+}
+
+test "Table CSV rejects invalid values even at the signed limits" {
+    for (kind, value) in [
+        ("int64", "9223372036854775808"), ("int64", "1.0"), ("decimal", "0.001"),
+        ("decimal", "-92233720368547758.09"), ("decimal", "92233720368547758.08"),
+        ("bool", "yes"), ("date", "2023-02-29"), ("timestamp", "2024-02-29T12:00:00")
+    ] {
+        let scale: u32 = if kind == "decimal" { 2 } else { 0 }
+        let schema: Vec<Column> = [Column { name: "x", kind: kind.clone(), scale }]
+        let result = try import_table([["x"], [value.clone()]], TABLE_CTX, "t", true, schema)
+        let .Err(reason) = result else { fail invalid("ExpectedRefusal") }
+        assert reason.code == "InvalidValue"
+        assert reason.location == "R2C1"
+    }
+}
+
+test "Table CSV refuses mismatched or duplicate declarations, bad contexts and unvalidated native state" {
+    let rows: Vec<Vec<str>> = [["a", "b"]]
+    let a = Column { name: "a", kind: "text" }
+    assert (try import_table(rows, TABLE_CTX, "t", true, [a.clone()])).is_err()
+    assert (try import_table(rows, TABLE_CTX, "t", false, [a.clone(), a.clone()])).is_err()
+    assert (try import_table(rows, TABLE_CTX, "t", true, [a.clone(), a.clone()])).is_err()
+    assert (try import_table(rows, TABLE_CTX, "not valid", true, [])).is_err()
+    assert (try import_table(rows, TABLE_CTX.replace("UTC", "GMT"), "t", true, [])).is_err()
+    assert (try import_table([["a"]], TABLE_CTX, "t", true, [Column { name: "a", kind: "decimal", scale: 29 }])).is_err()
+    assert (try import_table([["a"]], TABLE_CTX, "t", true, [Column { name: "a", kind: "text", scale: 1 }])).is_err()
+    let raw = import_table(rows, TABLE_CTX, "t", true, [])?
+    assert (try export_table(raw, "other", true, [], true)).is_err()
+    assert (try export_table(raw, "", true, [a.clone(), a.clone()], true)).is_err()
+    assert (try export_table(raw.replace("mayotray.table/1", "mayotray.table/2"), "", true, [], true)).is_err()
+    assert (try export_table(raw.replace(r#""b""#, r#""a""#), "", true, [], true)).is_err()
+}
+
+test "Table CSV discloses projections and dropped metadata separately" {
+    let raw = import_table([["x"], ["value"]], TABLE_CTX, "a", true, [])?
+    let state = mayotray.table.decode_snapshot(raw)?
+    state.tables[0].columns[0].unique = true
+    state.tables[0].rows[0].id = "order"
+    state.tables[0].rows[0].cells[0].value = .Text("")
+    state.tables.push(mayotray.table.Table { name: "b", columns: [], rows: [], views: [] })
+    let changed = mayotray.table.encode_snapshot(state)?
+    assert (try export_table(changed, "", true, [], false)).is_err()
+    let grid = export_table(changed, "a", true, [], true)?
+    assert grid.losses.len() == 4
+    assert grid.losses[0].code == "AdditionalTable"
+    assert grid.losses[0].location == "b"
+    assert grid.losses[1].code == "ColumnConstraints"
+    assert grid.losses[2].code == "RowIdentity"
+    assert grid.losses[3].code == "EmptyText"
+    assert grid.losses[3].location == "a.order.x"
+}

@@ -1,0 +1,19 @@
+namespace mayotray.sheet
+
+priv fn logical_function(name: str, args: Vec<Arg>) -> Arg {
+    if args.is_empty() || name == "NOT" && args.len() != 1 { return scalar_arg(.Error("#ERROR!")) }
+    let result = name == "AND"
+    let any = false
+    for arg in args {
+        for v in arg.values {
+            if name != "NOT" && (arg.ranged || arg.reference.is_some()) && v is .Blank | .Text(_) { continue }
+            let flag = to_bool(v)
+            let .Bool(b) = flag else { return scalar_arg(flag) }
+            if name == "NOT" { return scalar_arg(.Bool(!b)) }
+            any = true
+            if name == "AND" { result = result && b } else { result = result || b }
+        }
+    }
+    if !any { return scalar_arg(.Error("#VALUE!")) }
+    scalar_arg(.Bool(result))
+}

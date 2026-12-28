@@ -1,0 +1,89 @@
+namespace mayotray.csv
+
+priv const SHEET_CTX: str = r#"{"clockMs":"-1","seed":"9007199254740993","timeZone":"UTC","tzVersion":"2026e"}"#
+
+test "sheet imports inert sparse text at one-based coordinates and keeps the grid extent" {
+    let rows: Vec<Vec<str>> = [
+        ["id", "", "note", ""],
+        ["001", "TRUE", "=1/0", ""],
+        ["'quoted", "#DIV/0!", "水\r\n茶", ""],
+        ["", "", "", ""]
+    ]
+    let raw = import_sheet(rows, SHEET_CTX, "Raw data")?
+    let book = sheet_snapshot(raw)?
+    assert mayotray.sheet.validate(book)? == 0
+    assert book.cells.len() == 9
+    assert book.cells[1].row == 1 && book.cells[1].col == 3
+    assert book.cells[4].input == .Some("'=1/0")
+    assert book.cells[4].value is .Text("=1/0")
+    assert book.cells[8].row == 4 && book.cells[8].col == 4
+    assert book.ctx.seed == 9007199254740993
+    assert export_sheet(raw, "Raw data", false)?.rows == rows
+    assert export_sheet(raw, "", false)?.losses.is_empty()
+    assert (try export_sheet(raw, "Missing", true)).is_err()
+    assert sheet_snapshot(import_sheet([[""]], SHEET_CTX, "Sheet1")?)?.cells.is_empty()
+}
+
+test "sheet import checks context, native title, shape and sparse snapshot size" {
+    assert (try import_sheet([["x"]], SHEET_CTX.replace("-1", "-0"), "Sheet1")).is_err()
+    for name in ["", "Bad/Name", "12345678901234567890123456789012"] {
+        assert (try import_sheet([["x"]], SHEET_CTX, name)).is_err()
+    }
+    assert (try import_sheet([], SHEET_CTX, "Sheet1")).is_err()
+    assert (try import_sheet([["a"], []], SHEET_CTX, "Sheet1")).is_err()
+    assert (try import_sheet([Vec.filled<str>(MAX_COLS + 1, "")], SHEET_CTX, "Sheet1")).is_err()
+    let dense = Vec.filled<Vec<str>>(128, Vec.filled<str>(256, "x"))
+    assert (try import_sheet(dense, SHEET_CTX, "Sheet1")) is .Err(Error { code: "LimitExceeded", .. })
+}
+
+test "sheet refuses invalid tags, mismatched literals, coordinates and excessive rectangles before export" {
+    let raw = import_sheet([["x"]], SHEET_CTX, "Data")?
+    for bad in [
+        raw.replace(r#""tx":"0""#, r#""tx":"00""#),
+        raw.replace(r#""row":1"#, r#""row":0"#),
+        raw.replace(r#""row":1"#, r#""row":4294967295"#),
+        raw.replace(r#""col":1"#, r#""col":4294967296"#),
+        raw.replace(r#""anchor":null,"#, ""),
+        raw.replace(r#"["text","x"]"#, r#"["text","bad"]"#),
+        raw.replace(r#"["text","x"]"#, r#"["number","abc"]"#),
+        raw.replace(r#"["text","x"]"#, r#"["blank",false]"#),
+        raw.replace(r#"["text","x"]"#, r#"["text","x","extra"]"#),
+        raw.replace(r#""col":1"#, r#""col":256"#).replace(r#""row":1"#, r#""row":129"#)
+    ] { assert (try export_sheet(bad, "", true)).is_err() }
+}
+
+test "sheet export reports both a lost formula and a tagged error without publishing the error as text" {
+    let raw = import_sheet([["x"]], SHEET_CTX, "Data")?
+    let bad = raw.replace("'x", "=1/0").replace("literal", "formula").replace(r#"["text","x"]"#, r##"["error","#DIV/0!"]"##)
+    assert (try export_sheet(bad, "", false)) is .Err(Error { code: "FormulaCache", .. })
+    let partial = export_sheet(bad, "", true)?
+    assert partial.rows[0][0] == ""
+    assert partial.losses.len() == 2
+    assert partial.losses[0].code == "FormulaCache"
+    assert partial.losses[1].code == "CellError"
+    assert partial.losses[1].detail.contains("#DIV/0!")
+    assert partial.losses[1].location == "sheet:1/R1C1"
+    let numeric = bad.replace(r##"["error","#DIV/0!"]"##, r#"["number","8000000000000000"]"#)
+    assert export_sheet(numeric, "", true)?.rows[0][0] == "-0"
+    assert (try export_sheet(numeric.replace("8000000000000000", "7ff0000000000000"), "", true)).is_err()
+}
+
+test "sheet validates a higher-tier spill without evaluating or trusting the formula" {
+    let ctx = std.json.decode<mayotray.sheet.JsonContext>(SHEET_CTX)?.decode()?
+    let book = mayotray.sheet.init([mayotray.sheet.Name { name: "Rate", formula: "=2" }], ctx)?
+    let edits: Vec<mayotray.sheet.Edit> = [
+        .Set { sheet_id: 1, row: 1, col: 1, input: "={1,2}" },
+        .AddSheet { sheet_id: 9, name: "Other" }
+    ]
+    let state = std.json.encode(mayotray.sheet.json_state(mayotray.sheet.apply(book, 0, ctx, edits)?.state))
+    let raw = std.text.from_utf8_slice(std.json.Cursor.new(state).field("state")?.raw()?)?.replace("={1,2}", "=SEQUENCE(1,2)")
+    assert (try export_sheet(raw, "", false)) is .Err(Error { code: "OmittedSheet", .. })
+    let grid = export_sheet(raw, "", true)?
+    assert grid.rows[0][0] == "1" && grid.rows[0][1] == "2"
+    assert grid.losses.len() == 4
+    assert grid.losses[0].location == "sheet:9"
+    assert grid.losses[1].location == "name:Rate"
+    assert grid.losses[2].code == "Spill"
+    assert grid.losses[3].code == "FormulaCache"
+    assert (try export_sheet(raw.replace(r#""width":2"#, r#""width":4294967295"#), "", true)).is_err()
+}

@@ -1,0 +1,114 @@
+namespace mayotray.sheet
+
+priv fn spill_key(spill: Spill) -> Addr {
+    Addr { sheet_id: spill.sheet_id, row: spill.row, col: spill.col }
+}
+
+priv fn footprint_size(spill: Spill) -> u64 {
+    spill.height.to_u64() * spill.width.to_u64()
+}
+
+priv fn footprint_cell(spill: Spill, index: u64) -> Addr {
+    Addr {
+        sheet_id: spill.sheet_id,
+        row: spill.row + (index / spill.width.to_u64()).to_u32(),
+        col: spill.col + (index % spill.width.to_u64()).to_u32()
+    }
+}
+
+priv fn validate_spills(state: Snapshot) fails { Refusal } {
+    let rectangles: Map<Addr, Spill> = Map.new()
+    let children: u64 = 0
+    for i in 0..state.spills.len() {
+        let spill = state.spills[i]
+        let anchor = spill_key(spill)
+        if !in_grid(anchor, spill.height, spill.width) ||
+            (i > 0 && spill_key(state.spills[i - 1]) >= anchor) { fail .InvalidRequest }
+        let .Some(cell) = stored_cell(state, anchor) else { fail .InvalidRequest }
+        if cell.kind != .Formula { fail .InvalidRequest }
+        rectangles.insert(anchor, spill)
+        children += footprint_size(spill) - 1
+        if children > state.cells.len() { fail .InvalidRequest }
+    }
+    for cell in state.cells {
+        if cell.anchor is .Some(anchor) {
+            let .Some(spill) = rectangles.lookup(anchor) else { fail .InvalidRequest }
+            if children == 0 || cell.sheet_id != anchor.sheet_id ||
+                cell.row < anchor.row || cell.row - anchor.row >= spill.height ||
+                cell.col < anchor.col || cell.col - anchor.col >= spill.width { fail .InvalidRequest }
+            children -= 1
+        }
+    }
+    if children != 0 { fail .InvalidRequest }
+}
+
+priv struct Footprints {
+    rectangles: Map<Addr, Spill>
+    spills: Vec<Spill>
+    owners: Map<Addr, Addr>
+}
+
+priv fn reserve_spill<P>(mut layout: Footprints, sources: Map<Addr, Source<P>>, spill: Spill, mut work: u64) fails { Refusal } {
+    let anchor = spill_key(spill)
+    if !sources.contains(anchor) || !in_grid(anchor, spill.height, spill.width) { return }
+    let size = footprint_size(spill)
+    spend_work(mut work, size)?
+    for i in 1..size {
+        let key = footprint_cell(spill, i)
+        if sources.contains(key) || layout.owners.contains(key) { return }
+    }
+    layout.rectangles.insert(anchor, spill)
+    for i in 1..size {
+        layout.owners.insert(footprint_cell(spill, i), anchor)
+    }
+}
+
+priv fn allocate_spills<P>(
+    sources: Map<Addr, Source<P>>, prior: Vec<Spill>, candidates: Map<Addr, Spill>, mut work: u64
+) -> Footprints fails { Refusal } {
+    let layout = Footprints { rectangles: Map.new(), owners: Map.new(), spills: [] }
+    let held: Set<Addr> = Set.new()
+    for original in prior {
+        let key = spill_key(original)
+        if candidates.lookup(key) is .Some(spill) {
+            let _ = held.insert(key)
+            reserve_spill(mut layout, sources, spill, mut work)?
+        }
+    }
+    let keys = candidates.keys()
+    keys.sort()
+    for key in keys {
+        if !held.contains(key) && candidates.lookup(key) is .Some(spill) {
+            reserve_spill(mut layout, sources, spill, mut work)?
+        }
+    }
+    layout.spills = layout.rectangles.values()
+    layout.spills.sort_by { a, b => Ord.cmp(spill_key(a), spill_key(b)) }
+    layout
+}
+
+priv fn publish_value(mut calc: Calculation, key: Addr, value: Value) fails { Refusal } {
+    check_stored_value(value)?
+    spend_work(mut calc.value_budget, stored_value_size(value))?
+    calc.values.insert(key, value.clone())
+}
+
+priv fn publish_output(mut calc: Calculation, key: Addr, output: Output, layout: Footprints, mut work: u64) fails { Refusal } {
+    match output {
+        .Scalar(value) => publish_value(mut calc, key, value)?
+        .Array { height, width, values } => {
+            let spill = Spill { sheet_id: key.sheet_id, row: key.row, col: key.col, height, width }
+            if values.len() != footprint_size(spill) || values.is_empty() { fail .InvalidRequest }
+            if values.len() > 100000 { fail .LimitExceeded { edit_index: .None } }
+            spend_work(mut work, values.len())?
+            calc.candidates.insert(key, spill)
+            if layout.rectangles.lookup(key) != .Some(spill) {
+                calc.values.insert(key, .Error("#SPILL!"))
+                return
+            }
+            for i in 0..values.len() {
+                publish_value(mut calc, footprint_cell(spill, i), values[i])?
+            }
+        }
+    }
+}

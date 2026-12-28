@@ -1,0 +1,200 @@
+namespace mayotray.sheet
+
+priv fn stats_array_error(a: Arg, err: str) -> Value {
+    if a.reference.is_some() { .Error(err.clone()) } else { .Error("#VALUE!") }
+}
+
+priv fn stats_flat(name: str, a: Arg, mut xs: Vec<f64>, mut work: u64) -> Option<Value> fails { Refusal } {
+    charge(mut work, a.values.len())?
+    if !a.ranged {
+        let v = a.values[0]
+        if name == "LARGE" || name == "SMALL" {
+            if v is .Error(_) { return .Some(v.clone()) }
+            if v is .Blank { return .Some(.Error("#N/IMPL!")) }
+            if a.reference.is_some() { return .Some(.Error("#NUM!")) }
+            let value = to_number(v)
+            let .Number(x) = value else { return .Some(value) }
+            xs.push(x)
+            return .None
+        }
+        if name.starts_with("RANK") {
+            let .Bool(b) = v else { return .Some(.Error("#N/IMPL!")) }
+            if a.reference.is_some() { return .Some(.Error("#NUM!")) }
+            xs.push(if b { 1.0 } else { 0.0 })
+            return .None
+        }
+        if !(v is .Number(_)) {
+            if name.starts_with("MODE") { return .None }
+            if v is .Blank && name != "PROB" && name != "TRIMMEAN" { return .None }
+            return .Some(.Error("#VALUE!"))
+        }
+    }
+    for v in a.values {
+        if v is .Error(e) { return .Some(stats_array_error(a, e)) }
+        if v is .Number(x) {
+            if xs.len() == ARRAY_ELEMENT_LIMIT { fail .LimitExceeded(.None) }
+            xs.push(x)
+        }
+    }
+    .None
+}
+
+priv fn stats_mode(name: str, args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    let xs: Vec<f64> = []
+    for a in args {
+        if stats_flat(name, a, mut xs, mut work)? is .Some(err) { return scalar_arg(err) }
+    }
+    charge(mut work, xs.len())?
+    let counts: Map<u64, u64> = Map.new()
+    let highest: u64 = 0
+    for x in xs {
+        let key = x.to_bits()
+        let count = (counts.lookup(key) ?? 0) + 1
+        counts.insert(key, count)
+        highest = std.num.max(highest, count)
+    }
+    if highest < 2 { return scalar_arg(.Error("#N/A")) }
+    charge(mut work, counts.len())?
+    let values: Vec<Value> = []
+    for key in counts.keys_view() {
+        if counts.lookup(key) != .Some(highest) { continue }
+        let value = Value.Number(std.f64.from_bits(key))
+        if name != "MODE.MULT" { return scalar_arg(value) }
+        reserve_elements(mut elements, 1)?
+        values.push(value)
+    }
+    Arg { height: values.len(), values, ranged: true }
+}
+
+priv fn stats_frequency(args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    let data: Vec<f64> = []
+    let bins: Vec<f64> = []
+    if stats_flat("FREQUENCY", args[0], mut data, mut work)? is .Some(err) { return scalar_arg(err) }
+    if stats_flat("FREQUENCY", args[1], mut bins, mut work)? is .Some(err) { return scalar_arg(err) }
+    let n = bins.len()
+    reserve_elements(mut elements, n + 1)?
+    charge(mut work, 2 * n + 1)?
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0..n { order.push(i) }
+    order.sort_by { i, j =>
+        charge(mut work, 1)?
+        if bins[i] < bins[j] || (bins[i] == bins[j] && i < j) { Ordering.Less }
+        else if i == j { Ordering.Equal }
+        else { Ordering.Greater }
+    }?
+    let counts = Vec.filled<u64>(n + 1, 0)
+    for x in data {
+        let lo: u64 = 0
+        let hi = n
+        while lo < hi {
+            charge(mut work, 1)?
+            let mid = (lo + hi) / 2
+            if bins[order[mid]] < x { lo = mid + 1 } else { hi = mid }
+        }
+        let index = if lo == n { n } else { order[lo] }
+        counts[index] += 1
+    }
+    let values = Vec.with_capacity<Value>(n + 1)
+    for count in counts { values.push(.Number(count.to_f64())) }
+    Arg { height: n + 1, values, ranged: true }
+}
+
+priv fn stats_pair(name: str, left: Arg, right: Arg, mut work: u64) -> Value fails { Refusal } {
+    if !left.ranged || !right.ranged { return .Error("#VALUE!") }
+    let len = left.values.len()
+    let covariance = name.starts_with("COVAR")
+    if !covariance {
+        if left.reference is .Some(a) && right.reference is .Some(b) && a.first.sheet_id != b.first.sheet_id {
+            return .Error("#VALUE!")
+        }
+        if len != right.values.len() || (left.height != right.height &&
+            !(left.height == 1 && right.width == 1 || left.width == 1 && right.height == 1)) {
+            return .Error("#VALUE!")
+        }
+    }
+    charge(mut work, len + right.values.len())?
+    let nx: u64 = 0
+    let ny: u64 = 0
+    for v in left.values {
+        if v is .Error(e) { return stats_array_error(left, e) }
+        if v is .Number(_) { nx += 1 }
+    }
+    for v in right.values {
+        if v is .Error(e) { return stats_array_error(right, e) }
+        if v is .Number(_) { ny += 1 }
+    }
+    if len != right.values.len() { return .Error("#N/A") }
+    if nx == 0 || ny == 0 { return .Error("#DIV/0!") }
+    charge(mut work, len)?
+    if !covariance { return stats_linear(name, left, right, mut work)? }
+    if nx != ny { return .Error("#N/A") }
+    let n: f64 = 0.0
+    let mean_x = 0.0
+    let mean_y = 0.0
+    let xy = 0.0
+    for i in 0..len {
+        let .Number(x) = left.values[i] else { continue }
+        let .Number(y) = right.values[i] else { continue }
+        n += 1.0
+        mean_x += x
+        mean_y += y
+    }
+    let sample = name == "COVARIANCE.S"
+    if n == 0.0 || (sample && n < 2.0) { return .Error("#DIV/0!") }
+    mean_x /= n
+    mean_y /= n
+    charge(mut work, len)?
+    for i in 0..len {
+        if left.values[i] is .Number(x) && right.values[i] is .Number(y) {
+            xy += (x - mean_x) * (y - mean_y)
+        }
+    }
+    finite_number(xy / (if sample { n - 1.0 } else { n }))
+}
+
+priv fn stats_linear(name: str, left: Arg, right: Arg, mut work: u64) -> Value fails { Refusal } {
+    let fit = name == "SLOPE" || name == "INTERCEPT" || name == "STEYX"
+    let n: f64 = 0.0
+    let mean_x = 0.0
+    let mean_y = 0.0
+    let xx = 0.0
+    let yy = 0.0
+    let xy = 0.0
+    for i in 0..left.values.len() {
+        let .Number(a) = left.values[i] else { continue }
+        let .Number(b) = right.values[i] else { continue }
+        let x = if fit { b } else { a }
+        let y = if fit { a } else { b }
+        n += 1.0
+        let dx = x - mean_x
+        let dy = y - mean_y
+        mean_x += dx / n
+        mean_y += dy / n
+        xx += dx * (x - mean_x)
+        yy += dy * (y - mean_y)
+        xy += dx * (y - mean_y)
+    }
+    if n < 2.0 { return .Error("#DIV/0!") }
+    if !fit {
+        if name == "PEARSON" && (xx.abs() < 1e-15 || yy.abs() < 1e-15) { return .Error("#DIV/0!") }
+        let divisor = (xx * yy).sqrt()
+        if name != "PEARSON" && (divisor == 0.0 || !divisor.is_finite()) { return .Error("#DIV/0!") }
+        let r = xy / divisor
+        return finite_number(if name == "RSQ" { r * r } else { r })
+    }
+    if xx == 0.0 || !xx.is_finite() { return .Error("#DIV/0!") }
+    let slope = xy / xx
+    if name == "SLOPE" { return finite_number(slope) }
+    if name == "INTERCEPT" { return finite_number(mean_y - slope * mean_x) }
+    if n < 3.0 { return .Error("#DIV/0!") }
+    charge(mut work, left.values.len())?
+    let residuals = 0.0
+    for i in 0..left.values.len() {
+        let .Number(y) = left.values[i] else { continue }
+        let .Number(x) = right.values[i] else { continue }
+        let d = (y - mean_y) - slope * (x - mean_x)
+        residuals += d * d
+    }
+    let error = (residuals / (n - 2.0)).sqrt()
+    if error.is_finite() { .Number(error) } else { .Error("#DIV/0!") }
+}

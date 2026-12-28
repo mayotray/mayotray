@@ -1,0 +1,175 @@
+namespace mayotray.inventory
+
+pub const ENGINE: str = "mayotray.inventory/1"
+pub const SCHEMA: u32 = 1
+pub const MAX_EVENTS: u64 = 2048
+pub const MAX_EDITS: u64 = 128
+pub const MAX_COMPONENTS: u64 = 64
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Refusal {
+    InvalidRequest
+    InvalidContext
+    UnsupportedVersion
+    EngineMismatch
+    Conflict
+    LimitExceeded
+    Overflow
+    InvalidQuantity
+    DuplicateSerial
+    UnknownLot
+    CurrencyMismatch
+    UnknownReservation
+    Shortage
+    IdMismatch
+    InvalidRecipe
+    CycleDetected
+    AppendOnly
+}
+
+@derive(Copy, Eq, Show)
+pub struct Exact { pub value: i64 }
+
+pub fn exact(value: i64) -> Exact { Exact { value } }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Method { Fifo, Fefo }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Component { pub quantity: Exact, pub sku: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Policy {
+    pub location: str
+    pub on_order: Exact
+    pub reorder_point: Exact
+    pub reorder_quantity: Exact
+    pub safety_stock: Exact
+    pub sku: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "action", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
+pub enum Edit {
+    Receive { currency: str, expires_utc: Option<Exact>, id: str, location: str, quantity: Exact, serial: Option<str>, sku: str, unit_cost: Exact }
+    Transfer { from: str, id: str, lot_id: str, quantity: Exact, to: str }
+    Adjust { delta: Exact, id: str, location: str, lot_id: str }
+    Reserve { allow_backorder: Option<bool>, id: str, location: str, quantity: Exact, sku: str }
+    Release { id: str, quantity: Exact, reservation_id: str }
+    Ship { at_utc: Exact, cogs_account: str, id: str, inventory_account: str, location: str, method: Method, quantity: Exact, reservation_id: Option<str>, sku: str }
+    SetRecipe { components: Vec<Component>, id: str, sku: str }
+    SetReorder { id: str, policy: Policy }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Snapshot {
+    pub engine: str
+    pub events: Vec<Edit>
+    pub schema: u32
+    pub tx: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Lot {
+    pub currency: str
+    pub expires_utc: Option<Exact>
+    pub lot_id: str
+    pub quantity: Exact
+    pub serial: Option<str>
+    pub unit_cost: Exact
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Reservation { pub id: str, pub quantity: Exact }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Stock {
+    pub available: Exact
+    pub location: str
+    pub lots: Vec<Lot>
+    pub on_hand: Exact
+    pub reservations: Vec<Reservation>
+    pub reserved: Exact
+    pub sku: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Valuation { pub amount: Exact, pub lot: Lot }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Line { pub account_id: str, pub amount: Exact, pub currency: str, pub side: str }
+
+@derive(Eq, Show, std.Json)
+pub struct Shipment {
+    pub id: str
+    pub lines: Vec<Line>
+    pub total: Exact
+    pub valuation: Vec<Valuation>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Requirement {
+    pub available: Exact
+    pub required: Exact
+    pub shortage: Exact
+    pub sku: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Explosion {
+    pub max_buildable: Exact
+    pub requirements: Vec<Requirement>
+    pub shortages: Vec<Requirement>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Reorder { pub available: Exact, pub policy: Policy, pub projected: Exact, pub quantity: Exact }
+
+@derive(Eq, Show, std.Json)
+pub struct Shortage {
+    pub available: Exact
+    pub location: str
+    pub missing: Exact
+    pub requested: Exact
+    pub sku: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Details {
+    @std.Json(omit_empty) pub cycle: Option<Vec<str>> = .None
+    @std.Json(omit_empty) pub edit_index: Option<u64> = .None
+    @std.Json(omit_empty) pub head_tx: Option<str> = .None
+    @std.Json(omit_empty) pub shortage: Option<Shortage> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Named { pub key: str, pub r#namespace: str }
+
+@derive(Eq, Show, std.Json)
+pub struct Element { pub named: Named }
+
+@derive(Eq, Show, std.Json)
+pub struct Change { pub element: Element }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MutationDiff {
+    pub base_tx: str
+    pub changed_inputs: Vec<Change>
+    pub recomputed_dependents: Vec<Change>
+    pub shipments: Vec<Shipment>
+    pub tx: str
+    pub v: u32
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Mutation { pub diff: MutationDiff, pub state: Snapshot }

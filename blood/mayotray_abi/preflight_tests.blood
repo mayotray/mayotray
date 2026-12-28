@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: MIT
+namespace mayotray.abi
+
+priv fn test_arrays(key: str, _depth: u64) -> u64 {
+    if key == "edits" { 2 } else { 0 }
+}
+
+priv fn validate(input: [u8], limits: Limits) fails { FrameError } {
+    preflight(input, limits) catch { std.json.Bad { .. } => fail .InvalidRequest, _ => ? }
+}
+
+test "preflight applies inclusive frame, depth and aggregate value budgets" {
+    let input = r#"{"edits":[{},{"n":1}]}"#
+    let limits = Limits { max_frame: input.len(), max_depth: 3, max_nodes: 5, array_limit: test_arrays }
+    validate(input, limits)?
+    limits.max_frame -= 1
+    assert (try validate(input, limits)) is .Err(.LimitExceeded { edit_index: .None })
+    limits.max_frame += 1
+    limits.max_nodes -= 1
+    assert (try validate(input, limits)) is .Err(.LimitExceeded { edit_index: .Some(1) })
+    limits.max_nodes += 1
+    limits.max_depth = 2
+    assert (try validate(input, limits)) is .Err(.LimitExceeded { edit_index: .Some(1) })
+    limits.depth = .InvalidContainers
+    assert (try validate(input, limits)) is .Err(.InvalidRequest)
+}
+
+test "preflight validates decoded keys, UTF-8, strings and explicit binary exceptions" {
+    let limits = Limits { max_string: 2, exempt_string_key: "data", array_limit: test_arrays }
+    validate(r#"{"data":"long","a":"\u00e9"}"#, limits)?
+    assert (try validate(r#"{"a":"\u00e9x"}"#, limits)) is .Err(.LimitExceeded { .. })
+    assert (try validate(r#"{"a":1,"\u0061":2}"#, limits)) is .Err(.InvalidRequest)
+    assert (try validate(r#"{"a":"\ud800"}"#, limits)) is .Err(.InvalidRequest)
+    assert (try validate(b"{\"a\":\"\xff\"}", limits)) is .Err(.InvalidRequest)
+    assert (try validate(r#"{"bad":[]}"#, limits)) is .Err(.InvalidRequest)
+    assert (try validate(r#"{"edits":[1,2,3]}"#, limits)) is .Err(.LimitExceeded { .. })
+    limits.root_binary_field = true
+    validate(r#"{"data":"long"}"#, limits)?
+    assert (try validate(r#"{"a":{"data":"long"}}"#, limits)) is .Err(.LimitExceeded { .. })
+    assert (try validate(r#"{"data":null}"#, limits)) is .Err(.InvalidRequest)
+}
+
+test "numeric policies preserve refusal class and canonical negative-zero checks" {
+    let limits = Limits { array_limit: test_arrays }
+    validate(r#"{"n":4294967295}"#, limits)?
+    assert (try validate(r#"{"n":4294967296}"#, limits)) is .Err(.InvalidRequest)
+    limits.numbers = .Signed { min: -1, max: 1 }
+    validate(r#"{"n":-1}"#, limits)?
+    assert (try validate(r#"{"n":2}"#, limits)) is .Err(.LimitExceeded { .. })
+    limits.numbers = .Canonical { min: -1, max: 1 }
+    assert (try validate(r#"{"n":2}"#, limits)) is .Err(.InvalidRequest)
+    assert (try validate(r#"{"n":-0}"#, limits)) is .Err(.InvalidRequest)
+}
+
+test "snapshot size counts decoded JSON with canonical escaping" {
+    let input = r#"{"state":{"k":"\u0061"}}"#
+    let limits = Limits { array_limit: test_arrays, snapshot: .Frame, max_snapshot: 9 }
+    validate(input, limits)?
+    limits.max_snapshot -= 1
+    assert (try validate(input, limits)) is .Err(.LimitExceeded { .. })
+}

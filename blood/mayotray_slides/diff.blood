@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: MIT
+namespace mayotray.slides
+
+priv struct Dirty {
+    inputs: Set<str> = []
+    dependents: Set<str> = []
+    backdrops: Set<str> = []
+    elements: Set<str> = []
+    slides: Set<str> = []
+}
+
+priv fn changes(keys: Set<str>) -> Vec<mayotray.link.ChangedElement> {
+    let result: Vec<mayotray.link.ChangedElement> = []
+    for key in move sorted_keys(keys) {
+        result.push(mayotray.link.ChangedElement { element: .Named { key, r#namespace: "mayotray.slides" } })
+    }
+    result
+}
+
+priv fn catalog_keys(deck: Deck) -> Vec<str> {
+    let keys: Vec<str> = []
+    for token in deck.theme { keys.push("theme/${token.key}") }
+    for master in deck.masters { keys.push("master/${master.id}") }
+    for layout in deck.layouts { keys.push("layout/${layout.id}") }
+    keys
+}
+
+priv fn catalog_reordered(before: Deck, after: Deck) -> bool {
+    let keys = catalog_keys(before)
+    let positions: Map<str, u64> = Map.new()
+    for i in 0..keys.len() { positions.insert(keys[i].clone(), i) }
+    let previous: u64 = 0
+    for key in catalog_keys(after) {
+        if positions.lookup(key) is .Some(index) {
+            if index < previous { return true }
+            previous = index
+        }
+    }
+    false
+}
+
+priv fn collect_values(mut dirty: Dirty, a: Snapshot, b: Snapshot) {
+    for token in a.deck.theme {
+        if !b.deck.theme.contains(token) { let _ = dirty.inputs.insert("theme/${token.key}") }
+    }
+    for slot in a.slots {
+        if !b.slots.contains(slot) { let _ = dirty.inputs.insert("slot/${slot.slot_key}") }
+    }
+}
+
+priv fn theme_changed(dirty: Dirty, raw: str) -> bool {
+    raw.starts_with("@") && dirty.inputs.contains("theme/${raw[1..]}")
+}
+
+priv fn collect_masters(mut dirty: Dirty, a: Deck, b: Deck) {
+    for master in a.masters {
+        let key = "master/${master.id}"
+        let themed = theme_changed(dirty, master.background)
+        if !b.masters.contains(master) { let _ = dirty.inputs.insert(key.clone()) }
+        else if themed { let _ = dirty.dependents.insert(key.clone()) }
+        if themed || !(source_master(b, master.id) is .Some(other) && other.background == master.background) {
+            let _ = dirty.backdrops.insert(move key)
+        }
+    }
+}
+
+priv fn collect_layouts(mut dirty: Dirty, a: Deck, b: Deck) {
+    for layout in a.layouts {
+        let key = "layout/${layout.id}"
+        let inherited = dirty.backdrops.contains("master/${layout.master_id}")
+        if !b.layouts.contains(layout) { let _ = dirty.inputs.insert(key.clone()) }
+        else if inherited { let _ = dirty.dependents.insert(key.clone()) }
+        if inherited || !(source_layout(b, layout.id) is .Some(other) && other.master_id == layout.master_id) {
+            let _ = dirty.backdrops.insert(move key)
+        }
+    }
+}
+
+priv fn placeholder_bounds(deck: Deck, slide: Slide, element: Element) -> Option<Bounds> {
+    if source_layout(deck, slide.layout_id) is .Some(layout) {
+        for placeholder in layout.placeholders {
+            if placeholder.id == element.placeholder { return .Some(placeholder.bounds) }
+        }
+    }
+    .None
+}
+
+priv fn recomputed(dirty: Dirty, a: Deck, b: Deck, left: Slide, right: Slide, element: Element) -> bool {
+    if !element.placeholder.is_empty() && (left.layout_id != right.layout_id ||
+        placeholder_bounds(a, left, element) != placeholder_bounds(b, right, element)) { return true }
+    let sources = content_sources(element.content)
+    for source in sources.items_view() {
+        if dirty.inputs.contains(source) { return true }
+    }
+    false
+}
+
+priv fn collect_slides(mut dirty: Dirty, a: Snapshot, b: Snapshot) {
+    let positions: Map<str, u64> = Map.new()
+    for i in 0..b.slides.len() { positions.insert(b.slides[i].id.clone(), i) }
+    let canvas_changed = a.deck.height != b.deck.height || a.deck.width != b.deck.width || a.deck.title != b.deck.title
+    for i in 0..a.slides.len() {
+        let slide = a.slides[i]
+        let j = positions.lookup(slide.id) ?? b.slides.len()
+        let absent = j == b.slides.len()
+        let direct = absent || i != j || slide.layout_id != b.slides[j].layout_id ||
+            slide.background != b.slides[j].background || slide.notes != b.slides[j].notes ||
+            slide.hidden != b.slides[j].hidden
+        let affected = direct || canvas_changed || theme_changed(dirty, slide.background) ||
+            slide.background.is_empty() && dirty.backdrops.contains("layout/${slide.layout_id}")
+        for k in 0..slide.elements.len() {
+            let element = slide.elements[k]
+            let edited = absent || k >= b.slides[j].elements.len() || element != b.slides[j].elements[k]
+            if edited || recomputed(dirty, a.deck, b.deck, slide, b.slides[j], element) {
+                let _ = dirty.elements.insert(element.id.clone())
+                if edited { let _ = dirty.inputs.insert("element/${element.id}") }
+                else { let _ = dirty.dependents.insert("element/${element.id}") }
+                affected = true
+            }
+        }
+        if affected {
+            let _ = dirty.slides.insert(slide.id.clone())
+            if direct { let _ = dirty.inputs.insert("slide/${slide.id}") }
+            else { let _ = dirty.dependents.insert("slide/${slide.id}") }
+        }
+    }
+}
+
+pub fn diff_revisions(before: Snapshot, after: Snapshot) -> MutationDiff fails { Refusal } {
+    let _ = validate(before)?
+    let _ = validate(after)?
+    let dirty = Dirty {}
+    if before.deck.height != after.deck.height || before.deck.width != after.deck.width ||
+        before.deck.title != after.deck.title || catalog_reordered(before.deck, after.deck) {
+        let _ = dirty.inputs.insert("deck")
+    }
+    collect_values(mut dirty, before, after)
+    collect_values(mut dirty, after, before)
+    collect_masters(mut dirty, before.deck, after.deck)
+    collect_masters(mut dirty, after.deck, before.deck)
+    collect_layouts(mut dirty, before.deck, after.deck)
+    collect_layouts(mut dirty, after.deck, before.deck)
+    collect_slides(mut dirty, before, after)
+    collect_slides(mut dirty, after, before)
+    if dirty.inputs.len() + dirty.dependents.len() > mayotray.link.CHANGE_LIMIT { fail .LimitExceeded }
+    MutationDiff {
+        base_tx: before.tx.clone(), changed_inputs: changes(dirty.inputs), elements: sorted_keys(dirty.elements),
+        recomputed_dependents: changes(dirty.dependents), slides: sorted_keys(dirty.slides), tx: after.tx.clone()
+    }
+}

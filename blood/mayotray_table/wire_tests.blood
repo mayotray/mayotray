@@ -1,0 +1,194 @@
+namespace mayotray.table
+
+priv const WIRE_TEST_CTX: str = r#"{"clockMs":"-9223372036854775808","seed":"9007199254740993","timeZone":"UTC","tzVersion":"2026e"}"#
+priv const WIRE_TEST_GENESIS: str = r#"{"ctx":{"clockMs":"-9223372036854775808","seed":"9007199254740993","timeZone":"UTC","tzVersion":"2026e"},"engine":"mayotray.table/1","schema":1,"tables":[],"tx":"0"}"#
+priv const WIRE_TEST_INVALID: str = r#"{"code":"InvalidRequest","details":{},"ok":false,"v":1}"#
+priv const WIRE_TEST_LIMIT: str = r#"{"code":"LimitExceeded","details":{},"ok":false,"v":1}"#
+
+priv fn wire_test_request(template: str, state: str = WIRE_TEST_GENESIS) -> str {
+    template.replace("@STATE@", state).replace("@CTX@", WIRE_TEST_CTX)
+}
+
+priv fn wire_test_state(reply: str) -> str fails { std.json.Bad, std.Malformed } {
+    let value = std.json.Cursor.new(reply).field("value")?
+    let state = value.field("state")?
+    std.text.from_utf8_slice(state.raw())?
+}
+
+test "wire info is canonical and the frame is strict" {
+    assert dispatch(r#"{"v":1,"op":"info"}"#) ==
+        r#"{"ok":true,"v":1,"value":{"abi":1,"engine":"mayotray.table/1","schema":1,"tzVersion":"2026e"}}"#
+    assert dispatch(r#"{"\u0076":1,"op":"info"}"#) == dispatch(r#"{"v":1,"op":"info"}"#)
+    let bad_bytes: [u8; 10] = [123, 34, 111, 112, 34, 58, 34, 255, 34, 125]
+    assert dispatch(bad_bytes) == WIRE_TEST_INVALID
+    for bad in [
+        r#"{"op":"info","v":1,"\u0076":1}"#,
+        r#"{"op":"info","v":1,"extra":null}"#,
+        r#"{"op":"info","v":1}{}"#,
+        r#"{"op":"info","v":1,}"#,
+        r#"{"op":"info","v":1.0}"#,
+        r#"{"op":"info","v":1e0}"#,
+        r#"{"op":"info","v":01}"#,
+        r#"{"op":"info","v":4294967296}"#,
+        r#"{"op":"info","v":"1"}"#,
+        r#"{"op":"\ud800","v":1}"#,
+        r#"{"op":"info","\ud800":1}"#,
+        " {\"op\":\"info\",\"v\":1}",
+        "{\"op\":\"info\",\"v\":1}\n"
+    ] {
+        assert dispatch(bad) == WIRE_TEST_INVALID
+    }
+    assert dispatch(r#"{"op":"info","v":2}"#) ==
+        r#"{"code":"UnsupportedVersion","details":{},"ok":false,"v":1}"#
+}
+
+test "wire init, validate and fork preserve exact decimal context and tx" {
+    let request = wire_test_request(r#"{"ctx":@CTX@,"op":"init","v":1}"#)
+    let reply = dispatch(request)
+    assert reply == r#"{"ok":true,"v":1,"value":{"state":@STATE@}}"#.replace("@STATE@", WIRE_TEST_GENESIS)
+    for bad in [
+        request.replace("-9223372036854775808", "-0"),
+        request.replace("-9223372036854775808", "9223372036854775808"),
+        request.replace("9007199254740993", "9223372036854775808"),
+        request.replace(r#""9007199254740993""#, "9007199254740993"),
+        request.replace("UTC", "GMT"),
+        request.replace("2026e", "2026d")
+    ] {
+        assert dispatch(bad) == r#"{"code":"InvalidContext","details":{},"ok":false,"v":1}"#
+    }
+    assert dispatch(request.replace(r#","timeZone":"UTC""#, "")) == WIRE_TEST_INVALID
+    let high_tx = WIRE_TEST_GENESIS.replace(r#""tx":"0""#, r#""tx":"18446744073709551615""#)
+    let open = wire_test_request(r#"{"op":"validate","v":1,"state":@STATE@}"#, high_tx)
+    assert dispatch(open) == r#"{"ok":true,"v":1,"value":{"tx":"18446744073709551615"}}"#
+    assert dispatch(open.replace("18446744073709551615", "18446744073709551616")) == WIRE_TEST_INVALID
+    assert dispatch(open.replace("18446744073709551615", "+1")) == WIRE_TEST_INVALID
+    assert dispatch(open.replace("18446744073709551615", "01")) == WIRE_TEST_INVALID
+    assert dispatch(open.replace("mayotray.table/1", "mayotray.table/2")) ==
+        r#"{"code":"EngineMismatch","details":{},"ok":false,"v":1}"#
+    assert dispatch(open.replace(r#""schema":1"#, r#""schema":2"#)) ==
+        r#"{"code":"UnsupportedVersion","details":{},"ok":false,"v":1}"#
+    assert dispatch(open.replace(r#""op":"validate""#, r#""op":"fork""#)) == reply
+}
+
+test "wire tags retain all scalar bytes and reject noncanonical payloads" {
+    for tagged in [
+        r#"["text","line\n\u000b😀\"\\"]"#,
+        r#"["int64","-9223372036854775808"]"#,
+        r#"["int64","9223372036854775807"]"#,
+        r#"["float64","8000000000000000"]"#,
+        r#"["float64","3fd3333333333334"]"#,
+        r#"["bool",true]"#,
+        r#"["bool",false]"#,
+        r#"["date","2024-02-29"]"#,
+        r#"["select","blue"]"#,
+        r#"["ref","row"]"#
+    ] {
+        let value = wire_cell_value(std.json.Cursor.new(tagged))?
+        let out = std.bytes.Bytes.new()
+        json_cell_value(mut out, value)
+        assert json_finish(move out) == tagged
+    }
+    for bad in [
+        "null", r#"["text"]"#, r#"["text",null]"#, r#"["text","x",0]"#,
+        r#"["int64",1]"#, r#"["int64","-0"]"#, r#"["int64","9223372036854775808"]"#,
+        r#"["float64",5.0]"#, r#"["float64","a"]"#, r#"["float64","7FF0000000000000"]"#,
+        r#"["bool","true"]"#, r#"["boolean",true]"#
+    ] {
+        let value: Option<CellValue> = try wire_cell_value(std.json.Cursor.new(bad))
+        assert value.is_none()
+    }
+}
+
+test "wire edits reject malformed shapes at the original edit index" {
+    let request = r#"{"baseTx":"0","ctx":@CTX@,"edits":[{"op":"dropTable","name":"t"},@EDIT@],"op":"apply","state":@STATE@,"v":1}"#
+    let expected = r#"{"code":"InvalidEdit","details":{"editIndex":1},"ok":false,"v":1}"#
+    for bad in [
+        "null", "[]", "{}",
+        r#"{"op":"dropTable","name":false}"#,
+        r#"{"op":"dropTable","name":"t","extra":0}"#,
+        r#"{"op":"insertRow","table":"t","id":"r","values":[{"column":"x"}]}"#,
+        r#"{"op":"insertRow","table":"t","id":"r","values":[{"column":"x","value":["float64",0.5]}]}"#,
+        r#"{"op":"addColumn","table":"t","column":{"kind":["text"],"name":"x","onDelete":"restrict","required":false,"unique":false}}"#
+    ] {
+        assert dispatch(wire_test_request(request.replace("@EDIT@", bad))) == expected
+    }
+    let duplicate = r#"{"op":"dropTable","name":"t","\u006eame":"x"}"#
+    assert dispatch(wire_test_request(request.replace("@EDIT@", duplicate))) == WIRE_TEST_INVALID
+    let conflict = wire_test_request(r#"{"baseTx":"1","ctx":@CTX@,"edits":[],"op":"apply","state":@STATE@,"v":1}"#)
+    assert dispatch(conflict) == r#"{"code":"Conflict","details":{"headTx":"0"},"ok":false,"v":1}"#
+}
+
+test "wire snapshots require nullable keys and round-trip a depth-16 saved predicate" {
+    let filter: Predicate = .Eq { column: "x", value: .Int64(1) }
+    for _ in 1..16 {
+        let child = filter.clone()
+        filter = .Not(Box.new(move child))
+    }
+    let spec = ViewSpec { name: "saved", filter: .Some(move filter) }
+    let state = Snapshot {
+        ctx: wire_context(std.json.Cursor.new(WIRE_TEST_CTX))?, engine: ENGINE, schema: SCHEMA, tx: 0,
+        tables: [Table { name: "t", columns: [Column { name: "x", kind: .Int64 }], rows: [], views: [move spec] }]
+    }
+    let encoded = snapshot_json(state)
+    assert wire_snapshot(std.json.Cursor.new(encoded))? == state
+    let request = wire_test_request(r#"{"op":"validate","state":@STATE@,"v":1}"#, encoded)
+    assert dispatch(request) == r#"{"ok":true,"v":1,"value":{"tx":"0"}}"#
+    assert dispatch(request.replace(r#""default":null,"#, "")) == WIRE_TEST_INVALID
+    assert dispatch(request.replace(r#"null,"kind""#, r#"null,"\u0064efault":null,"kind""#)) == WIRE_TEST_INVALID
+    assert dispatch(request.replace(r#""limit":null,"#, "")) == WIRE_TEST_INVALID
+    assert dispatch(request.replace(r#""offset":0"#, r#""offset":0.0"#)) == WIRE_TEST_INVALID
+    assert dispatch(request.replace(r#""offset":0"#, r#""offset":4294967296"#)) == WIRE_TEST_INVALID
+}
+
+test "wire preflight bounds frame, canonical snapshot, nodes, depth and edits" {
+    let frame = Vec.filled(WIRE_FRAME_LIMIT + 1, 0u8)
+    assert dispatch(frame) == WIRE_TEST_LIMIT
+    let edits = std.bytes.Bytes.with_capacity(3 * (EDIT_LIMIT + 1))
+    edits.push_str(r#"{"op":"apply","v":1,"edits":["#)
+    for _ in 0..EDIT_LIMIT { edits.push_str("0,") }
+    edits.push_str("0]}")
+    assert dispatch(edits.view_of()) == WIRE_TEST_LIMIT
+    let prefix = r#"{"op":"info","v":1,"extra":["#
+    let nodes = std.text.repeat("[],", mayotray.abi.MAX_NODES - 5)
+    assert dispatch("$prefix$nodes[]]}") == WIRE_TEST_INVALID
+    assert dispatch("$prefix$nodes[],[]]}") == WIRE_TEST_LIMIT
+    let text = std.bytes.Bytes.with_capacity(SNAPSHOT_LIMIT + 1)
+    text.push_str(r#"{"op":"validate","v":1,"state":{"x":""#)
+    for _ in 0..SNAPSHOT_LIMIT { text.push_byte('a') }
+    text.push_str(r#""}}"#)
+    assert dispatch(text.view_of()) == WIRE_TEST_LIMIT
+    let padded = std.bytes.Bytes.with_capacity(SNAPSHOT_LIMIT + 200)
+    padded.push_str(r#"{"op":"validate","v":1,"state": {"#)
+    for _ in 0..SNAPSHOT_LIMIT { padded.push_byte(' ') }
+    padded.push_str(WIRE_TEST_GENESIS[1..WIRE_TEST_GENESIS.len()])
+    padded.push_byte('}')
+    assert dispatch(padded.view_of()) == r#"{"ok":true,"v":1,"value":{"tx":"0"}}"#
+    let deep = std.bytes.Bytes.new()
+    deep.push_str(r#"{"op":"info","v":1,"extra":"#)
+    for _ in 0..WIRE_DEPTH { deep.push_byte('[') }
+    for _ in 0..WIRE_DEPTH { deep.push_byte(']') }
+    deep.push_byte('}')
+    assert dispatch(deep.view_of()) == WIRE_TEST_INVALID
+}
+
+test "wire apply, query, queryView and transition exchange portable state" {
+    let request = wire_test_request(r#"{"baseTx":"0","ctx":@CTX@,"edits":[{"op":"createTable","name":"t","columns":[{"name":"x","kind":["int64"],"default":null,"onDelete":"restrict","required":false,"unique":false}]},{"op":"insertRow","table":"t","id":"r","values":[{"column":"x","value":["int64","9007199254740993"]}]},{"op":"defineView","table":"t","view":{"aggregates":[],"filter":["gte","x",["int64","1"]],"groupBy":[],"limit":null,"name":"saved","offset":0,"select":["x"],"sort":[]}}],"op":"apply","state":@STATE@,"v":1}"#)
+    let reply = dispatch(request)
+    let state = wire_test_state(reply)?
+    assert snapshot_json(wire_snapshot(std.json.Cursor.new(state))?) == state
+    let diff = std.json.Cursor.new(reply).field("value")?.field("diff")?
+    assert diff.field("baseTx")?.as_str()? == "0"
+    assert diff.field("tx")?.as_str()? == "1"
+    assert diff.field("rows")?.index(0)?.field("before")?.kind()? is .Null
+    assert diff.field("rows")?.index(0)?.field("after")?.field("id")?.as_str()? == "r"
+    let rows = r#"{"ok":true,"v":1,"value":{"rows":[{"cells":[{"column":"x","value":["int64","9007199254740993"]}],"id":"r"}],"tx":"1"}}"#
+    let query_view = wire_test_request(r#"{"name":"saved","op":"queryView","state":@STATE@,"table":"t","v":1}"#, state)
+    assert dispatch(query_view) == rows
+    let query = wire_test_request(r#"{"op":"query","spec":{"aggregates":[],"filter":null,"groupBy":[],"limit":1,"name":"adhoc","offset":0,"select":[],"sort":[{"column":"x","direction":"asc","nulls":"last"}]},"state":@STATE@,"table":"t","v":1}"#, state)
+    assert dispatch(query) == rows
+    let counts = wire_test_request(r#"{"op":"query","spec":{"aggregates":[{"column":null,"name":"n","op":"count"}],"filter":null,"groupBy":[],"limit":null,"name":"adhoc","offset":0,"select":[],"sort":[]},"state":@STATE@,"table":"t","v":1}"#, state)
+    assert dispatch(counts) == r#"{"ok":true,"v":1,"value":{"groups":[{"keys":[],"values":[["int64","1"]]}],"tx":"1"}}"#
+    let transition_request = wire_test_request(r#"{"baseTx":"1","ctx":@CTX@,"op":"transition","state":@STATE@,"target":@TARGET@,"v":1}"#, state)
+    let reverted = dispatch(transition_request.replace("@TARGET@", WIRE_TEST_GENESIS))
+    assert wire_test_state(reverted)? == WIRE_TEST_GENESIS.replace(r#""tx":"0""#, r#""tx":"2""#)
+}

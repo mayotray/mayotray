@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: MIT
+namespace mayotray.ooxml
+
+test "duplicate and case-folded aliases fail before inflation" {
+    let archive = zip.Archive.new()
+    archive.put("a.xml", "first", .Stored)?
+    archive.put("A.xml", "second", .Stored)?
+    let bytes = archive.to_bytes()
+    assert (try open_parts(bytes)) is .Err(.InvalidPath)
+    for i in 0..bytes.len() - 4 {
+        if std.bytes.starts_with(bytes[i..bytes.len()], "A.xml") { bytes[i] = 'a' }
+    }
+    assert (try open_parts(bytes)) is .Err(.InvalidPath)
+}
+
+test "paths reject traversal and keep spreadsheet-specific names" {
+    for path in ["../a", "/a", "dir/../../a", "a//b", "a\\b", "a%2fb", "./a", "a:b", "a#b"] {
+        let archive = zip.Archive.new()
+        archive.put(path, "x", .Stored)?
+        assert (try open_parts(archive.to_bytes())) is .Err(.InvalidPath)
+        assert (try check_path(path, .Spreadsheet)) is .Err(.InvalidPath)
+    }
+    for path in ["docProps/file name.xml", "folder./sheet.xml"] {
+        assert (try check_path(path, .Strict)) is .Err(.InvalidPath)
+        check_path(path, .Spreadsheet)?
+    }
+    assert resolve_target("ppt/slides/slide1.xml", "../theme/theme1.xml")? == "ppt/theme/theme1.xml"
+    assert (try resolve_target("word/document.xml", "../../file")) is .Err(.InvalidPath)
+}
+
+test "compressed members obey both per-part and aggregate budgets" {
+    let archive = zip.Archive.new()
+    let data: Vec<u8> = Vec.filled(4096, 0)
+    archive.put("a", data, .Deflated)?
+    archive.put("b", data, .Deflated)?
+    let bytes = archive.to_bytes()
+    let opts = zip.Options { max_inflate_bytes: 4096, max_inflated_bytes: 8192 }
+    assert read_archive(bytes, opts, .Strict)?.len() == 2
+    opts.max_inflate_bytes = 4095
+    assert (try read_archive(bytes, opts, .Strict)) is .Err(.LimitExceeded)
+    opts.max_inflate_bytes = 4096
+    opts.max_inflated_bytes = 8191
+    assert (try read_archive(bytes, opts, .Strict)) is .Err(.LimitExceeded)
+}
+
+test "only an initial XML 1.0 declaration is allowed" {
+    let parts: Map<str, Vec<u8>> = Map.new()
+    parts.insert("a", std.bytes.of_str("<?xml version=\"1.0\"?><root/>"))
+    assert document(.Word, parts, "a", "root")?.nodes.len() == 1
+    for xml_text in ["<?xml-stylesheet href=\"x\"?><root/>", "<root><?custom x?></root>"] {
+        parts.insert("a", std.bytes.of_str(xml_text))
+        assert (try document(.Slides, parts, "a", "root")) is .Err(.Unsupported)
+    }
+    parts.insert("a", std.bytes.of_str("<root/><?xml version=\"1.0\"?>"))
+    assert (try document(.Word, parts, "a", "root")) is .Err(.InvalidXml)
+}

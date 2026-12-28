@@ -1,0 +1,117 @@
+namespace mayotray.sheet
+
+priv const DRAW_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15
+
+@overflow(wrap)
+priv fn draw_mix(input: u64) -> u64 {
+    let a = (input ^ (input >> 30)) * 0xbf58_476d_1ce4_e5b9
+    let b = (a ^ (a >> 27)) * 0x94d0_49bb_1331_11eb
+    b ^ (b >> 31)
+}
+
+@overflow(wrap)
+priv fn draw_key(seed: u64, calc_tx: u64, addr: Addr) -> u64 {
+    let key = seed
+    for field in [calc_tx, addr.sheet_id.to_u64(), addr.row.to_u64(), addr.col.to_u64()] {
+        key = draw_mix(key + DRAW_GAMMA + field)
+    }
+    key
+}
+
+@overflow(wrap)
+priv fn next_draw(key: u64, mut draw: u64) -> f64 {
+    draw += 1
+    let bits = draw_mix(key + draw * DRAW_GAMMA)
+    (bits >> 11).to_f64() / 9007199254740992.0
+}
+
+priv fn volatile_scalar(arg: Arg, addr: Addr) -> Value {
+    if arg.reference is .Some(rect) && arg.values.len() > 1 {
+        let selected = intersect_arg(arg, addr)
+        let .Some(cell) = selected.reference else { return .Error("#VALUE!") }
+        let row = (cell.first.row - rect.first.row).to_u64()
+        let col = (cell.first.col - rect.first.col).to_u64()
+        return arg.values[row * arg.width + col].clone()
+    }
+    finance_scalar(arg)
+}
+
+priv fn random_number(args: Vec<Arg>, i: u64, addr: Addr, default_value: f64) -> Value {
+    if i >= args.len() { return .Number(default_value) }
+    let v = volatile_scalar(args[i], addr)
+    if v is .Blank && args[i].reference.is_none() { return .Number(default_value) }
+    if v is .Text(s) { return text_value(s) }
+    to_number(v)
+}
+
+priv fn rand_between(args: Vec<Arg>, addr: Addr, key: u64, mut draw: u64) -> Value {
+    let bottom = random_number(args, 0, addr, 0.0)
+    let .Number(a) = bottom else { return bottom }
+    let top = random_number(args, 1, addr, 0.0)
+    let .Number(b) = top else { return top }
+    let lower = a.floor()
+    let upper = b.ceil() + 1.0
+    if lower > upper { return .Error("#NUM!") }
+    finite_number((lower + next_draw(key, mut draw) * (upper - lower)).floor())
+}
+
+priv fn rand_array(
+    args: Vec<Arg>, addr: Addr, key: u64, mut draw: u64, mut work: u64, mut elements: u64
+) -> Arg fails { Refusal } {
+    let shape: [f64; 2] = [1.0, 1.0]
+    for i in 0..2 {
+        let v = random_number(args, i, addr, 1.0)
+        let .Number(n) = v else { return scalar_arg(v) }
+        shape[i] = n.floor()
+        if shape[i] == 0.0 { return scalar_arg(.Error("#CALC!")) }
+        if shape[i] < 0.0 { return scalar_arg(.Error("#VALUE!")) }
+    }
+    if shape[0] > LAST_FORMULA_ROW.to_f64() || shape[1] > LAST_FORMULA_COL.to_f64() {
+        return scalar_arg(.Error("#VALUE!"))
+    }
+    let height = shape[0].to_u64()
+    let width = shape[1].to_u64()
+    let count = height * width
+    if count > 1_000_000 { return scalar_arg(.Error("#ERROR!")) }
+    let minimum = random_number(args, 2, addr, 0.0)
+    let .Number(low) = minimum else { return scalar_arg(minimum) }
+    let maximum = random_number(args, 3, addr, 1.0)
+    let .Number(high) = maximum else { return scalar_arg(maximum) }
+    if low > high { return scalar_arg(.Error("#VALUE!")) }
+    let whole = false
+    if args.len() == 5 {
+        let value = volatile_scalar(args[4], addr)
+        if value is .Text(s) && s.trim_view() != s { return scalar_arg(.Error("#VALUE!")) }
+        let flag = to_bool(value)
+        let .Bool(b) = flag else { return scalar_arg(flag) }
+        whole = b
+    }
+    reserve_elements(mut elements, count)?
+    charge(mut work, count)?
+    let start = if whole { low.floor() } else { low }
+    let span = if whole { high.floor() - start + 1.0 } else { high - low }
+    let values = Vec.with_capacity<Value>(count)
+    for _ in 0..count {
+        let delta = next_draw(key, mut draw) * span
+        values.push(finite_number(start + (if whole { delta.floor() } else { delta })))
+    }
+    Arg { height, width, values, ranged: true }
+}
+
+priv fn volatile_function(
+    name: str, args: Vec<Arg>, ctx: Ctx, addr: Addr, calc_tx: u64,
+    mut draw: u64, mut work: u64, mut elements: u64
+) -> Arg fails { Refusal } {
+    charge(mut work, 1 + args.len())?
+    match name {
+        "NOW" | "TODAY" if args.len() <= 1 =>
+            scalar_arg(clock_value(name, args, ctx, addr, mut work)?)
+        "RAND" if args.is_empty() =>
+            scalar_arg(.Number(next_draw(draw_key(ctx.seed, calc_tx, addr), mut draw)))
+        "RANDBETWEEN" if args.len() == 2 =>
+            scalar_arg(rand_between(args, addr, draw_key(ctx.seed, calc_tx, addr), mut draw))
+        "RANDARRAY" if args.len() <= 5 =>
+            rand_array(args, addr, draw_key(ctx.seed, calc_tx, addr), mut draw, mut work, mut elements)?
+        _ => scalar_arg(.Error("#ERROR!"))
+    }
+}

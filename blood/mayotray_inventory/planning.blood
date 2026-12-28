@@ -1,0 +1,127 @@
+namespace mayotray.inventory
+
+priv fn node(i: u64) -> graph.NodeId { graph.NodeId.from_u32(i.to_u32()) }
+
+priv fn projection(book: Book) -> graph.CsrDiGraph<(), ()> fails { Refusal } {
+    let positions: Map<str, u64> = []
+    let keys = book.recipes.keys_view()
+    for i in 0..keys.len() { positions.insert(keys[i].clone(), i) }
+    let edges: Vec<(graph.NodeId, graph.NodeId)> = []
+    for i in 0..keys.len() {
+        let .Some(parts) = book.recipes.get_view(keys[i]) else { fail .InvalidRecipe }
+        for part in parts {
+            if positions.lookup(part.sku) is .Some(j) { edges.push((node(i), node(j))) }
+        }
+    }
+    graph.CsrDiGraph.from_edges(keys.len(), edges) catch { _ => fail .LimitExceeded }
+}
+
+priv fn define(mut book: Book, sku: str, components: Vec<Component>, mut details: Details) fails { Refusal } {
+    identify(sku)?
+    if components.is_empty() || components.len() > MAX_COMPONENTS { fail .InvalidRecipe }
+    let seen: Set<str> = []
+    for part in components {
+        identify(part.sku)?
+        positive(part.quantity.value)?
+        if !seen.insert(part.sku.clone()) { fail .InvalidRecipe }
+        if part.sku == sku {
+            details.cycle = .Some([sku.clone(), sku.clone()])
+            fail .CycleDetected
+        }
+    }
+    book.recipe_edges += components.len()
+    if book.recipe_edges > 4096 { fail .LimitExceeded }
+    book.recipes.insert(sku.clone(), components.clone())
+    let g = projection(book)?
+    let groups = g.tarjan_scc()
+    let keys = book.recipes.keys_view()
+    for i in 0..groups.len() {
+        let group = groups.component(i)
+        if group.len() < 2 { continue }
+        let start = group[0]
+        for n in group {
+            if keys[n.index()] == sku { start = n }
+        }
+        for part in components {
+            for n in group {
+                if keys[n.index()] == part.sku {
+                    let tree = g.bfs_tree(n) catch { _ => fail .InvalidRecipe }
+                    let .Some(path) = tree.path_to(start) else { fail .InvalidRecipe }
+                    let cycle: Vec<str> = [sku.clone()]
+                    for step in path { cycle.push(keys[step.index()].clone()) }
+                    details.cycle = .Some(move cycle)
+                    fail .CycleDetected
+                }
+            }
+        }
+        fail .InvalidRecipe
+    }
+}
+
+pub fn explode(state: Snapshot, sku: str, location: str, units: Exact) -> Explosion fails { Refusal } {
+    identify(location)?
+    positive(units.value)?
+    let book = open_state(state)?
+    if !book.recipes.contains(sku) { fail .InvalidRecipe }
+    let order = projection(book)?.toposort() catch { _ => fail .CycleDetected }
+    let demand: Map<str, i64> = []
+    demand.insert(sku.clone(), 1)
+    for n in order {
+        let product = book.recipes.keys_view()[n.index()]
+        let .Some(count) = demand.remove(product) else { continue }
+        let .Some(parts) = book.recipes.get_view(product) else { fail .InvalidRecipe }
+        for part in parts {
+            let prior = demand.lookup(part.sku) ?? 0
+            demand.insert(part.sku.clone(), add(prior, multiply(count, part.quantity.value)?)?)
+        }
+    }
+    let keys = demand.keys()
+    keys.sort()
+    let requirements: Vec<Requirement> = []
+    let shortages: Vec<Requirement> = []
+    let capacity = std.i64.MAX
+    for raw in keys {
+        let per_unit = demand.get(raw) catch { _ => fail .InvalidRecipe }
+        let required = multiply(units.value, per_unit)?
+        let free = available(book, raw, location)
+        let usable = std.num.max(0, free)
+        capacity = std.num.min(capacity, usable / per_unit)
+        let missing = std.num.max(0, required - usable)
+        let row = Requirement {
+            available: exact(free), required: exact(required), shortage: exact(missing), sku: raw.clone()
+        }
+        if missing > 0 { shortages.push(row.clone()) }
+        requirements.push(move row)
+    }
+    Explosion { max_buildable: exact(capacity), requirements, shortages }
+}
+
+priv fn set_policy(mut book: Book, policy: Policy) fails { Refusal } {
+    identify(policy.sku)?
+    identify(policy.location)?
+    if policy.on_order.value < 0 || policy.safety_stock.value < 0 || policy.reorder_point.value < 0 {
+        fail .InvalidQuantity
+    }
+    positive(policy.reorder_quantity.value)?
+    book.policies.insert("${policy.sku}/${policy.location}", policy.clone())
+}
+
+pub fn check_reorders(state: Snapshot) -> Vec<Reorder> fails { Refusal } {
+    let book = open_state(state)?
+    let orders: Vec<Reorder> = []
+    for key in book.policies.keys_view() {
+        let .Some(p) = book.policies.get_view(key) else { fail .InvalidRequest }
+        let free = available(book, p.sku, p.location)
+        let projected = add(free, p.on_order.value)?
+        if projected <= std.num.max(p.reorder_point.value, p.safety_stock.value) {
+            orders.push(Reorder {
+                available: exact(free), policy: p.to_owned(), projected: exact(projected), quantity: p.reorder_quantity
+            })
+        }
+    }
+    orders.sort_by { a, b =>
+        if a.policy.sku == b.policy.sku { std.text.cmp(a.policy.location, b.policy.location) }
+        else { std.text.cmp(a.policy.sku, b.policy.sku) }
+    }
+    orders
+}

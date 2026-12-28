@@ -1,0 +1,144 @@
+namespace mayotray.doc
+
+pub const ENGINE: str = "mayotray.doc/1"
+pub const SCHEMA: u32 = 1
+pub const MAX_NODES: u64 = 128
+pub const MAX_BLOCKS: u64 = 512
+pub const MAX_PARTS: u64 = 4096
+pub const MAX_SLOTS: u64 = 256
+pub const MAX_EDITS: u64 = 257
+pub const MAX_TEXT: u64 = 4096
+pub const MAX_BYTES: u64 = 2097152
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Kind { Document, Deck }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum NodeKind { Section, Slide }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum BlockKind { Heading, Paragraph, Bullets, Callout, Table, AssetRef }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Expected { Text, I64, CurrencyMinor, PercentBps, Date, AssetUri }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Token { pub key: str, pub value: str }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Root { pub kind: Kind, pub theme: Vec<Token> = [], pub title: str }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Revision { pub digest: str, pub engine: str, pub tx: str }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct Slot {
+    pub slot_key: str
+    pub source_doc: str
+    pub source_rev: Revision
+    pub value: mayotray.link.Scalar
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct Binding {
+    pub expected: Expected
+    @std.Json(omit_empty) pub fallback: Option<mayotray.link.Scalar> = .None
+    @std.Json(omit_empty) pub format: Option<str> = .None
+    pub slot_key: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(tag: "kind", rename_all: "lowercase", deny_unknown_fields)
+pub enum Part {
+    Literal { text: str }
+    Slot { slot: Binding }
+    Token { token: str }
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Block<T> { pub id: str, pub kind: BlockKind, pub rows: Vec<Vec<T>> }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Node<T> { pub blocks: Vec<Block<T>>, pub id: str, pub kind: NodeKind, pub title: str }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Snapshot {
+    pub doc_nodes: Vec<Node<Part>>
+    pub doc_root: Root
+    pub doc_slots: Vec<Slot>
+    pub engine: str
+    pub schema: u32
+    pub tx: str
+}
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
+pub enum Edit {
+    SetTemplate { root: Root, nodes: Vec<Node<Part>> }
+    Bind { slot: Slot }
+    Unbind { slot_key: str }
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Provenance {
+    pub fallback: bool
+    pub slot_key: str
+    pub source_doc: Option<str>
+    pub source_rev: Option<Revision>
+}
+
+@derive(Eq, std.Json)
+pub struct Resolved {
+    @std.Json(omit_empty) pub provenance: Option<Provenance> = .None
+    pub text: str
+    @std.Json(omit_empty) pub token: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct ResolvedAst { pub nodes: Vec<Node<Resolved>>, pub root: Root, pub tx: str }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MutationDiff {
+    pub base_tx: str
+    pub blocks: Vec<str>
+    pub changed_inputs: Vec<mayotray.link.ChangedElement>
+    pub recomputed_dependents: Vec<mayotray.link.ChangedElement>
+    pub sections: Vec<str>
+    pub slides: Vec<str>
+    pub tx: str
+    pub v: u32 = 1
+}
+
+@derive(Eq, std.Json)
+pub struct Mutation { pub diff: MutationDiff, pub state: Snapshot }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Location { pub block_id: str, pub node_id: str, pub slot_key: str }
+
+pub enum Refusal {
+    InvalidRequest
+    UnsupportedVersion
+    InvalidContext
+    EngineMismatch
+    Conflict { head_tx: str }
+    StaleRevision { slot_key: str }
+    ErrorValueBlocked { location: Location, error_code: str }
+    UnboundSlot { location: Location }
+    TypeMismatch { location: Location }
+    LimitExceeded
+}

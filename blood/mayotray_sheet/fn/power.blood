@@ -1,0 +1,79 @@
+namespace mayotray.sheet
+
+priv fn high_word(value: f64) -> f64 {
+    std.f64.from_bits(value.to_bits() & 0xffffffff00000000)
+}
+
+priv fn split_log2(x: f64) -> (f64, f64) {
+    let fraction = x.to_bits() & 0x000fffffffffffff
+    let exponent = (x.to_bits() >> 52).to_f64() - 1023.0
+    let m = std.f64.from_bits(fraction | 0x3ff0000000000000)
+    let midpoint: f64 = 1.0
+    let offset_hi: f64 = 0.0
+    let offset_lo: f64 = 0.0
+    if fraction >> 32 >= 0xbb67a {
+        m *= 0.5
+        exponent += 1.0
+    } else if fraction >> 32 > 0x3988e {
+        midpoint = 1.5
+        offset_hi = 5.84962487220764160156e-1
+        offset_lo = 1.35003920212974897128e-8
+    }
+    let inverse = 1.0 / (m + midpoint)
+    let ratio = (m - midpoint) * inverse
+    let hi = high_word(ratio)
+    let denom_hi = high_word(m + midpoint)
+    let denom_lo = m - (denom_hi - midpoint)
+    let lo = inverse * (((m - midpoint) - hi * denom_hi) - hi * denom_lo)
+    let z = ratio * ratio
+    let poly = 5.99999999999994648725e-1 + z * (4.28571428578550184252e-1 +
+        z * (3.33333329818377432918e-1 + z * (2.72728123808534006489e-1 +
+        z * (2.30660745775561754067e-1 + z * 2.06975017800338417784e-1))))
+    let tail = z * z * poly + lo * (hi + ratio)
+    let a = high_word(3.0 + hi * hi + tail)
+    let b = tail - ((a - 3.0) - hi * hi)
+    let p = hi * a
+    let q = lo * a + b * ratio
+    let main = high_word(p + q)
+    let residual = q - (main - p)
+    let scaled = 9.61796700954437255859e-1 * main
+    let error = -7.02846165095275826516e-9 * main + residual * 9.61796693925975554329e-1 + offset_lo
+    let result = high_word(((scaled + error) + offset_hi) + exponent)
+    (result, error - (((result - exponent) - offset_hi) - scaled))
+}
+
+priv fn reduced_exp2(hi: f64, lo: f64) -> f64 {
+    let main = high_word(hi + lo)
+    let a = main * 6.93147182464599609375e-1
+    let b = (lo - (main - hi)) * 6.93147180559945286227e-1 - main * 1.90465429995776804525e-9
+    let z = a + b
+    let tail = b - (z - a)
+    let t = z * z
+    let poly = 1.66666666666666019037e-1 + t * (-2.77777777770155933842e-3 +
+        t * (6.61375632143793436117e-5 + t * (-1.65339022054652515390e-6 + t * 4.13813679705723846039e-8)))
+    let r = z - t * poly
+    1.0 - ((z * r / (r - 2.0) - (tail + z * tail)) - z)
+}
+
+priv fn wasm_power(x: f64, y: f64) -> f64 {
+    if x < 2.2250738585072014e-308 || !x.is_finite() || !y.is_finite() || y.abs() > 2147483648.0 {
+        return x.pow(y)
+    }
+    if y == 0.0 || x == 1.0 { return 1.0 }
+    if y == 1.0 { return x }
+    if y == -1.0 { return 1.0 / x }
+    if y == 2.0 { return x * x }
+    if y == 0.5 { return x.sqrt() }
+    let (log_hi, log_lo) = split_log2(x)
+    let hi = high_word(y) * log_hi
+    let lo = (y - high_word(y)) * log_hi + y * log_lo
+    let exponent = hi + lo
+    if exponent < -1022.0 || exponent > 1023.0 { return x.pow(y) }
+    let n = if high_word(exponent.abs()) > 0.5 { exponent.round() } else { 0.0 }
+    let scale = std.f64.from_bits((n + 1023.0).to_u64() << 52)
+    scale * reduced_exp2(hi - n, lo)
+}
+
+priv fn finance_pow(x: f64, y: f64) -> f64 {
+    if std.os.target() is .Wasm { wasm_power(x, y) } else { x.pow(y) }
+}

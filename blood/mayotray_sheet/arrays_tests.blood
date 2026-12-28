@@ -1,0 +1,166 @@
+namespace mayotray.sheet
+
+priv fn arrays_num(n: f64) -> Arg {
+    scalar_arg(.Number(n))
+}
+
+priv fn arrays_grid(width: u64, move values: Vec<Value>) -> Arg {
+    Arg { height: values.len() / width, width, values, ranged: true }
+}
+
+priv fn arrays_expect(name: str, args: Vec<Arg>, expected: Arg) needs { std.r#test.Asserts } fails { Refusal } {
+    let work: u64 = 0
+    let elements: u64 = 0
+    assert is_arrays(name)
+    let result = full_arrays(name, args, mut work, mut elements)?
+    std.r#test.assert_eq(name, result.height, expected.height)
+    std.r#test.assert_eq(name, result.width, expected.width)
+    std.r#test.assert_eq(name, result.ranged, expected.ranged)
+    std.r#test.assert_eq(name, result.values.len(), expected.values.len())
+    for i in 0..result.values.len() {
+        check_scalar("$name[$i]: ${result.values[i]} expected ${expected.values[i]}", result.values[i], expected.values[i])
+    }
+    if result.ranged { assert elements == result.values.len() }
+}
+
+test "arrays registration distinguishes wrong arity, negative counts and singleton arrays" {
+    for name in ["CHOOSECOLS", "CHOOSEROWS", "DROP", "EXPAND", "LOOKUP", "SORTBY", "TAKE", "WRAPCOLS", "WRAPROWS", "XMATCH"] {
+        arrays_expect(name, [arrays_num(-90.0)], scalar_arg(.Error("#ERROR!")))?
+    }
+    arrays_expect("SEQUENCE", [arrays_num(-90.0)], scalar_arg(.Error("#VALUE!")))?
+    for name in ["HSTACK", "TOCOL", "TOROW", "TRANSPOSE", "TRIMRANGE", "VSTACK"] {
+        arrays_expect(name, [], scalar_arg(.Error("#ERROR!")))?
+        arrays_expect(name, [arrays_num(-90.0)], arrays_grid(1, [.Number(-90.0)]))?
+    }
+    assert !is_arrays("FILTER") && !is_arrays("MATCH") && !is_arrays("XLOOKUP")
+}
+
+test "arrays sequence uses row-major index multiplication and checked dimensions" {
+    arrays_expect("SEQUENCE", [arrays_num(2.9), arrays_num(2.1), arrays_num(1.5), arrays_num(-0.25)],
+        arrays_grid(2, [.Number(1.5), .Number(1.25), .Number(1.0), .Number(0.75)]))?
+    arrays_expect("SEQUENCE", [scalar_arg(.Blank), arrays_num(4.0), arrays_num(0.0), arrays_num(0.1)],
+        arrays_grid(4, [.Number(0.0), .Number(0.1), .Number(0.2), .Number(std.f64.from_bits(0x3fd3333333333334))]))?
+    arrays_expect("SEQUENCE", [arrays_num(0.8)], scalar_arg(.Error("#CALC!")))?
+    arrays_expect("SEQUENCE", [arrays_num(-0.1)], scalar_arg(.Error("#VALUE!")))?
+    arrays_expect("SEQUENCE", [arrays_num(1.0), arrays_num(16_385.0)], scalar_arg(.Error("#VALUE!")))?
+    arrays_expect("SEQUENCE", [arrays_num(1001.0), arrays_num(1000.0)], scalar_arg(.Error("#ERROR!")))?
+    let blank = Arg { values: [.Blank], reference: .Some(Mention { first: sample_addr(1, 1), last: sample_addr(1, 1) }) }
+    arrays_expect("SEQUENCE", [blank], scalar_arg(.Error("#CALC!")))?
+}
+
+test "arrays choose repeats signed indices and take or drop clips independently" {
+    let grid = arrays_grid(3, [.Number(1.0), .Number(2.0), .Number(3.0), .Number(4.0), .Number(5.0), .Number(6.0)])
+    arrays_expect("CHOOSECOLS", [grid.clone(), arrays_num(-1.0), arrays_num(1.9), arrays_num(1.0)],
+        arrays_grid(3, [.Number(3.0), .Number(1.0), .Number(1.0), .Number(6.0), .Number(4.0), .Number(4.0)]))?
+    arrays_expect("CHOOSEROWS", [grid.clone(), arrays_num(-1.0)], arrays_grid(3, [.Number(4.0), .Number(5.0), .Number(6.0)]))?
+    arrays_expect("CHOOSEROWS", [grid.clone(), arrays_num(-3.0)], scalar_arg(.Error("#VALUE!")))?
+    arrays_expect("CHOOSECOLS", [grid.clone(), arrays_grid(2, [.Number(1.0), .Number(2.0)])], scalar_arg(.Error("#N/IMPL!")))?
+    arrays_expect("TAKE", [grid.clone(), arrays_num(-1.0), arrays_num(-2.0)], arrays_grid(2, [.Number(5.0), .Number(6.0)]))?
+    arrays_expect("TAKE", [grid.clone(), arrays_num(1e100)], grid)?
+    arrays_expect("TAKE", [grid.clone(), arrays_num(1.0), arrays_num(0.0)], scalar_arg(.Error("#CALC!")))?
+    arrays_expect("DROP", [grid.clone(), arrays_num(-1.0), arrays_num(2.0)], arrays_grid(1, [.Number(3.0)]))?
+    arrays_expect("DROP", [grid.clone(), scalar_arg(.Blank), arrays_num(-2.0)], arrays_grid(1, [.Number(1.0), .Number(4.0)]))?
+    arrays_expect("DROP", [grid, arrays_num(2.0)], scalar_arg(.Error("#CALC!")))?
+}
+
+test "arrays flatten, transpose and trim retain genuine blanks separately from text and errors" {
+    let grid = arrays_grid(3, [.Blank, .Text(""), .Error("#DIV/0!"), .Blank, .Number(4.0), .Blank])
+    arrays_expect("TRANSPOSE", [grid.clone()], arrays_grid(2, [.Blank, .Blank, .Text(""), .Number(4.0), .Error("#DIV/0!"), .Blank]))?
+    arrays_expect("TOCOL", [grid.clone(), arrays_num(1.0), scalar_arg(.Bool(true))],
+        arrays_grid(1, [.Text(""), .Number(4.0), .Error("#DIV/0!")]))?
+    arrays_expect("TOROW", [grid.clone(), arrays_num(3.0)], arrays_grid(2, [.Text(""), .Number(4.0)]))?
+    arrays_expect("TOCOL", [arrays_grid(1, [.Blank]), arrays_num(1.0)], scalar_arg(.Error("#CALC!")))?
+    arrays_expect("TOROW", [scalar_arg(.Blank), arrays_num(1.0)], arrays_grid(1, [.Number(0.0)]))?
+    arrays_expect("TRIMRANGE", [grid], arrays_grid(2, [.Text(""), .Error("#DIV/0!"), .Number(4.0), .Blank]))?
+    let edges = arrays_grid(3, [.Blank, .Blank, .Blank, .Blank, .Number(0.0), .Blank, .Blank, .Blank, .Blank])
+    arrays_expect("TRIMRANGE", [edges.clone()], arrays_grid(1, [.Number(0.0)]))?
+    arrays_expect("TRIMRANGE", [edges, arrays_num(1.0), arrays_num(2.0)], arrays_grid(2, [.Blank, .Number(0.0), .Blank, .Blank]))?
+    arrays_expect("TRIMRANGE", [arrays_grid(1, [.Blank, .Blank])], scalar_arg(.Error("#REF!")))?
+}
+
+test "arrays stacks and expanding vectors pad the correct intersections" {
+    let row = arrays_grid(2, [.Number(1.0), .Number(2.0)])
+    let col = arrays_grid(1, [.Number(3.0), .Number(4.0)])
+    arrays_expect("HSTACK", [row.clone(), col.clone()],
+        arrays_grid(3, [.Number(1.0), .Number(2.0), .Number(3.0), .Error("#N/A"), .Error("#N/A"), .Number(4.0)]))?
+    arrays_expect("VSTACK", [row.clone(), col.clone()],
+        arrays_grid(2, [.Number(1.0), .Number(2.0), .Number(3.0), .Error("#N/A"), .Number(4.0), .Error("#N/A")]))?
+    arrays_expect("VSTACK", [row.clone(), scalar_arg(.Error("#NUM!"))], scalar_arg(.Error("#NUM!")))?
+    arrays_expect("EXPAND", [col, arrays_num(3.0), arrays_num(2.0), scalar_arg(.Bool(true))],
+        arrays_grid(2, [.Number(3.0), .Bool(true), .Number(4.0), .Bool(true), .Bool(true), .Bool(true)]))?
+    arrays_expect("EXPAND", [row.clone(), arrays_num(1.0), arrays_num(1.0)], scalar_arg(.Error("#VALUE!")))?
+    arrays_expect("WRAPROWS", [row, arrays_num(3.0)], arrays_grid(3, [.Number(1.0), .Number(2.0), .Error("#N/A")]))?
+    let vector = arrays_grid(3, [.Number(1.0), .Number(2.0), .Number(3.0)])
+    arrays_expect("WRAPCOLS", [vector.clone(), arrays_num(2.0), scalar_arg(.Text("x"))],
+        arrays_grid(2, [.Number(1.0), .Number(3.0), .Number(2.0), .Text("x")]))?
+    arrays_expect("WRAPROWS", [vector, arrays_num(0.0)], scalar_arg(.Error("#NUM!")))?
+    arrays_expect("WRAPCOLS", [arrays_grid(2, [.Blank, .Blank, .Blank, .Blank]), arrays_num(1.0)], scalar_arg(.Error("#VALUE!")))?
+}
+
+test "arrays SORTBY accepts horizontal keys and stable multikey descending order with blanks last" {
+    let rows = arrays_grid(1, [.Text("a"), .Text("b"), .Text("c"), .Text("d")])
+    let first = arrays_grid(4, [.Number(2.0), .Number(1.0), .Number(1.0), .Number(1.0)])
+    let second = arrays_grid(1, [.Number(9.0), .Blank, .Number(4.0), .Number(4.0)])
+    arrays_expect("SORTBY", [rows.clone(), first.clone(), scalar_arg(.Blank), second.clone(), arrays_num(-1.0)],
+        arrays_grid(1, [.Text("c"), .Text("d"), .Text("b"), .Text("a")]))?
+    arrays_expect("SORTBY", [rows.clone(), first.clone(), arrays_num(1.0), second], scalar_arg(.Error("#ERROR!")))?
+    arrays_expect("SORTBY", [rows.clone(), first, arrays_num(0.0)], scalar_arg(.Error("#VALUE!")))?
+    arrays_expect("SORTBY", [rows, arrays_num(3.0)], scalar_arg(.Error("#VALUE!")))?
+}
+
+test "arrays LOOKUP uses the longer axis and handles a separate result vector" {
+    let grid = arrays_grid(3, [.Number(1.0), .Number(2.0), .Number(3.0), .Text("a"), .Text("b"), .Text("c")])
+    arrays_expect("LOOKUP", [arrays_num(2.5), grid.clone()], scalar_arg(.Text("b")))?
+    arrays_expect("LOOKUP", [arrays_num(0.0), grid.clone()], scalar_arg(.Error("#N/A")))?
+    arrays_expect("LOOKUP", [arrays_num(2.0), grid.clone(), grid], scalar_arg(.Error("#ERROR!")))?
+    let square = arrays_grid(2, [.Number(1.0), .Number(20.0), .Number(3.0), .Number(40.0)])
+    arrays_expect("LOOKUP", [arrays_num(3.0), square], arrays_num(40.0))?
+    let keys = arrays_grid(1, [.Number(10.0), .Number(20.0), .Number(30.0)])
+    arrays_expect("LOOKUP", [arrays_num(25.0), keys.clone(), arrays_grid(2, [.Text("x"), .Text("y")])], scalar_arg(.Text("y")))?
+    arrays_expect("LOOKUP", [arrays_num(35.0), keys, arrays_grid(2, [.Text("x"), .Text("y")])], scalar_arg(.Error("#N/A")))?
+}
+
+test "arrays XMATCH searches linear, wildcard, approximate and binary modes" {
+    let keys = arrays_grid(4, [.Number(5.0), .Number(8.0), .Number(1.0), .Number(8.0)])
+    arrays_expect("XMATCH", [arrays_num(8.0), keys.clone()], arrays_num(2.0))?
+    arrays_expect("XMATCH", [arrays_num(8.0), keys.clone(), scalar_arg(.Blank), arrays_num(-1.0)], arrays_num(4.0))?
+    arrays_expect("XMATCH", [arrays_num(6.0), keys.clone(), arrays_num(-1.0)], arrays_num(1.0))?
+    arrays_expect("XMATCH", [arrays_num(6.0), keys.clone(), arrays_num(1.0)], arrays_num(2.0))?
+    arrays_expect("XMATCH", [arrays_num(6.0), keys.clone(), arrays_num(0.0), arrays_num(0.0)], scalar_arg(.Error("#VALUE!")))?
+    arrays_expect("XMATCH", [arrays_num(6.0), keys, arrays_num(2.0), arrays_num(-2.0)], scalar_arg(.Error("#VALUE!")))?
+    let strings = arrays_grid(1, [.Error("#N/A"), .Text("Alpha"), .Text("A?bc")])
+    arrays_expect("XMATCH", [scalar_arg(.Text("a~?*")), strings, arrays_num(2.0)], arrays_num(3.0))?
+    let asc = arrays_grid(1, [.Number(2.0), .Number(4.0), .Number(7.0)])
+    arrays_expect("XMATCH", [arrays_num(6.0), asc.clone(), arrays_num(0.0), arrays_num(2.0)], scalar_arg(.Error("#N/A")))?
+    arrays_expect("XMATCH", [arrays_num(6.0), asc, arrays_num(1.0), arrays_num(2.0)], arrays_num(3.0))?
+    let desc = arrays_grid(1, [.Number(7.0), .Number(4.0), .Number(4.0), .Number(2.0)])
+    arrays_expect("XMATCH", [arrays_num(4.0), desc.clone(), arrays_num(0.0), arrays_num(-2.0)], arrays_num(3.0))?
+    arrays_expect("XMATCH", [arrays_num(6.0), desc, arrays_num(-1.0), arrays_num(-2.0)], arrays_num(2.0))?
+    let decimal = arrays_grid(1, [.Number(std.f64.from_bits(0x4008000000000001))])
+    arrays_expect("XMATCH", [arrays_num(3.0), decimal], arrays_num(1.0))?
+}
+
+test "arrays XMATCH regex checks syntax and scans string, number and boolean keys in either direction" {
+    let keys = arrays_grid(1, [.Text("cat"), .Text("Cart"), .Text("Cost"), .Number(42.0), .Bool(true)])
+    let pattern = scalar_arg(.Text("[A-Z][a-z]*t"))
+    arrays_expect("XMATCH", [pattern.clone(), keys.clone(), arrays_num(3.0)], arrays_num(2.0))?
+    arrays_expect("XMATCH", [pattern, keys.clone(), arrays_num(3.0), arrays_num(-1.0)], arrays_num(3.0))?
+    arrays_expect("XMATCH", [scalar_arg(.Text(r"^\d+$")), keys.clone(), arrays_num(3.0)], arrays_num(4.0))?
+    arrays_expect("XMATCH", [scalar_arg(.Text("^true")), keys.clone(), arrays_num(3.0)], arrays_num(5.0))?
+    arrays_expect("XMATCH", [arrays_num(42.0), keys.clone(), arrays_num(3.0)], scalar_arg(.Error("#N/A")))?
+    arrays_expect("XMATCH", [scalar_arg(.Text("[")), keys, arrays_num(3.0)], scalar_arg(.Error("#VALUE!")))?
+}
+
+test "arrays reject malformed shapes and bound output allocation and repeated text" {
+    let work: u64 = 0
+    let elements: u64 = 0
+    for name in ["EXPAND", "WRAPCOLS", "WRAPROWS"] {
+        assert (try full_arrays(name, [arrays_num(1.0), arrays_num(1e100)], mut work, mut elements)) is .Err(.LimitExceeded(_))
+    }
+    assert (try full_arrays("SEQUENCE", [arrays_num(100001.0)], mut work, mut elements)) is .Err(.LimitExceeded(_))
+    let bad = Arg { height: 3, width: 1, values: [.Blank], ranged: true }
+    arrays_expect("TRANSPOSE", [bad], scalar_arg(.Error("#VALUE!")))?
+    work = SCALAR_OP_LIMIT - 25
+    let args: Vec<Arg> = [arrays_num(1.0), arrays_num(3.0), scalar_arg(.Text("abcdefghijk"))]
+    assert (try full_arrays("WRAPROWS", args, mut work, mut elements)) is .Err(.LimitExceeded(_))
+}

@@ -1,0 +1,113 @@
+export type Tx = string;
+export type Doc = string;
+export type JsonText = string;
+export type Revision = { tx: Tx; digest: string; engine: string };
+export type TxMeta = {
+  actor: string;
+  cause: "event" | "decision" | "derived" | "revert";
+  outcomeId?: string;
+  inputTags?: Record<string, string>;
+  reason?: string;
+  evidenceRefs?: string[];
+};
+export type CommitPin = {
+  doc: Doc; engine: string; tx: Tx; stateDigest: string; commitDigest: string; buildDigest: string;
+};
+export type CommitHeader = {
+  schema: "mayotray.commit/1";
+  doc: Doc;
+  engine: string;
+  tx: Tx;
+  parentCommitDigest: string | null;
+  stateDigest: string;
+  buildDigest: string | null;
+  build: string;
+  tier: string;
+  opDigest: string;
+  ctxDigest: string;
+  patchDigest: string;
+  diffDigest: string;
+  txMeta: TxMeta;
+};
+export type Commit = { header: CommitHeader; commitDigest: string };
+export type Row = { relation: string; key: JsonText; body: JsonText };
+export type Patch = {
+  relation: string;
+  key: JsonText;
+  before: JsonText | null;
+  after: JsonText | null;
+};
+export type HistoryEntry = { base: Revision | null; revision: Revision; receiptId?: string; actor?: string };
+export type Checkpoint = { revision: Revision; rows: Row[]; header?: HistoryEntry };
+export type Entry = {
+  base: Revision | null;
+  revision: Revision;
+  build: string;
+  tier: string;
+  operation: JsonText;
+  context: JsonText;
+  patch: Patch[];
+  diff: JsonText | null;
+  commit?: Commit;
+  targetState?: JsonText;
+};
+export type Receipt = { requestId: string; fingerprint: string; tx: Tx; result: JsonText };
+export type Proposal = { entry: Entry; receipt: Receipt; checkpoint?: Checkpoint };
+export type Decision =
+  | { kind: "committed" | "duplicate"; receipt: Receipt }
+  | { kind: "conflict"; head: Revision | null }
+  | { kind: "mismatch" };
+
+export interface StorageAdapter {
+  head(doc: Doc): Promise<Revision | null>;
+  readonly generation?: number;
+  headCommitDigest?(doc: Doc): string | null | Promise<string | null>;
+  floor?(doc: Doc): Promise<Tx>;
+  receipt(doc: Doc, requestId: string): Promise<Receipt | null>;
+  load(doc: Doc, at?: Tx): Promise<{ checkpoint: Checkpoint; anchorEntry?: Entry; tail: Entry[]; at: Revision } | null>;
+  range(doc: Doc, after: Tx, through: Tx, includeCommit?: boolean): Promise<Entry[]>;
+  compact?(doc: Doc, floor: Tx, checkpoint: Checkpoint, commitDigest: string): Promise<void>;
+  commit(doc: Doc, proposal: Proposal): Promise<Decision>;
+}
+
+export type PlanRequest = {
+  method: "create" | "apply" | "revertTo" | "fork";
+  head: Revision | null;
+  baseTx: Tx | null;
+  at: Tx | null;
+  sourceHead: Tx | null;
+  fingerprint: string;
+  prior: Pick<Receipt, "fingerprint" | "tx"> | null;
+};
+export type Plan =
+  | { action: "reuse"; tx: Tx }
+  | { action: "stage"; baseTx: Tx | null; tx: Tx; at: Tx | null; checkpoint: boolean };
+export type Link = { base: Revision; revision: Revision };
+
+export interface BrainPort {
+  plan(input: PlanRequest): Plan;
+  window(input: { after: Tx; through: Tx }): { after: Tx; through: Tx; count: number };
+  verify(input: { start: Revision; links: Link[]; end: Revision }): { tx: Tx };
+  checkRead?(input: { floor: Tx; at: Tx; head: Tx }): { tx: Tx };
+  verifyRetained?(input: { anchor: Revision; entries: HistoryEntry[]; end: Revision }): { tx: Tx };
+}
+
+export type Ctx = { clockMs: string; seed: string; timeZone: string; tzVersion: string };
+export type BaseDiff = { v: 1; baseTx: Tx; tx: Tx };
+export type JournalDiff = BaseDiff & {
+  changedInputs: readonly unknown[];
+  recomputedDependents: readonly unknown[];
+};
+
+export interface Kit<S, E, D, N = unknown> {
+  init(input: { names: N[]; ctx: Ctx }): { state: S };
+  validate(input: { state: S }): { tx: Tx };
+  apply(input: { state: S; baseTx: Tx; ctx: Ctx; edits: E[] }): { state: S; diff: D };
+  transition(input: { state: S; baseTx: Tx; ctx: Ctx; target: S }): { state: S; diff: D };
+  fork(input: { state: S }): { state: S };
+  toRows(state: S): Row[];
+  fromRows(rows: Row[]): S;
+  validateDiff?(diff: unknown, baseTx: Tx, tx: Tx): boolean;
+  countDiff?(diff: D): number;
+  projectPatch?(input: { before: S; state: S; diff: D }): Patch[] | undefined;
+}

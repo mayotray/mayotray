@@ -1,0 +1,126 @@
+namespace mayotray.policy
+
+priv fn input_reason(code: Code) -> str {
+    match code {
+        .UnknownEnum => "UnknownEnum"
+        .UnknownEnumMember => "UnknownEnumMember"
+        .DeprecatedEnumMember => "DeprecatedEnumMember"
+        .UnknownAttribute => "UnknownAttribute"
+        _ => "TypeMismatch"
+    }
+}
+
+priv fn reject(mut proof: Proof, reason: str, name: str, value: Value) {
+    if proof.errors.is_empty() || reason == "ErroredInput" { proof.reason = reason.clone() }
+    proof.errors.push(Input { name: name.clone(), value: value.clone() })
+}
+
+priv fn check_input(value: Value) fails { Refusal } {
+    match value {
+        .Scalar(scalar) => mayotray.link.validate_scalar(scalar) catch { _ => fail .InvalidRequest }
+        .SecretRef { key, scope } => {
+            if !identifier(key) || !identifier(scope) { fail .InvalidRequest }
+        }
+        .EnumRef(_) => {}
+    }
+}
+
+priv fn inputs(v: Vocabulary, request: Request, mut proof: Proof) -> Map<str, u64> fails { Refusal } {
+    if request.context.len() > 64 { fail .LimitExceeded }
+    check_input(request.resource)?
+    if (try member(v, v.principal, request.principal)) is .Err(code) {
+        reject(mut proof, input_reason(code), "principal", .EnumRef(request.principal.clone()))
+    }
+    if (try member(v, v.action, request.action)) is .Err(code) {
+        reject(mut proof, input_reason(code), "action", .EnumRef(request.action.clone()))
+    }
+    if (try resource(v, request.resource)) is .Err(code) {
+        reject(mut proof, input_reason(code), "resource", request.resource)
+    }
+    let index: Map<str, u64> = Map.new()
+    for i in 0..request.context.len() {
+        let input = request.context[i]
+        check_input(input.value)?
+        if input.value is .Scalar(.ErrorCode { .. }) {
+            reject(mut proof, "ErroredInput", input.name, input.value)
+        } else if index.contains(input.name) {
+            reject(mut proof, "TypeMismatch", input.name, input.value)
+        } else if (try typed(v, input.name, input.value)) is .Err(code) {
+            reject(mut proof, input_reason(code), input.name, input.value)
+        }
+        index.insert(input.name.clone(), i)
+    }
+    for attr in v.attributes {
+        if !index.contains(attr.name) { reject(mut proof, "TypeMismatch", attr.name, .Scalar(.Blank)) }
+    }
+    index
+}
+
+priv fn evaluate_rule(rule: Rule, request: Request, index: Map<str, u64>, explain: bool, mut proof: Proof) fails { Refusal } {
+    let principal = rule.principal_match == "*" || rule.principal_match == request.principal
+    let action = rule.action_match == "*" || rule.action_match == request.action
+    let target = rule.resource_match == request.resource ||
+        rule.resource_match is .Scalar(.Blank) && request.resource is .EnumRef(_)
+    let matched = principal && action && target
+    let predicates: Vec<Witness> = []
+    for predicate in rule.when {
+        if !matched && !explain { return }
+        let .Some(i) = index.lookup(predicate.attribute) else { fail .InvalidRequest }
+        let actual = request.context[i].value
+        let passed = accepts(predicate, actual) catch { _ => fail .InvalidPolicy(.TypeMismatch) }
+        if explain { predicates.push(Witness { actual: actual.clone(), matched: passed, predicate: predicate.clone() }) }
+        matched = matched && passed
+    }
+    if explain {
+        proof.steps.push(Step { action, id: rule.id.clone(), matched, predicates, principal, resource: target })
+    }
+    if !matched { return }
+    match rule.effect {
+        .Forbid => proof.matched_forbids.push(rule.id.clone())
+        .Permit => proof.matched_permits.push(rule.id.clone())
+        .RequireApproval => {
+            proof.matched_approvals.push(rule.id.clone())
+            if explain {
+                for item in rule.obligations { proof.obligations.push(item.clone()) }
+            }
+        }
+    }
+}
+
+priv fn evaluate(state: Snapshot, request: Request, explain: bool) -> Proof fails { Refusal } {
+    let proof = Proof { tx: state.tx.clone() }
+    let index = inputs(state.vocabulary, request, mut proof)?
+    if !proof.errors.is_empty() { return proof }
+    let order: Vec<u64> = []
+    for i in 0..state.rules.len() { order.push(i) }
+    if explain {
+        order.sort_by { a, b =>
+            if state.rules[a].priority > state.rules[b].priority { .Less }
+            else if state.rules[a].priority < state.rules[b].priority { .Greater }
+            else { std.text.cmp(state.rules[a].id, state.rules[b].id) }
+        }
+    }
+    for i in order { evaluate_rule(state.rules[i], request, index, explain, mut proof)? }
+    if !proof.matched_forbids.is_empty() {
+        proof.reason = "Forbid"
+        proof.obligations.clear()
+    } else if !proof.matched_approvals.is_empty() {
+        proof.decision = .RequireApproval
+        proof.reason = "RequireApproval"
+        proof.obligations.sort_by { a, b =>
+            if a.role != b.role { std.text.cmp(a.role, b.role) }
+            else if a.quorum < b.quorum { .Less }
+            else if a.quorum > b.quorum { .Greater }
+            else { .Equal }
+        }
+    } else if !proof.matched_permits.is_empty() {
+        proof.decision = .Allow
+        proof.reason = "Permit"
+    }
+    proof
+}
+
+pub fn trace(state: Snapshot, request: Request) -> Proof fails { Refusal } {
+    let _ = validate(state)?
+    evaluate(state, request, true)?
+}

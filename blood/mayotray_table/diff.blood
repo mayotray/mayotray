@@ -1,0 +1,94 @@
+namespace mayotray.table
+
+@derive(Copy)
+priv struct Sides { before: Option<u64>, after: Option<u64> }
+
+priv fn merge_keys<T>(before: Vec<T>, after: Vec<T>, cmp: (T, T) -> Ordering) -> Vec<Sides> {
+    let entries: Vec<Sides> = []
+    let a: u64 = 0
+    let b: u64 = 0
+    while a < before.len() || b < after.len() {
+        let order: Ordering = if a == before.len() { .Greater } else if b == after.len() { .Less }
+            else { cmp(before[a], after[b]) }
+        let left: Option<u64> = if order is .Greater { .None } else { .Some(a) }
+        let right: Option<u64> = if order is .Less { .None } else { .Some(b) }
+        entries.push(Sides { before: left, after: right })
+        if left.is_some() { a += 1 }
+        if right.is_some() { b += 1 }
+    }
+    entries
+}
+
+priv fn diff_rows(mut changes: Vec<RowChange>, table: str, before: Vec<Row>, after: Vec<Row>) {
+    let entries = merge_keys(before, after) { a, b => std.text.cmp(a.id, b.id) }
+    for entry in entries {
+        let old = entry.before
+        let new = entry.after
+        if old is .Some(i) && new is .Some(j) && before[i] == after[j] { continue }
+        let id = if old is .Some(i) { before[i].id.clone() } else if new is .Some(j) {
+            after[j].id.clone()
+        } else { continue }
+        changes.push(RowChange {
+            table: table.clone(), id,
+            before: if old is .Some(i) { .Some(before[i].clone()) } else { .None },
+            after: if new is .Some(j) { .Some(after[j].clone()) } else { .None }
+        })
+    }
+}
+
+priv fn diff_views(mut changes: Vec<ViewChange>, table: str, before: Vec<ViewSpec>, after: Vec<ViewSpec>) {
+    let entries = merge_keys(before, after) { a, b => std.text.cmp(a.name, b.name) }
+    for entry in entries {
+        let old = entry.before
+        let new = entry.after
+        if old is .Some(i) && new is .Some(j) && before[i] == after[j] { continue }
+        let name = if old is .Some(i) { before[i].name.clone() } else if new is .Some(j) {
+            after[j].name.clone()
+        } else { continue }
+        changes.push(ViewChange {
+            table: table.clone(), name,
+            before: if old is .Some(i) { .Some(before[i].clone()) } else { .None },
+            after: if new is .Some(j) { .Some(after[j].clone()) } else { .None }
+        })
+    }
+}
+
+priv fn mutation_diff(before: Snapshot, after: Snapshot) -> MutationDiff {
+    let diff = MutationDiff { v: 1, base_tx: before.tx, tx: after.tx, rows: [], schemas: [], views: [] }
+    let no_rows: Vec<Row> = []
+    let no_views: Vec<ViewSpec> = []
+    let entries = merge_keys(before.tables, after.tables) { a, b => std.text.cmp(a.name, b.name) }
+    for entry in entries {
+        match (entry.before, entry.after) {
+            (.Some(i), .Some(j)) => {
+                let name = before.tables[i].name.clone()
+                if before.tables[i].columns != after.tables[j].columns {
+                    diff.schemas.push(SchemaChange {
+                        table: name.clone(), before: .Some(before.tables[i].columns.clone()),
+                        after: .Some(after.tables[j].columns.clone())
+                    })
+                }
+                diff_rows(mut diff.rows, name, before.tables[i].rows, after.tables[j].rows)
+                diff_views(mut diff.views, name, before.tables[i].views, after.tables[j].views)
+            }
+            (.Some(i), .None) => {
+                let name = before.tables[i].name.clone()
+                diff.schemas.push(SchemaChange {
+                    table: name.clone(), before: .Some(before.tables[i].columns.clone()), after: .None
+                })
+                diff_rows(mut diff.rows, name, before.tables[i].rows, no_rows)
+                diff_views(mut diff.views, name, before.tables[i].views, no_views)
+            }
+            (.None, .Some(j)) => {
+                let name = after.tables[j].name.clone()
+                diff.schemas.push(SchemaChange {
+                    table: name.clone(), before: .None, after: .Some(after.tables[j].columns.clone())
+                })
+                diff_rows(mut diff.rows, name, no_rows, after.tables[j].rows)
+                diff_views(mut diff.views, name, no_views, after.tables[j].views)
+            }
+            (.None, .None) => {}
+        }
+    }
+    diff
+}

@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: MIT
+namespace mayotray.ooxml
+
+priv const PML: str = "http://schemas.openxmlformats.org/presentationml/2006/main"
+priv const WML: str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+priv const DML: str = "http://schemas.openxmlformats.org/drawingml/2006/main"
+priv const OFFICE_REL: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+priv const PACKAGE_REL: str = "http://schemas.openxmlformats.org/package/2006/relationships"
+priv const CONTENT_TYPES: str = "http://schemas.openxmlformats.org/package/2006/content-types"
+priv const XML_NS: str = "http://www.w3.org/XML/1998/namespace"
+pub const MAX_XML_REFERENCE: u64 = 32
+priv const MAX_XML_DECLARATION: u64 = 1024
+pub const MAX_XML_TOKEN: u64 = 1048576
+priv const MAX_XML_NODES: u64 = 65536
+
+pub struct XmlNode {
+    pub name: str
+    pub attrs: Map<str, str>
+    pub text: str = ""
+    pub after: u64 = 0
+}
+
+pub struct Document {
+    pub path: str
+    pub nodes: Vec<XmlNode> = []
+}
+
+priv fn check_entities(src: [u8]) fails { Error } {
+    let i: u64 = 0
+    while i < src.len() {
+        i = std.bytes.find_byte(src, i, src.len(), '&')
+        if i == src.len() { break }
+        let end = std.bytes.find_byte(src, i + 1, src.len(), ';')
+        if end == src.len() { fail .InvalidXml }
+        if end + 1 - i > MAX_XML_REFERENCE { fail .LimitExceeded }
+        if std.text.char_count(xml.decode(src[i..end + 1])) != 1 { fail .InvalidXml }
+        i = end + 1
+    }
+}
+
+priv fn scanner_error(e: xml.Error) -> Error {
+    match e {
+        .TooLarge { .. } | .TooManyAttributes { .. } => .LimitExceeded
+        _ => .InvalidXml
+    }
+}
+
+priv fn check_pi(token: xml.Token, buf: [u8]) fails { Error } {
+    let target = token.qualified(buf)
+    if target.len() != 3 || !std.text.eq_ignore_ascii_case(std.text.from_utf8_lossy(target), "xml") { fail .Unsupported }
+    if !std.bytes.eq(target, "xml") || token.start != 0 { fail .InvalidXml }
+    let content = token.content(buf)
+    if content.len() > MAX_XML_DECLARATION - 6 { fail .LimitExceeded }
+    let scan = xml.Scanner.with_options(xml.Options {
+        max_token_bytes: MAX_XML_DECLARATION, max_buffer_bytes: MAX_XML_DECLARATION, max_attributes: 3
+    })
+    scan.try_push("<xml") catch { e => fail scanner_error(e) }
+    scan.try_push(content) catch { e => fail scanner_error(e) }
+    scan.try_push("/>") catch { e => fail scanner_error(e) }
+    scan.finish()
+    let step = scan.next() catch { e => fail scanner_error(e) }
+    let .Token { token: decl } = step else { fail .InvalidXml }
+    let data = scan.buffer()
+    if !(decl.kind is .EmptyTag) || decl.end != data.len() { fail .InvalidXml }
+    let attrs = decl.attrs(data)
+    let .Some(first) = attrs.next(data) else { fail .InvalidXml }
+    if !std.bytes.eq(first.qualified(data), "version") || !std.bytes.eq(first.raw_value(data), "1.0") { fail .InvalidXml }
+    let encoding = false
+    let done = false
+    while attrs.next(data) is .Some(a) {
+        if done { fail .InvalidXml }
+        if std.bytes.eq(a.qualified(data), "encoding") {
+            if encoding { fail .InvalidXml }
+            let raw = a.raw_value(data)
+            if std.bytes.find_byte(raw, 0, raw.len(), '&') != raw.len() { fail .InvalidXml }
+            if !std.text.eq_ignore_ascii_case(std.text.from_utf8_lossy(raw), "UTF-8") { fail .Unsupported }
+            encoding = true
+        } else if std.bytes.eq(a.qualified(data), "standalone") {
+            let raw = a.raw_value(data)
+            if !std.bytes.eq(raw, "yes") && !std.bytes.eq(raw, "no") { fail .InvalidXml }
+            done = true
+        } else { fail .InvalidXml }
+    }
+}
+
+priv fn binding(a: xml.Attribute, buf: [u8]) -> Option<str> {
+    if std.bytes.eq(a.qualified(buf), "xmlns") { return .Some("") }
+    if std.bytes.eq(a.prefix(buf), "xmlns") { return .Some(std.text.from_utf8_lossy(a.local(buf))) }
+    .None
+}
+
+priv fn namespace_key(profile: Profile, uri: str, mut other: Map<str, str>) -> str fails { Error } {
+    if uri.len() > 512 { fail .LimitExceeded }
+    if profile is .Slides && uri == PML { return "p" }
+    if profile is .Word && uri == WML { return "w" }
+    if uri == DML { return "a" }
+    if uri == OFFICE_REL { return "r" }
+    if uri == PACKAGE_REL { return "rel" }
+    if uri == CONTENT_TYPES { return "ct" }
+    if uri == XML_NS { return "xml" }
+    if uri == "http://schemas.openxmlformats.org/package/2006/metadata/core-properties" { return "cp" }
+    if uri == "http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" { return "ep" }
+    if uri == "http://purl.org/dc/elements/1.1/" { return "dc" }
+    if profile is .Slides && uri == "http://schemas.microsoft.com/office/powerpoint/2010/main" { return "p14" }
+    if profile is .Word && uri == "http://schemas.openxmlformats.org/officeDocument/2006/bibliography" { return "b" }
+    if uri == "" { return "" }
+    if other.lookup(uri) is .Some(id) { return id }
+    if other.len() >= 256 { fail .LimitExceeded }
+    let key = "ns${other.len()}"
+    other.insert(uri.clone(), key.clone())
+    key
+}
+
+priv fn qualified(bindings: Map<str, Vec<str>>, prefix: [u8], local: [u8], attribute: bool) -> str fails { Error } {
+    if prefix.len() > 128 || local.len() > 128 { fail .LimitExceeded }
+    let name = std.text.from_utf8_lossy(local)
+    if prefix.is_empty() && attribute { return name }
+    if std.bytes.eq(prefix, "xml") { return "xml:$name" }
+    let .Some(keys) = bindings.get_view(std.text.from_utf8_lossy(prefix)) else {
+        if prefix.is_empty() { return name }
+        fail .InvalidXml
+    }
+    let key = keys[keys.len() - 1]
+    if key.is_empty() { name } else { "$key:$name" }
+}
+
+pub fn xml_value(a: xml.Attribute, buf: [u8]) -> str {
+    let raw = a.raw_value(buf)
+    if std.bytes.find_byte3(raw, 0, raw.len(), '\r', '\n', '\t') == raw.len() { return a.value(buf) }
+    xml.decode(std.text.from_utf8_lossy(raw).replace("\r\n", " ").replace("\n", " ").replace("\t", " ").replace("\r", " "))
+}
+
+pub fn scanner(bytes: [u8], max_bytes: u64, max_attributes: u64) -> xml.Scanner fails { Error } {
+    if bytes.len() > max_bytes { fail .LimitExceeded }
+    let scan = xml.Scanner.with_options(xml.Options {
+        max_token_bytes: MAX_XML_TOKEN, max_buffer_bytes: max_bytes, max_attributes
+    })
+    let skip: u64 = if std.bytes.starts_with(bytes, b"\xef\xbb\xbf") { 3 } else { 0 }
+    scan.try_push(bytes[skip..bytes.len()]) catch { e => fail scanner_error(e) }
+    scan.finish()
+    scan
+}
+
+pub fn next_token(mut scan: xml.Scanner, mut tokens: u64, limit: u64, outside: bool) -> Option<xml.Token> fails { Error } {
+    loop {
+        let step = scan.next() catch { e => fail scanner_error(e) }
+        if step is .Eof { return .None }
+        let .Token { token } = step else { fail .InvalidXml }
+        if tokens >= limit { fail .LimitExceeded }
+        tokens += 1
+        let buf = scan.buffer()
+        match token.kind {
+            .Declaration => fail .InvalidXml
+            .Pi => check_pi(token, buf)?
+            .Comment => {}
+            .Text | .Cdata => {
+                if !outside { return .Some(token) }
+                if token.kind is .Cdata { fail .InvalidXml }
+                for b in token.content(buf) { if !(b is ' ' | '\t' | '\r' | '\n') { fail .InvalidXml } }
+            }
+            _ => return .Some(token)
+        }
+    }
+}
+
+pub fn append_text(token: xml.Token, buf: [u8], mut value: str) fails { Error } {
+    let raw = token.content(buf)
+    if token.kind is .Text { check_entities(raw)? }
+    let text = std.text.from_utf8_lossy(raw).replace("\r\n", "\n").replace("\r", "\n")
+    let decoded = if token.kind is .Text { xml.decode(text) } else { text }
+    if decoded.len() > MAX_XML_TOKEN - value.len() { fail .LimitExceeded }
+    value.push(decoded)
+}
+
+pub fn declaration(a: xml.Attribute, buf: [u8]) -> Option<(str, str)> fails { Error } {
+    check_entities(a.raw_value(buf))?
+    let .Some(prefix) = binding(a, buf) else { return .None }
+    let uri = xml_value(a, buf)
+    if prefix == "xmlns" || (prefix == "xml") != (uri == XML_NS) ||
+        uri == "http://www.w3.org/2000/xmlns/" || (!prefix.is_empty() && uri.is_empty()) { fail .InvalidXml }
+    .Some((prefix, uri))
+}
+
+pub fn close_tag<T>(open: xml.Token, token: xml.Token, buf: [u8], mut bindings: Map<str, Vec<T>>) fails { Error } {
+    if !std.bytes.eq(open.qualified(buf), token.qualified(buf)) { fail .InvalidXml }
+    let attrs = open.attrs(buf)
+    while attrs.next(buf) is .Some(a) {
+        if binding(a, buf) is .Some(prefix) {
+            let .Some(values) = bindings.remove(prefix) else { fail .InvalidXml }
+            let _ = values.pop() catch { _ => fail .InvalidXml }
+            if !values.is_empty() { bindings.insert(prefix, move values) }
+        }
+    }
+}
+
+pub fn document(profile: Profile, parts: Map<str, Vec<u8>>, path: str, root: str) -> Document fails { Error } {
+    let .Some(bytes) = parts.get_view(path) else { fail .MissingPart }
+    let scan = scanner(bytes.view_of(), MAX_XML_BYTES, 128)?
+    let doc = Document { path: path.clone() }
+    let stack: Vec<(u64, xml.Token)> = []
+    let bindings: Map<str, Vec<str>> = Map.new()
+    let other: Map<str, str> = Map.new()
+    let count: u64 = 0
+    let tokens: u64 = 0
+    loop {
+        let next = next_token(mut scan, mut tokens, 4 * MAX_XML_NODES, stack.is_empty())?
+        let .Some(token) = next else { break }
+        let buf = scan.buffer()
+        match token.kind {
+            .Text | .Cdata => {
+                let parent = stack[stack.len() - 1].0
+                append_text(token, buf, mut doc.nodes[parent].text)?
+            }
+            .StartTag | .EmptyTag => {
+                count += token.attr_count
+                if stack.len() >= 64 || doc.nodes.len() >= MAX_XML_NODES || count > 131072 { fail .LimitExceeded }
+                if stack.is_empty() && !doc.nodes.is_empty() { fail .InvalidXml }
+                let attrs = token.attrs(buf)
+                while attrs.next(buf) is .Some(a) {
+                    if a.raw_value(buf).len() > 32767 { fail .LimitExceeded }
+                    let decl = declaration(a, buf)?
+                    if decl is .Some((prefix, uri)) {
+                        let values: Vec<str> = bindings.remove(prefix) ?? []
+                        if bindings.len() >= 1024 || prefix.len() > 128 { fail .LimitExceeded }
+                        values.push(namespace_key(profile, uri, mut other)?)
+                        bindings.insert(prefix, move values)
+                    }
+                }
+                let name = qualified(bindings, token.prefix(buf), token.local(buf), false)?
+                if stack.is_empty() && !root.is_empty() && name != root { fail .InvalidXml }
+                let node = XmlNode { name, attrs: Map.new() }
+                let all = token.attrs(buf)
+                while all.next(buf) is .Some(a) {
+                    if binding(a, buf).is_some() { continue }
+                    let key = qualified(bindings, a.prefix(buf), a.local(buf), true)?
+                    if node.attrs.contains(key) { fail .InvalidXml }
+                    node.attrs.insert(move key, xml_value(a, buf))
+                }
+                stack.push((doc.nodes.len(), token))
+                doc.nodes.push(move node)
+            }
+            _ => {}
+        }
+        if token.kind is .EndTag | .EmptyTag {
+            let (index, open) = stack.pop() catch { _ => fail .InvalidXml }
+            close_tag(open, token, buf, mut bindings)?
+            doc.nodes[index].after = doc.nodes.len()
+        }
+    }
+    if !stack.is_empty() || doc.nodes.is_empty() { fail .InvalidXml }
+    doc
+}
+
+pub fn required(doc: Document, i: u64, name: str) -> str fails { Error } {
+    doc.nodes[i].attrs.get(name) catch { _ => fail .InvalidXml }
+}
+
+pub fn children(doc: Document, i: u64, name: str) -> Vec<u64> {
+    let result: Vec<u64> = []
+    let j = i + 1
+    while j < doc.nodes[i].after {
+        if name.is_empty() || doc.nodes[j].name == name { result.push(j) }
+        j = doc.nodes[j].after
+    }
+    result
+}
+
+pub fn child(doc: Document, i: u64, name: str) -> Option<u64> fails { Error } {
+    let found: Option<u64> = .None
+    let j = i + 1
+    while j < doc.nodes[i].after {
+        if doc.nodes[j].name == name {
+            if found.is_some() { fail .InvalidXml }
+            found = .Some(j)
+        }
+        j = doc.nodes[j].after
+    }
+    found
+}

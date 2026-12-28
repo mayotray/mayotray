@@ -1,0 +1,315 @@
+namespace mayotray.calendar
+
+priv const FIRST_RULE_DAY: i64 = -719162
+priv const LAST_RULE_DAY: i64 = 2932896
+
+@derive(Copy, Eq)
+priv enum Frequency { Daily, Weekly, Monthly, Yearly }
+
+@derive(Copy, Eq)
+priv struct ByDay { day: Weekday, ordinal: i64 }
+
+pub struct Rule {
+    priv frequency: Frequency
+    priv interval: i64
+    priv count: Option<u64>
+    priv until_ms: Option<i64>
+    priv by_day: Vec<ByDay>
+    priv by_month_day: Vec<i64>
+    priv by_month: Vec<i64>
+    priv by_set_pos: Vec<i64>
+    priv week_start: Weekday
+}
+
+@derive(Copy)
+priv struct RuleOccurrence { local: LocalDateTime, start_ms: i64 }
+
+priv fn rule_integer(token: str, signed: bool) -> i64 fails { CalendarError } {
+    if token.is_empty() || token.len() > 11 { fail .InvalidRule }
+    let neg = signed && token.byte(0) == '-'
+    let sign = neg || (signed && token.byte(0) == '+')
+    let begin: u64 = if sign { 1 } else { 0 }
+    if begin == token.len() { fail .InvalidRule }
+    let value: i64 = 0
+    for i in begin..token.len() {
+        let byte = token.byte(i)
+        if byte < '0' || byte > '9' { fail .InvalidRule }
+        value = value * 10 + (byte - '0').to_i64()
+    }
+    if neg { -value } else { value }
+}
+
+priv fn rule_weekday(token: str) -> Weekday fails { CalendarError } {
+    match token {
+        "MO" => .Mo
+        "TU" => .Tu
+        "WE" => .We
+        "TH" => .Th
+        "FR" => .Fr
+        "SA" => .Sa
+        "SU" => .Su
+        _ => fail .InvalidRule
+    }
+}
+
+priv fn rule_days(text: str) -> Vec<ByDay> fails { CalendarError } {
+    let days: Vec<ByDay> = []
+    for token in text.split(",") {
+        if token.len() < 2 || token.len() > 5 { fail .InvalidRule }
+        let name = token.len() - 2
+        let day = rule_weekday(token[name..token.len()])?
+        let ordinal: i64 = if name == 0 { 0 } else { rule_integer(token[0..name], true)? }
+        if (name != 0 && ordinal == 0) || ordinal < -53 || ordinal > 53 { fail .InvalidRule }
+        let entry = ByDay { day, ordinal }
+        if !days.contains(entry) { days.push(entry) }
+    }
+    days
+}
+
+priv fn rule_numbers(text: str, low: i64, high: i64) -> Vec<i64> fails { CalendarError } {
+    let values: Vec<i64> = []
+    for token in text.split(",") {
+        let digits: u64 = if high > 99 { 3 } else { 2 }
+        let sign: u64 = if token.starts_with("+") || token.starts_with("-") { 1 } else { 0 }
+        if token.len() > digits + sign { fail .InvalidRule }
+        let value = rule_integer(token, low < 0)?
+        if value < low || value > high || value == 0 { fail .InvalidRule }
+        if !values.contains(value) { values.push(value) }
+    }
+    values
+}
+
+priv fn until_instant(text: str) -> i64 fails { CalendarError } {
+    if text.len() != 16 || text.byte(8) != 'T' || text.byte(15) != 'Z' { fail .InvalidRule }
+    let year = rule_integer(text[0..4], false)?.to_i32()
+    if year == 0 { fail .InvalidRule }
+    let date = CivilDate {
+        day: rule_integer(text[6..8], false)?.to_u8(),
+        month: rule_integer(text[4..6], false)?.to_u8(),
+        year
+    }
+    local_millis(LocalDateTime {
+        date, hour: rule_integer(text[9..11], false)?.to_u8(), millisecond: 0,
+        minute: rule_integer(text[11..13], false)?.to_u8(), second: rule_integer(text[13..15], false)?.to_u8()
+    }) catch { CalendarError.InvalidDate => fail .InvalidRule, other => fail other }
+}
+
+pub fn parse_rrule(input: str) -> Rule fails { CalendarError } {
+    if input.is_empty() || input.len() > 4096 { fail .InvalidRule }
+    for i in 0..input.len() {
+        if input.byte(i) < 33 || input.byte(i) > 126 { fail .InvalidRule }
+    }
+    let upper = std.text.ascii_upper_str(input)
+    let text = if upper.starts_with("RRULE:") { upper[6..upper.len()].clone() } else { move upper }
+    let frequency: Option<Frequency> = .None
+    let interval: i64 = 1
+    let count: Option<u64> = .None
+    let until_ms: Option<i64> = .None
+    let by_day: Vec<ByDay> = []
+    let by_month_day: Vec<i64> = []
+    let by_month: Vec<i64> = []
+    let by_set_pos: Vec<i64> = []
+    let week_start: Weekday = .Mo
+    let seen: Vec<str> = []
+    for part in text.split(";") {
+        let parts = part.split("=")
+        if parts.len() != 2 || parts[1].is_empty() || seen.contains(parts[0]) { fail .InvalidRule }
+        let value = parts[1]
+        match parts[0] {
+            "FREQ" => {
+                frequency = .Some(match value {
+                    "DAILY" => .Daily
+                    "WEEKLY" => .Weekly
+                    "MONTHLY" => .Monthly
+                    "YEARLY" => .Yearly
+                    _ => fail .InvalidRule
+                })
+            }
+            "INTERVAL" => {
+                interval = rule_integer(value, false)?
+                if interval < 1 || interval > std.u32.MAX.to_i64() { fail .InvalidRule }
+            }
+            "COUNT" => {
+                let n = rule_integer(value, false)?
+                if n < 1 || n > std.u32.MAX.to_i64() { fail .InvalidRule }
+                count = .Some(n.to_u64())
+            }
+            "UNTIL" => { until_ms = .Some(until_instant(value)?) }
+            "BYDAY" => { by_day = rule_days(value)? }
+            "BYMONTHDAY" => { by_month_day = rule_numbers(value, -31, 31)? }
+            "BYMONTH" => { by_month = rule_numbers(value, 1, 12)? }
+            "BYSETPOS" => { by_set_pos = rule_numbers(value, -366, 366)? }
+            "WKST" => { week_start = rule_weekday(value)? }
+            _ => fail .InvalidRule
+        }
+        seen.push(parts[0].clone())
+    }
+    let .Some(freq) = frequency else { fail .InvalidRule }
+    if count.is_some() && until_ms.is_some() { fail .InvalidRule }
+    if freq == .Weekly && !by_month_day.is_empty() { fail .InvalidRule }
+    if freq == .Daily || freq == .Weekly {
+        for item in by_day {
+            if item.ordinal != 0 { fail .InvalidRule }
+        }
+    }
+    if !by_set_pos.is_empty() && by_day.is_empty() && by_month_day.is_empty() && by_month.is_empty() {
+        fail .InvalidRule
+    }
+    Rule { frequency: freq, interval, count, until_ms, by_day, by_month_day, by_month, by_set_pos, week_start }
+}
+
+pub fn validate_recurrence(event: Event) fails { CalendarError } {
+    if event.rrule is .Some(text) { let _ = parse_rrule(text)? }
+}
+
+priv fn week_begin(day: i64, start: Weekday) -> i64 {
+    day - std.i64.rem_floor(weekday_index(weekday_from_days(day)) - weekday_index(start), 7)
+}
+
+priv fn month_number(date: CivilDate) -> i64 {
+    date.year.to_i64() * 12 + date.month.to_i64() - 1
+}
+
+priv fn initial_period(rule: Rule, anchor: LocalDateTime, anchor_day: i64, first: i64)
+    -> i64 fails { CalendarError } {
+    if rule.count.is_some() || first <= anchor_day { return 0 }
+    let units = match rule.frequency {
+        .Daily => first - anchor_day
+        .Weekly => (week_begin(first, rule.week_start) - week_begin(anchor_day, rule.week_start)) / 7
+        .Monthly => month_number(civil_from_days(first)?) - month_number(anchor.date)
+        .Yearly => civil_from_days(first)?.year.to_i64() - anchor.date.year.to_i64()
+    }
+    units / rule.interval
+}
+
+priv fn period_range(rule: Rule, anchor: LocalDateTime, anchor_day: i64, index: i64, last: i64)
+    -> Option<(i64, i64)> fails { CalendarError } {
+    let distance = index * rule.interval
+    let range = match rule.frequency {
+        .Daily => {
+            let day = anchor_day + distance
+            (day, day)
+        }
+        .Weekly => {
+            let day = week_begin(anchor_day, rule.week_start) + distance * 7
+            (day, day + 6)
+        }
+        .Monthly => {
+            let serial = month_number(anchor.date) + distance
+            let year = serial / 12
+            if year > 9999 { return .None }
+            let month = (serial % 12 + 1).to_u8()
+            let date = CivilDate { year: year.to_i32(), month, day: 1 }
+            let day = days_from_civil(date)?
+            (day, day + month_length(date.year, month).to_i64() - 1)
+        }
+        .Yearly => {
+            let year = anchor.date.year.to_i64() + distance
+            if year > 9999 { return .None }
+            let day = days_from_civil(CivilDate { year: year.to_i32(), month: 1, day: 1 })?
+            let end = days_from_civil(CivilDate { year: year.to_i32(), month: 12, day: 31 })?
+            (day, end)
+        }
+    }
+    if range.0 > last { return .None }
+    .Some((std.num.max(range.0, FIRST_RULE_DAY), std.num.min(range.1, LAST_RULE_DAY)))
+}
+
+priv fn matches_rule(rule: Rule, anchor: CivilDate, anchor_weekday: Weekday, date: CivilDate,
+    epoch_day: i64, year_first: i64, year_last: i64) -> bool {
+    if !rule.by_month.is_empty() && !rule.by_month.contains(date.month.to_i64()) { return false }
+    let month_day = date.day.to_i64()
+    let month_last = month_length(date.year, date.month).to_i64()
+    if !rule.by_month_day.is_empty() && !rule.by_month_day.contains(month_day) &&
+        !rule.by_month_day.contains(month_day - month_last - 1) { return false }
+    if rule.by_day.is_empty() {
+        if rule.frequency == .Weekly { return weekday_from_days(epoch_day) == anchor_weekday }
+        if rule.by_month_day.is_empty() {
+            if rule.frequency == .Monthly { return date.day == anchor.day }
+            if rule.frequency == .Yearly {
+                return date.day == anchor.day && (!rule.by_month.is_empty() || date.month == anchor.month)
+            }
+        }
+        return true
+    }
+    let weekday = weekday_from_days(epoch_day)
+    let whole_year = rule.frequency == .Yearly && rule.by_month.is_empty()
+    let prior = if whole_year { epoch_day - year_first } else { month_day - 1 }
+    let after = if whole_year { year_last - epoch_day } else { month_last - month_day }
+    for match_day in rule.by_day {
+        if match_day.day == weekday &&
+            (match_day.ordinal == 0 || match_day.ordinal == prior / 7 + 1 || match_day.ordinal == -(after / 7 + 1)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn spend(mut work: u64, amount: u64 = 1) fails { CalendarError } {
+    if work < amount { fail .LimitExceeded }
+    work -= amount
+}
+
+priv fn rule_occurrences(rule: Rule, event: Event, zone: TimeZone, first_day: i64, last_day: i64, mut work: u64,
+    probe_gap: Option<LocalDateTime> = .None)
+    -> Vec<RuleOccurrence> fails { CalendarError } {
+    let anchor = event.start
+    let anchor_day = days_from_civil(anchor.date)?
+    let anchor_weekday = weekday_from_days(anchor_day)
+    let first = std.num.max(anchor_day, first_day)
+    let last = match rule.until_ms {
+        .None => std.num.min(last_day, LAST_RULE_DAY)
+        .Some(until) => {
+            let (_, high) = offset_bounds(zone)
+            std.num.min(last_day, std.i64.div_floor(until + high.to_i64() * 1000, DAY_MS))
+        }
+    }
+    let result: Vec<RuleOccurrence> = []
+    let count = rule.count ?? std.u64.MAX
+    if first > last || count == 1 { return result }
+    let seen: u64 = 1
+    let index = initial_period(rule, anchor, anchor_day, first)?
+    let policy: LocalPolicy = if event.policy == .Second { .Second } else { .First }
+    let match_cost = 1 + rule.by_day.len() + rule.by_month_day.len() + rule.by_month.len()
+    let resolve_cost = local_query_cost(zone)
+    while period_range(rule, anchor, anchor_day, index, last)? is .Some((low, high)) {
+        let candidates: Vec<RuleOccurrence> = []
+        for day in low..=high {
+            spend(mut work, match_cost)?
+            let date = civil_from_days(day)?
+            if !matches_rule(rule, anchor.date, anchor_weekday, date, day, low, high) { continue }
+            let local = LocalDateTime {
+                date, hour: anchor.hour, minute: anchor.minute, second: anchor.second, millisecond: anchor.millisecond
+            }
+            spend(mut work, resolve_cost)?
+            let start_ms = nominal_start(event, zone, local, policy) catch {
+                CalendarError.NonexistentLocalTime => {
+                    if probe_gap != .Some(local) { continue }
+                    resolve_scheduled(zone, local, policy, .Shift)?
+                }
+                other => fail other
+            }
+            candidates.push(RuleOccurrence { local, start_ms })
+        }
+        let n = candidates.len().to_i64()
+        for i in 0..candidates.len() {
+            spend(mut work, 1 + rule.by_set_pos.len())?
+            let item = candidates[i]
+            let day = days_from_civil(item.local.date)?
+            if item.local <= anchor || day > last { continue }
+            if !rule.by_set_pos.is_empty() && !rule.by_set_pos.contains(i.to_i64() + 1) &&
+                !rule.by_set_pos.contains(i.to_i64() - n) { continue }
+            if rule.until_ms is .Some(until) {
+                if item.start_ms > until { continue }
+            }
+            seen += 1
+            if day >= first {
+                if result.len() >= MAX_OCCURRENCES { fail .LimitExceeded }
+                result.push(item)
+            }
+            if seen == count { return result }
+        }
+        index += 1
+    }
+    result
+}

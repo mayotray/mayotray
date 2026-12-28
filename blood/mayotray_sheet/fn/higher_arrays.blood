@@ -1,0 +1,234 @@
+namespace mayotray.sheet
+
+@derive(Copy)
+priv enum HigherInput { Expression, Lambda, Array, Rows, Columns, Seed }
+
+@derive(Copy)
+priv enum HigherKind { Map, Reduce, Scan, ByRow, ByCol, MakeArray }
+
+@derive(Copy)
+priv struct HigherLoop {
+    kind: HigherKind
+    base: u64
+    height: u64
+    width: u64
+    arrays: u64
+    index: u64 = 0
+    bindings: u64 = 0
+    closures: u64 = 0
+}
+
+priv fn higher_input(mut frame: EvalFrame, kind: HigherInput, id: u32, stop: u64, base: u64) {
+    higher_task(mut frame, .Input { kind, stop, base })
+    if kind is .Array | .Rows | .Columns { frame.tasks.push(.Resolve) }
+    else { higher_task(mut frame, .ReadSingle) }
+    if kind is .Rows | .Columns { higher_task(mut frame, .Intersect) }
+    frame.tasks.push(.Visit(id))
+}
+
+priv fn schedule_iteration(mut frame: EvalFrame, name: str, args: Vec<u32>) {
+    let kind: HigherKind = match name {
+        "MAP" => .Map
+        "REDUCE" => .Reduce
+        "SCAN" => .Scan
+        "MAKEARRAY" => .MakeArray
+        "BYROW" => .ByRow
+        _ => .ByCol
+    }
+    let base = frame.data.len()
+    let stop = frame.tasks.len()
+    let n = args.len()
+    higher_task(mut frame, .Start { kind, base })
+    match kind {
+        .Map => {
+            for i in 1..n { higher_input(mut frame, .Array, args[n - i - 1], stop, base) }
+            higher_input(mut frame, .Lambda, args[n - 1], stop, base)
+        }
+        .Scan | .Reduce => {
+            if n == 3 { higher_input(mut frame, .Seed, args[0], stop, base) }
+            higher_input(mut frame, .Array, args[n - 2], stop, base)
+            higher_input(mut frame, .Lambda, args[n - 1], stop, base)
+        }
+        .MakeArray => {
+            higher_input(mut frame, .Lambda, args[2], stop, base)
+            higher_input(mut frame, .Columns, args[1], stop, base)
+            higher_input(mut frame, .Rows, args[0], stop, base)
+        }
+        .ByCol | .ByRow => {
+            higher_input(mut frame, .Lambda, args[1], stop, base)
+            higher_input(mut frame, .Array, args[0], stop, base)
+        }
+    }
+}
+
+priv fn check_higher_input(mut frame: EvalFrame, kind: HigherInput, stop: u64, base: u64) fails { Refusal } {
+    let arg = pop_arg(mut frame)?
+    let error: Option<Value> = .None
+    if !arg.ranged && arg.closure.is_none() && arg.values[0] is .Error(_) {
+        error = .Some(arg.values[0].clone())
+    } else if kind is .Array {
+        if arg.closure.is_some() || arg.values.is_empty() { error = .Some(.Error("#VALUE!")) }
+        else if !arg.ranged && arg.values[0] is .Blank { arg.values[0] = .Number(0.0) }
+    } else if kind is .Lambda && arg.closure.is_none() {
+        arg = scalar_arg(.Error("#VALUE!"))
+    } else if kind is .Rows | .Columns {
+        if arg.closure.is_some() || arg.values.len() != 1 {
+            error = .Some(.Error("#N/IMPL!"))
+        } else {
+            let number = higher_number(arg.values[0])
+            if number is .Number(x) {
+                let limit = if kind is .Rows { 1_048_576.0 } else { 16_384.0 }
+                if x < 1.0 || x.floor() > limit { error = .Some(.Error("#VALUE!")) }
+                else if kind is .Columns && frame.data[base].values[0] is .Number(rows) && rows * x.floor() > 1_000_000.0 {
+                    error = .Some(.Error("#ERROR!"))
+                } else { arg = scalar_arg(.Number(x.floor())) }
+            } else { error = .Some(number) }
+        }
+    }
+    if error is .Some(e) {
+        frame.tasks.truncate(stop)
+        frame.data.truncate(base)
+        frame.data.push(scalar_arg(e))
+    } else {
+        frame.data.push(move arg)
+    }
+}
+
+priv fn start_iteration(mut frame: EvalFrame, kind: HigherKind, base: u64) fails { Refusal } {
+    let height: u64 = 1
+    let width: u64 = 1
+    let seed = scalar_arg(.Blank)
+    let index: u64 = 0
+    if kind is .MakeArray {
+        let callee = pop_arg(mut frame)?
+        let cols = pop_arg(mut frame)?
+        let rows = pop_arg(mut frame)?
+        let .Number(h) = rows.values[0] else { fail .InvalidRequest }
+        let .Number(w) = cols.values[0] else { fail .InvalidRequest }
+        height = h.to_u64()
+        width = w.to_u64()
+        frame.data.push(move callee)
+    } else {
+        if kind is .ByCol | .ByRow {
+            let callee = pop_arg(mut frame)?
+            let source = pop_arg(mut frame)?
+            frame.data.push(move callee)
+            frame.data.push(move source)
+        }
+        height = frame.data[base + 1].height
+        width = frame.data[base + 1].width
+        match kind {
+            .ByRow => { width = 1 }
+            .ByCol => { height = 1 }
+            .Map => {
+                for i in (base + 2)..frame.data.len() {
+                    if frame.data[i].height != height || frame.data[i].width != width {
+                        frame.data.truncate(base)
+                        frame.data.push(scalar_arg(.Error("#VALUE!")))
+                        return
+                    }
+                }
+            }
+            .Reduce | .Scan => {
+                if frame.data.len() == base + 3 { seed = pop_arg(mut frame)? }
+                else {
+                    seed = scalar_arg(frame.data[base + 1].values[0])
+                    index = 1
+                }
+            }
+            _ => {}
+        }
+    }
+    let arrays = frame.data.len() - base - 1
+    let size = height * width
+    if !(kind is .Reduce) {
+        reserve_elements(mut frame.elements, size)?
+        let values = Vec.with_capacity<Value>(size)
+        if index == 1 { values.push(seed.values[0].clone()) }
+        frame.data.push(Arg { height, width, values, ranged: true })
+    }
+    if kind is .Scan | .Reduce { frame.data.push(move seed) }
+    invoke_iteration(mut frame, HigherLoop { kind, base, height, width, arrays, index })?
+}
+
+priv fn higher_slice(source: Arg, row: bool, index: u64, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    let height = if row { 1 } else { source.height }
+    let width = if row { source.width } else { 1 }
+    let size = height * width
+    reserve_elements(mut elements, size)?
+    charge(mut work, size)?
+    let values = Vec.with_capacity<Value>(size)
+    for i in 0..size {
+        let pos = if row { index * width + i } else { i * source.width + index }
+        let v = source.values[pos]
+        if v is .Text(s) { charge(mut work, s.len())? }
+        values.push(v.clone())
+    }
+    Arg { height, width, values, ranged: true }
+}
+
+priv fn invoke_iteration(mut frame: EvalFrame, state: HigherLoop) fails { Refusal } {
+    let base = state.base
+    let index = state.index
+    let kind = state.kind
+    if index == state.height * state.width {
+        if kind is .Scan { let _ = pop_arg(mut frame)? }
+        let result = pop_arg(mut frame)?
+        frame.data.truncate(base)
+        frame.data.push(move result)
+        return
+    }
+    let accumulator = if kind is .Scan | .Reduce { pop_arg(mut frame)? } else { scalar_arg(.Blank) }
+    let callee = frame.data[base].clone()
+    let top = frame.data.len()
+    frame.data.push(move callee)
+    match kind {
+        .MakeArray => {
+            frame.data.push(scalar_arg(.Number((1 + index / state.width).to_f64())))
+            frame.data.push(scalar_arg(.Number((1 + index % state.width).to_f64())))
+        }
+        .ByRow | .ByCol => {
+            let part = higher_slice(frame.data[base + 1], kind is .ByRow, index, mut frame.work, mut frame.elements)?
+            frame.data.push(move part)
+        }
+        .Map | .Scan | .Reduce => {
+            if kind is .Scan | .Reduce { frame.data.push(move accumulator) }
+            charge(mut frame.work, state.arrays)?
+            for i in 0..state.arrays {
+                let arg = scalar_arg(frame.data[base + 1 + i].values[index])
+                if arg.values[0] is .Text(s) { charge(mut frame.work, s.len())? }
+                frame.data.push(move arg)
+            }
+        }
+    }
+    let count = frame.data.len() - top - 1
+    let next = HigherLoop {
+        index: index + 1, bindings: frame.bindings.len(), closures: frame.closures.len(), ..state
+    }
+    higher_task(mut frame, .Next(next))
+    higher_task(mut frame, .ReadSingle)
+    enter_lambda(mut frame, count)?
+}
+
+priv fn next_iteration(mut frame: EvalFrame, state: HigherLoop) fails { Refusal } {
+    let result = pop_arg(mut frame)?
+    let fold = state.kind is .Scan | .Reduce
+    if !fold || result.closure.is_none() {
+        frame.bindings.truncate(state.bindings)
+        frame.closures.truncate(state.closures)
+    }
+    if fold && !result.ranged && result.closure.is_none() && result.values[0] is .Error(_) {
+        frame.data.truncate(state.base)
+        frame.data.push(move result)
+        return
+    }
+    if !(state.kind is .Reduce) {
+        let value: Value = if result.values.len() != 1 || result.closure.is_some() { .Error("#CALC!") }
+            else { result.values[0].clone() }
+        if value is .Text(s) { charge(mut frame.work, s.len())? }
+        let last = frame.data.len() - 1
+        frame.data[last].values.push(move value)
+    }
+    if fold { frame.data.push(move result) }
+    invoke_iteration(mut frame, state)?
+}

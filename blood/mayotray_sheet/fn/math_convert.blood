@@ -1,0 +1,131 @@
+namespace mayotray.sheet
+
+priv fn math_convert(name: str, args: Vec<Arg>, mut work: u64) -> Value fails { Refusal } {
+    let first = finance_scalar(args[0])
+    if first is .Error(_) { return first }
+    if name == "ARABIC" {
+        let .Text(text) = first else { return .Error("#VALUE!") }
+        charge(mut work, text.len())?
+        return math_arabic(text)
+    }
+    if name == "DECIMAL" {
+        let .Text(text) = to_text(first) else { return .Error("#VALUE!") }
+        let second = finance_number(args[1], false, false)
+        let .Number(radix) = second else { return second }
+        if radix < 2.0 || radix >= 37.0 { return .Error("#NUM!") }
+        if text.is_empty() { return .Number(0.0) }
+        charge(mut work, text.len())?
+        if text.char_count() > 255 { return .Error("#VALUE!") }
+        let start: u64 = 0
+        while start < text.len() && text.byte(start) == ' ' { start += 1 }
+        if start == text.len() || text.byte(start) == '+' || text.byte(start) == '-' { return .Error("#NUM!") }
+        let n = std.num.parse_i64_radix(text[start..], radix.to_u8()) ?? return .Error("#NUM!")
+        return .Number(n.to_f64())
+    }
+    let number = to_number(first)
+    let .Number(x) = number else { return number }
+    if name == "ROMAN" {
+        if x < 0.0 || x >= 4000.0 { return .Error("#VALUE!") }
+        if x < 1.0 { return .Text("") }
+        let form: f64 = 0.0
+        if args.len() == 2 {
+            let second = finance_scalar(args[1])
+            if second is .Bool(b) { form = if b { 0.0 } else { 4.0 } }
+            else {
+                let numeric = to_number(second)
+                let .Number(n) = numeric else { return numeric }
+                form = n.trunc()
+            }
+            if form < 0.0 || form > 4.0 { return .Error("#VALUE!") }
+        }
+        return .Text(math_roman(x.to_u64(), form.to_u64()))
+    }
+    let second = finance_number(args[1], false, false)
+    let .Number(radix) = second else { return second }
+    let width: u64 = 1
+    if args.len() == 3 && !(args[2].reference.is_none() && args[2].values[0] is .Blank) {
+        let third = finance_number(args[2], false, false)
+        let .Number(n) = third else { return third }
+        if n < 0.0 || n >= 256.0 { return .Error("#NUM!") }
+        width = n.to_u64()
+    }
+    if x < 0.0 || x >= 9007199254740992.0 || radix < 2.0 || radix >= 37.0 { return .Error("#NUM!") }
+    let digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let base = radix.to_u64()
+    let n = x.to_u64()
+    let out = ""
+    while n > 0 {
+        let d = n % base
+        out = "${digits[d..d + 1]}$out"
+        n /= base
+    }
+    if width > out.len() { out = "${std.text.repeat("0", width - out.len())}$out" }
+    charge(mut work, out.len())?
+    .Text(out)
+}
+
+priv fn math_roman(value: u64, form: u64) -> str {
+    let amounts: Vec<u64> = [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1]
+    let symbols = ["M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"]
+    let left = value
+    let out = ""
+    for i in 0..amounts.len() {
+        while left >= amounts[i] {
+            out.push(symbols[i])
+            left -= amounts[i]
+        }
+    }
+    if form >= 1 {
+        out = out.replace("CDXC", "LDXL").replace("CMXC", "LMXL").replace("CDL", "LD").replace("CML", "LM")
+        out = out.replace("XLIX", "VLIV").replace("XCIX", "VCIV").replace("XLV", "VL").replace("XCV", "VC")
+    }
+    if form >= 2 {
+        out = out.replace("VLIV", "IL").replace("VCIV", "IC").replace("LDXL", "XD").replace("LMXL", "XM")
+        out = out.replace("LDVL", "XDV").replace("LMVL", "XMV").replace("LDIL", "XDIX").replace("LMIL", "XMIX")
+    }
+    if form >= 3 {
+        out = out.replace("XDV", "VD").replace("XMV", "VM").replace("XDIX", "VDIV").replace("XMIX", "VMIV")
+    }
+    if form == 4 { out = out.replace("VDIV", "ID").replace("VMIV", "IM") }
+    out
+}
+
+priv fn math_symbol(ch: u8) -> u64 {
+    match std.text.ascii_upper(ch) {
+        'M' => 1000
+        'D' => 500
+        'C' => 100
+        'L' => 50
+        'X' => 10
+        'V' => 5
+        'I' => 1
+        _ => 0
+    }
+}
+
+priv fn math_arabic(text: str) -> Value {
+    let i: u64 = 0
+    let total: u64 = 0
+    let previous: u64 = 0
+    let run: u64 = 0
+    while i < text.len() {
+        let n = math_symbol(text.byte(i))
+        if n == 0 { return .Error("#VALUE!") }
+        run = if n == previous { run + 1 } else { 1 }
+        if run > 3 || run > 1 && (n == 5 || n == 50 || n == 500) { return .Error("#VALUE!") }
+        let next = if i + 1 < text.len() { math_symbol(text.byte(i + 1)) } else { 0 }
+        if n < next {
+            if run > 1 || n == 5 && next == 10 || n == 50 && next == 100 || n == 500 {
+                return .Error("#VALUE!")
+            }
+            total += next - n
+            previous = 0
+            i += 2
+        } else {
+            total += n
+            previous = n
+            i += 1
+        }
+    }
+    .Number(total.to_f64())
+}

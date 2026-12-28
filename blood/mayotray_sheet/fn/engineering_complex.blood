@@ -1,0 +1,181 @@
+namespace mayotray.sheet
+
+@derive(Copy)
+priv struct EngComplex {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    j: bool = false
+}
+
+priv fn eng_parse_complex(s: str, empty_zero: bool) -> Option<EngComplex> {
+    if s.is_empty() && empty_zero { return .Some(EngComplex {}) }
+    let sign = if s.starts_with("-") { -1.0 } else { 1.0 }
+    let start = skip_formula_space(s, if sign < 0.0 { 1 } else { 0 })
+    let end = decimal_end(s, start)
+    let first = 1.0
+    if end != start {
+        first = std.num.parse_f64(s[start..end]) catch { std.Malformed { .. } => return .None }
+        if !first.is_finite() { return .None }
+    }
+    let at = skip_formula_space(s, end)
+    if at == s.len() && end != start { return .Some(EngComplex { x: sign * first }) }
+    let x = 0.0
+    let y = sign * first
+    if at < s.len() && (s.byte(at) == '+' || s.byte(at) == '-') {
+        if start == end { return .None }
+        x = y
+        y = if s.byte(at) == '-' { -1.0 } else { 1.0 }
+        let imag = skip_formula_space(s, at + 1)
+        let last = decimal_end(s, imag)
+        if imag < last {
+            y *= std.num.parse_f64(s[imag..last]) catch { std.Malformed { .. } => return .None }
+            if !y.is_finite() { return .None }
+        }
+        at = skip_formula_space(s, last)
+    }
+    if at == s.len() || (s.byte(at) != 'i' && s.byte(at) != 'j') || skip_formula_space(s, at + 1) != s.len() {
+        return .None
+    }
+    .Some(EngComplex { x, y, j: s.byte(at) == 'j' })
+}
+
+priv fn eng_component(n: f64) -> str {
+    if n.is_nan() { return "NaN" }
+    if n.is_infinite() { return if n < 0.0 { "-inf" } else { "inf" } }
+    if n == 0.0 { return "0" }
+    let sci = std.text.fmt_f64_sci(n.abs(), 14)
+    let split = sci.find("e") catch { NotFound { .. } => return general_text(n) }
+    let exponent = std.num.parse_i64(sci[split + 1..]) ?? 0
+    let last = split
+    while last > 1 && sci.byte(last - 1) == '0' { last -= 1 }
+    if sci.byte(last - 1) == '.' { last -= 1 }
+    let sign = if n < 0.0 { "-" } else { "" }
+    if n.abs() <= 9e-20 { return "$sign${sci[0..last]}E$exponent" }
+    let digits = sci[0..last].clone().replace(".", "")
+    if exponent < 0 {
+        let result = "${sign}0."
+        for _ in 1..(-exponent).to_u64() { result.push("0") }
+        result.push(digits)
+        return result
+    }
+    let point = exponent.to_u64() + 1
+    if point < digits.len() { return "$sign${digits[0..point]}.${digits[point..]}" }
+    let result = "$sign$digits"
+    for _ in digits.len()..point { result.push("0") }
+    result
+}
+
+priv fn eng_render(x: f64, y: f64, j: bool) -> Value {
+    if y == 0.0 { return .Text(eng_component(x)) }
+    let text = if x == 0.0 { "" } else { eng_component(x) }
+    if x != 0.0 && y > 0.0 { text.push("+") }
+    let part = eng_component(y)
+    if part == "-1" {
+        text.push("-")
+    } else if part != "1" {
+        text.push(part)
+    }
+    text.push(if j { "j" } else { "i" })
+    .Text(text)
+}
+
+priv fn eng_complex(x: f64, y: f64, args: Vec<Arg>) -> Value {
+    if args.len() == 2 { return eng_render(x, y, false) }
+    let suffix = to_text(finance_scalar(args[2]))
+    let .Text(s) = suffix else { return suffix }
+    if s != "i" && s != "j" && !s.is_empty() { return .Error("#VALUE!") }
+    eng_render(x, y, s == "j")
+}
+
+priv fn eng_pair(name: str, z: EngComplex, other: Arg) -> Value {
+    let input = to_text(finance_scalar(other))
+    let .Text(s) = input else { return input }
+    let .Some(w) = eng_parse_complex(s, true) else { return .Error("#NUM!") }
+    if z.j != w.j { return .Error("#VALUE!") }
+    match name {
+        "IMSUM" => eng_render(z.x + w.x, z.y + w.y, z.j)
+        "IMSUB" => eng_render(z.x - w.x, z.y - w.y, z.j)
+        "IMPRODUCT" => eng_render(z.x * w.x - z.y * w.y, z.x * w.y + z.y * w.x, z.j)
+        _ => {
+            let d = w.x * w.x + w.y * w.y
+            if d == 0.0 { return .Error("#NUM!") }
+            eng_render((z.x * w.x + z.y * w.y) / d, (z.y * w.x - z.x * w.y) / d, z.j)
+        }
+    }
+}
+
+priv fn eng_trig(name: str, z: EngComplex) -> Value {
+    let x = z.x
+    let y = z.y
+    let j = z.j
+    if name == "IMTAN" {
+        let a = x.tan()
+        let b = y.tanh()
+        let d = 1.0 + a * a * b * b
+        return eng_render((a - a * b * b) / d, (b + a * a * b) / d, j)
+    }
+    if name == "IMCOT" {
+        if y == 0.0 { return eng_render(1.0 / x.tan(), 0.0, j) }
+        if x == 0.0 { return eng_render(0.0, -1.0 / y.tanh(), j) }
+        let a = 1.0 / x.tan()
+        let b = 1.0 / y.tanh()
+        let d = a * a + b * b
+        let real = (a * b * b - a) / d
+        let imag = (-a * a * b - b) / d
+        if !real.is_finite() || !imag.is_finite() { return .Error("#NUM!") }
+        return eng_render(real, imag, j)
+    }
+    let (a, b, c, d) = match name {
+        "IMSIN" | "IMCSC" => (x.sin(), y.cosh(), x.cos(), y.sinh())
+        "IMCOS" | "IMSEC" => (x.cos(), y.cosh(), -x.sin(), y.sinh())
+        "IMSINH" | "IMCSCH" => (x.sinh(), y.cos(), x.cosh(), y.sin())
+        _ => (x.cosh(), y.cos(), x.sinh(), y.sin())
+    }
+    if name == "IMCSC" || name == "IMCSCH" || name == "IMSEC" || name == "IMSECH" {
+        let t = a * a * b * b + c * c * d * d
+        return eng_render(a * b / t, -c * d / t, j)
+    }
+    eng_render(a * b, c * d, j)
+}
+
+priv fn eng_imaginary(name: str, args: Vec<Arg>) -> Value {
+    let first = to_text(finance_scalar(args[0]))
+    let .Text(s) = first else { return first }
+    let empty_zero = match name {
+        "IMCOS" | "IMCOSH" | "IMCOT" | "IMCSC" | "IMCSCH" => false
+        _ => true
+    }
+    let .Some(z) = eng_parse_complex(s, empty_zero) else { return .Error("#NUM!") }
+    let x = z.x
+    let y = z.y
+    let j = z.j
+    match name {
+        "IMREAL" => .Number(x)
+        "IMAGINARY" => .Number(y)
+        "IMABS" => finite_number((x * x + y * y).sqrt())
+        "IMARGUMENT" => if x == 0.0 && y == 0.0 { .Error("#DIV/0!") } else { finite_number(y.atan2(x)) }
+        "IMCONJUGATE" => eng_render(x, -y, j)
+        "IMEXP" => eng_render(x.exp() * y.cos(), x.exp() * y.sin(), j)
+        "IMDIV" | "IMPRODUCT" | "IMSUB" | "IMSUM" => eng_pair(name, z, args[1])
+        "IMLN" | "IMLOG2" | "IMLOG10" | "IMSQRT" | "IMPOWER" => {
+            let r = (x * x + y * y).sqrt()
+            let a = y.atan2(x)
+            match name {
+                "IMLN" => eng_render(r.ln(), a, j)
+                "IMLOG2" => eng_render(r.log2(), a * std.f64.E.log2(), j)
+                "IMLOG10" => eng_render(r.log10(), a * std.f64.E.log10(), j)
+                "IMSQRT" => eng_render(r.sqrt() * (a / 2.0).cos(), r.sqrt() * (a / 2.0).sin(), j)
+                _ => {
+                    let power = finance_number(args[1], true, false)
+                    let .Number(n) = power else { return power }
+                    let length = r.pow(n)
+                    let real = length * (a * n).cos()
+                    let imag = length * (a * n).sin()
+                    if !real.is_finite() || !imag.is_finite() { return .Error("#NUM!") }
+                    eng_render(real, imag, j)
+                }
+            }
+        }
+        _ => eng_trig(name, z)
+    }
+}

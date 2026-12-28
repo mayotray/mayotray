@@ -1,0 +1,621 @@
+namespace mayotray.sheet
+
+priv enum Action {
+    Visit(u32)
+    LeaveName
+    Resolve
+    Unary(str)
+    Binary { op: str, snap: bool }
+    Choose { yes: u32, no: Option<u32> }
+    CatchError(u32)
+    Select { yes: bool, no: bool, catch_errors: bool }
+    Argument(u32)
+    Collect
+    Reduce
+    Apply { name: str, count: u64 }
+    Array { height: u32, width: u32 }
+    Finance(FinanceAction)
+}
+
+@derive(Copy)
+priv struct ReadCursor {
+    rect: Mention
+    position: u64 = 0
+    aggregate: bool
+}
+
+pub struct EvalFrame {
+    priv compiled: CompiledPlan
+    pub addr: Addr
+    priv ctx: Ctx = Ctx { clock_ms: 0, seed: 0, time_zone: "UTC", tz_version: TZ_VERSION }
+    priv calc_tx: u64 = 0
+    priv draw: u64 = 0
+    pub work: u64 = 0
+    priv elements: u64 = 0
+    priv tasks: Vec<Action>
+    priv data: Vec<Arg> = []
+    priv names: Vec<str> = []
+    priv active_names: Set<str> = []
+    priv scope: u64 = 0
+    priv bindings: Vec<Binding> = []
+    priv closures: Vec<Closure> = []
+    priv calls: u32 = 0
+    priv folds: Vec<Accumulator> = []
+    priv reading: Option<ReadCursor> = .None
+}
+
+pub fn eval_start(compiled: CompiledPlan, addr: Addr) -> EvalFrame {
+    EvalFrame {
+        compiled: compiled.clone(), addr,
+        tasks: [.Resolve, .Visit(compiled.plan.root)]
+    }
+}
+
+pub fn bind_mention(mention: Mention, sheet_id: u32) -> Mention {
+    let first = mention.first
+    let last = mention.last
+    if first.sheet_id == 0 { first.sheet_id = sheet_id }
+    if last.sheet_id == 0 { last.sheet_id = first.sheet_id }
+    Mention { first, last }
+}
+
+priv fn reference_arg(rect: Mention, ranged: bool) -> Arg {
+    let a = rect.first
+    let b = rect.last
+    if a.sheet_id == 0 || a.sheet_id != b.sheet_id ||
+        a.row == 0 || b.row < a.row || b.row > 1_048_576 ||
+        a.col == 0 || b.col < a.col || b.col > 16_384 {
+        return scalar_arg(.Error("#REF!"))
+    }
+    Arg {
+        values: [], reference: .Some(rect), ranged: ranged || a != b,
+        height: (b.row - a.row + 1).to_u64(), width: (b.col - a.col + 1).to_u64()
+    }
+}
+
+priv fn join_references(left: Arg, right: Arg) -> Arg {
+    let .Some(a) = left.reference else { return scalar_arg(.Error("#VALUE!")) }
+    let .Some(b) = right.reference else { return scalar_arg(.Error("#VALUE!")) }
+    let first = Addr {
+        sheet_id: a.first.sheet_id,
+        row: std.num.min(a.first.row, b.first.row), col: std.num.min(a.first.col, b.first.col)
+    }
+    let last = Addr {
+        sheet_id: b.last.sheet_id,
+        row: std.num.max(a.last.row, b.last.row), col: std.num.max(a.last.col, b.last.col)
+    }
+    reference_arg(Mention { first, last }, true)
+}
+
+priv fn intersect_arg(arg: Arg, addr: Addr) -> Arg {
+    let .Some(rect) = arg.reference else { return scalar_arg(arg.values[0]) }
+    let point = rect.first
+    if arg.height > 1 && arg.width > 1 { return scalar_arg(.Error("#VALUE!")) }
+    if arg.height > 1 { point.row = addr.row }
+    if arg.width > 1 { point.col = addr.col }
+    if point.row < rect.first.row || point.row > rect.last.row ||
+        point.col < rect.first.col || point.col > rect.last.col {
+        return scalar_arg(.Error("#VALUE!"))
+    }
+    reference_arg(Mention { first: point, last: point }, false)
+}
+
+priv fn spill_arg(arg: Arg, spills: Vec<Spill>) -> Arg {
+    if arg.reference is .Some(rect) && rect.first == rect.last {
+        let anchor = rect.first
+        for s in spills {
+            if s.sheet_id != anchor.sheet_id || s.row != anchor.row || s.col != anchor.col { continue }
+            if s.height == 0 || s.width == 0 || s.height > 1_048_577 - s.row || s.width > 16_385 - s.col {
+                break
+            }
+            let last = Addr { sheet_id: s.sheet_id, row: s.row + s.height - 1, col: s.col + s.width - 1 }
+            return reference_arg(Mention { first: anchor, last }, true)
+        }
+    }
+    scalar_arg(.Error("#REF!"))
+}
+
+priv fn index_reference(args: Vec<Arg>, first: Addr) -> Arg {
+    match index_region(args) {
+        .Err(e) => scalar_arg(e)
+        .Ok(bounds) => {
+            let (r, c, h, w) = bounds
+            let origin = Addr { sheet_id: first.sheet_id, row: first.row + r.to_u32(), col: first.col + c.to_u32() }
+            let end = Addr { sheet_id: first.sheet_id, row: origin.row + h.to_u32() - 1, col: origin.col + w.to_u32() - 1 }
+            reference_arg(Mention { first: origin, last: end }, false)
+        }
+    }
+}
+
+priv fn apply_unary(op: str, move arg: Arg, addr: Addr, spills: Vec<Spill>, mut work: u64) -> Arg fails { Refusal } {
+    if op == "@" { return intersect_arg(arg, addr) }
+    if op == "#" { return spill_arg(arg, spills) }
+    if op == ":" {
+        arg.ranged = true
+        return arg
+    }
+    charge(mut work, arg.values.len())?
+    for v in mut arg.values { v = unary_value(op, v) }
+    arg.reference = .None
+    arg.closure = .None
+    arg
+}
+
+priv fn at_offset(a: Arg, row: u64, col: u64) -> view Value {
+    a.values[(row % a.height) * a.width + col % a.width]
+}
+
+priv fn apply_binary(op: str, left: Arg, right: Arg, snap: bool, mut frame: EvalFrame) -> Arg fails { Refusal } {
+    if op == ":" { return join_references(left, right) }
+    if !left.ranged && !right.ranged {
+        return scalar_arg(binary_value(op, left.values[0], right.values[0], snap)?)
+    }
+    if left.height != right.height && left.height != 1 && right.height != 1 ||
+        left.width != right.width && left.width != 1 && right.width != 1 {
+        return scalar_arg(.Error("#VALUE!"))
+    }
+    let height = std.num.max(left.height, right.height)
+    let width = std.num.max(left.width, right.width)
+    reserve_elements(mut frame.elements, height * width)?
+    charge(mut frame.work, height * width)?
+    let values = Vec.with_capacity<Value>(height * width)
+    for r in 0..height {
+        for c in 0..width {
+            let v = binary_value(op, at_offset(left, r, c), at_offset(right, r, c), false)?
+            if v is .Text(s) { charge(mut frame.work, s.len())? }
+            values.push(move v)
+        }
+    }
+    Arg { height, width, values, ranged: true }
+}
+
+priv trait FunctionSet {
+    fn scalar(set: Self, name: str, args: Vec<Arg>, mut work: u64) -> Arg from {} fails { Refusal }
+    fn call(set: Self, name: str, args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg from {} fails { Refusal }
+    fn schedule(set: Self, mut frame: EvalFrame, name: str, args: Vec<u32>) fails { Refusal }
+    fn extra(set: Self, mut frame: EvalFrame, action: FinanceAction) fails { Refusal }
+    fn collect(set: Self, mut acc: Accumulator, v: Value, referenced: bool, array: bool)
+    fn apply_call(set: Self, name: str, args: Vec<Arg>, mut frame: EvalFrame, _book: BookInfo) -> Arg from {} fails { Refusal } {
+        set.call(name, args, mut frame.work, mut frame.elements)?
+    }
+}
+
+@derive(Copy)
+priv struct CalcSet {}
+
+impl FunctionSet for CalcSet {
+    fn schedule(_set: CalcSet, mut frame: EvalFrame, name: str, args: Vec<u32>) fails { Refusal } {
+        schedule_call(mut frame, name, args)
+    }
+
+    fn extra(_set: CalcSet, mut _frame: EvalFrame, _action: FinanceAction) fails { Refusal } {
+        fail .InvalidRequest
+    }
+
+    fn collect(_set: CalcSet, mut acc: Accumulator, v: Value, referenced: bool, _array: bool) {
+        accumulate(mut acc, v, referenced)
+    }
+
+    fn scalar(_set: CalcSet, name: str, args: Vec<Arg>, mut _work: u64) -> Arg fails { Refusal } {
+        calc_function(name, args)
+    }
+
+    fn call(set: CalcSet, name: str, args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+        if name != "ROUND" { return scalar_arg(.Error("#NAME?")) }
+        map_scalars(set, name, args, mut work, mut elements)?
+    }
+}
+
+priv fn map_scalars<F: FunctionSet>(set: F, name: str, args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    if !args.any({ arg => arg.ranged }) { return set.scalar(name, args, mut work)? }
+    if args.len() > 6 { return scalar_arg(.Error("#ERROR!")) }
+    let height: u64 = 1
+    let width: u64 = 1
+    for a in args {
+        if height != 1 && a.height != 1 && height != a.height ||
+            width != 1 && a.width != 1 && width != a.width {
+            return scalar_arg(.Error("#VALUE!"))
+        }
+        height = std.num.max(height, a.height)
+        width = std.num.max(width, a.width)
+    }
+    reserve_elements(mut elements, height * width)?
+    charge(mut work, height * width)?
+    let values = Vec.with_capacity<Value>(height * width)
+    let scalars = Vec.with_capacity<Arg>(args.len())
+    for r in 0..height {
+        for c in 0..width {
+            scalars.clear()
+            for a in args { scalars.push(scalar_arg(at_offset(a, r, c))) }
+            let result = set.scalar(name, scalars, mut work)?
+            let v = result.values.pop() catch { _ => fail .InvalidRequest }
+            if v is .Text(s) { charge(mut work, s.len())? }
+            values.push(move v)
+        }
+    }
+    Arg { height, width, values, ranged: true }
+}
+
+@derive(Copy)
+priv struct TableSet {}
+
+impl FunctionSet for TableSet {
+    fn schedule(_set: TableSet, mut frame: EvalFrame, name: str, args: Vec<u32>) fails { Refusal } {
+        schedule_call(mut frame, name, args)
+    }
+
+    fn extra(_set: TableSet, mut _frame: EvalFrame, _action: FinanceAction) fails { Refusal } {
+        fail .InvalidRequest
+    }
+
+    fn collect(_set: TableSet, mut acc: Accumulator, v: Value, referenced: bool, _array: bool) {
+        accumulate(mut acc, v, referenced)
+    }
+
+    fn scalar(_set: TableSet, name: str, args: Vec<Arg>, mut work: u64) -> Arg fails { Refusal } {
+        match name {
+            "ABS" | "ROUND" => calc_function(name, args)
+            "NOT" => logical_function(name, args)
+            "DATE" | "DAY" | "MONTH" | "YEAR" | "EDATE" | "EOMONTH" | "WEEKDAY" =>
+                date_function(name, args, mut work)?
+            "LEN" | "LEFT" | "RIGHT" | "MID" | "UPPER" | "LOWER" | "TRIM" | "TEXT" |
+            "FIND" | "SEARCH" | "SUBSTITUTE" | "VALUE" => text_function(name, args, mut work)?
+            _ => scalar_arg(.Error("#NAME?"))
+        }
+    }
+
+    fn call(set: TableSet, name: str, args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+        if name == "INDEX" && !args.is_empty() && args[0].reference is .Some(rect) {
+            return index_reference(args, rect.first)
+        }
+        match name {
+            "AND" | "OR" => logical_function(name, args)
+            "SUMIF" | "COUNTIF" | "AVERAGEIF" | "SUMIFS" | "COUNTIFS" | "AVERAGEIFS" =>
+                criteria_function(name, args, mut work)?
+            "XLOOKUP" | "INDEX" | "MATCH" | "VLOOKUP" | "HLOOKUP" =>
+                lookup_function(name, args, mut work, mut elements)?
+            "FILTER" | "SORT" | "UNIQUE" => array_function(name, args, mut work, mut elements)?
+            "CONCAT" | "CONCATENATE" => text_function(name, args, mut work)?
+            _ => map_scalars(set, name, args, mut work, mut elements)?
+        }
+    }
+}
+
+priv fn schedule_value(mut tasks: Vec<Action>, id: u32) {
+    tasks.push(.Resolve)
+    tasks.push(.Visit(id))
+}
+
+priv fn schedule_call(mut frame: EvalFrame, name: str, args: Vec<u32>) {
+    let n = args.len()
+    if name == "IF" || name == "IFERROR" {
+        if n < 2 || n > 3 || name == "IFERROR" && n != 2 {
+            frame.data.push(scalar_arg(.Error("#ERROR!")))
+            return
+        }
+        if name == "IF" {
+            frame.tasks.push(.Choose { yes: args[1], no: args.get_cloned(2) })
+        } else {
+            frame.tasks.push(.CatchError(args[1]))
+        }
+        schedule_value(mut frame.tasks, args[0])
+        return
+    }
+    if name == "SUM" || name == "AVERAGE" || name == "MIN" || name == "MAX" || name == "COUNT" || name == "COUNTA" {
+        if n == 0 && (name == "SUM" || name == "AVERAGE") {
+            frame.data.push(scalar_arg(.Error("#ERROR!")))
+            return
+        }
+        frame.folds.push(Accumulator { name: name.clone() })
+        frame.tasks.push(.Reduce)
+        for i in 0..n { frame.tasks.push(.Argument(args[n - i - 1])) }
+        return
+    }
+    if lookup_min_tier(name).is_none() {
+        frame.data.push(scalar_arg(.Error("#NAME?")))
+        return
+    }
+    frame.tasks.push(.Apply { name: name.clone(), count: n })
+    for i in 0..n {
+        let pos = n - i - 1
+        let by_ref = pos == 0 && (name is "INDEX" | "OFFSET" | "ISREF" | "ISFORMULA" | "FORMULATEXT" |
+            "AREAS" | "ROW" | "ROWS" | "COLUMN" | "COLUMNS") || pos == 1 && name == "CELL"
+        if !by_ref { frame.tasks.push(.Resolve) }
+        frame.tasks.push(.Visit(args[pos]))
+    }
+}
+
+priv fn eval_node(frame: EvalFrame, id: u32) -> Node fails { Refusal } {
+    let key = id.to_u64()
+    if frame.names.is_empty() || frame.names[frame.names.len() - 1].is_empty() {
+        return frame.compiled.plan.nodes.get(key) catch { _ => fail .InvalidRequest }
+    }
+    let .Some(plan) = frame.compiled.names.get_view(frame.names[frame.names.len() - 1]) else { fail .InvalidRequest }
+    plan.nodes.get(key) catch { _ => fail .InvalidRequest }
+}
+
+priv fn visit_name(mut frame: EvalFrame, name: str) {
+    if frame.active_names.contains(name) {
+        frame.data.push(scalar_arg(.Error("#CIRC!")))
+    } else if frame.compiled.names.get_view(name) is .Some(plan) {
+        let root = plan.root
+        frame.names.push(name.clone())
+        let _ = frame.active_names.insert(name.clone())
+        frame.tasks.push(.LeaveName)
+        frame.tasks.push(.Visit(root))
+    } else {
+        frame.data.push(scalar_arg(.Error("#NAME?")))
+    }
+}
+
+priv fn visit_node<F: FunctionSet>(set: F, mut frame: EvalFrame, id: u32) fails { Refusal } {
+    let node = eval_node(frame, id)?
+    match node {
+        .Literal(v) => {
+            check_text(v)?
+            if v is .Text(s) { charge(mut frame.work, s.len())? }
+            frame.data.push(scalar_arg(v))
+        }
+        .Reference(rect) => frame.data.push(reference_arg(bind_mention(rect, frame.addr.sheet_id), false))
+        .Name(name) => visit_name(mut frame, name)
+        .Local(name) => set.extra(mut frame, .Local(name.clone()))?
+        .Invoke { callee, args } => set.extra(mut frame, .Invoke { callee, args: args.clone() })?
+        .Unary { op, operand } => {
+            if op != "()" {
+                frame.tasks.push(.Unary(op.clone()))
+                if op != "@" && op != "#" && op != ":" { frame.tasks.push(.Resolve) }
+            }
+            frame.tasks.push(.Visit(operand))
+        }
+        .Binary { op, left, right } => {
+            let snap = frame.compiled.snap && frame.names.is_empty() && id == frame.compiled.plan.root
+            frame.tasks.push(.Binary { op: op.clone(), snap })
+            if op == ":" {
+                frame.tasks.push(.Visit(right))
+                frame.tasks.push(.Visit(left))
+            } else {
+                schedule_value(mut frame.tasks, right)
+                schedule_value(mut frame.tasks, left)
+            }
+        }
+        .Call { name, args } => {
+            charge(mut frame.work, args.len())?
+            set.schedule(mut frame, name, args)?
+        }
+        .Array { height, width, items } => {
+            if items.is_empty() || height.to_u64() * width.to_u64() != items.len() { fail .InvalidRequest }
+            reserve_elements(mut frame.elements, items.len())?
+            frame.tasks.push(.Array { height, width })
+            for i in 0..items.len() { schedule_value(mut frame.tasks, items[items.len() - i - 1]) }
+        }
+    }
+}
+
+priv fn pop_arg(mut frame: EvalFrame) -> Arg fails { Refusal } {
+    frame.data.pop() catch { _ => fail .InvalidRequest }
+}
+
+priv fn start_read<F: FunctionSet>(set: F, mut frame: EvalFrame, aggregate: bool) fails { Refusal } {
+    if frame.data.is_empty() { fail .InvalidRequest }
+    let last = frame.data.len() - 1
+    if frame.data[last].values.is_empty() {
+        let .Some(rect) = frame.data[last].reference else { fail .InvalidRequest }
+        frame.reading = .Some(ReadCursor { rect, aggregate })
+        if aggregate {
+            frame.data.truncate(last)
+        } else if frame.data[last].ranged {
+            reserve_elements(mut frame.elements, frame.data[last].height * frame.data[last].width)?
+        }
+    } else if aggregate {
+        let arg = pop_arg(mut frame)?
+        let i = frame.folds.len() - 1
+        charge(mut frame.work, arg.values.len())?
+        for v in arg.values {
+            set.collect(mut frame.folds[i], v, arg.ranged || arg.reference.is_some(), arg.ranged && arg.reference.is_none())
+            if frame.folds[i].error.is_some() { break }
+        }
+    }
+}
+
+priv fn resume_read<F: FunctionSet>(set: F, mut frame: EvalFrame, answer: Value) fails { Refusal } {
+    let .Some(cursor) = frame.reading else { fail .InvalidRequest }
+    check_text(answer)?
+    if cursor.aggregate {
+        let i = frame.folds.len() - 1
+        set.collect(mut frame.folds[i], answer, true, false)
+        if frame.folds[i].error.is_some() { frame.reading = .None }
+    } else {
+        let i = frame.data.len() - 1
+        if answer is .Text(s) { charge(mut frame.work, s.len())? }
+        frame.data[i].values.push(answer.clone())
+    }
+}
+
+priv fn demand(mut cursor: ReadCursor, occupied: [Addr], sparse: bool, mut work: u64) -> Option<Addr> fails { Refusal } {
+    let first = cursor.rect.first
+    let last = cursor.rect.last
+    if sparse && cursor.aggregate && first != last {
+        while cursor.position < occupied.len() {
+            charge(mut work, 1)?
+            let point = occupied[cursor.position]
+            cursor.position += 1
+            if point.sheet_id > last.sheet_id || point.sheet_id == last.sheet_id && point.row > last.row { break }
+            if point.sheet_id == first.sheet_id && point.row >= first.row && point.col >= first.col && point.col <= last.col {
+                return .Some(point)
+            }
+        }
+        return .None
+    }
+    let width = (last.col - first.col + 1).to_u64()
+    let row = cursor.position / width
+    if row > (last.row - first.row).to_u64() { return .None }
+    charge(mut work, 1)?
+    let col = cursor.position % width
+    cursor.position += 1
+    .Some(Addr { sheet_id: first.sheet_id, row: first.row + row.to_u32(), col: first.col + col.to_u32() })
+}
+
+priv fn schedule_mask(mut frame: EvalFrame, move mask: Arg, yes: Option<u32>, no: Option<u32>) fails { Refusal } {
+    let catch_errors = yes.is_none()
+    let take_yes = false
+    let take_no = false
+    charge(mut frame.work, mask.values.len())?
+    for v in mut mask.values {
+        if catch_errors {
+            if v is .Error(_) { take_no = true }
+        } else {
+            v = to_bool(v)
+            if v is .Bool(true) { take_yes = true }
+            if v is .Bool(false) { take_no = true }
+        }
+    }
+    frame.data.push(move mask)
+    frame.tasks.push(.Select { yes: take_yes, no: take_no && no.is_some(), catch_errors })
+    if take_no && no is .Some(id) { schedule_value(mut frame.tasks, id) }
+    if take_yes && yes is .Some(id) { schedule_value(mut frame.tasks, id) }
+}
+
+priv fn selected_value(source: Arg, r: u64, c: u64, mut work: u64) -> Value fails { Refusal } {
+    if source.height > 1 && r >= source.height || source.width > 1 && c >= source.width { return .Error("#N/A") }
+    let v = at_offset(source, r, c)
+    if v is .Text(s) { charge(mut work, s.len())? }
+    v.to_owned()
+}
+
+priv fn select_mask(mut frame: EvalFrame, yes: bool, no: bool, catch_errors: bool) fails { Refusal } {
+    let rejected = if no { pop_arg(mut frame)? } else { scalar_arg(.Bool(false)) }
+    let accepted = if yes { pop_arg(mut frame)? } else { scalar_arg(.Blank) }
+    let mask = pop_arg(mut frame)?
+    mask.reference = .None
+    for i in 0..mask.values.len() {
+        let use_yes = !catch_errors && mask.values[i] is .Bool(true)
+        let use_no = if catch_errors { mask.values[i] is .Error(_) } else { mask.values[i] is .Bool(false) }
+        if !use_yes && !use_no { continue }
+        let r = i / mask.width
+        let c = i % mask.width
+        mask.values[i] = if use_yes {
+            selected_value(accepted, r, c, mut frame.work)?
+        } else {
+            selected_value(rejected, r, c, mut frame.work)?
+        }
+    }
+    frame.data.push(move mask)
+}
+
+priv fn step_action<F: FunctionSet>(set: F, mut frame: EvalFrame, task: Action, spills: Vec<Spill>, book: BookInfo) fails { Refusal } {
+    match task {
+        .Visit(id) => visit_node(set, mut frame, id)?
+        .Finance(action) => set.extra(mut frame, action)?
+        .LeaveName => {
+            let name = frame.names.pop() catch { _ => fail .InvalidRequest }
+            let _ = frame.active_names.remove(name)
+        }
+        .Resolve => start_read(set, mut frame, false)?
+        .Unary(op) => {
+            let arg = pop_arg(mut frame)?
+            let result = apply_unary(op, move arg, frame.addr, spills, mut frame.work)?
+            frame.data.push(move result)
+        }
+        .Binary { op, snap } => {
+            let right = pop_arg(mut frame)?
+            let left = pop_arg(mut frame)?
+            let result = apply_binary(op, left, right, snap, mut frame)?
+            frame.data.push(move result)
+        }
+        .Choose { yes, no } => {
+            let arg = pop_arg(mut frame)?
+            if arg.ranged { return schedule_mask(mut frame, move arg, .Some(yes), no)? }
+            let condition = to_bool(arg.values[0])
+            if condition is .Bool(b) {
+                if b { frame.tasks.push(.Visit(yes)) }
+                else if no is .Some(id) { frame.tasks.push(.Visit(id)) }
+                else { frame.data.push(scalar_arg(.Bool(false))) }
+            } else {
+                frame.data.push(scalar_arg(condition))
+            }
+        }
+        .CatchError(fallback) => {
+            let i = frame.data.len() - 1
+            if frame.data[i].ranged {
+                let arg = pop_arg(mut frame)?
+                return schedule_mask(mut frame, move arg, .None, .Some(fallback))?
+            }
+            if frame.data[i].values[0] is .Error(_) {
+                frame.data.truncate(i)
+                frame.tasks.push(.Visit(fallback))
+            }
+        }
+        .Select { yes, no, catch_errors } => select_mask(mut frame, yes, no, catch_errors)?
+        .Argument(id) => {
+            if frame.folds[frame.folds.len() - 1].error.is_none() {
+                frame.tasks.push(.Collect)
+                frame.tasks.push(.Visit(id))
+            }
+        }
+        .Collect => start_read(set, mut frame, true)?
+        .Reduce => {
+            let acc = frame.folds.pop() catch { _ => fail .InvalidRequest }
+            frame.data.push(scalar_arg(aggregate_result(acc)))
+        }
+        .Apply { name, count } => {
+            let args = Vec.with_capacity<Arg>(count)
+            for _ in 0..count { args.push(pop_arg(mut frame)?) }
+            args.reverse()
+            let result = set.apply_call(name, args, mut frame, book)?
+            for v in result.values { check_text(v)? }
+            frame.data.push(move result)
+        }
+        .Array { height, width } => {
+            let n = height.to_u64() * width.to_u64()
+            let values = Vec.with_capacity<Value>(n)
+            for _ in 0..n {
+                let arg = pop_arg(mut frame)?
+                if arg.ranged { values.push(.Error("#VALUE!")) } else { values.push(arg.values[0].clone()) }
+            }
+            values.reverse()
+            frame.data.push(Arg { height: height.to_u64(), width: width.to_u64(), values, ranged: true })
+        }
+    }
+}
+
+priv fn advance_eval<F: FunctionSet>(set: F, mut frame: EvalFrame, answer: Option<Value>, spills: Vec<Spill>, occupied: [Addr], sparse: bool, book: BookInfo) -> Step fails { Refusal } {
+    if answer is .Some(v) { resume_read(set, mut frame, v)? }
+    else if frame.reading.is_some() { fail .InvalidRequest }
+    loop {
+        if frame.reading is .Some(cursor) {
+            let read = cursor
+            if demand(mut read, occupied, sparse, mut frame.work)? is .Some(point) {
+                frame.reading = .Some(read)
+                return .NeedValue(point)
+            }
+            frame.reading = .None
+        }
+        let .Some(task) = frame.tasks.try_pop() else { break }
+        charge(mut frame.work, 1)?
+        step_action(set, mut frame, task, spills, book)?
+    }
+    if frame.data.len() != 1 { fail .InvalidRequest }
+    let result = pop_arg(mut frame)?
+    if result.ranged {
+        for value in mut result.values {
+            if value is .Blank { value = .Number(0.0) }
+        }
+        return .Done(.Array { height: result.height.to_u32(), width: result.width.to_u32(), values: result.values })
+    }
+    let scalar = result.values.pop() catch { _ => fail .InvalidRequest }
+    if scalar is .Blank && frame.compiled.kind is .Formula { return .Done(.Scalar(.Number(0.0))) }
+    .Done(.Scalar(scalar))
+}
+
+pub fn eval_next(mut frame: EvalFrame, answer: Option<Value>) -> Step fails { Refusal } {
+    eval_next_with_spills(mut frame, answer, [])?
+}
+
+pub fn eval_next_with_spills(mut frame: EvalFrame, answer: Option<Value>, spills: Vec<Spill>) -> Step fails { Refusal } {
+    let empty: Vec<Addr> = []
+    advance_eval(FullSet {}, mut frame, answer, spills, empty, false, BookInfo {})?
+}
+
+pub fn eval_next_sparse(mut frame: EvalFrame, answer: Option<Value>, spills: Vec<Spill>, occupied: Vec<Addr>) -> Step fails { Refusal } {
+    advance_eval(FullSet {}, mut frame, answer, spills, occupied, true, BookInfo {})?
+}

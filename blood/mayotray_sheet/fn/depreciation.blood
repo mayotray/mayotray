@@ -1,0 +1,181 @@
+namespace mayotray.sheet
+
+priv fn depr_steps(count: f64, mut work: u64) -> u64 fails { Refusal } {
+    if count > SCALAR_OP_LIMIT.to_f64() { fail .LimitExceeded(.None) }
+    let steps = count.to_u64()
+    charge(mut work, steps)?
+    steps
+}
+
+priv fn depr_dollar(amount: f64, fraction: f64, decimal: bool) -> Value {
+    if fraction < 0.0 { return .Error("#NUM!") }
+    let denominator = fraction.trunc()
+    if denominator == 0.0 { return .Error("#DIV/0!") }
+    let scale = finance_pow(10.0, denominator.log10().ceil())
+    let part = if decimal { amount.fract() * scale / denominator } else { amount.fract() * denominator / scale }
+    finite_number(amount.trunc() + part)
+}
+
+priv fn depr_db(cost: f64, salvage: f64, life: f64, period: f64, month: f64, mut work: u64) -> Value fails { Refusal } {
+    let months = month.trunc()
+    let last = if months == 12.0 { life } else { life + 1.0 }
+    if cost < 0.0 || salvage < 0.0 || period <= 0.0 || period > last || months < 1.0 || months > 12.0 {
+        return .Error("#NUM!")
+    }
+    if cost == 0.0 || cost == salvage { return .Number(0.0) }
+    let rate = if life == 0.0 {
+        if salvage > cost { return .Error("#NUM!") }
+        1.0
+    } else {
+        ((1.0 - finance_pow(salvage / cost, 1.0 / life)) * 1000.0).round() / 1000.0
+    }
+    let amount = cost * rate * months / 12.0
+    let total = amount
+    let steps = depr_steps(period.trunc(), mut work)?
+    for i in 1..steps {
+        amount = (cost - total) * rate
+        if (i + 1).to_f64() > life { amount = amount * (12.0 - months) / 12.0 }
+        total += amount
+    }
+    finite_number(amount)
+}
+
+priv fn depr_ddb(cost: f64, salvage: f64, life: f64, period: f64, factor: f64) -> Value {
+    if cost < 0.0 || salvage < 0.0 || period <= 0.0 || period > life || factor <= 0.0 {
+        return .Error("#NUM!")
+    }
+    let retained = (1.0 - factor / life).max(0.0)
+    let end = period.max(1.0)
+    let opening = if end == 1.0 { cost } else { cost * finance_pow(retained, end - 1.0) }
+    let closing = cost * finance_pow(retained, end)
+    finite_number((opening - closing.max(salvage)).max(0.0))
+}
+
+priv fn depr_vdb(
+    cost: f64, salvage: f64, life: f64, start: f64, end: f64, factor: f64, no_switch: bool, mut work: u64
+) -> Value fails { Refusal } {
+    if cost < 0.0 || salvage < 0.0 || start < 0.0 || start > end || end <= 0.0 || end > life ||
+        (!no_switch && start == life) || factor <= 0.0 { return .Error("#NUM!") }
+    if start == end { return .Number(0.0) }
+    let steps = depr_steps(end.ceil(), mut work)?
+    let rate = factor / life
+    let total = 0.0
+    let opening = 0.0
+    for i in 0..steps {
+        let year = i.to_f64()
+        let book = cost - total
+        let amount = (book * rate).min(cost - salvage - total)
+        if !no_switch {
+            let left = life - year
+            amount = if i > 0 && left < 1.0 { amount.min(0.0) } else { amount.max((book - salvage) / left) }
+        }
+        if year == start.trunc() { opening = total + amount * start.fract() }
+        total += amount * (end - year).min(1.0)
+    }
+    finite_number(total - opening)
+}
+
+priv fn depr_fraction(purchase: f64, first: f64, basis: f64) -> Option<f64> {
+    if purchase >= first { return .None }
+    let start = discount_date(purchase)?
+    let end = discount_date(first)?
+    if basis == 1.0 || basis == 3.0 {
+        let days = first - purchase
+        if start.month == 2 && start.day == 29 { days += 1.0 }
+        if end.month == 2 && end.day == 29 { days -= 1.0 }
+        let year = if basis == 1.0 && std.time.is_leap(start.year) { 366.0 } else { 365.0 }
+        return .Some(days / year)
+    }
+    if basis != 0.0 && basis != 4.0 { return .None }
+    .Some(discount_days(start, end, basis.to_i64(), false) / 360.0)
+}
+
+priv fn depr_amor(
+    cost: f64, purchase: f64, first: f64, salvage: f64, period: f64, rate: f64, basis: f64,
+    accelerated: bool, mut work: u64
+) -> Value fails { Refusal } {
+    if salvage < 0.0 || cost < salvage || rate <= 0.0 || period < 0.0 { return .Error("#NUM!") }
+    let .Some(fraction) = depr_fraction(purchase.floor(), first.floor(), basis.trunc()) else {
+        return .Error("#NUM!")
+    }
+    let life = 1.0 / rate
+    if accelerated && (life <= 3.0 || life >= 4.0 && life < 5.0) { return .Error("#NUM!") }
+    let years = life.ceil()
+    if accelerated && fraction == 0.0 { years -= 1.0 }
+    if cost == salvage || period > years || accelerated && period == years { return .Number(0.0) }
+    let multiplier = if !accelerated { 1.0 } else if life < 4.0 { 1.5 } else if life <= 6.0 { 2.0 } else { 2.5 }
+    let annual = rate * multiplier
+    let portion = if fraction == 0.0 { 1.0 } else { fraction }
+    let initial = (cost * (annual * portion)).min(cost - salvage)
+    if accelerated { initial = initial.round() }
+    if period == 0.0 { return finite_number(initial) }
+    let steps = depr_steps(period.trunc(), mut work)?
+    if !accelerated {
+        let amount = cost * rate
+        let remaining = cost - salvage - initial
+        for i in 0..steps {
+            if remaining <= 0.0 { return .Number(0.0) }
+            if i + 1 == steps { return finite_number(amount.min(remaining)) }
+            remaining -= amount
+        }
+        return finite_number(amount)
+    }
+    let book = cost - initial
+    let amount = 0.0
+    for i in 0..steps {
+        if book < salvage || i > 0 && book == salvage { return .Number(0.0) }
+        let left = years - i.to_f64() - 1.0
+        amount = book * if left == 1.0 { 1.0 } else if left == 2.0 { 0.5 } else { annual }
+        book -= amount
+    }
+    finite_number(amount.round())
+}
+
+priv fn depr_number(name: str, index: u64, arg: Arg) -> Value {
+    let strict = match name {
+        "DOLLARDE" | "DOLLARFR" => true
+        "DB" | "DDB" => index == 4
+        "AMORDEGRC" | "AMORLINC" => index == 6
+        _ => false
+    }
+    let dates = (name == "AMORDEGRC" || name == "AMORLINC") && (index == 1 || index == 2)
+    finance_number(arg, strict, dates)
+}
+
+priv fn depreciation_function(name: str, args: Vec<Arg>, mut work: u64) -> Arg fails { Refusal } {
+    let n = args.len()
+    let valid = match name {
+        "DOLLARDE" | "DOLLARFR" => n == 2
+        "SLN" => n == 3
+        "SYD" => n == 4
+        "DB" | "DDB" => n == 4 || n == 5
+        "VDB" => n >= 5 && n <= 7
+        "AMORDEGRC" | "AMORLINC" => n == 6 || n == 7
+        _ => false
+    }
+    if !valid { return scalar_arg(.Error("#ERROR!")) }
+    charge(mut work, n)?
+    let parts: [f64; 7] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..n {
+        let value = depr_number(name, i, args[i])
+        let .Number(x) = value else { return scalar_arg(value) }
+        parts[i] = x
+    }
+    let cost = parts[0]
+    let salvage = parts[1]
+    let life = parts[2]
+    let period = parts[3]
+    let result: Value = match name {
+        "DOLLARDE" | "DOLLARFR" => depr_dollar(parts[0], parts[1], name == "DOLLARDE")
+        "SLN" => if life == 0.0 { .Error("#DIV/0!") } else { finite_number((cost - salvage) / life) }
+        "SYD" => {
+            if period <= 0.0 || period > life { return scalar_arg(.Error("#NUM!")) }
+            finite_number(2.0 * (cost - salvage) * (life - period + 1.0) / (life * (life + 1.0)))
+        }
+        "DB" => depr_db(cost, salvage, life, period, if n == 5 { parts[4] } else { 12.0 }, mut work)?
+        "DDB" => depr_ddb(cost, salvage, life, period, if n == 5 { parts[4] } else { 2.0 })
+        "VDB" => depr_vdb(cost, salvage, life, period, parts[4], if n >= 6 { parts[5] } else { 2.0 }, parts[6] != 0.0, mut work)?
+        _ => depr_amor(cost, parts[1], parts[2], parts[3], parts[4], parts[5], parts[6], name == "AMORDEGRC", mut work)?
+    }
+    scalar_arg(result)
+}

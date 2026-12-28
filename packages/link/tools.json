@@ -1,0 +1,2337 @@
+[
+  {
+    "name": "mayotray.link.plan",
+    "description": "Resolve the Link registry and call LinkClient.plan with the complete supplied source changes and optional gap. Return source identity and a page of native deliveries; recommendations are not delivery authorization.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "source": {"$ref": "#/$defs/source"},
+        "sourceDoc": {"type": "string", "minLength": 1, "maxLength": 512},
+        "sourceRev": {"$ref": "#/$defs/revision"},
+        "changes": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/change"},
+          "maxItems": 4096
+        },
+        "gap": {"type": "boolean"},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 256},
+        "skip": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
+      },
+      "required": ["source", "sourceDoc", "sourceRev", "changes", "limit", "skip"],
+      "additionalProperties": false,
+      "$defs": {
+        "source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {"const": "snapshot"},
+                "snapshot": {"$ref": "#/$defs/registry"}
+              },
+              "required": ["kind", "snapshot"],
+              "additionalProperties": false
+            },
+            {"$ref": "#/$defs/historySource"}
+          ]
+        },
+        "registry": {
+          "type": "object",
+          "properties": {
+            "schema": {"const": 1},
+            "links": {
+              "type": "array",
+              "items": {"$ref": "#/$defs/link"},
+              "maxItems": 1024
+            },
+            "cursors": {
+              "type": "array",
+              "items": {"$ref": "#/$defs/cursor"},
+              "maxItems": 1024
+            }
+          },
+          "required": ["schema", "links", "cursors"],
+          "additionalProperties": false
+        },
+        "link": {
+          "type": "object",
+          "properties": {
+            "id": {"$ref": "#/$defs/linkId"},
+            "source": {"$ref": "#/$defs/endpoint"},
+            "target": {"$ref": "#/$defs/endpoint"},
+            "enabled": {"type": "boolean"},
+            "mode": {
+              "enum": ["push", "pull"]
+            },
+            "transform": {"type": "string", "maxLength": 256}
+          },
+          "required": ["id", "source", "target", "enabled", "mode", "transform"],
+          "additionalProperties": false
+        },
+        "linkId": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])", "maxLength": 85},
+        "endpoint": {
+          "type": "object",
+          "properties": {
+            "doc": {"type": "string", "minLength": 1, "maxLength": 512},
+            "element": {"$ref": "#/$defs/element"}
+          },
+          "required": ["doc", "element"],
+          "additionalProperties": false
+        },
+        "element": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "sheetCell": {
+                  "type": "object",
+                  "properties": {
+                    "sheetId": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+                    "row": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "col": {"type": "integer", "minimum": 1, "maximum": 16384}
+                  },
+                  "required": ["sheetId", "row", "col"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetCell"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "sheetRange": {
+                  "type": "object",
+                  "properties": {
+                    "sheetId": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+                    "r1": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "c1": {"type": "integer", "minimum": 1, "maximum": 16384},
+                    "r2": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "c2": {"type": "integer", "minimum": 1, "maximum": 16384}
+                  },
+                  "required": ["sheetId", "r1", "c1", "r2", "c2"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetRange"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "sheetName": {
+                  "type": "object",
+                  "properties": {
+                    "name": {"type": "string", "minLength": 1, "maxLength": 1024}
+                  },
+                  "required": ["name"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetName"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "named": {
+                  "type": "object",
+                  "properties": {
+                    "namespace": {"type": "string", "pattern": "^[a-z][a-z0-9._-]*(?![\\s\\S])", "maxLength": 64},
+                    "key": {"type": "string", "minLength": 1, "maxLength": 1024}
+                  },
+                  "required": ["namespace", "key"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["named"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "cursor": {
+          "type": "object",
+          "properties": {
+            "linkId": {"$ref": "#/$defs/linkId"},
+            "lastApplied": {
+              "oneOf": [
+                {"$ref": "#/$defs/applied"},
+                {"type": "null"}
+              ]
+            },
+            "retry": {
+              "oneOf": [
+                {"$ref": "#/$defs/retry"},
+                {"type": "null"}
+              ]
+            },
+            "observedThrough": {"$ref": "#/$defs/revision"}
+          },
+          "required": ["linkId", "lastApplied", "retry"],
+          "additionalProperties": false
+        },
+        "applied": {
+          "type": "object",
+          "properties": {
+            "sourceRev": {"$ref": "#/$defs/revision"},
+            "targetTx": {"$ref": "#/$defs/tx"},
+            "targetRev": {"$ref": "#/$defs/revision"},
+            "requestId": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])", "maxLength": 128},
+            "mappingVersion": {"type": "string", "minLength": 1, "maxLength": 128}
+          },
+          "required": ["sourceRev", "targetTx"],
+          "additionalProperties": false
+        },
+        "revision": {
+          "type": "object",
+          "properties": {
+            "tx": {"$ref": "#/$defs/tx"},
+            "digest": {"$ref": "#/$defs/digest"},
+            "engine": {"type": "string", "minLength": 1}
+          },
+          "required": ["tx", "digest", "engine"],
+          "additionalProperties": false
+        },
+        "tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$", "minLength": 64, "maxLength": 64},
+        "retry": {
+          "type": "object",
+          "properties": {
+            "attempts": {"type": "integer", "minimum": 1, "maximum": 5},
+            "deadLetter": {"type": "boolean"},
+            "reason": {"type": "string", "minLength": 1, "maxLength": 512},
+            "sourceRev": {"$ref": "#/$defs/revision"}
+          },
+          "required": ["attempts", "deadLetter", "reason", "sourceRev"],
+          "additionalProperties": false
+        },
+        "historySource": {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "history"},
+            "document": {"type": "string", "minLength": 1},
+            "at": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "enum": ["revision", "cut", "tag"]
+                },
+                "id": {"type": "string", "minLength": 1}
+              },
+              "required": ["kind", "id"],
+              "additionalProperties": false
+            },
+            "proofRef": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+              "description": "Host-owned evidence handle, not a path or URL to fetch."
+            }
+          },
+          "required": ["kind", "document", "at", "proofRef"],
+          "additionalProperties": false
+        },
+        "change": {
+          "type": "object",
+          "properties": {
+            "element": {"$ref": "#/$defs/element"}
+          },
+          "required": ["element"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "sourceDoc": {"type": "string", "minLength": 1, "maxLength": 512},
+            "sourceRev": {"$ref": "#/$defs/revision"},
+            "rows": {
+              "type": "array",
+              "items": {"$ref": "#/$defs/delivery"},
+              "maxItems": 256
+            },
+            "total": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+            "omitted": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "Rows outside this page, including skipped rows."
+            }
+          },
+          "required": ["sourceDoc", "sourceRev", "rows", "total", "omitted"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "refused"},
+            "code": {"type": "string", "minLength": 1}
+          },
+          "required": ["kind", "code"],
+          "additionalProperties": false
+        }
+      ],
+      "$defs": {
+        "revision": {
+          "type": "object",
+          "properties": {
+            "tx": {"$ref": "#/$defs/tx"},
+            "digest": {"$ref": "#/$defs/digest"},
+            "engine": {"type": "string", "minLength": 1}
+          },
+          "required": ["tx", "digest", "engine"],
+          "additionalProperties": false
+        },
+        "tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$", "minLength": 64, "maxLength": 64},
+        "delivery": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "enum": ["deliver", "fullResync"]
+            },
+            "link": {"$ref": "#/$defs/link"},
+            "requestId": {"type": "string", "minLength": 1}
+          },
+          "required": ["action", "link", "requestId"],
+          "additionalProperties": false
+        },
+        "link": {
+          "type": "object",
+          "properties": {
+            "id": {"$ref": "#/$defs/linkId"},
+            "source": {"$ref": "#/$defs/endpoint"},
+            "target": {"$ref": "#/$defs/endpoint"},
+            "enabled": {"type": "boolean"},
+            "mode": {
+              "enum": ["push", "pull"]
+            },
+            "transform": {"type": "string", "maxLength": 256}
+          },
+          "required": ["id", "source", "target", "enabled", "mode", "transform"],
+          "additionalProperties": false
+        },
+        "linkId": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])", "maxLength": 85},
+        "endpoint": {
+          "type": "object",
+          "properties": {
+            "doc": {"type": "string", "minLength": 1, "maxLength": 512},
+            "element": {"$ref": "#/$defs/element"}
+          },
+          "required": ["doc", "element"],
+          "additionalProperties": false
+        },
+        "element": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "sheetCell": {
+                  "type": "object",
+                  "properties": {
+                    "sheetId": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+                    "row": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "col": {"type": "integer", "minimum": 1, "maximum": 16384}
+                  },
+                  "required": ["sheetId", "row", "col"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetCell"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "sheetRange": {
+                  "type": "object",
+                  "properties": {
+                    "sheetId": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+                    "r1": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "c1": {"type": "integer", "minimum": 1, "maximum": 16384},
+                    "r2": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "c2": {"type": "integer", "minimum": 1, "maximum": 16384}
+                  },
+                  "required": ["sheetId", "r1", "c1", "r2", "c2"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetRange"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "sheetName": {
+                  "type": "object",
+                  "properties": {
+                    "name": {"type": "string", "minLength": 1, "maxLength": 1024}
+                  },
+                  "required": ["name"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetName"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "named": {
+                  "type": "object",
+                  "properties": {
+                    "namespace": {"type": "string", "pattern": "^[a-z][a-z0-9._-]*(?![\\s\\S])", "maxLength": 64},
+                    "key": {"type": "string", "minLength": 1, "maxLength": 1024}
+                  },
+                  "required": ["namespace", "key"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["named"],
+              "additionalProperties": false
+            }
+          ]
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.link.checkCut",
+    "description": "Run LinkClient.checkCut on all supplied members and the resolved Link registry. Return native consistency and settlement with a page of blockers. The host must independently authenticate every member pin.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "source": {"$ref": "#/$defs/source"},
+        "members": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/cutMember"},
+          "maxItems": 4096
+        },
+        "limit": {"type": "integer", "minimum": 1, "maximum": 256},
+        "skip": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
+      },
+      "required": ["source", "members", "limit", "skip"],
+      "additionalProperties": false,
+      "$defs": {
+        "source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {"const": "snapshot"},
+                "snapshot": {"$ref": "#/$defs/registry"}
+              },
+              "required": ["kind", "snapshot"],
+              "additionalProperties": false
+            },
+            {"$ref": "#/$defs/historySource"}
+          ]
+        },
+        "registry": {
+          "type": "object",
+          "properties": {
+            "schema": {"const": 1},
+            "links": {
+              "type": "array",
+              "items": {"$ref": "#/$defs/link"},
+              "maxItems": 1024
+            },
+            "cursors": {
+              "type": "array",
+              "items": {"$ref": "#/$defs/cursor"},
+              "maxItems": 1024
+            }
+          },
+          "required": ["schema", "links", "cursors"],
+          "additionalProperties": false
+        },
+        "link": {
+          "type": "object",
+          "properties": {
+            "id": {"$ref": "#/$defs/linkId"},
+            "source": {"$ref": "#/$defs/endpoint"},
+            "target": {"$ref": "#/$defs/endpoint"},
+            "enabled": {"type": "boolean"},
+            "mode": {
+              "enum": ["push", "pull"]
+            },
+            "transform": {"type": "string", "maxLength": 256}
+          },
+          "required": ["id", "source", "target", "enabled", "mode", "transform"],
+          "additionalProperties": false
+        },
+        "linkId": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])", "maxLength": 85},
+        "endpoint": {
+          "type": "object",
+          "properties": {
+            "doc": {"type": "string", "minLength": 1, "maxLength": 512},
+            "element": {"$ref": "#/$defs/element"}
+          },
+          "required": ["doc", "element"],
+          "additionalProperties": false
+        },
+        "element": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "sheetCell": {
+                  "type": "object",
+                  "properties": {
+                    "sheetId": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+                    "row": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "col": {"type": "integer", "minimum": 1, "maximum": 16384}
+                  },
+                  "required": ["sheetId", "row", "col"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetCell"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "sheetRange": {
+                  "type": "object",
+                  "properties": {
+                    "sheetId": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+                    "r1": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "c1": {"type": "integer", "minimum": 1, "maximum": 16384},
+                    "r2": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "c2": {"type": "integer", "minimum": 1, "maximum": 16384}
+                  },
+                  "required": ["sheetId", "r1", "c1", "r2", "c2"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetRange"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "sheetName": {
+                  "type": "object",
+                  "properties": {
+                    "name": {"type": "string", "minLength": 1, "maxLength": 1024}
+                  },
+                  "required": ["name"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetName"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "named": {
+                  "type": "object",
+                  "properties": {
+                    "namespace": {"type": "string", "pattern": "^[a-z][a-z0-9._-]*(?![\\s\\S])", "maxLength": 64},
+                    "key": {"type": "string", "minLength": 1, "maxLength": 1024}
+                  },
+                  "required": ["namespace", "key"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["named"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "cursor": {
+          "type": "object",
+          "properties": {
+            "linkId": {"$ref": "#/$defs/linkId"},
+            "lastApplied": {
+              "oneOf": [
+                {"$ref": "#/$defs/applied"},
+                {"type": "null"}
+              ]
+            },
+            "retry": {
+              "oneOf": [
+                {"$ref": "#/$defs/retry"},
+                {"type": "null"}
+              ]
+            },
+            "observedThrough": {"$ref": "#/$defs/revision"}
+          },
+          "required": ["linkId", "lastApplied", "retry"],
+          "additionalProperties": false
+        },
+        "applied": {
+          "type": "object",
+          "properties": {
+            "sourceRev": {"$ref": "#/$defs/revision"},
+            "targetTx": {"$ref": "#/$defs/tx"},
+            "targetRev": {"$ref": "#/$defs/revision"},
+            "requestId": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])", "maxLength": 128},
+            "mappingVersion": {"type": "string", "minLength": 1, "maxLength": 128}
+          },
+          "required": ["sourceRev", "targetTx"],
+          "additionalProperties": false
+        },
+        "revision": {
+          "type": "object",
+          "properties": {
+            "tx": {"$ref": "#/$defs/tx"},
+            "digest": {"$ref": "#/$defs/digest"},
+            "engine": {"type": "string", "minLength": 1}
+          },
+          "required": ["tx", "digest", "engine"],
+          "additionalProperties": false
+        },
+        "tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$", "minLength": 64, "maxLength": 64},
+        "retry": {
+          "type": "object",
+          "properties": {
+            "attempts": {"type": "integer", "minimum": 1, "maximum": 5},
+            "deadLetter": {"type": "boolean"},
+            "reason": {"type": "string", "minLength": 1, "maxLength": 512},
+            "sourceRev": {"$ref": "#/$defs/revision"}
+          },
+          "required": ["attempts", "deadLetter", "reason", "sourceRev"],
+          "additionalProperties": false
+        },
+        "historySource": {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "history"},
+            "document": {"type": "string", "minLength": 1},
+            "at": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "enum": ["revision", "cut", "tag"]
+                },
+                "id": {"type": "string", "minLength": 1}
+              },
+              "required": ["kind", "id"],
+              "additionalProperties": false
+            },
+            "proofRef": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+              "description": "Host-owned evidence handle, not a path or URL to fetch."
+            }
+          },
+          "required": ["kind", "document", "at", "proofRef"],
+          "additionalProperties": false
+        },
+        "cutMember": {
+          "type": "object",
+          "properties": {
+            "doc": {"type": "string", "minLength": 1, "maxLength": 512},
+            "tx": {"$ref": "#/$defs/tx"},
+            "digest": {"$ref": "#/$defs/digest"}
+          },
+          "required": ["doc", "tx", "digest"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "consistent": {"type": "boolean"},
+            "settled": {"type": "boolean"},
+            "rows": {
+              "type": "array",
+              "items": {"$ref": "#/$defs/blocker"},
+              "maxItems": 256
+            },
+            "total": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+            "omitted": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "Rows outside this page, including skipped rows."
+            }
+          },
+          "required": ["consistent", "settled", "rows", "total", "omitted"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "refused"},
+            "code": {"type": "string", "minLength": 1}
+          },
+          "required": ["kind", "code"],
+          "additionalProperties": false
+        }
+      ],
+      "$defs": {
+        "blocker": {
+          "type": "object",
+          "properties": {
+            "linkId": {"$ref": "#/$defs/linkId"},
+            "reason": {
+              "enum": [
+                "missingSource",
+                "missingTarget",
+                "digestMismatch",
+                "unknownHistory",
+                "sourceBehind",
+                "targetBehind",
+                "unobserved",
+                "pending",
+                "deadLetter"
+              ]
+            }
+          },
+          "required": ["linkId", "reason"],
+          "additionalProperties": false
+        },
+        "linkId": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])", "maxLength": 85}
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.link.linksFrom",
+    "description": "Page the native LinkSpec rows returned by LinkClient.linksFrom for the source document in the resolved registry.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "source": {"$ref": "#/$defs/source"},
+        "doc": {"type": "string", "minLength": 1, "maxLength": 512},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 256},
+        "skip": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
+      },
+      "required": ["source", "doc", "limit", "skip"],
+      "additionalProperties": false,
+      "$defs": {
+        "source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {"const": "snapshot"},
+                "snapshot": {"$ref": "#/$defs/registry"}
+              },
+              "required": ["kind", "snapshot"],
+              "additionalProperties": false
+            },
+            {"$ref": "#/$defs/historySource"}
+          ]
+        },
+        "registry": {
+          "type": "object",
+          "properties": {
+            "schema": {"const": 1},
+            "links": {
+              "type": "array",
+              "items": {"$ref": "#/$defs/link"},
+              "maxItems": 1024
+            },
+            "cursors": {
+              "type": "array",
+              "items": {"$ref": "#/$defs/cursor"},
+              "maxItems": 1024
+            }
+          },
+          "required": ["schema", "links", "cursors"],
+          "additionalProperties": false
+        },
+        "link": {
+          "type": "object",
+          "properties": {
+            "id": {"$ref": "#/$defs/linkId"},
+            "source": {"$ref": "#/$defs/endpoint"},
+            "target": {"$ref": "#/$defs/endpoint"},
+            "enabled": {"type": "boolean"},
+            "mode": {
+              "enum": ["push", "pull"]
+            },
+            "transform": {"type": "string", "maxLength": 256}
+          },
+          "required": ["id", "source", "target", "enabled", "mode", "transform"],
+          "additionalProperties": false
+        },
+        "linkId": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])", "maxLength": 85},
+        "endpoint": {
+          "type": "object",
+          "properties": {
+            "doc": {"type": "string", "minLength": 1, "maxLength": 512},
+            "element": {"$ref": "#/$defs/element"}
+          },
+          "required": ["doc", "element"],
+          "additionalProperties": false
+        },
+        "element": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "sheetCell": {
+                  "type": "object",
+                  "properties": {
+                    "sheetId": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+                    "row": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "col": {"type": "integer", "minimum": 1, "maximum": 16384}
+                  },
+                  "required": ["sheetId", "row", "col"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetCell"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "sheetRange": {
+                  "type": "object",
+                  "properties": {
+                    "sheetId": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+                    "r1": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "c1": {"type": "integer", "minimum": 1, "maximum": 16384},
+                    "r2": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "c2": {"type": "integer", "minimum": 1, "maximum": 16384}
+                  },
+                  "required": ["sheetId", "r1", "c1", "r2", "c2"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetRange"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "sheetName": {
+                  "type": "object",
+                  "properties": {
+                    "name": {"type": "string", "minLength": 1, "maxLength": 1024}
+                  },
+                  "required": ["name"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetName"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "named": {
+                  "type": "object",
+                  "properties": {
+                    "namespace": {"type": "string", "pattern": "^[a-z][a-z0-9._-]*(?![\\s\\S])", "maxLength": 64},
+                    "key": {"type": "string", "minLength": 1, "maxLength": 1024}
+                  },
+                  "required": ["namespace", "key"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["named"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "cursor": {
+          "type": "object",
+          "properties": {
+            "linkId": {"$ref": "#/$defs/linkId"},
+            "lastApplied": {
+              "oneOf": [
+                {"$ref": "#/$defs/applied"},
+                {"type": "null"}
+              ]
+            },
+            "retry": {
+              "oneOf": [
+                {"$ref": "#/$defs/retry"},
+                {"type": "null"}
+              ]
+            },
+            "observedThrough": {"$ref": "#/$defs/revision"}
+          },
+          "required": ["linkId", "lastApplied", "retry"],
+          "additionalProperties": false
+        },
+        "applied": {
+          "type": "object",
+          "properties": {
+            "sourceRev": {"$ref": "#/$defs/revision"},
+            "targetTx": {"$ref": "#/$defs/tx"},
+            "targetRev": {"$ref": "#/$defs/revision"},
+            "requestId": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])", "maxLength": 128},
+            "mappingVersion": {"type": "string", "minLength": 1, "maxLength": 128}
+          },
+          "required": ["sourceRev", "targetTx"],
+          "additionalProperties": false
+        },
+        "revision": {
+          "type": "object",
+          "properties": {
+            "tx": {"$ref": "#/$defs/tx"},
+            "digest": {"$ref": "#/$defs/digest"},
+            "engine": {"type": "string", "minLength": 1}
+          },
+          "required": ["tx", "digest", "engine"],
+          "additionalProperties": false
+        },
+        "tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$", "minLength": 64, "maxLength": 64},
+        "retry": {
+          "type": "object",
+          "properties": {
+            "attempts": {"type": "integer", "minimum": 1, "maximum": 5},
+            "deadLetter": {"type": "boolean"},
+            "reason": {"type": "string", "minLength": 1, "maxLength": 512},
+            "sourceRev": {"$ref": "#/$defs/revision"}
+          },
+          "required": ["attempts", "deadLetter", "reason", "sourceRev"],
+          "additionalProperties": false
+        },
+        "historySource": {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "history"},
+            "document": {"type": "string", "minLength": 1},
+            "at": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "enum": ["revision", "cut", "tag"]
+                },
+                "id": {"type": "string", "minLength": 1}
+              },
+              "required": ["kind", "id"],
+              "additionalProperties": false
+            },
+            "proofRef": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+              "description": "Host-owned evidence handle, not a path or URL to fetch."
+            }
+          },
+          "required": ["kind", "document", "at", "proofRef"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "rows": {
+              "type": "array",
+              "items": {"$ref": "#/$defs/link"},
+              "maxItems": 256
+            },
+            "total": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+            "omitted": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "Rows outside this page, including skipped rows."
+            }
+          },
+          "required": ["rows", "total", "omitted"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "refused"},
+            "code": {"type": "string", "minLength": 1}
+          },
+          "required": ["kind", "code"],
+          "additionalProperties": false
+        }
+      ],
+      "$defs": {
+        "link": {
+          "type": "object",
+          "properties": {
+            "id": {"$ref": "#/$defs/linkId"},
+            "source": {"$ref": "#/$defs/endpoint"},
+            "target": {"$ref": "#/$defs/endpoint"},
+            "enabled": {"type": "boolean"},
+            "mode": {
+              "enum": ["push", "pull"]
+            },
+            "transform": {"type": "string", "maxLength": 256}
+          },
+          "required": ["id", "source", "target", "enabled", "mode", "transform"],
+          "additionalProperties": false
+        },
+        "linkId": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])", "maxLength": 85},
+        "endpoint": {
+          "type": "object",
+          "properties": {
+            "doc": {"type": "string", "minLength": 1, "maxLength": 512},
+            "element": {"$ref": "#/$defs/element"}
+          },
+          "required": ["doc", "element"],
+          "additionalProperties": false
+        },
+        "element": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "sheetCell": {
+                  "type": "object",
+                  "properties": {
+                    "sheetId": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+                    "row": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "col": {"type": "integer", "minimum": 1, "maximum": 16384}
+                  },
+                  "required": ["sheetId", "row", "col"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetCell"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "sheetRange": {
+                  "type": "object",
+                  "properties": {
+                    "sheetId": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+                    "r1": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "c1": {"type": "integer", "minimum": 1, "maximum": 16384},
+                    "r2": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "c2": {"type": "integer", "minimum": 1, "maximum": 16384}
+                  },
+                  "required": ["sheetId", "r1", "c1", "r2", "c2"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetRange"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "sheetName": {
+                  "type": "object",
+                  "properties": {
+                    "name": {"type": "string", "minLength": 1, "maxLength": 1024}
+                  },
+                  "required": ["name"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetName"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "named": {
+                  "type": "object",
+                  "properties": {
+                    "namespace": {"type": "string", "pattern": "^[a-z][a-z0-9._-]*(?![\\s\\S])", "maxLength": 64},
+                    "key": {"type": "string", "minLength": 1, "maxLength": 1024}
+                  },
+                  "required": ["namespace", "key"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["named"],
+              "additionalProperties": false
+            }
+          ]
+        }
+      }
+    },
+    "mode": "read"
+  },
+  {
+    "name": "mayotray.link.linksTo",
+    "description": "Page the native LinkSpec rows returned by LinkClient.linksTo for the target document in the resolved registry.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "source": {"$ref": "#/$defs/source"},
+        "doc": {"type": "string", "minLength": 1, "maxLength": 512},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 256},
+        "skip": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
+      },
+      "required": ["source", "doc", "limit", "skip"],
+      "additionalProperties": false,
+      "$defs": {
+        "source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {"const": "snapshot"},
+                "snapshot": {"$ref": "#/$defs/registry"}
+              },
+              "required": ["kind", "snapshot"],
+              "additionalProperties": false
+            },
+            {"$ref": "#/$defs/historySource"}
+          ]
+        },
+        "registry": {
+          "type": "object",
+          "properties": {
+            "schema": {"const": 1},
+            "links": {
+              "type": "array",
+              "items": {"$ref": "#/$defs/link"},
+              "maxItems": 1024
+            },
+            "cursors": {
+              "type": "array",
+              "items": {"$ref": "#/$defs/cursor"},
+              "maxItems": 1024
+            }
+          },
+          "required": ["schema", "links", "cursors"],
+          "additionalProperties": false
+        },
+        "link": {
+          "type": "object",
+          "properties": {
+            "id": {"$ref": "#/$defs/linkId"},
+            "source": {"$ref": "#/$defs/endpoint"},
+            "target": {"$ref": "#/$defs/endpoint"},
+            "enabled": {"type": "boolean"},
+            "mode": {
+              "enum": ["push", "pull"]
+            },
+            "transform": {"type": "string", "maxLength": 256}
+          },
+          "required": ["id", "source", "target", "enabled", "mode", "transform"],
+          "additionalProperties": false
+        },
+        "linkId": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])", "maxLength": 85},
+        "endpoint": {
+          "type": "object",
+          "properties": {
+            "doc": {"type": "string", "minLength": 1, "maxLength": 512},
+            "element": {"$ref": "#/$defs/element"}
+          },
+          "required": ["doc", "element"],
+          "additionalProperties": false
+        },
+        "element": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "sheetCell": {
+                  "type": "object",
+                  "properties": {
+                    "sheetId": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+                    "row": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "col": {"type": "integer", "minimum": 1, "maximum": 16384}
+                  },
+                  "required": ["sheetId", "row", "col"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetCell"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "sheetRange": {
+                  "type": "object",
+                  "properties": {
+                    "sheetId": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+                    "r1": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "c1": {"type": "integer", "minimum": 1, "maximum": 16384},
+                    "r2": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "c2": {"type": "integer", "minimum": 1, "maximum": 16384}
+                  },
+                  "required": ["sheetId", "r1", "c1", "r2", "c2"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetRange"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "sheetName": {
+                  "type": "object",
+                  "properties": {
+                    "name": {"type": "string", "minLength": 1, "maxLength": 1024}
+                  },
+                  "required": ["name"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetName"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "named": {
+                  "type": "object",
+                  "properties": {
+                    "namespace": {"type": "string", "pattern": "^[a-z][a-z0-9._-]*(?![\\s\\S])", "maxLength": 64},
+                    "key": {"type": "string", "minLength": 1, "maxLength": 1024}
+                  },
+                  "required": ["namespace", "key"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["named"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "cursor": {
+          "type": "object",
+          "properties": {
+            "linkId": {"$ref": "#/$defs/linkId"},
+            "lastApplied": {
+              "oneOf": [
+                {"$ref": "#/$defs/applied"},
+                {"type": "null"}
+              ]
+            },
+            "retry": {
+              "oneOf": [
+                {"$ref": "#/$defs/retry"},
+                {"type": "null"}
+              ]
+            },
+            "observedThrough": {"$ref": "#/$defs/revision"}
+          },
+          "required": ["linkId", "lastApplied", "retry"],
+          "additionalProperties": false
+        },
+        "applied": {
+          "type": "object",
+          "properties": {
+            "sourceRev": {"$ref": "#/$defs/revision"},
+            "targetTx": {"$ref": "#/$defs/tx"},
+            "targetRev": {"$ref": "#/$defs/revision"},
+            "requestId": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])", "maxLength": 128},
+            "mappingVersion": {"type": "string", "minLength": 1, "maxLength": 128}
+          },
+          "required": ["sourceRev", "targetTx"],
+          "additionalProperties": false
+        },
+        "revision": {
+          "type": "object",
+          "properties": {
+            "tx": {"$ref": "#/$defs/tx"},
+            "digest": {"$ref": "#/$defs/digest"},
+            "engine": {"type": "string", "minLength": 1}
+          },
+          "required": ["tx", "digest", "engine"],
+          "additionalProperties": false
+        },
+        "tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$", "minLength": 64, "maxLength": 64},
+        "retry": {
+          "type": "object",
+          "properties": {
+            "attempts": {"type": "integer", "minimum": 1, "maximum": 5},
+            "deadLetter": {"type": "boolean"},
+            "reason": {"type": "string", "minLength": 1, "maxLength": 512},
+            "sourceRev": {"$ref": "#/$defs/revision"}
+          },
+          "required": ["attempts", "deadLetter", "reason", "sourceRev"],
+          "additionalProperties": false
+        },
+        "historySource": {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "history"},
+            "document": {"type": "string", "minLength": 1},
+            "at": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "enum": ["revision", "cut", "tag"]
+                },
+                "id": {"type": "string", "minLength": 1}
+              },
+              "required": ["kind", "id"],
+              "additionalProperties": false
+            },
+            "proofRef": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+              "description": "Host-owned evidence handle, not a path or URL to fetch."
+            }
+          },
+          "required": ["kind", "document", "at", "proofRef"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "rows": {
+              "type": "array",
+              "items": {"$ref": "#/$defs/link"},
+              "maxItems": 256
+            },
+            "total": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+            "omitted": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "Rows outside this page, including skipped rows."
+            }
+          },
+          "required": ["rows", "total", "omitted"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "refused"},
+            "code": {"type": "string", "minLength": 1}
+          },
+          "required": ["kind", "code"],
+          "additionalProperties": false
+        }
+      ],
+      "$defs": {
+        "link": {
+          "type": "object",
+          "properties": {
+            "id": {"$ref": "#/$defs/linkId"},
+            "source": {"$ref": "#/$defs/endpoint"},
+            "target": {"$ref": "#/$defs/endpoint"},
+            "enabled": {"type": "boolean"},
+            "mode": {
+              "enum": ["push", "pull"]
+            },
+            "transform": {"type": "string", "maxLength": 256}
+          },
+          "required": ["id", "source", "target", "enabled", "mode", "transform"],
+          "additionalProperties": false
+        },
+        "linkId": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])", "maxLength": 85},
+        "endpoint": {
+          "type": "object",
+          "properties": {
+            "doc": {"type": "string", "minLength": 1, "maxLength": 512},
+            "element": {"$ref": "#/$defs/element"}
+          },
+          "required": ["doc", "element"],
+          "additionalProperties": false
+        },
+        "element": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "sheetCell": {
+                  "type": "object",
+                  "properties": {
+                    "sheetId": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+                    "row": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "col": {"type": "integer", "minimum": 1, "maximum": 16384}
+                  },
+                  "required": ["sheetId", "row", "col"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetCell"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "sheetRange": {
+                  "type": "object",
+                  "properties": {
+                    "sheetId": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+                    "r1": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "c1": {"type": "integer", "minimum": 1, "maximum": 16384},
+                    "r2": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "c2": {"type": "integer", "minimum": 1, "maximum": 16384}
+                  },
+                  "required": ["sheetId", "r1", "c1", "r2", "c2"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetRange"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "sheetName": {
+                  "type": "object",
+                  "properties": {
+                    "name": {"type": "string", "minLength": 1, "maxLength": 1024}
+                  },
+                  "required": ["name"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetName"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "named": {
+                  "type": "object",
+                  "properties": {
+                    "namespace": {"type": "string", "pattern": "^[a-z][a-z0-9._-]*(?![\\s\\S])", "maxLength": 64},
+                    "key": {"type": "string", "minLength": 1, "maxLength": 1024}
+                  },
+                  "required": ["namespace", "key"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["named"],
+              "additionalProperties": false
+            }
+          ]
+        }
+      }
+    },
+    "mode": "read"
+  },
+  {
+    "name": "mayotray.link.staleTargets",
+    "description": "Run LinkClient.staleTargets against the supplied source heads and resolved registry; page the native lag, delivery and retry rows. No claims are made for unsupplied heads.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "source": {"$ref": "#/$defs/source"},
+        "sourceHeads": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/sourceHead"},
+          "maxItems": 4096
+        },
+        "limit": {"type": "integer", "minimum": 1, "maximum": 256},
+        "skip": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
+      },
+      "required": ["source", "sourceHeads", "limit", "skip"],
+      "additionalProperties": false,
+      "$defs": {
+        "source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {"const": "snapshot"},
+                "snapshot": {"$ref": "#/$defs/registry"}
+              },
+              "required": ["kind", "snapshot"],
+              "additionalProperties": false
+            },
+            {"$ref": "#/$defs/historySource"}
+          ]
+        },
+        "registry": {
+          "type": "object",
+          "properties": {
+            "schema": {"const": 1},
+            "links": {
+              "type": "array",
+              "items": {"$ref": "#/$defs/link"},
+              "maxItems": 1024
+            },
+            "cursors": {
+              "type": "array",
+              "items": {"$ref": "#/$defs/cursor"},
+              "maxItems": 1024
+            }
+          },
+          "required": ["schema", "links", "cursors"],
+          "additionalProperties": false
+        },
+        "link": {
+          "type": "object",
+          "properties": {
+            "id": {"$ref": "#/$defs/linkId"},
+            "source": {"$ref": "#/$defs/endpoint"},
+            "target": {"$ref": "#/$defs/endpoint"},
+            "enabled": {"type": "boolean"},
+            "mode": {
+              "enum": ["push", "pull"]
+            },
+            "transform": {"type": "string", "maxLength": 256}
+          },
+          "required": ["id", "source", "target", "enabled", "mode", "transform"],
+          "additionalProperties": false
+        },
+        "linkId": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])", "maxLength": 85},
+        "endpoint": {
+          "type": "object",
+          "properties": {
+            "doc": {"type": "string", "minLength": 1, "maxLength": 512},
+            "element": {"$ref": "#/$defs/element"}
+          },
+          "required": ["doc", "element"],
+          "additionalProperties": false
+        },
+        "element": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "sheetCell": {
+                  "type": "object",
+                  "properties": {
+                    "sheetId": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+                    "row": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "col": {"type": "integer", "minimum": 1, "maximum": 16384}
+                  },
+                  "required": ["sheetId", "row", "col"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetCell"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "sheetRange": {
+                  "type": "object",
+                  "properties": {
+                    "sheetId": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+                    "r1": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "c1": {"type": "integer", "minimum": 1, "maximum": 16384},
+                    "r2": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "c2": {"type": "integer", "minimum": 1, "maximum": 16384}
+                  },
+                  "required": ["sheetId", "r1", "c1", "r2", "c2"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetRange"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "sheetName": {
+                  "type": "object",
+                  "properties": {
+                    "name": {"type": "string", "minLength": 1, "maxLength": 1024}
+                  },
+                  "required": ["name"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetName"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "named": {
+                  "type": "object",
+                  "properties": {
+                    "namespace": {"type": "string", "pattern": "^[a-z][a-z0-9._-]*(?![\\s\\S])", "maxLength": 64},
+                    "key": {"type": "string", "minLength": 1, "maxLength": 1024}
+                  },
+                  "required": ["namespace", "key"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["named"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "cursor": {
+          "type": "object",
+          "properties": {
+            "linkId": {"$ref": "#/$defs/linkId"},
+            "lastApplied": {
+              "oneOf": [
+                {"$ref": "#/$defs/applied"},
+                {"type": "null"}
+              ]
+            },
+            "retry": {
+              "oneOf": [
+                {"$ref": "#/$defs/retry"},
+                {"type": "null"}
+              ]
+            },
+            "observedThrough": {"$ref": "#/$defs/revision"}
+          },
+          "required": ["linkId", "lastApplied", "retry"],
+          "additionalProperties": false
+        },
+        "applied": {
+          "type": "object",
+          "properties": {
+            "sourceRev": {"$ref": "#/$defs/revision"},
+            "targetTx": {"$ref": "#/$defs/tx"},
+            "targetRev": {"$ref": "#/$defs/revision"},
+            "requestId": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])", "maxLength": 128},
+            "mappingVersion": {"type": "string", "minLength": 1, "maxLength": 128}
+          },
+          "required": ["sourceRev", "targetTx"],
+          "additionalProperties": false
+        },
+        "revision": {
+          "type": "object",
+          "properties": {
+            "tx": {"$ref": "#/$defs/tx"},
+            "digest": {"$ref": "#/$defs/digest"},
+            "engine": {"type": "string", "minLength": 1}
+          },
+          "required": ["tx", "digest", "engine"],
+          "additionalProperties": false
+        },
+        "tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$", "minLength": 64, "maxLength": 64},
+        "retry": {
+          "type": "object",
+          "properties": {
+            "attempts": {"type": "integer", "minimum": 1, "maximum": 5},
+            "deadLetter": {"type": "boolean"},
+            "reason": {"type": "string", "minLength": 1, "maxLength": 512},
+            "sourceRev": {"$ref": "#/$defs/revision"}
+          },
+          "required": ["attempts", "deadLetter", "reason", "sourceRev"],
+          "additionalProperties": false
+        },
+        "historySource": {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "history"},
+            "document": {"type": "string", "minLength": 1},
+            "at": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "enum": ["revision", "cut", "tag"]
+                },
+                "id": {"type": "string", "minLength": 1}
+              },
+              "required": ["kind", "id"],
+              "additionalProperties": false
+            },
+            "proofRef": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+              "description": "Host-owned evidence handle, not a path or URL to fetch."
+            }
+          },
+          "required": ["kind", "document", "at", "proofRef"],
+          "additionalProperties": false
+        },
+        "sourceHead": {
+          "type": "object",
+          "properties": {
+            "doc": {"type": "string", "minLength": 1, "maxLength": 512},
+            "revision": {"$ref": "#/$defs/revision"}
+          },
+          "required": ["doc", "revision"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "rows": {
+              "type": "array",
+              "items": {"$ref": "#/$defs/staleTarget"},
+              "maxItems": 256
+            },
+            "total": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+            "omitted": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "Rows outside this page, including skipped rows."
+            }
+          },
+          "required": ["rows", "total", "omitted"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "refused"},
+            "code": {"type": "string", "minLength": 1}
+          },
+          "required": ["kind", "code"],
+          "additionalProperties": false
+        }
+      ],
+      "$defs": {
+        "staleTarget": {
+          "type": "object",
+          "properties": {
+            "lastApplied": {
+              "oneOf": [
+                {"$ref": "#/$defs/applied"},
+                {"type": "null"}
+              ]
+            },
+            "retry": {
+              "oneOf": [
+                {"$ref": "#/$defs/retry"},
+                {"type": "null"}
+              ]
+            },
+            "lag": {"$ref": "#/$defs/tx"},
+            "link": {"$ref": "#/$defs/link"},
+            "sourceHead": {"$ref": "#/$defs/revision"}
+          },
+          "required": ["lastApplied", "retry", "lag", "link", "sourceHead"],
+          "additionalProperties": false
+        },
+        "applied": {
+          "type": "object",
+          "properties": {
+            "sourceRev": {"$ref": "#/$defs/revision"},
+            "targetTx": {"$ref": "#/$defs/tx"},
+            "targetRev": {"$ref": "#/$defs/revision"},
+            "requestId": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])", "maxLength": 128},
+            "mappingVersion": {"type": "string", "minLength": 1, "maxLength": 128}
+          },
+          "required": ["sourceRev", "targetTx"],
+          "additionalProperties": false
+        },
+        "revision": {
+          "type": "object",
+          "properties": {
+            "tx": {"$ref": "#/$defs/tx"},
+            "digest": {"$ref": "#/$defs/digest"},
+            "engine": {"type": "string", "minLength": 1}
+          },
+          "required": ["tx", "digest", "engine"],
+          "additionalProperties": false
+        },
+        "tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$", "minLength": 64, "maxLength": 64},
+        "retry": {
+          "type": "object",
+          "properties": {
+            "attempts": {"type": "integer", "minimum": 1, "maximum": 5},
+            "deadLetter": {"type": "boolean"},
+            "reason": {"type": "string", "minLength": 1, "maxLength": 512},
+            "sourceRev": {"$ref": "#/$defs/revision"}
+          },
+          "required": ["attempts", "deadLetter", "reason", "sourceRev"],
+          "additionalProperties": false
+        },
+        "link": {
+          "type": "object",
+          "properties": {
+            "id": {"$ref": "#/$defs/linkId"},
+            "source": {"$ref": "#/$defs/endpoint"},
+            "target": {"$ref": "#/$defs/endpoint"},
+            "enabled": {"type": "boolean"},
+            "mode": {
+              "enum": ["push", "pull"]
+            },
+            "transform": {"type": "string", "maxLength": 256}
+          },
+          "required": ["id", "source", "target", "enabled", "mode", "transform"],
+          "additionalProperties": false
+        },
+        "linkId": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])", "maxLength": 85},
+        "endpoint": {
+          "type": "object",
+          "properties": {
+            "doc": {"type": "string", "minLength": 1, "maxLength": 512},
+            "element": {"$ref": "#/$defs/element"}
+          },
+          "required": ["doc", "element"],
+          "additionalProperties": false
+        },
+        "element": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "sheetCell": {
+                  "type": "object",
+                  "properties": {
+                    "sheetId": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+                    "row": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "col": {"type": "integer", "minimum": 1, "maximum": 16384}
+                  },
+                  "required": ["sheetId", "row", "col"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetCell"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "sheetRange": {
+                  "type": "object",
+                  "properties": {
+                    "sheetId": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+                    "r1": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "c1": {"type": "integer", "minimum": 1, "maximum": 16384},
+                    "r2": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "c2": {"type": "integer", "minimum": 1, "maximum": 16384}
+                  },
+                  "required": ["sheetId", "r1", "c1", "r2", "c2"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetRange"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "sheetName": {
+                  "type": "object",
+                  "properties": {
+                    "name": {"type": "string", "minLength": 1, "maxLength": 1024}
+                  },
+                  "required": ["name"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetName"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "named": {
+                  "type": "object",
+                  "properties": {
+                    "namespace": {"type": "string", "pattern": "^[a-z][a-z0-9._-]*(?![\\s\\S])", "maxLength": 64},
+                    "key": {"type": "string", "minLength": 1, "maxLength": 1024}
+                  },
+                  "required": ["namespace", "key"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["named"],
+              "additionalProperties": false
+            }
+          ]
+        }
+      }
+    },
+    "mode": "read"
+  },
+  {
+    "name": "mayotray.link.ackObserved",
+    "description": "Run LinkClient.ackObserved with the complete next source diff. Return the full proposed Link registry without changing a target; paging does not apply to this atomic value. The host controls persistence and must serialize the observation with deliveries.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "source": {"$ref": "#/$defs/source"},
+        "linkId": {"$ref": "#/$defs/linkId"},
+        "sourceRev": {"$ref": "#/$defs/revision"},
+        "changes": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/change"},
+          "maxItems": 4096
+        },
+        "gap": {"type": "boolean"},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 256},
+        "skip": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
+      },
+      "required": ["source", "linkId", "sourceRev", "changes", "limit", "skip"],
+      "additionalProperties": false,
+      "$defs": {
+        "source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {"const": "snapshot"},
+                "snapshot": {"$ref": "#/$defs/registry"}
+              },
+              "required": ["kind", "snapshot"],
+              "additionalProperties": false
+            },
+            {"$ref": "#/$defs/historySource"}
+          ]
+        },
+        "registry": {
+          "type": "object",
+          "properties": {
+            "schema": {"const": 1},
+            "links": {
+              "type": "array",
+              "items": {"$ref": "#/$defs/link"},
+              "maxItems": 1024
+            },
+            "cursors": {
+              "type": "array",
+              "items": {"$ref": "#/$defs/cursor"},
+              "maxItems": 1024
+            }
+          },
+          "required": ["schema", "links", "cursors"],
+          "additionalProperties": false
+        },
+        "link": {
+          "type": "object",
+          "properties": {
+            "id": {"$ref": "#/$defs/linkId"},
+            "source": {"$ref": "#/$defs/endpoint"},
+            "target": {"$ref": "#/$defs/endpoint"},
+            "enabled": {"type": "boolean"},
+            "mode": {
+              "enum": ["push", "pull"]
+            },
+            "transform": {"type": "string", "maxLength": 256}
+          },
+          "required": ["id", "source", "target", "enabled", "mode", "transform"],
+          "additionalProperties": false
+        },
+        "linkId": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])", "maxLength": 85},
+        "endpoint": {
+          "type": "object",
+          "properties": {
+            "doc": {"type": "string", "minLength": 1, "maxLength": 512},
+            "element": {"$ref": "#/$defs/element"}
+          },
+          "required": ["doc", "element"],
+          "additionalProperties": false
+        },
+        "element": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "sheetCell": {
+                  "type": "object",
+                  "properties": {
+                    "sheetId": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+                    "row": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "col": {"type": "integer", "minimum": 1, "maximum": 16384}
+                  },
+                  "required": ["sheetId", "row", "col"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetCell"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "sheetRange": {
+                  "type": "object",
+                  "properties": {
+                    "sheetId": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+                    "r1": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "c1": {"type": "integer", "minimum": 1, "maximum": 16384},
+                    "r2": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "c2": {"type": "integer", "minimum": 1, "maximum": 16384}
+                  },
+                  "required": ["sheetId", "r1", "c1", "r2", "c2"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetRange"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "sheetName": {
+                  "type": "object",
+                  "properties": {
+                    "name": {"type": "string", "minLength": 1, "maxLength": 1024}
+                  },
+                  "required": ["name"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetName"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "named": {
+                  "type": "object",
+                  "properties": {
+                    "namespace": {"type": "string", "pattern": "^[a-z][a-z0-9._-]*(?![\\s\\S])", "maxLength": 64},
+                    "key": {"type": "string", "minLength": 1, "maxLength": 1024}
+                  },
+                  "required": ["namespace", "key"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["named"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "cursor": {
+          "type": "object",
+          "properties": {
+            "linkId": {"$ref": "#/$defs/linkId"},
+            "lastApplied": {
+              "oneOf": [
+                {"$ref": "#/$defs/applied"},
+                {"type": "null"}
+              ]
+            },
+            "retry": {
+              "oneOf": [
+                {"$ref": "#/$defs/retry"},
+                {"type": "null"}
+              ]
+            },
+            "observedThrough": {"$ref": "#/$defs/revision"}
+          },
+          "required": ["linkId", "lastApplied", "retry"],
+          "additionalProperties": false
+        },
+        "applied": {
+          "type": "object",
+          "properties": {
+            "sourceRev": {"$ref": "#/$defs/revision"},
+            "targetTx": {"$ref": "#/$defs/tx"},
+            "targetRev": {"$ref": "#/$defs/revision"},
+            "requestId": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])", "maxLength": 128},
+            "mappingVersion": {"type": "string", "minLength": 1, "maxLength": 128}
+          },
+          "required": ["sourceRev", "targetTx"],
+          "additionalProperties": false
+        },
+        "revision": {
+          "type": "object",
+          "properties": {
+            "tx": {"$ref": "#/$defs/tx"},
+            "digest": {"$ref": "#/$defs/digest"},
+            "engine": {"type": "string", "minLength": 1}
+          },
+          "required": ["tx", "digest", "engine"],
+          "additionalProperties": false
+        },
+        "tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$", "minLength": 64, "maxLength": 64},
+        "retry": {
+          "type": "object",
+          "properties": {
+            "attempts": {"type": "integer", "minimum": 1, "maximum": 5},
+            "deadLetter": {"type": "boolean"},
+            "reason": {"type": "string", "minLength": 1, "maxLength": 512},
+            "sourceRev": {"$ref": "#/$defs/revision"}
+          },
+          "required": ["attempts", "deadLetter", "reason", "sourceRev"],
+          "additionalProperties": false
+        },
+        "historySource": {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "history"},
+            "document": {"type": "string", "minLength": 1},
+            "at": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "enum": ["revision", "cut", "tag"]
+                },
+                "id": {"type": "string", "minLength": 1}
+              },
+              "required": ["kind", "id"],
+              "additionalProperties": false
+            },
+            "proofRef": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+              "description": "Host-owned evidence handle, not a path or URL to fetch."
+            }
+          },
+          "required": ["kind", "document", "at", "proofRef"],
+          "additionalProperties": false
+        },
+        "change": {
+          "type": "object",
+          "properties": {
+            "element": {"$ref": "#/$defs/element"}
+          },
+          "required": ["element"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "oneOf": [
+        {"$ref": "#/$defs/registry"},
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "refused"},
+            "code": {"type": "string", "minLength": 1}
+          },
+          "required": ["kind", "code"],
+          "additionalProperties": false
+        }
+      ],
+      "$defs": {
+        "registry": {
+          "type": "object",
+          "properties": {
+            "schema": {"const": 1},
+            "links": {
+              "type": "array",
+              "items": {"$ref": "#/$defs/link"},
+              "maxItems": 1024
+            },
+            "cursors": {
+              "type": "array",
+              "items": {"$ref": "#/$defs/cursor"},
+              "maxItems": 1024
+            }
+          },
+          "required": ["schema", "links", "cursors"],
+          "additionalProperties": false
+        },
+        "link": {
+          "type": "object",
+          "properties": {
+            "id": {"$ref": "#/$defs/linkId"},
+            "source": {"$ref": "#/$defs/endpoint"},
+            "target": {"$ref": "#/$defs/endpoint"},
+            "enabled": {"type": "boolean"},
+            "mode": {
+              "enum": ["push", "pull"]
+            },
+            "transform": {"type": "string", "maxLength": 256}
+          },
+          "required": ["id", "source", "target", "enabled", "mode", "transform"],
+          "additionalProperties": false
+        },
+        "linkId": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])", "maxLength": 85},
+        "endpoint": {
+          "type": "object",
+          "properties": {
+            "doc": {"type": "string", "minLength": 1, "maxLength": 512},
+            "element": {"$ref": "#/$defs/element"}
+          },
+          "required": ["doc", "element"],
+          "additionalProperties": false
+        },
+        "element": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "sheetCell": {
+                  "type": "object",
+                  "properties": {
+                    "sheetId": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+                    "row": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "col": {"type": "integer", "minimum": 1, "maximum": 16384}
+                  },
+                  "required": ["sheetId", "row", "col"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetCell"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "sheetRange": {
+                  "type": "object",
+                  "properties": {
+                    "sheetId": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+                    "r1": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "c1": {"type": "integer", "minimum": 1, "maximum": 16384},
+                    "r2": {"type": "integer", "minimum": 1, "maximum": 1048576},
+                    "c2": {"type": "integer", "minimum": 1, "maximum": 16384}
+                  },
+                  "required": ["sheetId", "r1", "c1", "r2", "c2"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetRange"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "sheetName": {
+                  "type": "object",
+                  "properties": {
+                    "name": {"type": "string", "minLength": 1, "maxLength": 1024}
+                  },
+                  "required": ["name"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["sheetName"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "named": {
+                  "type": "object",
+                  "properties": {
+                    "namespace": {"type": "string", "pattern": "^[a-z][a-z0-9._-]*(?![\\s\\S])", "maxLength": 64},
+                    "key": {"type": "string", "minLength": 1, "maxLength": 1024}
+                  },
+                  "required": ["namespace", "key"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["named"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "cursor": {
+          "type": "object",
+          "properties": {
+            "linkId": {"$ref": "#/$defs/linkId"},
+            "lastApplied": {
+              "oneOf": [
+                {"$ref": "#/$defs/applied"},
+                {"type": "null"}
+              ]
+            },
+            "retry": {
+              "oneOf": [
+                {"$ref": "#/$defs/retry"},
+                {"type": "null"}
+              ]
+            },
+            "observedThrough": {"$ref": "#/$defs/revision"}
+          },
+          "required": ["linkId", "lastApplied", "retry"],
+          "additionalProperties": false
+        },
+        "applied": {
+          "type": "object",
+          "properties": {
+            "sourceRev": {"$ref": "#/$defs/revision"},
+            "targetTx": {"$ref": "#/$defs/tx"},
+            "targetRev": {"$ref": "#/$defs/revision"},
+            "requestId": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])", "maxLength": 128},
+            "mappingVersion": {"type": "string", "minLength": 1, "maxLength": 128}
+          },
+          "required": ["sourceRev", "targetTx"],
+          "additionalProperties": false
+        },
+        "revision": {
+          "type": "object",
+          "properties": {
+            "tx": {"$ref": "#/$defs/tx"},
+            "digest": {"$ref": "#/$defs/digest"},
+            "engine": {"type": "string", "minLength": 1}
+          },
+          "required": ["tx", "digest", "engine"],
+          "additionalProperties": false
+        },
+        "tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$", "minLength": 64, "maxLength": 64},
+        "retry": {
+          "type": "object",
+          "properties": {
+            "attempts": {"type": "integer", "minimum": 1, "maximum": 5},
+            "deadLetter": {"type": "boolean"},
+            "reason": {"type": "string", "minLength": 1, "maxLength": 512},
+            "sourceRev": {"$ref": "#/$defs/revision"}
+          },
+          "required": ["attempts", "deadLetter", "reason", "sourceRev"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "mode": "mutate"
+  }
+]

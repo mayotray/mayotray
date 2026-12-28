@@ -1,0 +1,126 @@
+namespace mayotray.policy
+
+@derive(Eq, std.Json)
+pub struct Counts { pub deprecated: u64, pub members: u64, pub name: str }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Summary {
+    pub attributes: Vec<Attribute>
+    pub enums: Vec<Counts> = []
+    pub forbid: u64 = 0
+    pub permit: u64 = 0
+    pub require_approval: u64 = 0
+    pub tx: str
+}
+
+pub fn inspect(state: Snapshot) -> Summary fails { Refusal } {
+    let _ = validate(state)?
+    let result = Summary { tx: state.tx.clone(), attributes: state.vocabulary.attributes.clone() }
+    for item in state.vocabulary.enums {
+        result.enums.push(Counts { name: item.name.clone(), members: item.members.len(), deprecated: item.deprecated.len() })
+    }
+    for rule in state.rules {
+        match rule.effect {
+            .Forbid => result.forbid += 1
+            .Permit => result.permit += 1
+            .RequireApproval => result.require_approval += 1
+        }
+    }
+    result
+}
+
+priv fn integer(value: Value) -> i64 fails { Code } {
+    let .Scalar(.I64Decimal { value: text }) = value else { fail .TypeMismatch }
+    std.num.parse_i64(text) catch { _ => fail .TypeMismatch }
+}
+
+priv fn accepts(predicate: Predicate, actual: Value) -> bool fails { Code } {
+    match predicate.op {
+        .Eq => actual == predicate.value
+        .Ne => actual != predicate.value
+        .Lt => integer(actual)? < integer(predicate.value)?
+        .Lte => integer(actual)? <= integer(predicate.value)?
+        .Gt => integer(actual)? > integer(predicate.value)?
+        .Gte => integer(actual)? >= integer(predicate.value)?
+    }
+}
+
+priv fn impossible(v: Vocabulary, rule: Rule, attr: Attribute) -> bool fails { Code } {
+    let low = std.i64.MIN
+    let high = std.i64.MAX
+    let excluded: Vec<Value> = []
+    for predicate in rule.when {
+        if predicate.attribute != attr.name { continue }
+        if predicate.op == .Eq {
+            for other in rule.when {
+                if other.attribute == attr.name && !accepts(other, predicate.value)? { return true }
+            }
+            return false
+        }
+        if predicate.op == .Ne {
+            if !excluded.contains(predicate.value) { excluded.push(predicate.value.clone()) }
+            continue
+        }
+        let n = integer(predicate.value)?
+        match predicate.op {
+            .Lt => {
+                if n == std.i64.MIN { return true }
+                high = std.num.min(high, n - 1)
+            }
+            .Gt => {
+                if n == std.i64.MAX { return true }
+                low = std.num.max(low, n + 1)
+            }
+            .Lte => high = std.num.min(high, n)
+            .Gte => low = std.num.max(low, n)
+            _ => {}
+        }
+    }
+    match attr.kind {
+        .Bool => excluded.len() == 2
+        .EnumRef => {
+            let .Some(item) = enumeration(v, attr.enum_name) else { fail .UnknownEnum }
+            excluded.len() + item.deprecated.len() >= item.members.len()
+        }
+        .I64 => {
+            while low <= high {
+                if !excluded.contains(.Scalar(.I64Decimal { value: "$low" })) { return false }
+                if low == high { return true }
+                low += 1
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn covers(block: Rule, permit: Rule) -> bool {
+    if block.effect != .Forbid || !block.when.is_empty() { return false }
+    if block.action_match != "*" && block.action_match != permit.action_match { return false }
+    if block.principal_match != "*" && block.principal_match != permit.principal_match { return false }
+    block.resource_match == permit.resource_match ||
+        block.resource_match is .Scalar(.Blank) && !(permit.resource_match is .SecretRef { .. })
+}
+
+pub fn audit(state: Snapshot) -> Audit fails { Refusal } {
+    let findings = violations(state)?
+    for rule in state.rules {
+        let seen: Set<str> = Set.new()
+        for predicate in rule.when {
+            if !seen.insert(predicate.attribute.clone()) { continue }
+            if attribute(state.vocabulary, predicate.attribute) is .Some(attr) && (impossible(state.vocabulary, rule, attr) ?? false) {
+                record(mut findings, .ContradictoryPredicate, rule.id, predicate.attribute)
+            }
+        }
+        if rule.effect == .Permit {
+            for block in state.rules {
+                if covers(block, rule) {
+                    record(mut findings, .ShadowedPermit, rule.id, block.id)
+                    break
+                }
+            }
+        }
+    }
+    Audit { findings, tx: state.tx.clone() }
+}

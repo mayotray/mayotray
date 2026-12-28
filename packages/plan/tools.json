@@ -1,0 +1,2613 @@
+[
+  {
+    "name": "mayotray.plan.inspect",
+    "description": "Validate with PlanClient.validate and page compact task summaries followed by resource records. Count all native dependencies and assignments without returning the full project. Resolve and verify a history source in the host before calling the SDK. For each reported page, omitted is total minus returned rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "$defs": {
+        "Calendar": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "start": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+                "month": {"type":"integer","minimum":1,"maximum":12},
+                "day": {"type":"integer","minimum":1,"maximum":31}
+              },
+              "required": ["year","month","day"]
+            },
+            "startHour": {"type":"integer","minimum":0,"maximum":22},
+            "hoursPerDay": {"type":"integer","minimum":1,"maximum":23},
+            "workweek": {
+              "type": "array",
+              "items": {"type":"string","enum":["mo","tu","we","th","fr","sa","su"]},
+              "maxItems": 7,
+              "minItems": 1,
+              "uniqueItems": true
+            },
+            "holidaySets": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "id": {"type":"string","minLength":1},
+                  "dates": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+                        "month": {"type":"integer","minimum":1,"maximum":12},
+                        "day": {"type":"integer","minimum":1,"maximum":31}
+                      },
+                      "required": ["year","month","day"]
+                    },
+                    "maxItems": 4096
+                  }
+                },
+                "required": ["id","dates"]
+              },
+              "maxItems": 16
+            },
+            "tzif": {"type":"string","pattern":"^([0-9a-f]{2})+$","maxLength":131072}
+          },
+          "required": ["start","startHour","hoursPerDay","workweek"]
+        },
+        "Constraint": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"ASAP"}},
+              "required": ["kind"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"type":"string","enum":["SNET","MSO","FNLT","MFO"]},
+                "at": {"$ref":"#/$defs/WorkDate"}
+              },
+              "required": ["kind","at"]
+            }
+          ]
+        },
+        "Context": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "clockMs": {"$ref":"#/$defs/Millis"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "timeZone": {"type":"string"},
+            "tzVersion": {"type":"string"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"]
+        },
+        "Dependency": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "from": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "kind": {"type":"string","enum":["FS","SS","FF","SF"]},
+            "lag": {"type":"integer","minimum":-2147483648,"maximum":2147483647}
+          },
+          "required": ["from","kind","lag"]
+        },
+        "Millis": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+        "Resource": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "capacity": {"type":"integer","minimum":1,"maximum":4294967295}
+          },
+          "required": ["id","capacity"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.plan/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "ctx": {"$ref":"#/$defs/Context"},
+            "calendar": {"$ref":"#/$defs/Calendar"},
+            "tasks": {"type":"array","items":{"$ref":"#/$defs/Task"},"maxItems":512},
+            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"maxItems":128}
+          },
+          "required": ["engine","schema","tx","ctx","calendar","tasks","resources"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Task": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "delayHours": {"type":"integer","minimum":0,"maximum":4294967295},
+            "durationDays": {"type":"integer","minimum":0,"maximum":4294967295},
+            "durationHours": {"type":"integer","minimum":0,"maximum":4294967295},
+            "progress": {"type":"integer","minimum":0,"maximum":100},
+            "actualFinish": {"$ref":"#/$defs/WorkDate"},
+            "actualStart": {"$ref":"#/$defs/WorkDate"},
+            "assignments": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "resource": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "units": {"type":"integer","minimum":1,"maximum":4294967295}
+                },
+                "required": ["resource","units"]
+              },
+              "maxItems": 2048
+            },
+            "constraint": {"$ref":"#/$defs/Constraint"},
+            "dependencies": {"type":"array","items":{"$ref":"#/$defs/Dependency"},"maxItems":4096}
+          },
+          "required": ["id","delayHours","durationDays","durationHours","progress"]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "WorkDate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "date": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+                "month": {"type":"integer","minimum":1,"maximum":12},
+                "day": {"type":"integer","minimum":1,"maximum":31}
+              },
+              "required": ["year","month","day"]
+            },
+            "hour": {"type":"integer","minimum":0,"maximum":23}
+          },
+          "required": ["date","hour"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "counts": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "tasks": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "resources": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "dependencies": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "assignments": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["tasks","resources","dependencies","assignments"]
+        },
+        "rows": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {"const":"task"},
+                  "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "durationDays": {"type":"integer","minimum":0,"maximum":4294967295},
+                  "durationHours": {"type":"integer","minimum":0,"maximum":4294967295},
+                  "progress": {"type":"integer","minimum":0,"maximum":100},
+                  "dependencyCount": {"type":"integer","minimum":0,"maximum":9007199254740991},
+                  "assignmentCount": {"type":"integer","minimum":0,"maximum":9007199254740991}
+                },
+                "required": [
+                  "kind",
+                  "id",
+                  "durationDays",
+                  "durationHours",
+                  "progress",
+                  "dependencyCount",
+                  "assignmentCount"
+                ]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"kind":{"const":"resource"},"resource":{"$ref":"#/$defs/Resource"}},
+                "required": ["kind","resource"]
+              }
+            ]
+          },
+          "maxItems": 256
+        },
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","counts","rows","total","omitted"],
+      "$defs": {
+        "Resource": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "capacity": {"type":"integer","minimum":1,"maximum":4294967295}
+          },
+          "required": ["id","capacity"]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.plan.audit",
+    "description": "Use PlanClient.validate and schedule; report typed resource overloads from schedule.conflicts or a typed PlanError refusal such as a dependency cycle or infeasible constraint. Clean is determined before paging. Resolve and verify a history source in the host before calling the SDK. For each reported page, omitted is total minus returned rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "$defs": {
+        "Calendar": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "start": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+                "month": {"type":"integer","minimum":1,"maximum":12},
+                "day": {"type":"integer","minimum":1,"maximum":31}
+              },
+              "required": ["year","month","day"]
+            },
+            "startHour": {"type":"integer","minimum":0,"maximum":22},
+            "hoursPerDay": {"type":"integer","minimum":1,"maximum":23},
+            "workweek": {
+              "type": "array",
+              "items": {"type":"string","enum":["mo","tu","we","th","fr","sa","su"]},
+              "maxItems": 7,
+              "minItems": 1,
+              "uniqueItems": true
+            },
+            "holidaySets": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "id": {"type":"string","minLength":1},
+                  "dates": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+                        "month": {"type":"integer","minimum":1,"maximum":12},
+                        "day": {"type":"integer","minimum":1,"maximum":31}
+                      },
+                      "required": ["year","month","day"]
+                    },
+                    "maxItems": 4096
+                  }
+                },
+                "required": ["id","dates"]
+              },
+              "maxItems": 16
+            },
+            "tzif": {"type":"string","pattern":"^([0-9a-f]{2})+$","maxLength":131072}
+          },
+          "required": ["start","startHour","hoursPerDay","workweek"]
+        },
+        "Constraint": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"ASAP"}},
+              "required": ["kind"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"type":"string","enum":["SNET","MSO","FNLT","MFO"]},
+                "at": {"$ref":"#/$defs/WorkDate"}
+              },
+              "required": ["kind","at"]
+            }
+          ]
+        },
+        "Context": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "clockMs": {"$ref":"#/$defs/Millis"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "timeZone": {"type":"string"},
+            "tzVersion": {"type":"string"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"]
+        },
+        "Dependency": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "from": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "kind": {"type":"string","enum":["FS","SS","FF","SF"]},
+            "lag": {"type":"integer","minimum":-2147483648,"maximum":2147483647}
+          },
+          "required": ["from","kind","lag"]
+        },
+        "Millis": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+        "Resource": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "capacity": {"type":"integer","minimum":1,"maximum":4294967295}
+          },
+          "required": ["id","capacity"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.plan/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "ctx": {"$ref":"#/$defs/Context"},
+            "calendar": {"$ref":"#/$defs/Calendar"},
+            "tasks": {"type":"array","items":{"$ref":"#/$defs/Task"},"maxItems":512},
+            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"maxItems":128}
+          },
+          "required": ["engine","schema","tx","ctx","calendar","tasks","resources"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Task": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "delayHours": {"type":"integer","minimum":0,"maximum":4294967295},
+            "durationDays": {"type":"integer","minimum":0,"maximum":4294967295},
+            "durationHours": {"type":"integer","minimum":0,"maximum":4294967295},
+            "progress": {"type":"integer","minimum":0,"maximum":100},
+            "actualFinish": {"$ref":"#/$defs/WorkDate"},
+            "actualStart": {"$ref":"#/$defs/WorkDate"},
+            "assignments": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "resource": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "units": {"type":"integer","minimum":1,"maximum":4294967295}
+                },
+                "required": ["resource","units"]
+              },
+              "maxItems": 2048
+            },
+            "constraint": {"$ref":"#/$defs/Constraint"},
+            "dependencies": {"type":"array","items":{"$ref":"#/$defs/Dependency"},"maxItems":4096}
+          },
+          "required": ["id","delayHours","durationDays","durationHours","progress"]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "WorkDate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "date": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+                "month": {"type":"integer","minimum":1,"maximum":12},
+                "day": {"type":"integer","minimum":1,"maximum":31}
+              },
+              "required": ["year","month","day"]
+            },
+            "hour": {"type":"integer","minimum":0,"maximum":23}
+          },
+          "required": ["date","hour"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "clean": {"type":"boolean"},
+        "rows": {"type":"array","items":{"$ref":"#/$defs/Finding"},"maxItems":256},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","clean","rows","total","omitted"],
+      "$defs": {
+        "Finding": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"overload"},"overload":{"$ref":"#/$defs/Overload"}},
+              "required": ["kind","overload"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"refusal"},
+                "code": {
+                  "type": "string",
+                  "enum": [
+                    "InvalidRequest",
+                    "UnsupportedVersion",
+                    "EngineMismatch",
+                    "InvalidSnapshot",
+                    "InvalidContext",
+                    "InvalidCalendar",
+                    "InvalidZone",
+                    "InvalidDate",
+                    "InvalidTask",
+                    "InvalidResource",
+                    "InvalidDependency",
+                    "LimitExceeded"
+                  ]
+                },
+                "details": {"type":"object","additionalProperties":false,"properties":{},"required":[]}
+              },
+              "required": ["kind","code","details"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"refusal"},
+                "code": {"const":"Conflict"},
+                "details": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"headTx":{"$ref":"#/$defs/Tx"}},
+                  "required": ["headTx"]
+                }
+              },
+              "required": ["kind","code","details"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"refusal"},
+                "code": {"const":"CycleDetected"},
+                "details": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "witness": {
+                      "type": "array",
+                      "items": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                      "maxItems": 513,
+                      "minItems": 2
+                    }
+                  },
+                  "required": ["witness"]
+                }
+              },
+              "required": ["kind","code","details"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"refusal"},
+                "code": {"const":"InfeasibleConstraint"},
+                "details": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"task":{"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"}},
+                  "required": ["task"]
+                }
+              },
+              "required": ["kind","code","details"]
+            }
+          ]
+        },
+        "Millis": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+        "Overload": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "resource": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "capacity": {"type":"integer","minimum":1,"maximum":4294967295},
+            "units": {"type":"integer","minimum":2,"maximum":8796093020160},
+            "startMs": {"$ref":"#/$defs/Millis"},
+            "endMs": {"$ref":"#/$defs/Millis"}
+          },
+          "required": ["resource","capacity","units","startMs","endMs"]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.plan.trace",
+    "description": "Use PlanClient.schedule for the selected task timing and combine it with the declared task constraint and predecessor edges from the snapshot, plus incoming critical edges from the SDK. This is structural evidence, not attribution of the winning schedule bound. An absent task has null timing and constraint. Resolve and verify a history source in the host before calling the SDK. For each reported page, omitted is total minus returned rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "taskId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"}
+      },
+      "required": ["source","limit","skip","taskId"],
+      "$defs": {
+        "Calendar": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "start": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+                "month": {"type":"integer","minimum":1,"maximum":12},
+                "day": {"type":"integer","minimum":1,"maximum":31}
+              },
+              "required": ["year","month","day"]
+            },
+            "startHour": {"type":"integer","minimum":0,"maximum":22},
+            "hoursPerDay": {"type":"integer","minimum":1,"maximum":23},
+            "workweek": {
+              "type": "array",
+              "items": {"type":"string","enum":["mo","tu","we","th","fr","sa","su"]},
+              "maxItems": 7,
+              "minItems": 1,
+              "uniqueItems": true
+            },
+            "holidaySets": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "id": {"type":"string","minLength":1},
+                  "dates": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+                        "month": {"type":"integer","minimum":1,"maximum":12},
+                        "day": {"type":"integer","minimum":1,"maximum":31}
+                      },
+                      "required": ["year","month","day"]
+                    },
+                    "maxItems": 4096
+                  }
+                },
+                "required": ["id","dates"]
+              },
+              "maxItems": 16
+            },
+            "tzif": {"type":"string","pattern":"^([0-9a-f]{2})+$","maxLength":131072}
+          },
+          "required": ["start","startHour","hoursPerDay","workweek"]
+        },
+        "Constraint": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"ASAP"}},
+              "required": ["kind"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"type":"string","enum":["SNET","MSO","FNLT","MFO"]},
+                "at": {"$ref":"#/$defs/WorkDate"}
+              },
+              "required": ["kind","at"]
+            }
+          ]
+        },
+        "Context": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "clockMs": {"$ref":"#/$defs/Millis"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "timeZone": {"type":"string"},
+            "tzVersion": {"type":"string"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"]
+        },
+        "Dependency": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "from": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "kind": {"type":"string","enum":["FS","SS","FF","SF"]},
+            "lag": {"type":"integer","minimum":-2147483648,"maximum":2147483647}
+          },
+          "required": ["from","kind","lag"]
+        },
+        "Millis": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+        "Resource": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "capacity": {"type":"integer","minimum":1,"maximum":4294967295}
+          },
+          "required": ["id","capacity"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.plan/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "ctx": {"$ref":"#/$defs/Context"},
+            "calendar": {"$ref":"#/$defs/Calendar"},
+            "tasks": {"type":"array","items":{"$ref":"#/$defs/Task"},"maxItems":512},
+            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"maxItems":128}
+          },
+          "required": ["engine","schema","tx","ctx","calendar","tasks","resources"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Task": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "delayHours": {"type":"integer","minimum":0,"maximum":4294967295},
+            "durationDays": {"type":"integer","minimum":0,"maximum":4294967295},
+            "durationHours": {"type":"integer","minimum":0,"maximum":4294967295},
+            "progress": {"type":"integer","minimum":0,"maximum":100},
+            "actualFinish": {"$ref":"#/$defs/WorkDate"},
+            "actualStart": {"$ref":"#/$defs/WorkDate"},
+            "assignments": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "resource": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "units": {"type":"integer","minimum":1,"maximum":4294967295}
+                },
+                "required": ["resource","units"]
+              },
+              "maxItems": 2048
+            },
+            "constraint": {"$ref":"#/$defs/Constraint"},
+            "dependencies": {"type":"array","items":{"$ref":"#/$defs/Dependency"},"maxItems":4096}
+          },
+          "required": ["id","delayHours","durationDays","durationHours","progress"]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "WorkDate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "date": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+                "month": {"type":"integer","minimum":1,"maximum":12},
+                "day": {"type":"integer","minimum":1,"maximum":31}
+              },
+              "required": ["year","month","day"]
+            },
+            "hour": {"type":"integer","minimum":0,"maximum":23}
+          },
+          "required": ["date","hour"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "timing": {"oneOf":[{"$ref":"#/$defs/Timing"},{"type":"null"}]},
+        "constraint": {"oneOf":[{"$ref":"#/$defs/Constraint"},{"type":"null"}]},
+        "rows": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"kind":{"const":"predecessor"},"dependency":{"$ref":"#/$defs/Dependency"}},
+                "required": ["kind","dependency"]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"kind":{"const":"criticalEdge"},"edge":{"$ref":"#/$defs/CriticalEdge"}},
+                "required": ["kind","edge"]
+              }
+            ]
+          },
+          "maxItems": 256
+        },
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","timing","constraint","rows","total","omitted"],
+      "$defs": {
+        "Constraint": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"ASAP"}},
+              "required": ["kind"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"type":"string","enum":["SNET","MSO","FNLT","MFO"]},
+                "at": {"$ref":"#/$defs/WorkDate"}
+              },
+              "required": ["kind","at"]
+            }
+          ]
+        },
+        "CriticalEdge": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "from": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "to": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "kind": {"type":"string","enum":["FS","SS","FF","SF"]}
+          },
+          "required": ["from","to","kind"]
+        },
+        "Dependency": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "from": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "kind": {"type":"string","enum":["FS","SS","FF","SF"]},
+            "lag": {"type":"integer","minimum":-2147483648,"maximum":2147483647}
+          },
+          "required": ["from","kind","lag"]
+        },
+        "Instant": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"hour":{"type":"integer","minimum":0,"maximum":47104},"ms":{"$ref":"#/$defs/Millis"}},
+          "required": ["hour","ms"]
+        },
+        "Millis": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+        "Timing": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "earlyStart": {"$ref":"#/$defs/Instant"},
+            "earlyFinish": {"$ref":"#/$defs/Instant"},
+            "lateStart": {"$ref":"#/$defs/Instant"},
+            "lateFinish": {"$ref":"#/$defs/Instant"},
+            "freeFloat": {"type":"integer","minimum":0,"maximum":47104},
+            "totalFloat": {"type":"integer","minimum":0,"maximum":47104},
+            "isCritical": {"type":"boolean"}
+          },
+          "required": [
+            "id",
+            "earlyStart",
+            "earlyFinish",
+            "lateStart",
+            "lateFinish",
+            "freeFloat",
+            "totalFloat",
+            "isCritical"
+          ]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "WorkDate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "date": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+                "month": {"type":"integer","minimum":1,"maximum":12},
+                "day": {"type":"integer","minimum":1,"maximum":31}
+              },
+              "required": ["year","month","day"]
+            },
+            "hour": {"type":"integer","minimum":0,"maximum":23}
+          },
+          "required": ["date","hour"]
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.plan.impact",
+    "description": "Use schedule timings for the selected task or tasks assigned to the selected resource, including their transitive successors along native task dependencies. For task or resource edits, use detached apply and then compare against the source state for a bounded project-wide comparison. Keep the calendar, time zone and zone version unchanged. Do not commit. Resolve and verify a history source in the host before calling the SDK. For each reported page, omitted is total minus returned rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "selector": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"task"},
+                "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"}
+              },
+              "required": ["kind","id"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"resource"},
+                "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"}
+              },
+              "required": ["kind","id"]
+            }
+          ]
+        },
+        "change": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ctx": {"$ref":"#/$defs/Context"},
+            "edits": {"type":"array","items":{"$ref":"#/$defs/TaskResourceEdit"},"maxItems":1024}
+          },
+          "required": ["ctx","edits"]
+        }
+      },
+      "required": ["source","limit","skip","selector"],
+      "$defs": {
+        "Calendar": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "start": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+                "month": {"type":"integer","minimum":1,"maximum":12},
+                "day": {"type":"integer","minimum":1,"maximum":31}
+              },
+              "required": ["year","month","day"]
+            },
+            "startHour": {"type":"integer","minimum":0,"maximum":22},
+            "hoursPerDay": {"type":"integer","minimum":1,"maximum":23},
+            "workweek": {
+              "type": "array",
+              "items": {"type":"string","enum":["mo","tu","we","th","fr","sa","su"]},
+              "maxItems": 7,
+              "minItems": 1,
+              "uniqueItems": true
+            },
+            "holidaySets": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "id": {"type":"string","minLength":1},
+                  "dates": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+                        "month": {"type":"integer","minimum":1,"maximum":12},
+                        "day": {"type":"integer","minimum":1,"maximum":31}
+                      },
+                      "required": ["year","month","day"]
+                    },
+                    "maxItems": 4096
+                  }
+                },
+                "required": ["id","dates"]
+              },
+              "maxItems": 16
+            },
+            "tzif": {"type":"string","pattern":"^([0-9a-f]{2})+$","maxLength":131072}
+          },
+          "required": ["start","startHour","hoursPerDay","workweek"]
+        },
+        "Constraint": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"ASAP"}},
+              "required": ["kind"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"type":"string","enum":["SNET","MSO","FNLT","MFO"]},
+                "at": {"$ref":"#/$defs/WorkDate"}
+              },
+              "required": ["kind","at"]
+            }
+          ]
+        },
+        "Context": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "clockMs": {"$ref":"#/$defs/Millis"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "timeZone": {"type":"string"},
+            "tzVersion": {"type":"string"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"]
+        },
+        "Dependency": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "from": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "kind": {"type":"string","enum":["FS","SS","FF","SF"]},
+            "lag": {"type":"integer","minimum":-2147483648,"maximum":2147483647}
+          },
+          "required": ["from","kind","lag"]
+        },
+        "Millis": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+        "Resource": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "capacity": {"type":"integer","minimum":1,"maximum":4294967295}
+          },
+          "required": ["id","capacity"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.plan/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "ctx": {"$ref":"#/$defs/Context"},
+            "calendar": {"$ref":"#/$defs/Calendar"},
+            "tasks": {"type":"array","items":{"$ref":"#/$defs/Task"},"maxItems":512},
+            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"maxItems":128}
+          },
+          "required": ["engine","schema","tx","ctx","calendar","tasks","resources"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Task": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "delayHours": {"type":"integer","minimum":0,"maximum":4294967295},
+            "durationDays": {"type":"integer","minimum":0,"maximum":4294967295},
+            "durationHours": {"type":"integer","minimum":0,"maximum":4294967295},
+            "progress": {"type":"integer","minimum":0,"maximum":100},
+            "actualFinish": {"$ref":"#/$defs/WorkDate"},
+            "actualStart": {"$ref":"#/$defs/WorkDate"},
+            "assignments": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "resource": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "units": {"type":"integer","minimum":1,"maximum":4294967295}
+                },
+                "required": ["resource","units"]
+              },
+              "maxItems": 2048
+            },
+            "constraint": {"$ref":"#/$defs/Constraint"},
+            "dependencies": {"type":"array","items":{"$ref":"#/$defs/Dependency"},"maxItems":4096}
+          },
+          "required": ["id","delayHours","durationDays","durationHours","progress"]
+        },
+        "TaskInput": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "delayHours": {"type":"integer","minimum":0,"maximum":4294967295},
+            "durationDays": {"type":"integer","minimum":0,"maximum":4294967295},
+            "durationHours": {"type":"integer","minimum":0,"maximum":4294967295},
+            "progress": {"type":"integer","minimum":0,"maximum":100},
+            "actualFinish": {"$ref":"#/$defs/WorkDate"},
+            "actualStart": {"$ref":"#/$defs/WorkDate"},
+            "assignments": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "resource": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "units": {"type":"integer","minimum":1,"maximum":4294967295}
+                },
+                "required": ["resource","units"]
+              },
+              "maxItems": 2048
+            },
+            "constraint": {"$ref":"#/$defs/Constraint"},
+            "dependencies": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "from": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "kind": {"type":"string","enum":["FS","SS","FF","SF"]},
+                  "lag": {"type":"integer","minimum":-2147483648,"maximum":2147483647}
+                },
+                "required": ["from","kind"]
+              },
+              "maxItems": 4096
+            }
+          },
+          "required": ["id"]
+        },
+        "TaskResourceEdit": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"upsertResource"},"resource":{"$ref":"#/$defs/Resource"}},
+              "required": ["op","resource"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "op": {"const":"deleteResource"},
+                "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"}
+              },
+              "required": ["op","id"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"upsertTask"},"task":{"$ref":"#/$defs/TaskInput"}},
+              "required": ["op","task"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "op": {"const":"deleteTask"},
+                "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"}
+              },
+              "required": ["op","id"]
+            }
+          ]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "WorkDate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "date": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+                "month": {"type":"integer","minimum":1,"maximum":12},
+                "day": {"type":"integer","minimum":1,"maximum":31}
+              },
+              "required": ["year","month","day"]
+            },
+            "hour": {"type":"integer","minimum":0,"maximum":23}
+          },
+          "required": ["date","hour"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "rows": {"type":"array","items":{"$ref":"#/$defs/Timing"},"maxItems":256},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "comparison": {"$ref":"#/$defs/ComparisonPage"}
+      },
+      "required": ["tx","rows","total","omitted"],
+      "$defs": {
+        "ComparisonPage": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "baseline": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "finishMs": {"$ref":"#/$defs/Millis"},
+                "makespan": {"type":"integer","minimum":0,"maximum":47104}
+              },
+              "required": ["finishMs","makespan"]
+            },
+            "current": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "finishMs": {"$ref":"#/$defs/Millis"},
+                "makespan": {"type":"integer","minimum":0,"maximum":47104}
+              },
+              "required": ["finishMs","makespan"]
+            },
+            "makespanDelta": {"type":"integer","minimum":-47104,"maximum":47104},
+            "rows": {"type":"array","items":{"$ref":"#/$defs/ComparisonRow"},"maxItems":256},
+            "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["baseline","current","makespanDelta","rows","total","omitted"]
+        },
+        "ComparisonRow": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"shift"},
+                "shift": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                    "startDelta": {"type":"integer","minimum":-47104,"maximum":47104},
+                    "finishDelta": {"type":"integer","minimum":-47104,"maximum":47104}
+                  },
+                  "required": ["id","startDelta","finishDelta"]
+                }
+              },
+              "required": ["kind","shift"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"delayedMilestone"},
+                "shift": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                    "startDelta": {"type":"integer","minimum":-47104,"maximum":47104},
+                    "finishDelta": {"type":"integer","minimum":-47104,"maximum":47104}
+                  },
+                  "required": ["id","startDelta","finishDelta"]
+                }
+              },
+              "required": ["kind","shift"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"enteredCritical"},
+                "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"}
+              },
+              "required": ["kind","id"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"leftCritical"},
+                "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"}
+              },
+              "required": ["kind","id"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"progress"},
+                "change": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                    "before": {"type":"integer","minimum":0,"maximum":100},
+                    "after": {"type":"integer","minimum":0,"maximum":100}
+                  },
+                  "required": ["id","before","after"]
+                }
+              },
+              "required": ["kind","change"]
+            }
+          ]
+        },
+        "Instant": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"hour":{"type":"integer","minimum":0,"maximum":47104},"ms":{"$ref":"#/$defs/Millis"}},
+          "required": ["hour","ms"]
+        },
+        "Millis": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+        "Timing": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "earlyStart": {"$ref":"#/$defs/Instant"},
+            "earlyFinish": {"$ref":"#/$defs/Instant"},
+            "lateStart": {"$ref":"#/$defs/Instant"},
+            "lateFinish": {"$ref":"#/$defs/Instant"},
+            "freeFloat": {"type":"integer","minimum":0,"maximum":47104},
+            "totalFloat": {"type":"integer","minimum":0,"maximum":47104},
+            "isCritical": {"type":"boolean"}
+          },
+          "required": [
+            "id",
+            "earlyStart",
+            "earlyFinish",
+            "lateStart",
+            "lateFinish",
+            "freeFloat",
+            "totalFloat",
+            "isCritical"
+          ]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.plan.preview",
+    "description": "Use PlanClient.apply with the resolved snapshot tx as baseTx and the supplied context. Return the unmodified native MutationDiff and the full validate/schedule audit of the resulting state before paging its findings. Do not commit. Resolve and verify a history source in the host before calling the SDK. For each reported page, omitted is total minus returned rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "ctx": {"$ref":"#/$defs/Context"},
+        "edits": {"type":"array","items":{"$ref":"#/$defs/Edit"},"maxItems":1024}
+      },
+      "required": ["source","limit","skip","ctx","edits"],
+      "$defs": {
+        "Calendar": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "start": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+                "month": {"type":"integer","minimum":1,"maximum":12},
+                "day": {"type":"integer","minimum":1,"maximum":31}
+              },
+              "required": ["year","month","day"]
+            },
+            "startHour": {"type":"integer","minimum":0,"maximum":22},
+            "hoursPerDay": {"type":"integer","minimum":1,"maximum":23},
+            "workweek": {
+              "type": "array",
+              "items": {"type":"string","enum":["mo","tu","we","th","fr","sa","su"]},
+              "maxItems": 7,
+              "minItems": 1,
+              "uniqueItems": true
+            },
+            "holidaySets": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "id": {"type":"string","minLength":1},
+                  "dates": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+                        "month": {"type":"integer","minimum":1,"maximum":12},
+                        "day": {"type":"integer","minimum":1,"maximum":31}
+                      },
+                      "required": ["year","month","day"]
+                    },
+                    "maxItems": 4096
+                  }
+                },
+                "required": ["id","dates"]
+              },
+              "maxItems": 16
+            },
+            "tzif": {"type":"string","pattern":"^([0-9a-f]{2})+$","maxLength":131072}
+          },
+          "required": ["start","startHour","hoursPerDay","workweek"]
+        },
+        "CalendarInput": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "start": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+                "month": {"type":"integer","minimum":1,"maximum":12},
+                "day": {"type":"integer","minimum":1,"maximum":31}
+              },
+              "required": ["year","month","day"]
+            },
+            "startHour": {"type":"integer","minimum":0,"maximum":22},
+            "hoursPerDay": {"type":"integer","minimum":1,"maximum":23},
+            "workweek": {
+              "type": "array",
+              "items": {"type":"string","enum":["mo","tu","we","th","fr","sa","su"]},
+              "maxItems": 7,
+              "minItems": 1,
+              "uniqueItems": true
+            },
+            "holidaySets": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "id": {"type":"string","minLength":1},
+                  "dates": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+                        "month": {"type":"integer","minimum":1,"maximum":12},
+                        "day": {"type":"integer","minimum":1,"maximum":31}
+                      },
+                      "required": ["year","month","day"]
+                    },
+                    "maxItems": 4096
+                  }
+                },
+                "required": ["id","dates"]
+              },
+              "maxItems": 16
+            },
+            "tzif": {"type":"string","pattern":"^([0-9a-f]{2})+$","maxLength":131072}
+          },
+          "required": ["start"]
+        },
+        "Constraint": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"ASAP"}},
+              "required": ["kind"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"type":"string","enum":["SNET","MSO","FNLT","MFO"]},
+                "at": {"$ref":"#/$defs/WorkDate"}
+              },
+              "required": ["kind","at"]
+            }
+          ]
+        },
+        "Context": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "clockMs": {"$ref":"#/$defs/Millis"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "timeZone": {"type":"string"},
+            "tzVersion": {"type":"string"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"]
+        },
+        "Dependency": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "from": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "kind": {"type":"string","enum":["FS","SS","FF","SF"]},
+            "lag": {"type":"integer","minimum":-2147483648,"maximum":2147483647}
+          },
+          "required": ["from","kind","lag"]
+        },
+        "Edit": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"setCalendar"},"calendar":{"$ref":"#/$defs/CalendarInput"}},
+              "required": ["op","calendar"]
+            },
+            {"$ref":"#/$defs/TaskResourceEdit"}
+          ]
+        },
+        "Millis": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+        "Resource": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "capacity": {"type":"integer","minimum":1,"maximum":4294967295}
+          },
+          "required": ["id","capacity"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.plan/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "ctx": {"$ref":"#/$defs/Context"},
+            "calendar": {"$ref":"#/$defs/Calendar"},
+            "tasks": {"type":"array","items":{"$ref":"#/$defs/Task"},"maxItems":512},
+            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"maxItems":128}
+          },
+          "required": ["engine","schema","tx","ctx","calendar","tasks","resources"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Task": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "delayHours": {"type":"integer","minimum":0,"maximum":4294967295},
+            "durationDays": {"type":"integer","minimum":0,"maximum":4294967295},
+            "durationHours": {"type":"integer","minimum":0,"maximum":4294967295},
+            "progress": {"type":"integer","minimum":0,"maximum":100},
+            "actualFinish": {"$ref":"#/$defs/WorkDate"},
+            "actualStart": {"$ref":"#/$defs/WorkDate"},
+            "assignments": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "resource": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "units": {"type":"integer","minimum":1,"maximum":4294967295}
+                },
+                "required": ["resource","units"]
+              },
+              "maxItems": 2048
+            },
+            "constraint": {"$ref":"#/$defs/Constraint"},
+            "dependencies": {"type":"array","items":{"$ref":"#/$defs/Dependency"},"maxItems":4096}
+          },
+          "required": ["id","delayHours","durationDays","durationHours","progress"]
+        },
+        "TaskInput": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "delayHours": {"type":"integer","minimum":0,"maximum":4294967295},
+            "durationDays": {"type":"integer","minimum":0,"maximum":4294967295},
+            "durationHours": {"type":"integer","minimum":0,"maximum":4294967295},
+            "progress": {"type":"integer","minimum":0,"maximum":100},
+            "actualFinish": {"$ref":"#/$defs/WorkDate"},
+            "actualStart": {"$ref":"#/$defs/WorkDate"},
+            "assignments": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "resource": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "units": {"type":"integer","minimum":1,"maximum":4294967295}
+                },
+                "required": ["resource","units"]
+              },
+              "maxItems": 2048
+            },
+            "constraint": {"$ref":"#/$defs/Constraint"},
+            "dependencies": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "from": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "kind": {"type":"string","enum":["FS","SS","FF","SF"]},
+                  "lag": {"type":"integer","minimum":-2147483648,"maximum":2147483647}
+                },
+                "required": ["from","kind"]
+              },
+              "maxItems": 4096
+            }
+          },
+          "required": ["id"]
+        },
+        "TaskResourceEdit": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"upsertResource"},"resource":{"$ref":"#/$defs/Resource"}},
+              "required": ["op","resource"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "op": {"const":"deleteResource"},
+                "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"}
+              },
+              "required": ["op","id"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"upsertTask"},"task":{"$ref":"#/$defs/TaskInput"}},
+              "required": ["op","task"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "op": {"const":"deleteTask"},
+                "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"}
+              },
+              "required": ["op","id"]
+            }
+          ]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "WorkDate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "date": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+                "month": {"type":"integer","minimum":1,"maximum":12},
+                "day": {"type":"integer","minimum":1,"maximum":31}
+              },
+              "required": ["year","month","day"]
+            },
+            "hour": {"type":"integer","minimum":0,"maximum":23}
+          },
+          "required": ["date","hour"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "diff": {"$ref":"#/$defs/MutationDiff"},
+        "audit": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "tx": {"$ref":"#/$defs/Tx"},
+            "clean": {"type":"boolean"},
+            "rows": {"type":"array","items":{"$ref":"#/$defs/Finding"},"maxItems":256},
+            "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["tx","clean","rows","total","omitted"]
+        }
+      },
+      "required": ["diff","audit"],
+      "$defs": {
+        "Finding": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"overload"},"overload":{"$ref":"#/$defs/Overload"}},
+              "required": ["kind","overload"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"refusal"},
+                "code": {
+                  "type": "string",
+                  "enum": [
+                    "InvalidRequest",
+                    "UnsupportedVersion",
+                    "EngineMismatch",
+                    "InvalidSnapshot",
+                    "InvalidContext",
+                    "InvalidCalendar",
+                    "InvalidZone",
+                    "InvalidDate",
+                    "InvalidTask",
+                    "InvalidResource",
+                    "InvalidDependency",
+                    "LimitExceeded"
+                  ]
+                },
+                "details": {"type":"object","additionalProperties":false,"properties":{},"required":[]}
+              },
+              "required": ["kind","code","details"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"refusal"},
+                "code": {"const":"Conflict"},
+                "details": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"headTx":{"$ref":"#/$defs/Tx"}},
+                  "required": ["headTx"]
+                }
+              },
+              "required": ["kind","code","details"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"refusal"},
+                "code": {"const":"CycleDetected"},
+                "details": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "witness": {
+                      "type": "array",
+                      "items": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                      "maxItems": 513,
+                      "minItems": 2
+                    }
+                  },
+                  "required": ["witness"]
+                }
+              },
+              "required": ["kind","code","details"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"refusal"},
+                "code": {"const":"InfeasibleConstraint"},
+                "details": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"task":{"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"}},
+                  "required": ["task"]
+                }
+              },
+              "required": ["kind","code","details"]
+            }
+          ]
+        },
+        "Millis": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+        "MutationDiff": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "v": {"const":1},
+            "baseTx": {"$ref":"#/$defs/Tx"},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "changedInputs": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "element": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "named": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "namespace": {
+                            "type": "string",
+                            "enum": ["mayotray.plan.task","mayotray.plan.resource","mayotray.plan.project"]
+                          },
+                          "key": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"}
+                        },
+                        "required": ["namespace","key"]
+                      }
+                    },
+                    "required": ["named"]
+                  }
+                },
+                "required": ["element"]
+              }
+            },
+            "recomputedDependents": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "element": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "named": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "namespace": {
+                            "type": "string",
+                            "enum": ["mayotray.plan.task","mayotray.plan.resource","mayotray.plan.project"]
+                          },
+                          "key": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"}
+                        },
+                        "required": ["namespace","key"]
+                      }
+                    },
+                    "required": ["named"]
+                  }
+                },
+                "required": ["element"]
+              }
+            }
+          },
+          "required": ["v","baseTx","tx","changedInputs","recomputedDependents"]
+        },
+        "Overload": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "resource": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "capacity": {"type":"integer","minimum":1,"maximum":4294967295},
+            "units": {"type":"integer","minimum":2,"maximum":8796093020160},
+            "startMs": {"$ref":"#/$defs/Millis"},
+            "endMs": {"$ref":"#/$defs/Millis"}
+          },
+          "required": ["resource","capacity","units","startMs","endMs"]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.plan.schedule",
+    "description": "Use PlanClient.schedule and page the native task timings, critical task IDs, critical edges and overload rows, in that order. The project finish and makespan cover the full schedule. Resolve and verify a history source in the host before calling the SDK. For each reported page, omitted is total minus returned rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "$defs": {
+        "Calendar": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "start": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+                "month": {"type":"integer","minimum":1,"maximum":12},
+                "day": {"type":"integer","minimum":1,"maximum":31}
+              },
+              "required": ["year","month","day"]
+            },
+            "startHour": {"type":"integer","minimum":0,"maximum":22},
+            "hoursPerDay": {"type":"integer","minimum":1,"maximum":23},
+            "workweek": {
+              "type": "array",
+              "items": {"type":"string","enum":["mo","tu","we","th","fr","sa","su"]},
+              "maxItems": 7,
+              "minItems": 1,
+              "uniqueItems": true
+            },
+            "holidaySets": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "id": {"type":"string","minLength":1},
+                  "dates": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+                        "month": {"type":"integer","minimum":1,"maximum":12},
+                        "day": {"type":"integer","minimum":1,"maximum":31}
+                      },
+                      "required": ["year","month","day"]
+                    },
+                    "maxItems": 4096
+                  }
+                },
+                "required": ["id","dates"]
+              },
+              "maxItems": 16
+            },
+            "tzif": {"type":"string","pattern":"^([0-9a-f]{2})+$","maxLength":131072}
+          },
+          "required": ["start","startHour","hoursPerDay","workweek"]
+        },
+        "Constraint": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"ASAP"}},
+              "required": ["kind"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"type":"string","enum":["SNET","MSO","FNLT","MFO"]},
+                "at": {"$ref":"#/$defs/WorkDate"}
+              },
+              "required": ["kind","at"]
+            }
+          ]
+        },
+        "Context": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "clockMs": {"$ref":"#/$defs/Millis"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "timeZone": {"type":"string"},
+            "tzVersion": {"type":"string"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"]
+        },
+        "Dependency": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "from": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "kind": {"type":"string","enum":["FS","SS","FF","SF"]},
+            "lag": {"type":"integer","minimum":-2147483648,"maximum":2147483647}
+          },
+          "required": ["from","kind","lag"]
+        },
+        "Millis": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+        "Resource": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "capacity": {"type":"integer","minimum":1,"maximum":4294967295}
+          },
+          "required": ["id","capacity"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.plan/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "ctx": {"$ref":"#/$defs/Context"},
+            "calendar": {"$ref":"#/$defs/Calendar"},
+            "tasks": {"type":"array","items":{"$ref":"#/$defs/Task"},"maxItems":512},
+            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"maxItems":128}
+          },
+          "required": ["engine","schema","tx","ctx","calendar","tasks","resources"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Task": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "delayHours": {"type":"integer","minimum":0,"maximum":4294967295},
+            "durationDays": {"type":"integer","minimum":0,"maximum":4294967295},
+            "durationHours": {"type":"integer","minimum":0,"maximum":4294967295},
+            "progress": {"type":"integer","minimum":0,"maximum":100},
+            "actualFinish": {"$ref":"#/$defs/WorkDate"},
+            "actualStart": {"$ref":"#/$defs/WorkDate"},
+            "assignments": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "resource": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "units": {"type":"integer","minimum":1,"maximum":4294967295}
+                },
+                "required": ["resource","units"]
+              },
+              "maxItems": 2048
+            },
+            "constraint": {"$ref":"#/$defs/Constraint"},
+            "dependencies": {"type":"array","items":{"$ref":"#/$defs/Dependency"},"maxItems":4096}
+          },
+          "required": ["id","delayHours","durationDays","durationHours","progress"]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "WorkDate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "date": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+                "month": {"type":"integer","minimum":1,"maximum":12},
+                "day": {"type":"integer","minimum":1,"maximum":31}
+              },
+              "required": ["year","month","day"]
+            },
+            "hour": {"type":"integer","minimum":0,"maximum":23}
+          },
+          "required": ["date","hour"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "finishMs": {"$ref":"#/$defs/Millis"},
+        "makespan": {"type":"integer","minimum":0,"maximum":47104},
+        "rows": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"kind":{"const":"task"},"timing":{"$ref":"#/$defs/Timing"}},
+                "required": ["kind","timing"]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {"const":"criticalTask"},
+                  "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"}
+                },
+                "required": ["kind","id"]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"kind":{"const":"criticalEdge"},"edge":{"$ref":"#/$defs/CriticalEdge"}},
+                "required": ["kind","edge"]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"kind":{"const":"overload"},"overload":{"$ref":"#/$defs/Overload"}},
+                "required": ["kind","overload"]
+              }
+            ]
+          },
+          "maxItems": 256
+        },
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","finishMs","makespan","rows","total","omitted"],
+      "$defs": {
+        "CriticalEdge": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "from": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "to": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "kind": {"type":"string","enum":["FS","SS","FF","SF"]}
+          },
+          "required": ["from","to","kind"]
+        },
+        "Instant": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"hour":{"type":"integer","minimum":0,"maximum":47104},"ms":{"$ref":"#/$defs/Millis"}},
+          "required": ["hour","ms"]
+        },
+        "Millis": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+        "Overload": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "resource": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "capacity": {"type":"integer","minimum":1,"maximum":4294967295},
+            "units": {"type":"integer","minimum":2,"maximum":8796093020160},
+            "startMs": {"$ref":"#/$defs/Millis"},
+            "endMs": {"$ref":"#/$defs/Millis"}
+          },
+          "required": ["resource","capacity","units","startMs","endMs"]
+        },
+        "Timing": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "earlyStart": {"$ref":"#/$defs/Instant"},
+            "earlyFinish": {"$ref":"#/$defs/Instant"},
+            "lateStart": {"$ref":"#/$defs/Instant"},
+            "lateFinish": {"$ref":"#/$defs/Instant"},
+            "freeFloat": {"type":"integer","minimum":0,"maximum":47104},
+            "totalFloat": {"type":"integer","minimum":0,"maximum":47104},
+            "isCritical": {"type":"boolean"}
+          },
+          "required": [
+            "id",
+            "earlyStart",
+            "earlyFinish",
+            "lateStart",
+            "lateFinish",
+            "freeFloat",
+            "totalFloat",
+            "isCritical"
+          ]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "mode": "read"
+  },
+  {
+    "name": "mayotray.plan.compare",
+    "description": "Use PlanClient.compare with an explicit baseline snapshot whose calendar, time zone and zone version match the resolved source. Return baseline/current makespan and finish, and page native shifts, delayed milestones, entries to and exits from the critical path, and progress changes in that order. Resolve and verify a history source in the host before calling the SDK. For each reported page, omitted is total minus returned rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "baseline": {"$ref":"#/$defs/Snapshot"}
+      },
+      "required": ["source","limit","skip","baseline"],
+      "$defs": {
+        "Calendar": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "start": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+                "month": {"type":"integer","minimum":1,"maximum":12},
+                "day": {"type":"integer","minimum":1,"maximum":31}
+              },
+              "required": ["year","month","day"]
+            },
+            "startHour": {"type":"integer","minimum":0,"maximum":22},
+            "hoursPerDay": {"type":"integer","minimum":1,"maximum":23},
+            "workweek": {
+              "type": "array",
+              "items": {"type":"string","enum":["mo","tu","we","th","fr","sa","su"]},
+              "maxItems": 7,
+              "minItems": 1,
+              "uniqueItems": true
+            },
+            "holidaySets": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "id": {"type":"string","minLength":1},
+                  "dates": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+                        "month": {"type":"integer","minimum":1,"maximum":12},
+                        "day": {"type":"integer","minimum":1,"maximum":31}
+                      },
+                      "required": ["year","month","day"]
+                    },
+                    "maxItems": 4096
+                  }
+                },
+                "required": ["id","dates"]
+              },
+              "maxItems": 16
+            },
+            "tzif": {"type":"string","pattern":"^([0-9a-f]{2})+$","maxLength":131072}
+          },
+          "required": ["start","startHour","hoursPerDay","workweek"]
+        },
+        "Constraint": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"ASAP"}},
+              "required": ["kind"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"type":"string","enum":["SNET","MSO","FNLT","MFO"]},
+                "at": {"$ref":"#/$defs/WorkDate"}
+              },
+              "required": ["kind","at"]
+            }
+          ]
+        },
+        "Context": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "clockMs": {"$ref":"#/$defs/Millis"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "timeZone": {"type":"string"},
+            "tzVersion": {"type":"string"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"]
+        },
+        "Dependency": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "from": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "kind": {"type":"string","enum":["FS","SS","FF","SF"]},
+            "lag": {"type":"integer","minimum":-2147483648,"maximum":2147483647}
+          },
+          "required": ["from","kind","lag"]
+        },
+        "Millis": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+        "Resource": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "capacity": {"type":"integer","minimum":1,"maximum":4294967295}
+          },
+          "required": ["id","capacity"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.plan/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "ctx": {"$ref":"#/$defs/Context"},
+            "calendar": {"$ref":"#/$defs/Calendar"},
+            "tasks": {"type":"array","items":{"$ref":"#/$defs/Task"},"maxItems":512},
+            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"maxItems":128}
+          },
+          "required": ["engine","schema","tx","ctx","calendar","tasks","resources"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Task": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "delayHours": {"type":"integer","minimum":0,"maximum":4294967295},
+            "durationDays": {"type":"integer","minimum":0,"maximum":4294967295},
+            "durationHours": {"type":"integer","minimum":0,"maximum":4294967295},
+            "progress": {"type":"integer","minimum":0,"maximum":100},
+            "actualFinish": {"$ref":"#/$defs/WorkDate"},
+            "actualStart": {"$ref":"#/$defs/WorkDate"},
+            "assignments": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "resource": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "units": {"type":"integer","minimum":1,"maximum":4294967295}
+                },
+                "required": ["resource","units"]
+              },
+              "maxItems": 2048
+            },
+            "constraint": {"$ref":"#/$defs/Constraint"},
+            "dependencies": {"type":"array","items":{"$ref":"#/$defs/Dependency"},"maxItems":4096}
+          },
+          "required": ["id","delayHours","durationDays","durationHours","progress"]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "WorkDate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "date": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+                "month": {"type":"integer","minimum":1,"maximum":12},
+                "day": {"type":"integer","minimum":1,"maximum":31}
+              },
+              "required": ["year","month","day"]
+            },
+            "hour": {"type":"integer","minimum":0,"maximum":23}
+          },
+          "required": ["date","hour"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"tx":{"$ref":"#/$defs/Tx"},"comparison":{"$ref":"#/$defs/ComparisonPage"}},
+      "required": ["tx","comparison"],
+      "$defs": {
+        "ComparisonPage": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "baseline": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "finishMs": {"$ref":"#/$defs/Millis"},
+                "makespan": {"type":"integer","minimum":0,"maximum":47104}
+              },
+              "required": ["finishMs","makespan"]
+            },
+            "current": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "finishMs": {"$ref":"#/$defs/Millis"},
+                "makespan": {"type":"integer","minimum":0,"maximum":47104}
+              },
+              "required": ["finishMs","makespan"]
+            },
+            "makespanDelta": {"type":"integer","minimum":-47104,"maximum":47104},
+            "rows": {"type":"array","items":{"$ref":"#/$defs/ComparisonRow"},"maxItems":256},
+            "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["baseline","current","makespanDelta","rows","total","omitted"]
+        },
+        "ComparisonRow": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"shift"},
+                "shift": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                    "startDelta": {"type":"integer","minimum":-47104,"maximum":47104},
+                    "finishDelta": {"type":"integer","minimum":-47104,"maximum":47104}
+                  },
+                  "required": ["id","startDelta","finishDelta"]
+                }
+              },
+              "required": ["kind","shift"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"delayedMilestone"},
+                "shift": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                    "startDelta": {"type":"integer","minimum":-47104,"maximum":47104},
+                    "finishDelta": {"type":"integer","minimum":-47104,"maximum":47104}
+                  },
+                  "required": ["id","startDelta","finishDelta"]
+                }
+              },
+              "required": ["kind","shift"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"enteredCritical"},
+                "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"}
+              },
+              "required": ["kind","id"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"leftCritical"},
+                "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"}
+              },
+              "required": ["kind","id"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"progress"},
+                "change": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                    "before": {"type":"integer","minimum":0,"maximum":100},
+                    "after": {"type":"integer","minimum":0,"maximum":100}
+                  },
+                  "required": ["id","before","after"]
+                }
+              },
+              "required": ["kind","change"]
+            }
+          ]
+        },
+        "Millis": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "mode": "read"
+  }
+]

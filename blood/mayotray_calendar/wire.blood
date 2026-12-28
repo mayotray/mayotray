@@ -1,0 +1,508 @@
+namespace mayotray.calendar
+
+@derive(Copy, std.Json)
+priv struct WireSuccess<T> { ok: bool, v: u32, value: T }
+
+@derive(std.Json)
+priv struct WireFailure { code: str, details: WireDetails, ok: bool, v: u32 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WireDetails {
+    @std.Json(omit_empty) edit_index: Option<u32> = .None
+    @std.Json(omit_empty) head_tx: Option<str> = .None
+    @std.Json(omit_empty) reason: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct WireInfo { abi: u32, engine: str, schema: u32 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+priv struct WireContext { clock_ms: str, seed: str, time_zone: str, tz_version: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+priv struct WireReplacement { duration_ms: str, start: LocalDateTime }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+priv struct WireOverride {
+    recurrence_id: LocalDateTime
+    @std.Json(raw) replacement: str
+    @std.Json(omit_empty) state: Option<StateAssertion> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+priv struct WireEvent {
+    busy: bool
+    calendar_id: str
+    @std.Json(omit_empty) categories: Vec<str> = []
+    duration_ms: str
+    exdates: Vec<LocalDateTime>
+    @std.Json(omit_empty) gap: Option<GapPolicy> = .None
+    id: str
+    overrides: Vec<WireOverride>
+    policy: LocalPolicy
+    rdates: Vec<LocalDateTime>
+    @std.Json(raw) rrule: str
+    @std.Json(omit_empty) solar: Option<Solar> = .None
+    start: LocalDateTime
+    @std.Json(omit_empty) state: Option<StateAssertion> = .None
+    @std.Json(omit_empty) tentative: Option<bool> = .None
+    @std.Json(omit_empty) title: str = ""
+    zone: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, tag: "mode", rename_all: "camelCase")
+priv enum WireZoneSource {
+    Fixed { offset: str }
+    Tzif { bytes: str }
+}
+
+@derive(std.Json)
+priv struct WireFixed { mode: str, offset: str }
+
+@derive(std.Json)
+priv struct WireTzif { bytes: str, mode: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireZone { id: str, @std.Json(raw) source: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+priv struct WireSnapshot {
+    calendars: Vec<Calendar>
+    ctx: WireContext
+    engine: str
+    events: Vec<WireEvent>
+    holiday_sets: Vec<HolidaySet>
+    schema: u32
+    tx: str
+    zones: Vec<WireZone>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+priv struct WireSchedule { holiday_sets: Vec<str>, workweek: Vec<str> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+priv struct CompletionQuery {
+    completed_ms: str
+    days: i32
+    gap: GapPolicy = .Shift
+    policy: LocalPolicy = .First
+    zone: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, tag: "op", rename_all: "camelCase", rename_all_fields: "camelCase")
+priv enum WireEdit {
+    CreateCalendar { calendar: Calendar }
+    DeleteCalendar { calendar_id: str }
+    UpsertEvent { event: WireEvent }
+    DeleteEvent { event_id: str }
+    AddException { event_id: str, recurrence_id: LocalDateTime }
+    OverrideOccurrence { event_id: str, instance: WireOverride }
+    DefineHolidaySet { holiday_set: HolidaySet }
+    RegisterZone { zone: WireZone }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, tag: "op", rename_all: "camelCase", rename_all_fields: "camelCase")
+priv enum WireRequest {
+    Info { v: u32 }
+    Init { v: u32, ctx: WireContext }
+    Validate { v: u32, state: WireSnapshot }
+    Apply { v: u32, state: WireSnapshot, base_tx: str, ctx: WireContext, edits: Vec<WireEdit> }
+    Expand { v: u32, state: WireSnapshot, start_ms: str, end_ms: str }
+    FreeBusy { v: u32, state: WireSnapshot, calendar_ids: Vec<str>, start_ms: str, end_ms: str, min_duration_ms: str }
+    FindConflicts { v: u32, state: WireSnapshot, proposed_event: WireEvent, window_end_ms: str }
+    AddBusinessDays { v: u32, state: WireSnapshot, schedule: WireSchedule, start_date: CivilDate, delta: i32 }
+    SolarTimes { v: u32, state: WireSnapshot, query: SolarQuery }
+    ExportIcs { v: u32, state: WireSnapshot, window: Option<WireInterval> }
+    Trace { v: u32, state: WireSnapshot, event_id: str, recurrence_id: LocalDateTime }
+    ScheduleNextAfterCompletion { v: u32, state: WireSnapshot, query: CompletionQuery }
+    ActiveAt { v: u32, state: WireSnapshot, sources: Vec<WireStateSource>, query: ActiveAtQuery }
+    NextTransitions { v: u32, state: WireSnapshot, sources: Vec<WireStateSource>, query: NextTransitionsQuery }
+    ProposeSlots { v: u32, state: WireSnapshot, query: ProposeSlotsQuery }
+    ProposalDelta { v: u32, state: WireSnapshot, target: WireSnapshot, query: ProposalDeltaQuery }
+    Transition { v: u32, state: WireSnapshot, base_tx: str, ctx: WireContext, target: WireSnapshot }
+    Fork { v: u32, state: WireSnapshot }
+}
+
+@derive(std.Json)
+priv struct WireValid { tx: str }
+
+@derive(std.Json)
+priv struct WireState { @std.Json(raw) state: str }
+
+@derive(std.Json)
+priv struct WireChange<T> { after: Option<T>, before: Option<T>, id: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WireDiff {
+    base_tx: str
+    changed_calendars: Vec<WireChange<Calendar>>
+    changed_events: Vec<WireChange<WireEvent>>
+    changed_holiday_sets: Vec<WireChange<HolidaySet>>
+    tx: str
+    v: u32
+}
+
+@derive(std.Json)
+priv struct WireMutation { diff: WireDiff, @std.Json(raw) state: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+priv struct WireInterval { end_ms: str, start_ms: str }
+
+@derive(std.Json)
+priv struct WireAvailability { busy: Vec<WireInterval>, free: Vec<WireInterval> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WireOccurrence {
+    busy: bool
+    calendar_id: str
+    end_ms: str
+    event_id: str
+    recurrence_id: LocalDateTime
+    start_ms: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WireEventConflict { end_ms: str, event_id: str, start_ms: str }
+
+priv fn wire_success<T: std.Json>(move value: T) -> str {
+    std.json.encode(WireSuccess { ok: true, v: mayotray.abi.VERSION, value })
+}
+
+priv fn wire_refusal(code: str, move details: WireDetails = WireDetails {}) -> str {
+    std.json.encode(WireFailure { code: code.clone(), details, ok: false, v: mayotray.abi.VERSION })
+}
+
+priv fn wire_unsigned(text: str) -> u64 fails { CalendarError } {
+    let value = std.num.parse_u64(text) catch { _ => fail .InvalidRequest }
+    if "$value" != text { fail .InvalidRequest }
+    value
+}
+
+priv fn wire_signed(text: str) -> i64 fails { CalendarError } {
+    let value = std.num.parse_i64(text) catch { _ => fail .InvalidRequest }
+    if "$value" != text { fail .InvalidRequest }
+    value
+}
+
+priv fn from_wire_context(ctx: WireContext) -> Context fails { CalendarError } {
+    let clock_ms = wire_signed(ctx.clock_ms) catch { _ => fail .InvalidContext }
+    let seed = wire_unsigned(ctx.seed) catch { _ => fail .InvalidContext }
+    Context { clock_ms, seed, time_zone: ctx.time_zone.clone(), tz_version: ctx.tz_version.clone() }
+}
+
+priv fn to_wire_context(ctx: Context) -> WireContext {
+    WireContext {
+        clock_ms: "${ctx.clock_ms}", seed: "${ctx.seed}", time_zone: ctx.time_zone.clone(),
+        tz_version: ctx.tz_version.clone()
+    }
+}
+
+priv fn wire_snapshot_header_size(ctx: Context, tx: u64) -> u64 {
+    std.json.encode(WireSnapshot {
+        calendars: [], ctx: to_wire_context(ctx), engine: ENGINE, events: [],
+        holiday_sets: [], schema: SCHEMA, tx: "$tx", zones: []
+    }).len()
+}
+
+priv fn from_wire_override(instance: WireOverride) -> Override fails { CalendarError, std.json.Bad } {
+    let replacement: Option<Replacement> = match std.json.decode<Option<WireReplacement>>(instance.replacement)? {
+        .None => .None
+        .Some(item) => .Some(Replacement { duration_ms: wire_signed(item.duration_ms)?, start: item.start })
+    }
+    Override { recurrence_id: instance.recurrence_id, replacement, state: instance.state.clone() }
+}
+
+priv fn to_wire_override(instance: Override) -> WireOverride {
+    let replacement = instance.replacement.map { move item =>
+        WireReplacement { duration_ms: "${item.duration_ms}", start: item.start }
+    }
+    WireOverride { recurrence_id: instance.recurrence_id, replacement: std.json.encode(replacement), state: instance.state.clone() }
+}
+
+priv fn from_wire_event(event: WireEvent) -> Event fails { CalendarError, std.json.Bad } {
+    let overrides: Vec<Override> = []
+    for instance in event.overrides { overrides.push(from_wire_override(instance)?) }
+    Event {
+        busy: event.busy, calendar_id: event.calendar_id.clone(), duration_ms: wire_signed(event.duration_ms)?,
+        exdates: event.exdates.clone(), id: event.id.clone(), overrides, policy: event.policy,
+        rdates: event.rdates.clone(), rrule: std.json.decode<Option<str>>(event.rrule)?,
+        start: event.start, zone: event.zone.clone(), categories: event.categories.clone(),
+        gap: event.gap ?? .Skip, solar: event.solar.clone(), state: event.state.clone(),
+        tentative: event.tentative ?? false, title: event.title.clone()
+    }
+}
+
+priv fn to_wire_event(event: Event) -> WireEvent {
+    let overrides: Vec<WireOverride> = []
+    for instance in event.overrides { overrides.push(to_wire_override(instance)) }
+    WireEvent {
+        busy: event.busy, calendar_id: event.calendar_id.clone(), duration_ms: "${event.duration_ms}",
+        exdates: event.exdates.clone(), id: event.id.clone(), overrides, policy: event.policy,
+        rdates: event.rdates.clone(), rrule: std.json.encode(event.rrule), start: event.start, zone: event.zone.clone(),
+        categories: event.categories.clone(), gap: if event.gap == .Skip { .None } else { .Some(event.gap) },
+        solar: event.solar.clone(), state: event.state.clone(), tentative: if event.tentative { .Some(true) } else { .None },
+        title: event.title.clone()
+    }
+}
+
+priv fn from_wire_zone(zone: WireZone) -> ZoneRecord fails { CalendarError, std.json.Bad } {
+    let source: ZoneSource = match std.json.decode<WireZoneSource>(zone.source)? {
+        .Fixed { offset } => .Fixed { offset: offset.clone() }
+        .Tzif { bytes } => {
+            if bytes.len() > TZIF_LIMIT * 2 { fail .LimitExceeded }
+            for i in 0..bytes.len() {
+                let c = bytes.byte(i)
+                if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { fail .InvalidRequest }
+            }
+            let decoded = std.enc.hex_decode_vec(bytes) catch { _ => fail .InvalidRequest }
+            .Tzif { bytes: decoded }
+        }
+    }
+    ZoneRecord { id: zone.id.clone(), source }
+}
+
+priv fn to_wire_zone(zone: ZoneRecord) -> WireZone {
+    let source = match zone.source {
+        .Fixed { offset } => std.json.encode(WireFixed { mode: "fixed", offset: offset.clone() })
+        .Tzif { bytes } => std.json.encode(WireTzif { bytes: std.enc.hex_str(bytes), mode: "tzif" })
+    }
+    WireZone { id: zone.id.clone(), source }
+}
+
+priv fn from_wire_snapshot(state: WireSnapshot) -> Snapshot fails { CalendarError, std.json.Bad } {
+    let events: Vec<Event> = []
+    for event in state.events { events.push(from_wire_event(event)?) }
+    let zones: Vec<ZoneRecord> = []
+    for zone in state.zones { zones.push(from_wire_zone(zone)?) }
+    Snapshot {
+        calendars: state.calendars.clone(), ctx: from_wire_context(state.ctx)?, engine: state.engine.clone(),
+        events, holiday_sets: state.holiday_sets.clone(), schema: state.schema, tx: wire_unsigned(state.tx)?, zones
+    }
+}
+
+priv fn encode_wire_snapshot(state: Snapshot) -> str fails { CalendarError } {
+    let events: Vec<WireEvent> = []
+    for event in state.events { events.push(to_wire_event(event)) }
+    let zones: Vec<WireZone> = []
+    for zone in state.zones { zones.push(to_wire_zone(zone)) }
+    let encoded = std.json.encode(WireSnapshot {
+        calendars: state.calendars.clone(), ctx: to_wire_context(state.ctx), engine: state.engine.clone(),
+        events, holiday_sets: state.holiday_sets.clone(), schema: state.schema, tx: "${state.tx}", zones
+    })
+    if encoded.len() > SNAPSHOT_LIMIT { fail .LimitExceeded }
+    encoded
+}
+
+priv fn from_wire_schedule(schedule: WireSchedule) -> BusinessSchedule fails { CalendarError } {
+    let workweek: Vec<Weekday> = []
+    for day in schedule.workweek {
+        workweek.push(match day {
+            "mo" => .Mo
+            "tu" => .Tu
+            "we" => .We
+            "th" => .Th
+            "fr" => .Fr
+            "sa" => .Sa
+            "su" => .Su
+            _ => fail .InvalidRequest
+        })
+    }
+    BusinessSchedule { holiday_sets: schedule.holiday_sets.clone(), workweek }
+}
+
+priv fn from_wire_edit(edit: WireEdit) -> Edit fails { CalendarError, std.json.Bad } {
+    match edit {
+        .CreateCalendar { calendar } => .CreateCalendar { calendar: calendar.clone() }
+        .DeleteCalendar { calendar_id } => .DeleteCalendar { calendar_id: calendar_id.clone() }
+        .UpsertEvent { event } => .UpsertEvent { event: from_wire_event(event)? }
+        .DeleteEvent { event_id } => .DeleteEvent { event_id: event_id.clone() }
+        .AddException { event_id, recurrence_id } => .AddException { event_id: event_id.clone(), recurrence_id }
+        .OverrideOccurrence { event_id, instance } => {
+            .OverrideOccurrence { event_id: event_id.clone(), instance: from_wire_override(instance)? }
+        }
+        .DefineHolidaySet { holiday_set } => .DefineHolidaySet { holiday_set: holiday_set.clone() }
+        .RegisterZone { zone } => .RegisterZone { zone: from_wire_zone(zone)? }
+    }
+}
+
+priv fn wire_changes<T: std.Clone>(changes: Vec<Change<T>>) -> Vec<WireChange<T>> {
+    let result: Vec<WireChange<T>> = []
+    for change in changes {
+        result.push(WireChange { after: change.after.clone(), before: change.before.clone(), id: change.id.clone() })
+    }
+    result
+}
+
+priv fn to_wire_diff(diff: MutationDiff) -> WireDiff {
+    let changed_events: Vec<WireChange<WireEvent>> = []
+    for change in diff.changed_events {
+        changed_events.push(WireChange {
+            after: change.after.clone().map { move event => to_wire_event(event) },
+            before: change.before.clone().map { move event => to_wire_event(event) },
+            id: change.id.clone()
+        })
+    }
+    WireDiff {
+        base_tx: "${diff.base_tx}", changed_calendars: wire_changes(diff.changed_calendars),
+        changed_events, changed_holiday_sets: wire_changes(diff.changed_holiday_sets), tx: "${diff.tx}", v: diff.v
+    }
+}
+
+priv fn wire_mutation(mutation: Mutation) -> str fails { CalendarError } {
+    let state = encode_wire_snapshot(mutation.state)?
+    wire_success(WireMutation { diff: to_wire_diff(mutation.diff), state })
+}
+
+priv fn wire_intervals(intervals: Vec<Interval>) -> Vec<WireInterval> {
+    let result: Vec<WireInterval> = []
+    for interval in intervals {
+        result.push(WireInterval { end_ms: "${interval.end_ms}", start_ms: "${interval.start_ms}" })
+    }
+    result
+}
+
+priv fn array_limit(key: str, _depth: u64) -> u64 {
+    match key {
+        "edits" => EDIT_LIMIT
+        "calendars" | "calendarIds" => CALENDAR_LIMIT
+        "events" => EVENT_LIMIT
+        "holidaySets" => HOLIDAY_SET_LIMIT
+        "dates" | "exdates" | "rdates" => DATE_LIST_LIMIT
+        "overrides" => EXCEPTION_LIMIT
+        "zones" => ZONE_LIMIT
+        _ => EVENT_LIMIT
+    }
+}
+
+priv fn frame_kind(key: str, _depth: u64, kind: std.json.Kind) -> Option<mayotray.abi.FrameError> {
+    if (key is "mode" | "policy" | "gap") && !(kind is .Str) { return .Some(.InvalidRequest) }
+    .None
+}
+
+priv fn wire_route(input: [u8]) -> str fails { CalendarError, std.json.Bad } {
+    mayotray.abi.preflight(input, mayotray.abi.Limits {
+        depth: .InvalidContainers, snapshot: .Objects, max_snapshot: SNAPSHOT_LIMIT, max_fields: 64,
+        numbers: .Canonical { min: std.i32.MIN.to_i64(), max: std.u32.MAX.to_i64() },
+        exempt_string_key: "bytes", exempt_string_limit: TZIF_LIMIT * 2,
+        array_limit, check_kind: .Some(frame_kind)
+    }) catch {
+        mayotray.abi.FrameError.LimitExceeded { .. } => fail .LimitExceeded
+        _ => fail .InvalidRequest
+    }
+    if std.json.Cursor.new(input).field("v")?.as_u64()? != mayotray.abi.VERSION.to_u64() { fail .UnsupportedVersion }
+    let request = std.json.decode_bytes<WireRequest>(input)?
+    match move request {
+        .Info { .. } => wire_success(WireInfo { abi: mayotray.abi.VERSION, engine: ENGINE, schema: SCHEMA })
+        .Init { ctx, .. } => wire_success(WireState { state: encode_wire_snapshot(init(from_wire_context(ctx)?)?)? })
+        .Validate { state, .. } => {
+            let prior = from_wire_snapshot(state)?
+            validate(prior)?
+            wire_success(WireValid { tx: "${prior.tx}" })
+        }
+        .Apply { base_tx, ctx, edits, state, .. } => {
+            let input_edits: Vec<Edit> = []
+            for edit in edits { input_edits.push(from_wire_edit(edit)?) }
+            wire_mutation(apply(from_wire_snapshot(state)?, wire_unsigned(base_tx)?, from_wire_context(ctx)?, input_edits)?)?
+        }
+        .Expand { state, start_ms, end_ms, .. } => {
+            let occurrences = expand(from_wire_snapshot(state)?, wire_signed(start_ms)?, wire_signed(end_ms)?)?
+            let result: Vec<WireOccurrence> = []
+            for item in occurrences {
+                result.push(WireOccurrence {
+                    busy: item.busy, calendar_id: item.calendar_id.clone(), end_ms: "${item.end_ms}",
+                    event_id: item.event_id.clone(), recurrence_id: item.recurrence_id, start_ms: "${item.start_ms}"
+                })
+            }
+            wire_success(result)
+        }
+        .FreeBusy { state, calendar_ids, start_ms, end_ms, min_duration_ms, .. } => {
+            let availability = free_busy(from_wire_snapshot(state)?, calendar_ids, wire_signed(start_ms)?,
+                wire_signed(end_ms)?, wire_signed(min_duration_ms)?)?
+            wire_success(WireAvailability { busy: wire_intervals(availability.busy), free: wire_intervals(availability.free) })
+        }
+        .FindConflicts { state, proposed_event, window_end_ms, .. } => {
+            let conflicts = find_conflicts(from_wire_snapshot(state)?, from_wire_event(proposed_event)?, wire_signed(window_end_ms)?)?
+            let result: Vec<WireEventConflict> = []
+            for item in conflicts {
+                result.push(WireEventConflict {
+                    end_ms: "${item.end_ms}", event_id: item.event_id.clone(), start_ms: "${item.start_ms}"
+                })
+            }
+            wire_success(result)
+        }
+        .AddBusinessDays { state, schedule, start_date, delta, .. } => {
+            wire_success(add_business_days(from_wire_snapshot(state)?, from_wire_schedule(schedule)?, start_date, delta)?)
+        }
+        .SolarTimes { state, query, .. } => wire_success(solar_times(from_wire_snapshot(state)?, query)?)
+        .ActiveAt { state, sources, query, .. } => {
+            wire_success(active_at(from_wire_snapshot(state)?, query, state_sources(sources)?)?)
+        }
+        .NextTransitions { state, sources, query, .. } => {
+            wire_success(next_transitions(from_wire_snapshot(state)?, query, state_sources(sources)?)?)
+        }
+        .ProposeSlots { state, query, .. } => wire_proposals(propose_slots(from_wire_snapshot(state)?, query)?)
+        .ProposalDelta { state, target, query, .. } => {
+            wire_success(proposal_delta(from_wire_snapshot(state)?, from_wire_snapshot(target)?, query)?)
+        }
+        .ExportIcs { state, window, .. } => {
+            let range = window.map { move item => query_window(wire_signed(item.start_ms)?, wire_signed(item.end_ms)?)? }
+            wire_success(export_ics(from_wire_snapshot(state)?, range)?)
+        }
+        .Trace { state, event_id, recurrence_id, .. } => {
+            wire_success(trace(from_wire_snapshot(state)?, event_id, recurrence_id)?)
+        }
+        .ScheduleNextAfterCompletion { state, query, .. } => {
+            let prior = from_wire_snapshot(state)?
+            validate(prior)?
+            let zone = resolve_zone(prior, query.zone)?
+            let next = schedule_next_after_completion(zone, wire_signed(query.completed_ms)?, query.days,
+                query.policy, query.gap)?
+            wire_success("$next")
+        }
+        .Transition { state, base_tx, ctx, target, .. } => {
+            wire_mutation(transition(from_wire_snapshot(state)?, wire_unsigned(base_tx)?, from_wire_context(ctx)?,
+                from_wire_snapshot(target)?)?)?
+        }
+        .Fork { state, .. } => wire_success(WireState { state: encode_wire_snapshot(fork(from_wire_snapshot(state)?)?)? })
+    }
+}
+
+pub fn dispatch(input: [u8]) -> str {
+    let frame = wire_route(input) catch {
+        std.json.Bad { .. } | CalendarError.InvalidRequest => wire_refusal("InvalidRequest")
+        CalendarError.UnsupportedVersion => wire_refusal("UnsupportedVersion")
+        CalendarError.EngineMismatch => wire_refusal("EngineMismatch")
+        CalendarError.InvalidSnapshot => wire_refusal("InvalidSnapshot")
+        CalendarError.InvalidContext => wire_refusal("InvalidContext")
+        CalendarError.InvalidDate => wire_refusal("InvalidDate")
+        CalendarError.InvalidZone => wire_refusal("InvalidZone")
+        CalendarError.InvalidRule => wire_refusal("InvalidRule")
+        CalendarError.InvalidEvent => wire_refusal("InvalidEvent")
+        CalendarError.InvalidSchedule => wire_refusal("InvalidSchedule")
+        CalendarError.AmbiguousLocalTime => wire_refusal("AmbiguousLocalTime")
+        CalendarError.NonexistentLocalTime => wire_refusal("NonexistentLocalTime")
+        CalendarError.LimitExceeded => wire_refusal("LimitExceeded")
+        CalendarError.InvalidEdit { edit_index, reason } => {
+            wire_refusal("InvalidEdit", edit_index: .Some(edit_index), reason: .Some(reason))
+        }
+        CalendarError.Conflict { head_tx } => wire_refusal("Conflict", head_tx: .Some("$head_tx"))
+    }
+    if frame.len() > mayotray.abi.FRAME_LIMIT { return wire_refusal("LimitExceeded") }
+    frame
+}

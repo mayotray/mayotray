@@ -1,0 +1,82 @@
+namespace mayotray.slides.pptx
+
+priv fn read_slide(doc: mayotray.ooxml.Document, id: str, layout: LayoutInfo, mut policy: ImportPolicy) -> mayotray.slides.Slide fails { PptxError } {
+    let common = need(doc, 0, "p:cSld")?
+    let background = read_background(doc, common, mut policy)?
+    if background.is_empty() { background = layout.background.clone() }
+    let slide = mayotray.slides.Slide {
+        id: id.clone(), layout_id: layout.id.clone(), hidden: !flag(doc, 0, "show", true)?, background
+    }
+    let tree = need(doc, common, "p:spTree")?
+    for i in children(doc, tree, "") {
+        if doc.nodes[i].name is "p:sp" | "p:cxnSp" | "p:graphicFrame" {
+            read_shape(doc, i, layout, mut slide, mut policy)?
+            if slide.elements.len() > mayotray.slides.MAX_ELEMENTS { fail .LimitExceeded }
+        }
+    }
+    slide
+}
+
+priv fn read_slides(parts: Map<str, Vec<u8>>, index: mayotray.ooxml.PackageIndex, main: mayotray.ooxml.Document, layouts: Map<str, LayoutInfo>,
+    mut policy: ImportPolicy) -> Vec<mayotray.slides.Slide> fails { PptxError } {
+    let paths = references(index, main, "p:sldId", "slide")?
+    if paths.len() > mayotray.slides.MAX_SLIDES { fail .LimitExceeded }
+    let slides: Vec<mayotray.slides.Slide> = []
+    let notes: Set<str> = Set.new()
+    let elements: u64 = 0
+    let size: u64 = 0
+    let empty: [u8; 0] = []
+    for path in paths {
+        let doc = document(parts, path, "p:sld")?
+        inspect_markup(doc, mut policy)?
+        let id = "slide${slides.len() + 1}"
+        let slide = if related(index, path, "slideLayout")? is .Some(target) {
+            let .Some(layout) = layouts.get_view(target) else { fail .InvalidPresentation }
+            read_slide(doc, id, layout, mut policy)?
+        } else { read_slide(doc, id, LayoutInfo {}, mut policy)? }
+        if related(index, path, "notesSlide")? is .Some(note_path) {
+            if !notes.insert(note_path.clone()) { fail .InvalidPresentation }
+            if related(index, note_path, "slide")? is .Some(back) {
+                if back != path { fail .InvalidPresentation }
+            }
+            let note_doc = document(parts, note_path, "p:notes")?
+            inspect_markup(note_doc, mut policy)?
+            slide.notes = read_notes(note_doc, mut policy)?
+        }
+        elements += slide.elements.len()
+        std.Json.to_json(slide, mut empty, mut size)
+        if elements > mayotray.slides.MAX_ELEMENTS || size > 2097152 { fail .LimitExceeded }
+        slides.push(move slide)
+    }
+    for path in index.roles.keys_view() {
+        let kind = index.roles.get(path) ?? ""
+        if kind == "slide" && !paths.contains(path) || kind == "notesSlide" && !notes.contains(path) {
+            dropped(mut policy, "UnlistedSlide", path, "Slide missing from presentation order or notes relationships")?
+            let _ = document(parts, path, "")?
+        }
+    }
+    slides
+}
+
+priv fn import_parts(parts: Map<str, Vec<u8>>, partial: bool) -> ImportResult fails { PptxError } {
+    let policy = ImportPolicy { partial }
+    let index = index_package(parts, mut policy)?
+    let main = document(parts, "ppt/presentation.xml", "p:presentation")?
+    inspect_markup(main, mut policy)?
+    let snapshot = mayotray.slides.init()
+    if child(main, 0, "p:sldSz")? is .Some(size) {
+        snapshot.deck.width = numeric(main, size, "cx")?
+        snapshot.deck.height = numeric(main, size, "cy")?
+    }
+    if related(index, "", "core")? is .Some(core) {
+        let props = document(parts, core, "cp:coreProperties")?
+        if child(props, 0, "dc:title")? is .Some(title) { snapshot.deck.title = props.nodes[title].text.clone() }
+    }
+    let layouts = read_templates(parts, index, main, mut snapshot.deck, mut policy)?
+    snapshot.slides = read_slides(parts, index, main, layouts, mut policy)?
+    let _ = mayotray.slides.validate(snapshot) catch {
+        mayotray.slides.Refusal.LimitExceeded => fail .LimitExceeded
+        _ => fail .InvalidPresentation
+    }
+    ImportResult { snapshot, losses: policy.losses }
+}

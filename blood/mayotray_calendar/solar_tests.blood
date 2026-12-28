@@ -1,0 +1,75 @@
+namespace mayotray.calendar
+
+test "solar events round to whole seconds for Chicago on the June solstice" {
+    let zone = builtin_zone("-05:00").get()?
+    let date = CivilDate { year: 2027, month: 6, day: 21 }
+    let lat = 41.8781
+    let lon = -87.6298
+    assert solar_instant(zone, date, lat, lon, "astronomicalDawn")? == .At { ms: 1813564996000 }
+    assert solar_instant(zone, date, lat, lon, "nauticalDawn")? == .At { ms: 1813568207000 }
+    assert solar_instant(zone, date, lat, lon, "civilDawn")? == .At { ms: 1813570865000 }
+    assert solar_instant(zone, date, lat, lon, "sunrise")? == .At { ms: 1813572928000 }
+    assert solar_instant(zone, date, lat, lon, "solarNoon")? == .At { ms: 1813600341000 }
+    assert solar_instant(zone, date, lat, lon, "sunset")? == .At { ms: 1813627753000 }
+    assert solar_instant(zone, date, lat, lon, "civilDusk")? == .At { ms: 1813629817000 }
+    assert solar_instant(zone, date, lat, lon, "nauticalDusk")? == .At { ms: 1813632474000 }
+    assert solar_instant(zone, date, lat, lon, "astronomicalDusk")? == .At { ms: 1813635685000 }
+}
+
+test "solar day follows local transit, not the UTC date or the local date of sunset" {
+    let utc = builtin_zone("UTC").get()?
+    let east = builtin_zone("+14:00").get()?
+    let date = CivilDate { year: 2027, month: 6, day: 21 }
+    let previous = CivilDate { year: 2027, month: 6, day: 20 }
+    let noon = solar_instant(east, date, 1.8721, -157.4278, "solarNoon")?
+    assert noon == .At { ms: 1813530682000 }
+    assert noon == solar_instant(utc, previous, 1.8721, -157.4278, "solarNoon")?
+    assert solar_instant(east, date, 1.8721, -157.4278, "sunset")? == .At { ms: 1813552698000 }
+    assert solar_instant(utc, date, 64.1466, -21.9426, "sunset")? == .At { ms: 1813622639000 }
+    assert local_at(utc, 1813622639000)?.date == CivilDate { year: 2027, month: 6, day: 22 }
+    assert solar_instant(utc, date, 64.1466, -21.9426, "civilDusk")? == .AlwaysAbove
+}
+
+test "solar crossings at the edges of Tromsø polar day and polar night" {
+    let summer = builtin_zone("+02:00").get()?
+    let winter = builtin_zone("+01:00").get()?
+    let lat = 69.6492
+    let lon = 18.9553
+    let eve = CivilDate { year: 2027, month: 5, day: 17 }
+    let start = CivilDate { year: 2027, month: 5, day: 18 }
+    let end = CivilDate { year: 2027, month: 7, day: 26 }
+    let night = CivilDate { year: 2027, month: 12, day: 21 }
+    assert solar_instant(summer, eve, lat, lon, "sunset")? == .At { ms: 1810592373000 }
+    assert local_at(summer, 1810592373000)?.date == start
+    assert solar_instant(summer, start, lat, lon, "sunrise")? == .At { ms: 1810594847000 }
+    assert solar_instant(summer, start, lat, lon, "sunset")? == .AlwaysAbove
+    assert solar_instant(summer, end, lat, lon, "sunrise")? == .AlwaysAbove
+    assert solar_instant(summer, end, lat, lon, "sunset")? == .At { ms: 1816640253000 }
+    assert solar_instant(winter, night, lat, lon, "sunrise")? == .AlwaysBelow
+    assert solar_instant(winter, night, lat, lon, "sunset")? == .AlwaysBelow
+    assert solar_instant(winter, night, lat, lon, "civilDawn")? == .At { ms: 1829377863000 }
+    assert solar_instant(winter, night, lat, lon, "civilDusk")? == .At { ms: 1829393588000 }
+}
+
+test "solar limits reject invalid coordinates, dates and names without trapping" {
+    let zone = builtin_zone("UTC").get()?
+    let date = CivilDate { year: 2027, month: 6, day: 21 }
+    assert solar_instant(zone, date, 90.0, 180.0, "sunrise")? == .AlwaysAbove
+    assert solar_instant(zone, date, -90.0, -180.0, "sunset")? == .AlwaysBelow
+    for year in [1i32, 9999i32] {
+        let edge = CivilDate { year, month: 1, day: 1 }
+        let .At { ms } = solar_instant(zone, edge, 0.0, 0.0, "solarNoon")? else { fail CalendarError.InvalidDate }
+        assert local_at(zone, ms)?.date == edge
+    }
+    for year in [std.i32.MIN, 0, 10000, std.i32.MAX] {
+        let edge = CivilDate { year, month: 1, day: 1 }
+        assert (try solar_instant(zone, edge, 0.0, 0.0, "sunset")).err() == .Some(.InvalidDate)
+    }
+    let invalid = CivilDate { year: 2027, month: 2, day: 29 }
+    assert (try solar_instant(zone, invalid, 0.0, 0.0, "sunrise")).err() == .Some(.InvalidDate)
+    assert (try solar_instant(zone, date, 0.0, 0.0, "noon")).err() == .Some(.InvalidRequest)
+    assert (try solar_instant(zone, date, 90.1, 0.0, "sunrise")).err() == .Some(.InvalidRequest)
+    assert (try solar_instant(zone, date, 0.0, -180.1, "sunrise")).err() == .Some(.InvalidRequest)
+    assert (try solar_instant(zone, date, std.f64.NAN, 0.0, "sunrise")).err() == .Some(.InvalidRequest)
+    assert (try solar_instant(zone, date, 0.0, std.f64.INFINITY, "sunrise")).err() == .Some(.InvalidRequest)
+}

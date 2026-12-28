@@ -1,0 +1,241 @@
+namespace mayotray.pipeline
+
+priv fn field_value(fields: Vec<Field>, name: str) -> mayotray.link.Scalar {
+    for field in fields {
+        if field.key == name { return field.value.clone() }
+    }
+    .Blank
+}
+
+priv fn put(mut output: Vec<Field>, field: Field) fails { Refusal } {
+    for i in 0..output.len() {
+        if output[i].key == field.key {
+            output[i] = field.clone()
+            return
+        }
+    }
+    if output.len() >= 64 { fail .LimitExceeded }
+    output.push(field.clone())
+}
+
+priv fn matches(fields: Vec<Field>, rule: Predicate) -> bool {
+    let actual = field_value(fields, rule.field)
+    if rule.op == "eq" { return actual == rule.value }
+    if rule.op == "ne" { return actual != rule.value }
+    let .I64Decimal { value: a } = actual else { return false }
+    let .I64Decimal { value: b } = rule.value else { return false }
+    let left = std.num.parse_i64(a) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+    let right = std.num.parse_i64(b) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+    match rule.op {
+        "lt" => left < right
+        "lte" => left <= right
+        "gt" => left > right
+        _ => left >= right
+    }
+}
+
+priv fn transform(fields: Vec<Field>, node: Node) -> Vec<Field> fails { Refusal } {
+    let output: Vec<Field> = if node.keep_input { fields.clone() } else { [] }
+    for m in node.mappings {
+        let value = m.value.clone() ?? field_value(fields, m.source)
+        if !m.prefix.is_empty() || !m.suffix.is_empty() {
+            let .Text { value: text } = value else { fail .InvalidRequest }
+            if m.prefix.len() + text.len() + m.suffix.len() > MAX_TEXT { fail .LimitExceeded }
+            value = .Text { value: "${m.prefix}$text${m.suffix}" }
+        }
+        put(mut output, Field { key: m.key.clone(), value })?
+    }
+    check_payload(output)?
+    output
+}
+
+priv fn has_error(fields: Vec<Field>) -> bool {
+    for field in fields {
+        if field.value is .ErrorCode { .. } { return true }
+    }
+    false
+}
+
+priv fn record(mut run: Run, index: u64, at: i64, reason: str, fields: Vec<Field>, parents: Vec<str>,
+    command: Option<HostCommand> = .None, error: str = "") fails { Refusal } {
+    if run.trace.len() >= MAX_EVENTS { fail .LimitExceeded }
+    let step = run.steps[index]
+    run.trace.push(Event {
+        at_utc: at, attempt: step.attempts, command: command.clone(), error: error.clone(), input: fields.clone(),
+        node_id: step.node_id.clone(), parents: parents.clone(), port: step.port.clone(), reason: reason.clone()
+    })
+}
+
+priv fn emit(mut run: Run, node: Node, index: u64, at: i64, fields: Vec<Field>, parents: Vec<str>,
+    error: str = "") fails { Refusal } {
+    let retry = !error.is_empty()
+    let kind = if retry { "retry" } else { node.kind.clone() }
+    if !retry { run.steps[index].attempts += 1 }
+    let attempt = run.steps[index].attempts
+    let key = "${run.id}/${node.id}/$attempt/$kind"
+    let delay = if retry { node.retry.backoff_ms * attempt.to_i64() } else { node.delay_ms }
+    if at > SAFE - delay { fail .LimitExceeded }
+    let command = HostCommand {
+        command_id: key.clone(), idempotency_key: key.clone(), kind: kind.clone(), node_id: node.id.clone(),
+        method: if retry { "" } else { node.method.clone() },
+        target: if retry { "" } else { node.target.clone() },
+        payload: fields.clone(), wake_at_utc: if kind == "action" { 0 } else { at + delay }
+    }
+    run.steps[index].status = "waiting"
+    record(mut run, index, at, kind, fields, parents, .Some(command.clone()), error)?
+    run.commands.push(move command)
+}
+
+priv fn execute(mut run: Run, def: Definition, plan: Plan, index: u64, at: i64) fails { Refusal } {
+    let node = def.nodes[index]
+    let parents: Vec<str> = []
+    let fields: Vec<Field> = []
+    let waiting = false
+    let blocked = false
+    for arc in plan.incoming[index] {
+        let step = run.steps[arc.parent]
+        if step.status is "waiting" | "pending" { waiting = true }
+        else if step.status == "blocked" || step.status == "dead" && step.port == "" { blocked = true }
+        else if step.port == def.edges[arc.edge].port {
+            parents.push(step.node_id.clone())
+            for field in step.output { put(mut fields, field)? }
+            if node.mode == "first" { break }
+        }
+    }
+    if waiting && (node.mode != "first" || parents.is_empty()) { return }
+    if node.kind == "trigger" { fields = run.payload.clone() }
+    else if parents.is_empty() || blocked && node.mode == "all" {
+        run.steps[index].status = if blocked { "blocked" } else { "skipped" }
+        record(mut run, index, at, if blocked { "blocked" } else { "unselected" }, fields, parents)?
+        return
+    }
+    check_payload(fields)?
+    if has_error(fields) {
+        run.steps[index].status = "blocked"
+        run.steps[index].output = fields.clone()
+        record(mut run, index, at, "blocked", fields, parents)?
+        return
+    }
+    if node.kind is "action" | "delay" {
+        emit(mut run, node, index, at, fields, parents)?
+        return
+    }
+    let step = Step { node_id: node.id.clone(), status: "completed", attempts: 1, port: "main", output: fields.clone() }
+    let reason = node.kind.clone()
+    if node.kind == "branch" {
+        step.port = "default"
+        for rule in node.rules {
+            if matches(fields, rule) {
+                step.port = rule.port.clone()
+                break
+            }
+        }
+    }
+    if node.kind == "transform" {
+        for rule in node.rules {
+            if !matches(fields, rule) {
+                step.status = "skipped"
+                step.port = ""
+                step.output = []
+                reason = "filtered"
+                break
+            }
+        }
+        if step.status == "completed" { step.output = transform(fields, node)? }
+        if has_error(step.output) {
+            step.status = "blocked"
+            step.port = ""
+            reason = "blocked"
+        }
+    }
+    run.steps[index] = move step
+    record(mut run, index, at, reason, fields, parents)?
+}
+
+priv fn settle(mut run: Run, def: Definition, plan: Plan, at: i64) fails { Refusal } {
+    let pending = false
+    let blocked = false
+    for i in plan.order {
+        if run.steps[i].status == "pending" { execute(mut run, def, plan, i, at)? }
+        if run.steps[i].status == "pending" { pending = true }
+        if run.steps[i].status == "blocked" { blocked = true }
+    }
+    run.status = if !run.commands.is_empty() && run.results.len() >= MAX_RESULTS { "stuck" }
+        else if !run.commands.is_empty() { "running" }
+        else if pending { "stuck" }
+        else if !run.dead_letters.is_empty() { "dead" }
+        else if blocked { "blocked" } else { "completed" }
+    if std.json.encode(run).len() > MAX_SNAPSHOT { fail .LimitExceeded }
+}
+
+pub fn start_run(def: Definition, id: str, payload: Vec<Field>, at: i64) -> Run fails { Refusal } {
+    let plan = compile(def)?
+    if !plan.findings.is_empty() { fail .InvalidDefinition }
+    fresh(def, plan, id, payload, at)?
+}
+
+priv fn fresh(def: Definition, plan: Plan, id: str, payload: Vec<Field>, at: i64) -> Run fails { Refusal } {
+    if !valid_id(id) || at < 0 || at > SAFE { fail .InvalidRequest }
+    check_payload(payload)?
+    let run = Run { id: id.clone(), payload: payload.clone(), started_at_utc: at, version: def.version }
+    for node in def.nodes { run.steps.push(Step { node_id: node.id.clone() }) }
+    settle(mut run, def, plan, at)?
+    run
+}
+
+priv fn complete(mut run: Run, def: Definition, plan: Plan, result: StepResult) fails { Refusal } {
+    let at = result.at_utc
+    if run.results.len() >= MAX_RESULTS { fail .LimitExceeded }
+    let last = if run.results.is_empty() { run.started_at_utc } else { run.results[run.results.len() - 1].at_utc }
+    if at < last || at > SAFE || result.ok != result.error.is_empty() || !result.ok && !result.output.is_empty() {
+        fail .InvalidResult
+    }
+    check_payload(result.output)?
+    let k: u64 = 0
+    while k < run.commands.len() && run.commands[k].command_id != result.command_id { k += 1 }
+    let cmd = run.commands.remove(k) catch { _ => fail .InvalidResult }
+    if cmd.kind != "action" && (!result.output.is_empty() || result.ok && at < cmd.wake_at_utc) ||
+        cmd.kind == "retry" && !result.ok { fail .InvalidResult }
+    let i: u64 = 0
+    while i < def.nodes.len() && def.nodes[i].id != cmd.node_id { i += 1 }
+    if i >= def.nodes.len() { fail .InvalidResult }
+    let node = def.nodes[i]
+    let attempts = run.steps[i].attempts
+    run.results.push(result.clone())
+    if cmd.kind == "retry" {
+        emit(mut run, node, i, at, cmd.payload, [])?
+    } else if result.ok {
+        let output = if cmd.kind == "delay" { cmd.payload.clone() } else { result.output.clone() }
+        let blocked = has_error(output)
+        run.steps[i].status = if blocked { "blocked" } else { "completed" }
+        run.steps[i].port = if blocked { "" } else { "main" }
+        run.steps[i].output = output.clone()
+        record(mut run, i, at, if blocked { "blocked" } else { "result" }, output, [])?
+    } else if attempts < node.retry.max_attempts {
+        emit(mut run, node, i, at, cmd.payload, [], result.error)?
+    } else {
+        run.dead_letters.push(DeadLetter {
+            at_utc: at, attempts, node_id: node.id.clone(), error: result.error.clone()
+        })
+        run.steps[i].status = "dead"
+        run.steps[i].port = node.retry.fallback_port.clone()
+        run.steps[i].output = cmd.payload.clone()
+        record(mut run, i, at, "deadLetter", cmd.payload, [], .None, result.error)?
+    }
+    settle(mut run, def, plan, at)?
+}
+
+priv fn verify_run(run: Run, def: Definition, plan: Plan) fails { Refusal } {
+    if !plan.findings.is_empty() { fail .InvalidDefinition }
+    let replay = fresh(def, plan, run.id, run.payload, run.started_at_utc)?
+    for result in run.results { complete(mut replay, def, plan, result)? }
+    if replay != run { fail .InvalidSnapshot }
+}
+
+pub fn advance(def: Definition, run: Run, result: StepResult) -> Run fails { Refusal } {
+    let plan = compile(def)?
+    verify_run(run, def, plan)?
+    let next = run.clone()
+    complete(mut next, def, plan, result)?
+    next
+}

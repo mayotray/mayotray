@@ -1,0 +1,144 @@
+namespace mayotray.slides.pptx
+
+priv fn export_sample() -> mayotray.slides.Snapshot {
+    let state = mayotray.slides.init()
+    let box = mayotray.slides.Bounds { x: 12345, y: -10000, width: 2000000, height: 500000 }
+    state.deck.title = "Q1 <report>"
+    state.deck.theme.push(mayotray.slides.Token { key: "ink", kind: .Color, value: "#2a41BA" })
+    state.deck.masters.push(mayotray.slides.Master { id: "m", name: "Custom", background: "@ink" })
+    state.deck.layouts.push(mayotray.slides.Layout {
+        id: "l", master_id: "m", name: "One & two",
+        placeholders: [mayotray.slides.Placeholder { id: "title", bounds: box }]
+    })
+    let slide = mayotray.slides.Slide { id: "s", layout_id: "l", notes: "Notes & <details>\n😀", hidden: true }
+    let explicit = mayotray.slides.Bounds { x: 0, y: 0, width: 101, height: 80 }
+    slide.elements.push(mayotray.slides.Element {
+        id: "heading", bounds: explicit, placeholder: "title",
+        content: .TextBox { text_align: .Center, runs: [
+            mayotray.slides.Run { bold: true, color: "@ink", font: "A\"B", text: "Q1\n<value> & more" }
+        ] }
+    })
+    slide.elements.push(mayotray.slides.Element {
+        id: "mark", bounds: explicit, content: .Shape { shape: .RoundRect, paint: mayotray.slides.Paint { fill: "@ink" } }
+    })
+    slide.elements.push(mayotray.slides.Element {
+        id: "data", bounds: explicit,
+        content: .Table { rows: [[.I64Decimal { value: "9223372036854775807" }, .Bool { value: true }]] }
+    })
+    state.slides.push(move slide)
+    state.slides.push(mayotray.slides.Slide { id: "blank", background: "#ffeedd" })
+    state
+}
+
+priv fn exported_text(archive: zip.Archive, path: str) -> str fails { zip.Error, std.Malformed } {
+    std.text.from_utf8(archive.bytes(path, zip.Options.default())?)?
+}
+
+test "PPTX deterministic package, layouts, editable shapes and speaker notes" {
+    let state = export_sample()
+    mayotray.slides.publication(state)?
+    let output = write_parts(state, false)?
+    assert output.losses.is_empty()
+    assert write_parts(state, false)?.bytes == output.bytes
+    let archive = zip.Archive.from_bytes(output.bytes)?
+    assert exported_text(archive, "ppt/mayotray.json")? == std.json.encode(state)
+    assert exported_text(archive, "[Content_Types].xml")?.contains("PartName=\"/ppt/mayotray.json\" ContentType=\"application/json\"")
+    assert exported_text(archive, "ppt/_rels/presentation.xml.rels")?.contains("https://mayotray.dev/slides/snapshot")
+    assert exported_text(archive, "docProps/core.xml")?.contains("Q1 &lt;report&gt;")
+    assert exported_text(archive, "ppt/slideMasters/slideMaster1.xml")?.contains("<a:srgbClr val=\"2a41BA\"/>")
+    assert exported_text(archive, "ppt/slideLayouts/slideLayout1.xml")?.contains("One &amp; two")
+    assert exported_text(archive, "ppt/slides/_rels/slide2.xml.rels")?.contains("../slideLayouts/slideLayout2.xml")
+    assert exported_text(archive, "ppt/slides/slide2.xml")?.contains("ffeedd")
+    let slide = exported_text(archive, "ppt/slides/slide1.xml")?
+    assert slide.contains("show=\"0\"") && slide.contains("algn=\"ctr\"")
+    assert slide.contains("<a:off x=\"12345\" y=\"-10000\"/>") && slide.contains("<p:ph idx=\"1\"/>")
+    assert slide.contains("sz=\"1800\"") && slide.contains("A&quot;B") && slide.contains("&lt;value&gt; &amp; more")
+    assert slide.contains("prst=\"roundRect\"") && slide.contains("<a:tbl>")
+    assert slide.contains("<a:gridCol w=\"50\"/><a:gridCol w=\"51\"/>")
+    assert slide.contains("<a:t>9223372036854775807</a:t>") && slide.contains("<a:t>true</a:t>")
+    let notes = exported_text(archive, "ppt/notesSlides/notesSlide1.xml")?
+    assert notes.contains("Notes &amp; &lt;details&gt;") && notes.contains("😀")
+}
+
+test "PPTX charts use inline exact series data and no external workbook" {
+    let state = export_sample()
+    let plots: Vec<mayotray.slides.Plot> = [.Bar, .Line, .Pie]
+    let row = mayotray.slides.Series { name: "Profit & loss", values: ["1.500000001", "5"] }
+    let box = state.slides[0].elements[0].bounds
+    for i in 0..plots.len() {
+        state.slides[0].elements.push(mayotray.slides.Element {
+            id: "plot$i", bounds: box, content: .ChartSpec { plot: plots[i], series: [row.clone()] }
+        })
+    }
+    mayotray.slides.publication(state)?
+    let archive = zip.Archive.from_bytes(write_parts(state, false)?.bytes)?
+    let names: Vec<str> = ["barChart", "lineChart", "pieChart"]
+    for i in 0..plots.len() {
+        let chart = exported_text(archive, "ppt/charts/chart${i + 1}.xml")?
+        assert chart.contains("<c:${names[i]}>") && chart.contains("Profit &amp; loss")
+        assert chart.contains("<c:numLit>") && chart.contains("<c:v>1.500000001</c:v>")
+        assert !chart.contains("externalData")
+    }
+    state.slides[0].elements[5].content = .ChartSpec { plot: .Pie, series: [row.clone(), row] }
+    assert (try write_parts(state, false)) is .Err(.Unsupported)
+    let result = write_parts(state, true)?
+    assert result.losses.len() == 1 && result.losses[0].code == "PieSeries" && result.losses[0].location == "plot2"
+}
+
+test "PPTX slots publish scalar text and refuse to imply embedded image bytes" {
+    let state = export_sample()
+    state.slots.push(mayotray.slides.Slot {
+        slot_key: "slot", source_doc: "sheet", value: .FloatBits { value: "3ff8000000000000" },
+        source_rev: mayotray.slides.Revision {
+            digest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", engine: "mayotray.sheet/1", tx: "10"
+        }
+    })
+    state.slides[0].elements[1].content = .LinkSlot { slot_key: "slot" }
+    mayotray.slides.publication(state)?
+    let archive = zip.Archive.from_bytes(write_parts(state, false)?.bytes)?
+    assert exported_text(archive, "ppt/slides/slide1.xml")?.contains("<a:t>1.5</a:t>")
+    state.slots[0].value = .Text { value: "asset://image?a&b" }
+    state.slides[0].elements[1].content = .AssetSlot { slot_key: "slot" }
+    mayotray.slides.publication(state)?
+    assert (try write_parts(state, false)) is .Err(.Unsupported)
+    let output = write_parts(state, true)?
+    assert output.losses.len() == 1 && output.losses[0].code == "AssetSlot" && output.losses[0].location == "mark"
+    let partial = zip.Archive.from_bytes(output.bytes)?
+    assert exported_text(partial, "ppt/slides/slide1.xml")?.contains("asset://image?a&amp;b")
+    assert !exported_text(partial, "ppt/slides/_rels/slide1.xml.rels")?.contains("asset://")
+}
+
+test "PPTX unresolved references and incompatible extents require explicit fallback" {
+    let state = export_sample()
+    state.deck.layouts[0].master_id = "unknown"
+    state.slides[0].elements[0].placeholder = "missing"
+    state.slides[0].elements[0].bounds.width = -1
+    state.slides[1].layout_id = "removed"
+    state.slides[1].background = "@unknown"
+    mayotray.slides.publication(state)?
+    assert (try write_parts(state, false)) is .Err(.Unsupported)
+    let output = write_parts(state, true)?
+    assert output.losses.len() == 5
+    assert output.losses[0].code == "MissingMaster" && output.losses[1].code == "MissingLayout"
+    assert output.losses[2].code == "NegativeExtent" && output.losses[3].code == "MissingPlaceholder"
+    assert output.losses[4].code == "MissingToken"
+    let archive = zip.Archive.from_bytes(output.bytes)?
+    assert exported_text(archive, "ppt/slides/slide2.xml")?.contains("000000")
+    assert exported_text(archive, "ppt/slides/slide1.xml")?.contains("<a:ext cx=\"0\" cy=\"80\"/>")
+}
+
+test "PPTX oversized XML expansion cannot be opted into with partial" {
+    let state = mayotray.slides.init()
+    let line_breaks = ""
+    for _ in 0..32767 { line_breaks.push("\n") }
+    let slide = mayotray.slides.Slide { id: "many-lines" }
+    for i in 0..8 {
+        slide.elements.push(mayotray.slides.Element {
+            id: "text$i", bounds: mayotray.slides.Bounds { x: 0, y: 0, width: 1000, height: 1000 },
+            content: .TextBox { text_align: .Left, runs: [mayotray.slides.Run { text: line_breaks.clone() }] }
+        })
+    }
+    state.slides.push(move slide)
+    mayotray.slides.publication(state)?
+    assert (try write_parts(state, true)) is .Err(.LimitExceeded)
+}

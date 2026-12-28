@@ -1,0 +1,244 @@
+namespace mayotray.sheet
+
+priv fn is_database(name: str) -> bool {
+    name is "DAVERAGE" | "DCOUNT" | "DCOUNTA" | "DGET" | "DMAX" | "DMIN" |
+        "DPRODUCT" | "DSTDEV" | "DSTDEVP" | "DSUM" | "DVAR" | "DVARP"
+}
+
+priv fn database_header(db: Arg, label: str, field: bool, mut work: u64) -> Option<u64> fails { Refusal } {
+    let wanted = std.text.lower(label)
+    for col in 0..db.width {
+        charge(mut work, 1)?
+        if field && db.values[col] is .Blank { continue }
+        if field && db.values[col] is .Number(n) {
+            let text = ""
+            std.text.push_f64_shortest_compact(mut text, n)
+            if text == wanted { return .Some(col) }
+            continue
+        }
+        if to_text(db.values[col]) is .Text(text) {
+            charge(mut work, text.len())?
+            if std.text.lower(text) == wanted { return .Some(col) }
+        }
+    }
+    .None
+}
+
+priv fn database_field(db: Arg, field: Arg, mut work: u64) -> Result<u64, Value> fails { Refusal } {
+    if field.ranged || field.closure.is_some() || field.values.len() != 1 { return .Err(.Error("#N/IMPL!")) }
+    let label = match field.values[0] {
+        .Number(n) => {
+            if n < 1.0 || n.floor() > db.width.to_f64() || !n.is_finite() { return .Err(.Error("#VALUE!")) }
+            return .Ok(n.to_u64() - 1)
+        }
+        .Bool(b) => return if b { .Ok(0) } else { .Err(.Error("#VALUE!")) }
+        .Error(_) => return .Err(field.values[0].clone())
+        .Text(s) => s.clone()
+        .Blank => ""
+    }
+    let .Some(col) = database_header(db, label, true, mut work)? else { return .Err(.Error("#VALUE!")) }
+    .Ok(col)
+}
+
+priv fn database_date(s: str) -> Option<f64> {
+    let sep = if s.contains("/") { "/" } else if s.contains("-") { "-" } else { "." }
+    let parts = s.splitn(sep, 4)
+    if parts.len() != 3 { return .None }
+    let iso = parts[0].len() == 4
+    let year = if iso { parts[0] } else { parts[2] }
+    let month = if iso { parts[1] } else { parts[0] }
+    let day = if iso { parts[2] } else { parts[1] }
+    if (year.len() != 2 && year.len() != 4) || day.len() > 2 { return .None }
+    let y = std.num.parse_u16(year) ?? return .None
+    if y < 30 { y += 2000 } else if y < 100 { y += 1900 }
+    let m = if month.len() <= 2 {
+        std.num.parse_u8(month) ?? return .None
+    } else {
+        if iso { return .None }
+        for i in 1..=12 {
+            let candidate = std.time.Month(i.to_u8())
+            if month == std.time.month_short(candidate) || month == std.time.month_long(candidate) { break i.to_u8() }
+        } else { return .None }
+    }
+    let d = std.num.parse_u8(day) ?? return .None
+    if m < 1 || m > 12 || d < 1 || d > 31 { return .None }
+    let date = std.time.date(y.to_i32(), std.time.Month(m), std.time.Day(d)) ?? return .None
+    if date_serial(date) is .Number(n) { .Some(n) } else { .None }
+}
+
+priv fn database_target(s: str) -> Value {
+    if s.contains("/") || s.contains("-") || s.contains(".") {
+        if database_date(s) is .Some(day) { return .Number(day) }
+    }
+    if !s.starts_with(r"$") && !s.starts_with("(") && text_value(s) is .Number(n) { return .Number(n) }
+    .Text(std.text.lower(s))
+}
+
+priv struct DatabaseRule {
+    column: u64
+    op: CriterionOp = .Equal
+    target: Value
+    typed: bool = false
+    pattern: Vec<TableToken> = []
+}
+
+priv fn database_rule(column: u64, raw: Value, mut work: u64) -> DatabaseRule fails { Refusal } {
+    let .Text(s) = raw else { return DatabaseRule { column, target: raw.clone(), typed: true } }
+    charge(mut work, s.len())?
+    let text = s.trim_view()
+    let op = CriterionOp.Equal
+    let skip: u64 = 0
+    for (prefix, kind) in [
+        ("<>", CriterionOp.NotEqual), (">=", CriterionOp.AtLeast), ("<=", CriterionOp.AtMost),
+        (">", CriterionOp.Greater), ("<", CriterionOp.Less), ("=", CriterionOp.Equal)
+    ] {
+        if text.starts_with(prefix) {
+            op = kind
+            skip = prefix.len()
+            break
+        }
+    }
+    let target = database_target(text[skip..].trim_view())
+    let pattern = if (op is .Equal | .NotEqual) && target is .Text(t) && (t.contains("?") || t.contains("*")) {
+        table_pattern(target, mut work)?
+    } else { [] }
+    DatabaseRule { column, op, target, pattern }
+}
+
+priv fn database_rules(db: Arg, criteria: Arg, mut work: u64) -> Vec<Vec<DatabaseRule>> fails { Refusal } {
+    let columns: Vec<u64> = []
+    let has_header = false
+    charge(mut work, criteria.values.len())?
+    for c in 0..criteria.width {
+        let .Text(label) = to_text(criteria.values[c]) else { continue }
+        if database_header(db, label, false, mut work)? is .Some(col) {
+            columns.push(col)
+            has_header = true
+        } else if !has_header {
+            has_header = for r in 1..criteria.height {
+                if !(criteria.values[r * criteria.width + c] is .Blank) { break false }
+            } else { true }
+        }
+    }
+    if !has_header { return [] }
+    let alternatives: Vec<Vec<DatabaseRule>> = []
+    for r in 1..criteria.height {
+        let rules: Vec<DatabaseRule> = []
+        for c in 0..columns.len() {
+            let i = r * criteria.width + c
+            if criteria.values[i] is .Blank { continue }
+            rules.push(database_rule(columns[c], criteria.values[i], mut work)?)
+        }
+        if rules.is_empty() { return [[]] }
+        alternatives.push(rules)
+    }
+    alternatives
+}
+
+priv fn database_precision(x: f64) -> f64 {
+    std.num.parse_f64(std.text.fmt_f64_sci(x, 14)) ?? x
+}
+
+priv fn database_match(rule: DatabaseRule, cell: Value, mut work: u64) -> bool fails { Refusal } {
+    charge(mut work, 1)?
+    if rule.typed {
+        if rule.target is .Number(n) && cell is .Number(v) { return (v - n).abs() <= std.f64.EPSILON }
+        return rule.target is .Bool(b) && cell is .Bool(v) && b == v
+    }
+    if rule.target is .Number(n) {
+        if cell is .Number(v) {
+            if rule.op is .Equal { return (v - n).abs() <= std.f64.EPSILON }
+            if rule.op is .NotEqual { return (database_precision(v) - database_precision(n)).abs() >= std.f64.EPSILON }
+            return criterion_order(rule.op, value_cmp(cell, rule.target))
+        }
+        if cell is .Blank && database_precision(n).abs() < std.f64.EPSILON { return rule.op is .Equal }
+        return rule.op is .NotEqual
+    }
+    if cell is .Text(s) && rule.target is .Text(text) {
+        if !rule.pattern.is_empty() {
+            let hit = table_wildcard(rule.pattern, cell, mut work)?
+            return if rule.op is .NotEqual { !hit } else { hit }
+        }
+        charge(mut work, s.len() + text.len())?
+        if rule.op is .Equal { return std.text.lower(s).starts_with(text) }
+    }
+    criterion_order(rule.op, value_cmp(cell, rule.target))
+}
+
+priv fn database_includes(db: Arg, offset: u64, alternatives: Vec<Vec<DatabaseRule>>, mut work: u64) -> bool fails { Refusal } {
+    for rules in alternatives {
+        let matched = for rule in rules {
+            if !database_match(rule, db.values[offset + rule.column], mut work)? { break false }
+        } else { true }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn database_reduce(name: str, db: Arg, col: u64, alternatives: Vec<Vec<DatabaseRule>>, mut work: u64) -> Value fails { Refusal } {
+    let count: u64 = 0
+    let result: f64 = 0.0
+    let mean: f64 = 0.0
+    let found: Option<u64> = .None
+    for row in 1..db.height {
+        charge(mut work, 1)?
+        let offset = row * db.width
+        if !database_includes(db, offset, alternatives, mut work)? { continue }
+        let i = offset + col
+        if name == "DGET" {
+            if found.is_some() { return .Error("#NUM!") }
+            found = .Some(i)
+            continue
+        }
+        if name == "DCOUNTA" {
+            if !(db.values[i] is .Blank) { count += 1 }
+            continue
+        }
+        let .Number(x) = db.values[i] else { continue }
+        if !x.is_finite() { continue }
+        count += 1
+        match name {
+            "DCOUNT" => {}
+            "DSUM" | "DAVERAGE" => result += x
+            "DMIN" => if count == 1 || x < result { result = x }
+            "DMAX" => if count == 1 || x > result { result = x }
+            "DPRODUCT" => result = if count == 1 { x } else { result * x }
+            _ => {
+                let delta = x - mean
+                mean += delta / count.to_f64()
+                result += delta * (x - mean)
+            }
+        }
+    }
+    match name {
+        "DGET" => if found is .Some(i) { db.values[i].clone() } else { .Error("#VALUE!") }
+        "DCOUNT" | "DCOUNTA" => .Number(count.to_f64())
+        "DAVERAGE" => if count == 0 { .Error("#DIV/0!") } else { finite_number(result / count.to_f64()) }
+        "DVAR" | "DVARP" | "DSTDEV" | "DSTDEVP" => {
+            let adjustment: u64 = if name.ends_with("P") { 0 } else { 1 }
+            if count <= adjustment { return .Error("#DIV/0!") }
+            let variance = result / (count - adjustment).to_f64()
+            finite_number(if name.starts_with("DSTDEV") { variance.sqrt() } else { variance })
+        }
+        _ => finite_number(result)
+    }
+}
+
+priv fn database_reference_error(arg: Arg) -> Value {
+    if !arg.ranged && arg.values[0] is .Error(_) { return arg.values[0].clone() }
+    .Error("#VALUE!")
+}
+
+priv fn full_database(name: str, args: Vec<Arg>, mut work: u64, mut _elements: u64) -> Arg fails { Refusal } {
+    if args.len() != 3 { return scalar_arg(.Error("#ERROR!")) }
+    if !table_shapes(args, mut work)? { return scalar_arg(.Error("#VALUE!")) }
+    if args[0].reference.is_none() { return scalar_arg(database_reference_error(args[0])) }
+    let col = match database_field(args[0], args[1], mut work)? {
+        .Ok(c) => c
+        .Err(e) => return scalar_arg(e)
+    }
+    if args[2].reference.is_none() { return scalar_arg(database_reference_error(args[2])) }
+    if args[0].height < 2 || args[2].height < 2 { return scalar_arg(.Error("#VALUE!")) }
+    let alternatives = database_rules(args[0], args[2], mut work)?
+    scalar_arg(database_reduce(name, args[0], col, alternatives, mut work)?)
+}

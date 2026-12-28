@@ -1,0 +1,105 @@
+namespace mayotray.config
+
+priv fn margin(layer: str, value: str, sealed: bool = false) -> Edit {
+    .Set { assignment: Assignment {
+        layer: layer.clone(), key: "finance.margin", sealed: .Some(sealed),
+        value: Value { data: .DecimalBps { value: value.clone() } }
+    } }
+}
+
+priv fn bounds() -> Edit {
+    .SetKey { schema: Key { key: "finance.margin", kind: .DecimalBps, min: .Some("0"), max: .Some("10000") } }
+}
+
+test "seals preserve blame, flag every lower attempt and never mutate the source" {
+    let start = apply(init(), 0, [bounds(), margin("global", "1000"), margin("org", "2000", true)])?
+    let edits: Vec<Edit> = [margin("app", "1500"), margin("tray", "1700")]
+    let draft = preview(start.state, edits)?
+    assert draft.diff.effective.is_empty()
+    assert draft.audit.len() == 2 && draft.audit[0].code == "sealed_override"
+    assert impact(start.state, edits)?.conflicts == draft.audit
+    assert (try apply(start.state, 1, edits)).err() is .Some(.InvalidConfig)
+    let candidate = propose(start.state, 1, edits)?
+    let path = trace(candidate, "finance.margin")?
+    assert path.steps[0].status == "overridden" && path.steps[1].status == "winning"
+    assert path.steps[2].status == "sealed" && path.steps[3].status == "sealed"
+    assert path.effective is .Some(v) && v.sealed_by == .Some("org") && v.overridden_layers == ["global"]
+    assert start.state.tx == "1" && audit(start.state)?.is_empty()
+}
+
+test "custom precedence preserves exact sparse deltas through diff, transition, and fork" {
+    let first = apply(init(), 0, [
+        .SetLayers { layers: ["default", "tenant"] }, bounds(), margin("tenant", "100"), margin("default", "0")
+    ])?
+    let edits: Vec<Edit> = [.SetLayers { layers: ["tenant", "default"] }]
+    let next = apply(first.state, 1, edits)?
+    assert next.diff == preview(first.state, edits)?.diff
+    assert next.diff == diff_revisions(first.state, next.state)?
+    assert next.diff.changed_inputs.len() == 1 && next.diff.effective.len() == 1
+    assert export_value(next.state, "key/finance.margin")? == .I64Decimal { value: "0" }
+    let restored = transition(next.state, 2, first.state)?
+    assert restored.state.tx == "3" && fork(restored.state)? == fork(first.state)?
+    assert (try apply(first.state, 0, edits)).err() is .Some(.Conflict { head_tx: "1" })
+    assert (try apply(first.state, 1, [bounds(), bounds()])).err() is .Some(.InvalidRequest)
+}
+
+test "canonical decimal integers are not floats and bounds apply even to shadowed layers" {
+    let start = apply(init(), 0, [bounds(), margin("app", "12")])?
+    for bad in ["01", "-0", "+42", "1.00", "9223372036854775808", "-9223372036854775809"] {
+        let edits: Vec<Edit> = [margin("org", bad)]
+        assert preview(start.state, edits)?.audit[0].code == "invalid_i64"
+        assert (try apply(start.state, 1, edits)).err() is .Some(.InvalidConfig)
+    }
+    for bad in ["-1", "10001", "-9223372036854775808", "9223372036854775807"] {
+        assert preview(start.state, [margin("org", bad)])?.audit[0].code == "out_of_bounds"
+    }
+}
+
+priv fn roles(layer: str, status: Status) -> Edit {
+    .SetEnum { vocabulary: Vocabulary {
+        id: "org.Role", layer: layer.clone(), members: [Member { name: "Rep", status }]
+    } }
+}
+
+test "enum status flows to member and key selectors without changing an assignment" {
+    let first = apply(init(), 0, [
+        roles("org", .Active), .SetKey { schema: Key { key: "sales.role", kind: .EnumRef, enum_id: .Some("org.Role") } },
+        .Set { assignment: Assignment {
+            key: "sales.role", layer: "app", value: Value { data: .EnumRef { enum_id: "org.Role", member: "Rep" } }
+        } }
+    ])?
+    let edits: Vec<Edit> = [roles("org", .Deprecated)]
+    let result = impact(first.state, edits)?
+    assert result.keys == ["sales.role"]
+    assert result.selectors == ["enum/org.Role", "key/sales.role", "member/org.Role/Rep"]
+    let next = apply(first.state, 1, edits)?
+    assert next.diff.effective.is_empty()
+    assert resolve_enum_member(next.state, "org.Role", "Rep")?.status == .Deprecated
+    assert audit(next.state)?[0].severity == "warning"
+    assert preview(next.state, [roles("tray", .Active)])?.audit[0].code == "namespace_collision"
+    assert (try apply(next.state, 2, [.RemoveEnum { layer: "org", id: "org.Role" }])).err() is .Some(.InvalidConfig)
+}
+
+test "secret handles have no inline payload and invalid assignments are never committed" {
+    let first = apply(init(), 0, [.SetKey { schema: Key { key: "billing.gateway", kind: .SecretRef } }])?
+    let assignment = Assignment {
+        layer: "app", key: "billing.gateway", value: Value { data: .SecretRef { key: "", scope: "billing" } }
+    }
+    assert preview(first.state, [.Set { assignment: assignment.clone() }])?.audit[0].code == "invalid_secret_ref"
+    assignment.value.data = .Text { value: "not-a-handle" }
+    assert (try apply(first.state, 1, [.Set { assignment: assignment.clone() }])).err() is .Some(.UnsafeSecret)
+    assignment.value.data = .SecretRef { key: "stripe_live_key", scope: "billing" }
+    let next = apply(first.state, 1, [.Set { assignment }])?
+    assert std.json.decode<Snapshot>(std.json.encode(next.state))? == next.state
+    assert inspect(next.state)?.secret_refs == 1
+}
+
+test "closed frames refuse extra fields, ambiguous objects, malformed handles, and credential patterns" {
+    for frame in [
+        r#"{"op":"info","v":1,"v":1}"#, r#"{"op":"info","v":1,"kind":"primitive"}"#,
+        r#"{"op":"info","v":1,"other":null}"#, r#"{"op":"info","v":1,"nested":{"v":1,"v":2}}"#
+    ] { assert dispatch(frame).contains("\"ok\":false") }
+    assert dispatch(r#"{"op":"info","v":2}"#).contains("UnsupportedVersion")
+    assert dispatch(r#"{"op":"info","v":1,"value":"Bearer example"}"#).contains("UnsafeSecret")
+    assert dispatch(r#"{"op":"info","v":1}"#).contains("\"kit\":\"mayotray.config\"")
+}

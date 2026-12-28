@@ -1,0 +1,63 @@
+namespace mayotray.policy
+
+@derive(Copy, std.Json)
+priv struct Success<T> { ok: bool, v: u32, value: T }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Details {
+    @std.Json(omit_empty) head_tx: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct Failure { code: Code, details: Details, ok: bool, v: u32 }
+
+priv fn refusal(code: Code, move details: Details = Details {}) -> str {
+    std.json.encode(Failure { code, details, ok: false, v: mayotray.abi.VERSION })
+}
+
+priv fn error_frame(move reason: Refusal) -> str {
+    match move reason {
+        .InvalidRequest => refusal(.InvalidRequest)
+        .UnsupportedVersion => refusal(.UnsupportedVersion)
+        .InvalidContext => refusal(.InvalidContext)
+        .EngineMismatch => refusal(.EngineMismatch)
+        .LimitExceeded => refusal(.LimitExceeded)
+        .Conflict { head_tx } => refusal(.Conflict, head_tx: .Some(head_tx))
+        .InvalidPolicy(code) => refusal(code)
+    }
+}
+
+priv fn success_frame<T: std.Json>(move value: T) -> str {
+    let result = std.json.encode(Success { ok: true, v: mayotray.abi.VERSION, value })
+    if result.len() > mayotray.abi.FRAME_LIMIT { return refusal(.LimitExceeded) }
+    result
+}
+
+priv fn array_limit(key: str, _depth: u64) -> u64 {
+    match key {
+        "rules" => MAX_RULES
+        "requests" => MAX_REQUESTS
+        "edits" => MAX_RULES + 1
+        "enums" => 32
+        "members" | "deprecated" => 128
+        "attributes" | "context" => 64
+        "when" => 16
+        "obligations" => 8
+        _ => 0
+    }
+}
+
+priv fn check_frame(input: [u8]) fails { Refusal, std.json.Bad } {
+    mayotray.abi.preflight(input, mayotray.abi.Limits {
+        max_depth: 16, max_fields: 12, max_string: 1024,
+        numbers: .Signed { min: std.i32.MIN.to_i64(), max: std.u32.MAX.to_i64() },
+        array_limit
+    }) catch {
+        mayotray.abi.FrameError.LimitExceeded { .. } => fail .LimitExceeded
+        _ => fail .InvalidRequest
+    }
+    if std.json.Cursor.new(input).field("v")?.as_u64()? != mayotray.abi.VERSION.to_u64() {
+        fail .UnsupportedVersion
+    }
+}

@@ -1,0 +1,117 @@
+namespace mayotray.facts
+
+priv const EMPTY_STATE: str = r#"{"engine":"mayotray.facts/1","facts":[],"rules":[],"schema":1,"tx":"0"}"#
+priv const WIRE_CTX: str = r#"{"clockMs":"-1","seed":"17","timeZone":"UTC","tzVersion":"2026e"}"#
+priv const WIRE_FACT: str = r#"{"args":[{"kind":"int","value":"-9223372036854775808"}],"predicate":"node"}"#
+priv const WIRE_GOAL: str = r#"[{"kind":"pos","pattern":{"args":[{"kind":"var","name":"X"}],"predicate":"node"}}]"#
+priv const WIRE_FILTER: str = r#"{"left":{"kind":"var","name":"X"},"op":"lt","right":{"kind":"const","value":{"kind":"int","value":"0"}}}"#
+priv const BAD_FRAME: str = r#"{"code":"InvalidRequest","details":{},"ok":false,"v":1}"#
+priv const LIMIT_FRAME: str = r#"{"code":"LimitExceeded","details":{},"ok":false,"v":1}"#
+
+priv fn value_of(frame: str) -> str fails { std.json.Bad, std.Malformed } {
+    std.json.Cursor.new(frame).field("value")?.raw()?.to_str()?
+}
+
+priv fn apply_wire(state: str, base: str, edits: str) -> str {
+    dispatch("{\"v\":1,\"op\":\"apply\",\"ctx\":$WIRE_CTX,\"state\":$state,\"baseTx\":\"$base\",\"edits\":$edits}")
+}
+
+test "closed canonical wire roundtrips all operations, lossless i64, sparse facts and derived proofs" {
+    assert dispatch(r#"{"op":"info","v":1}"#) ==
+        r#"{"ok":true,"v":1,"value":{"abi":1,"engine":"mayotray.facts/1","schema":1,"tzVersion":"2026e"}}"#
+    let genesis = "{\"state\":$EMPTY_STATE}"
+    assert value_of(dispatch("{\"v\":1,\"op\":\"init\",\"ctx\":$WIRE_CTX}"))? == genesis
+    let head = r#"{"args":[{"kind":"var","name":"X"}],"predicate":"below"}"#
+    let rule = "{\"body\":$WIRE_GOAL,\"filters\":[$WIRE_FILTER],\"head\":$head,\"id\":\"lt0\"}"
+    let edits = "[{\"op\":\"assert\",\"fact\":$WIRE_FACT},{\"op\":\"addRule\",\"rule\":$rule}]"
+    let state = "{\"engine\":\"mayotray.facts/1\",\"facts\":[$WIRE_FACT],\"rules\":[$rule],\"schema\":1,\"tx\":\"1\"}"
+    let inferred = WIRE_FACT.replace("node", "below")
+    let diff = "{\"baseTx\":\"0\",\"changedAssertions\":{\"added\":[$WIRE_FACT],\"removed\":[]},\"changedDerived\":{\"added\":[$inferred],\"removed\":[]},\"changedRules\":{\"added\":[$rule],\"removed\":[]},\"tx\":\"1\",\"v\":1}"
+    assert value_of(apply_wire(EMPTY_STATE, "0", edits))? == "{\"diff\":$diff,\"state\":$state}"
+    assert value_of(dispatch("{\"v\":1,\"op\":\"validate\",\"state\":$state}"))? == r#"{"tx":"1"}"#
+    assert value_of(dispatch("{\"v\":1,\"op\":\"derived\",\"state\":$state}"))? == "{\"facts\":[$inferred],\"tx\":\"1\"}"
+    let proof = "{\"fact\":$inferred,\"kind\":\"derived\",\"premises\":[{\"fact\":$WIRE_FACT,\"kind\":\"asserted\"}],\"ruleId\":\"lt0\"}"
+    assert value_of(dispatch("{\"v\":1,\"op\":\"explain\",\"state\":$state,\"fact\":$inferred}"))? ==
+        "{\"explanation\":$proof,\"tx\":\"1\"}"
+    let read = "{\"v\":1,\"op\":\"query\",\"state\":$state,\"goal\":$WIRE_GOAL,\"filters\":[$WIRE_FILTER],\"select\":[\"X\"]}"
+    assert value_of(dispatch(read))? ==
+        r#"{"rows":[{"bindings":[{"name":"X","value":{"kind":"int","value":"-9223372036854775808"}}]}],"tx":"1"}"#
+    let forked = state.replace(r#""tx":"1""#, r#""tx":"0""#)
+    assert value_of(dispatch("{\"op\":\"fork\",\"v\":1,\"state\":$state}"))? == "{\"state\":$forked}"
+    let back = dispatch("{\"v\":1,\"op\":\"transition\",\"ctx\":$WIRE_CTX,\"state\":$state,\"target\":$EMPTY_STATE,\"baseTx\":\"1\"}")
+    let undo = apply_wire(state, "1", "[{\"op\":\"retract\",\"fact\":$WIRE_FACT},{\"op\":\"removeRule\",\"id\":\"lt0\"}]")
+    assert value_of(back)? == value_of(undo)?
+    assert back.contains("\"changedDerived\":{\"added\":[],\"removed\":[$inferred]}")
+}
+
+test "wire guards canonical full-range transactions, revision conflicts, contexts and state versions" {
+    let large = EMPTY_STATE.replace(r#""0""#, r#""9007199254740993""#)
+    let next = value_of(apply_wire(large, "9007199254740993", "[]"))?
+    assert next.contains(r#""tx":"9007199254740994""#)
+    assert apply_wire(large, "0", "[]") ==
+        r#"{"code":"Conflict","details":{"headTx":"9007199254740993"},"ok":false,"v":1}"#
+    let max = EMPTY_STATE.replace(r#""0""#, r#""18446744073709551615""#)
+    assert apply_wire(max, "18446744073709551615", "[]") == LIMIT_FRAME
+    for token in ["", "-0", "+1", "00", "18446744073709551616", "1e5", " 0"] {
+        assert apply_wire(EMPTY_STATE, token, "[]") == BAD_FRAME
+        let invalid = EMPTY_STATE.replace(r#""0""#, "\"$token\"")
+        assert dispatch("{\"v\":1,\"op\":\"validate\",\"state\":$invalid}") == BAD_FRAME
+    }
+    for invalid in [
+        WIRE_CTX.replace("-1", "-0"), WIRE_CTX.replace("17", "9223372036854775808"),
+        WIRE_CTX.replace("UTC", "CET"), WIRE_CTX.replace("2026e", "2027a"), WIRE_CTX.replace(r#""17""#, "17")
+    ] {
+        assert dispatch("{\"v\":1,\"op\":\"init\",\"ctx\":$invalid}") ==
+            r#"{"code":"InvalidContext","details":{},"ok":false,"v":1}"#
+    }
+    assert apply_wire(EMPTY_STATE.replace("facts/1", "facts/2"), "0", "[]").contains("EngineMismatch")
+    assert apply_wire(EMPTY_STATE.replace("schema\":1", "schema\":2"), "0", "[]").contains("UnsupportedVersion")
+}
+
+test "wire rejects duplicate, unknown, oversized, non-canonical or malformed frames before decode" {
+    for frame in [
+        "", "null", " []", "{}\n", "\u{feff}{\"v\":1,\"op\":\"info\"}",
+        r#"{"v":1,"op":"info","v":1}"#, r#"{"v":1,"op":"info","\u0076":1}"#,
+        r#"{"v":1,"op":"info"}{"v":1,"op":"info"}"#, r#"{"v":1,"op":"info","extra":null}"#,
+        r#"{"v":1,"op":"unknown"}"#, r#"{"v":1,"op":"\uD800"}"#, r#"{"v":1.0,"op":"info"}"#,
+        r#"{"v":1e0,"op":"info"}"#, r#"{"v":"1","op":"info"}"#, r#"{"v":1,"op":{"info":{}}}"#,
+        r#"{"v":1,"op":"validate","state":{"engine":"mayotray.facts/1","facts":[],"rules":[],"schema":1,"tx":"0","derived":[]}}"#
+    ] {
+        assert dispatch(frame) == BAD_FRAME
+    }
+    assert dispatch(b"{\"op\":\"\xff\",\"v\":1}") == BAD_FRAME
+    assert dispatch(r#"{"v":2,"op":"info"}"#).contains("UnsupportedVersion")
+    let deep = std.text.repeat("[", 32)
+    let end = std.text.repeat("]", 32)
+    assert dispatch("{\"v\":1,\"op\":\"info\",\"x\":${deep}0$end}") == BAD_FRAME
+    assert dispatch(std.text.repeat("x", mayotray.abi.FRAME_LIMIT + 1)) == LIMIT_FRAME
+    let repeated = std.text.repeat("{},", EDIT_LIMIT)
+    assert apply_wire(EMPTY_STATE, "0", "[$repeated{}]") == LIMIT_FRAME
+}
+
+test "closed rule and edit payloads, exact string-only operators and indexed refusals" {
+    let frame = "{\"v\":1,\"op\":\"query\",\"state\":$EMPTY_STATE,\"goal\":$WIRE_GOAL,\"filters\":[$WIRE_FILTER],\"select\":[\"X\"],\"limit\":1}"
+    for invalid in [r#"{"lt":{}}"#, r#"{"lt":{"x":true}}"#, r#""Lt""#, "null"] {
+        assert dispatch(frame.replace(r#""lt""#, invalid)) == BAD_FRAME
+    }
+    assert dispatch(frame.replace(r#""kind":"var""#, r#""kind":"var","extra":null"#)) == BAD_FRAME
+    for bad in ["0", "\"+1\"", "\"00\"", "\"-0\"", "\"9223372036854775808\""] {
+        assert dispatch(frame.replace(r#""value":"0""#, "\"value\":$bad")) == BAD_FRAME
+    }
+    let good = "{\"op\":\"assert\",\"fact\":$WIRE_FACT}"
+    for bad in [
+        r#"{"op":"assert"}"#, r#"{"op":"removeRule","id":"absent"}"#,
+        good.replace("node", "Node"), good.replace("\"predicate\"", "\"extra\":0,\"predicate\"")
+    ] {
+        assert apply_wire(EMPTY_STATE, "0", "[$good,$bad]") ==
+            r#"{"code":"InvalidEdit","details":{"editIndex":1},"ok":false,"v":1}"#
+    }
+    let negative = std.json.encode(unless("bad", "bad", "bad"))
+    assert apply_wire(EMPTY_STATE, "0", "[$good,{\"op\":\"addRule\",\"rule\":$negative}]") ==
+        r#"{"code":"Unstratifiable","details":{"editIndex":1,"predicates":["bad"]},"ok":false,"v":1}"#
+    assert apply_wire(EMPTY_STATE, "0", "[{\"op\":\"addRule\",\"rule\":$negative},{}]") ==
+        r#"{"code":"Unstratifiable","details":{"editIndex":0,"predicates":["bad"]},"ok":false,"v":1}"#
+    let too_big = good.replace("node", std.text.repeat("x", MAX_TEXT_BYTES + 1))
+    assert apply_wire(EMPTY_STATE, "0", "[$good,$too_big]") ==
+        r#"{"code":"LimitExceeded","details":{"editIndex":1},"ok":false,"v":1}"#
+}

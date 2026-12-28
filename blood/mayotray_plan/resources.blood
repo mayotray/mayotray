@@ -1,0 +1,63 @@
+namespace mayotray.plan
+
+@derive(Copy)
+priv struct Load { at: i64, delta: i64 }
+
+priv fn emit_interval(mut result: Vec<Overload>, mut axis: Axis, resource: Resource, units: i64, start: i64, end: i64)
+    fails { PlanError } {
+    let left = start
+    while left < end {
+        if result.len() >= CONFLICT_LIMIT { fail .LimitExceeded }
+        let right = std.num.min(end, (left / axis.hours + 1) * axis.hours)
+        let start_ms = epoch(mut axis, left, false)?
+        let end_ms = epoch(mut axis, right, true)?
+        result.push(Overload {
+            capacity: resource.capacity, end_ms: "$end_ms", resource: resource.id.clone(),
+            start_ms: "$start_ms", units
+        })
+        left = right
+    }
+}
+
+priv fn overloads(state: Snapshot, windows: Vec<Window>, mut axis: Axis) -> Vec<Overload> fails { PlanError } {
+    let events = Vec.filled<Vec<Load>>(state.resources.len(), [])
+    let count: u64 = 0
+    for i in 0..state.tasks.len() {
+        let assignments = state.tasks[i].assignments
+        count += assignments.len()
+        if count > ASSIGNMENT_LIMIT { fail .LimitExceeded }
+        let w = windows[i]
+        for k in 0..assignments.len() {
+            let a = assignments[k]
+            if k > 0 && assignments[k - 1].resource >= a.resource { fail .InvalidResource }
+            let r = resource_index(state.resources, a.resource)
+            if a.units == 0 || r == state.resources.len() || state.resources[r].id != a.resource { fail .InvalidResource }
+            if w.duration == 0 { continue }
+            events[r].push(Load { at: w.earliest, delta: a.units.to_i64() })
+            events[r].push(Load { at: w.earliest + w.duration, delta: -a.units.to_i64() })
+        }
+    }
+    let result: Vec<Overload> = []
+    for r in 0..events.len() {
+        let loads = events[r]
+        loads.sort_by { a, b => Ord.cmp(a.at, b.at) }
+        let units: i64 = 0
+        let start: i64 = 0
+        let i: u64 = 0
+        while i < loads.len() {
+            let at = loads[i].at
+            let delta: i64 = 0
+            while i < loads.len() && loads[i].at == at {
+                delta += loads[i].delta
+                i += 1
+            }
+            if delta == 0 { continue }
+            if units > state.resources[r].capacity.to_i64() {
+                emit_interval(mut result, mut axis, state.resources[r], units, start, at)?
+            }
+            units += delta
+            start = at
+        }
+    }
+    result
+}

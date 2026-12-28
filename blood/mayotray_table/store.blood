@@ -1,0 +1,260 @@
+namespace mayotray.table
+
+priv fn check_context(ctx: Ctx) fails { Refusal } {
+    if ctx.time_zone != "UTC" || ctx.tz_version != TZ_VERSION || ctx.seed > std.i64.MAX.to_u64() {
+        fail .InvalidContext
+    }
+}
+
+priv fn check_snapshot_size(state: Snapshot) fails { Refusal } {
+    if snapshot_json(state).len() > SNAPSHOT_LIMIT { fail .LimitExceeded { edit_index: .None } }
+}
+
+priv fn open_state(state: Snapshot, mut work: u64) fails { Refusal } {
+    if state.schema != SCHEMA { fail .UnsupportedVersion }
+    if state.engine != ENGINE { fail .EngineMismatch }
+    check_context(state.ctx)?
+    check_content(state, mut work)?
+    check_snapshot_size(state)?
+}
+
+pub fn init(ctx: Ctx) -> Snapshot fails { Refusal } {
+    check_context(ctx)?
+    Snapshot { schema: SCHEMA, engine: ENGINE, tx: 0, ctx: ctx.clone(), tables: [] }
+}
+
+pub fn validate(state: Snapshot) -> u64 fails { Refusal } {
+    let work = WRITE_WORK_LIMIT
+    open_state(state, mut work)?
+    state.tx
+}
+
+pub fn fork(state: Snapshot) -> Snapshot fails { Refusal } {
+    let _ = validate(state)?
+    let next = state.clone()
+    next.tx = 0
+    next
+}
+
+priv fn successor(state: Snapshot, base_tx: u64, ctx: Ctx) -> u64 fails { Refusal } {
+    if state.tx != base_tx { fail .Conflict { head_tx: state.tx } }
+    if base_tx == std.u64.MAX { fail .LimitExceeded { edit_index: .None } }
+    check_context(ctx)?
+    base_tx + 1
+}
+
+priv fn with_edit_index(error: Refusal, index: u64) -> Refusal {
+    let edit_index: Option<u64> = .Some(index)
+    match error {
+        .InvalidRequest => .InvalidEdit { edit_index: index }
+        .InvalidView { .. } => .InvalidView { edit_index }
+        .RequiredViolation { .. } => .RequiredViolation { edit_index }
+        .UniqueViolation { .. } => .UniqueViolation { edit_index }
+        .TypeMismatch { .. } => .TypeMismatch { edit_index }
+        .ReferentialIntegrityViolation { .. } => .ReferentialIntegrityViolation { edit_index }
+        .LimitExceeded { .. } => .LimitExceeded { edit_index }
+        _ => error
+    }
+}
+
+pub fn apply(state: Snapshot, base_tx: u64, ctx: Ctx, edits: Vec<Edit>) -> Mutation fails { Refusal } {
+    let tx = successor(state, base_tx, ctx)?
+    if edits.len() > EDIT_LIMIT { fail .LimitExceeded { edit_index: .None } }
+    let work = WRITE_WORK_LIMIT
+    open_state(state, mut work)?
+    let next = state.clone()
+    next.tx = tx
+    next.ctx = ctx.clone()
+    for i in 0..edits.len() {
+        stage_edit(mut next, edits[i]) catch { error => fail with_edit_index(error, i) }
+        check_content(next, mut work) catch { error => fail with_edit_index(error, i) }
+    }
+    check_snapshot_size(next) catch {
+        error => {
+            if edits.len() > 0 { fail with_edit_index(error, edits.len() - 1) }
+            fail error
+        }
+    }
+    let diff = mutation_diff(state, next)
+    Mutation { state: next, diff }
+}
+
+pub fn transition(state: Snapshot, base_tx: u64, ctx: Ctx, target: Snapshot) -> Mutation fails { Refusal } {
+    let tx = successor(state, base_tx, ctx)?
+    let _ = validate(state)?
+    let _ = validate(target)?
+    let next = target.clone()
+    next.tx = tx
+    next.ctx = ctx.clone()
+    check_snapshot_size(next)?
+    let diff = mutation_diff(state, next)
+    Mutation { state: next, diff }
+}
+
+priv fn insert_ordered<T>(mut items: Vec<T>, move item: T, cmp: (T, T) -> Ordering) fails { Refusal } {
+    let lo: u64 = 0
+    let hi = items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match cmp(items[mid], item) {
+            .Less => { lo = mid + 1 }
+            .Greater => { hi = mid }
+            .Equal => fail .InvalidRequest
+        }
+    }
+    items.insert(lo, move item) catch { _ => fail .InvalidRequest }
+}
+
+priv fn remove_at<T>(mut items: Vec<T>, index: u64) fails { Refusal } {
+    let _ = items.remove(index) catch { _ => fail .InvalidRequest }
+}
+
+priv fn table_for(state: Snapshot, name: str) -> u64 fails { Refusal } {
+    let .Some(i) = table_index(state, name) else { fail .InvalidRequest }
+    i
+}
+
+priv fn set_cell(mut row: Row, name: str, value: Option<CellValue>) fails { Refusal } {
+    let at = cell_index(row, name)
+    if value is .Some(v) {
+        if at is .Some(i) {
+            row.cells[i].value = v.clone()
+        } else {
+            insert_ordered(mut row.cells, Cell { column: name.clone(), value: v.clone() }) {
+                a, b => std.text.cmp(a.column, b.column)
+            }?
+        }
+    } else if at is .Some(i) {
+        remove_at(mut row.cells, i)?
+    }
+}
+
+priv fn row_fields(table: Table, fields: Vec<Field>) -> Vec<Field> fails { Refusal } {
+    if fields.len() > table.columns.len() { fail .InvalidRequest }
+    let ordered = fields.clone()
+    ordered.sort_by { a, b => std.text.cmp(a.column, b.column) }
+    for i in 0..ordered.len() {
+        if (i > 0 && ordered[i - 1].column == ordered[i].column) ||
+            column_index(table, ordered[i].column).is_none() { fail .InvalidRequest }
+    }
+    ordered
+}
+
+priv fn insert_row(mut table: Table, id: str, fields: Vec<Field>) fails { Refusal } {
+    if !valid_id(id) { fail .InvalidRequest }
+    if table.rows.len() >= ROW_LIMIT { fail .LimitExceeded { edit_index: .None } }
+    let ordered = row_fields(table, fields)?
+    let cells: Vec<Cell> = []
+    let i: u64 = 0
+    for column in table.columns {
+        let value = if i < ordered.len() && ordered[i].column == column.name {
+            let field = ordered[i].value.clone()
+            i += 1
+            field
+        } else { column.default.clone() }
+        if value is .Some(v) {
+            cells.push(Cell { column: column.name.clone(), value: v.clone() })
+        }
+    }
+    insert_ordered(mut table.rows, Row { id: id.clone(), cells }) { a, b => std.text.cmp(a.id, b.id) }?
+}
+
+priv fn update_row(mut table: Table, index: u64, fields: Vec<Field>) fails { Refusal } {
+    let ordered = row_fields(table, fields)?
+    for field in ordered {
+        set_cell(mut table.rows[index], field.column, field.value)?
+    }
+}
+
+priv fn add_column(mut table: Table, column: Column) fails { Refusal } {
+    if !valid_id(column.name) { fail .InvalidRequest }
+    if table.columns.len() >= COLUMN_LIMIT { fail .LimitExceeded { edit_index: .None } }
+    if table.rows.len() > 0 && column.default is .Some(v) &&
+        raw_value_size(v) > SNAPSHOT_LIMIT / table.rows.len() {
+        fail .LimitExceeded { edit_index: .None }
+    }
+    insert_ordered(mut table.columns, column.clone()) { a, b => std.text.cmp(a.name, b.name) }?
+    if column.default.is_some() {
+        for row in mut table.rows { set_cell(mut row, column.name, column.default)? }
+    }
+}
+
+priv fn drop_column(mut table: Table, column: str) fails { Refusal } {
+    let .Some(i) = column_index(table, column) else { fail .InvalidRequest }
+    remove_at(mut table.columns, i)?
+    for row in mut table.rows { set_cell(mut row, column, .None)? }
+}
+
+priv fn unlink_row(mut table: Table, target: str, id: str) fails { Refusal } {
+    for column in table.columns {
+        if column.on_delete is .SetNull && column.kind is .Ref(table_name) && table_name == target {
+            for row in mut table.rows {
+                if cell_index(row, column.name) is .Some(i) && row.cells[i].value is .Ref(link) && link == id {
+                    remove_at(mut row.cells, i)?
+                }
+            }
+        }
+    }
+}
+
+priv fn stage_edit(mut state: Snapshot, edit: Edit) fails { Refusal } {
+    match edit {
+        .CreateTable { name, columns } => {
+            if !valid_id(name) { fail .InvalidRequest }
+            if state.tables.len() >= TABLE_LIMIT || columns.len() > COLUMN_LIMIT {
+                fail .LimitExceeded { edit_index: .None }
+            }
+            let sorted = columns.clone()
+            sorted.sort_by { a, b => std.text.cmp(a.name, b.name) }
+            insert_ordered(mut state.tables, Table { name: name.clone(), columns: sorted, rows: [], views: [] }) {
+                a, b => std.text.cmp(a.name, b.name)
+            }?
+        }
+        .DropTable { name } => {
+            let i = table_for(state, name)?
+            remove_at(mut state.tables, i)?
+        }
+        .AddColumn { table, column } => {
+            let i = table_for(state, table)?
+            add_column(mut state.tables[i], column)?
+        }
+        .DropColumn { table, column } => {
+            let i = table_for(state, table)?
+            drop_column(mut state.tables[i], column)?
+        }
+        .InsertRow { table, id, values } => {
+            let i = table_for(state, table)?
+            insert_row(mut state.tables[i], id, values)?
+        }
+        .UpdateRow { table, id, patch } => {
+            let i = table_for(state, table)?
+            let .Some(r) = row_index(state.tables[i], id) else { fail .InvalidRequest }
+            update_row(mut state.tables[i], r, patch)?
+        }
+        .UpsertRow { table, id, values } => {
+            let i = table_for(state, table)?
+            if row_index(state.tables[i], id) is .Some(r) {
+                update_row(mut state.tables[i], r, values)?
+            } else {
+                insert_row(mut state.tables[i], id, values)?
+            }
+        }
+        .DeleteRow { table, id } => {
+            let i = table_for(state, table)?
+            let .Some(r) = row_index(state.tables[i], id) else { fail .InvalidRequest }
+            remove_at(mut state.tables[i].rows, r)?
+            for source in mut state.tables { unlink_row(mut source, table, id)? }
+        }
+        .DefineView { table, view } => {
+            let i = table_for(state, table)?
+            if state.tables[i].views.len() >= VIEW_LIMIT { fail .LimitExceeded { edit_index: .None } }
+            check_view(state.tables[i], view)?
+            insert_ordered(mut state.tables[i].views, view.clone()) { a, b => std.text.cmp(a.name, b.name) }?
+        }
+        .DropView { table, name } => {
+            let i = table_for(state, table)?
+            let .Some(v) = view_index(state.tables[i], name) else { fail .InvalidRequest }
+            remove_at(mut state.tables[i].views, v)?
+        }
+    }
+}

@@ -1,0 +1,25 @@
+namespace mayotray.sheet
+
+priv fn successor(state: Snapshot, base_tx: u64, ctx: Ctx) -> u64 fails { Refusal } {
+    if state.tx != base_tx { fail .Conflict { head_tx: state.tx } }
+    if base_tx == std.u64.MAX { fail .LimitExceeded { edit_index: .None } }
+    check_book_context(ctx)?
+    base_tx + 1
+}
+
+pub fn store_transition<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S>(
+    e: E, state: Snapshot, base_tx: u64, ctx: Ctx, target: Snapshot
+) -> Mutation fails { Refusal } {
+    let tx = successor(state, base_tx, ctx)?
+    let _ = store_validate(e, state)?
+    let sources = open_sources(e, target)?
+    let staged = target.clone()
+    staged.ctx = ctx.clone()
+    staged.tx = tx
+    staged.calc_tx = tx
+    let work = SHEET_WORK_LIMIT
+    recalculate(e, sources, mut staged, .None, mut work)?
+    let _ = snapshot_size(staged)?
+    let diff = workbook_diff(state, staged, Set.new(), true)
+    Mutation { state: staged, diff }
+}

@@ -1,0 +1,93 @@
+namespace mayotray.workflow
+
+priv fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 96 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c is '-' | '_' | '.') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn unique_ids(ids: Vec<str>) -> bool {
+    let seen: Set<str> = Set.new()
+    for id in ids {
+        if !valid_id(id) || !seen.insert(id.clone()) { return false }
+    }
+    true
+}
+
+priv fn valid_value(v: Value) -> bool {
+    match v {
+        .Integer { value } => value >= -SAFE && value <= SAFE
+        .String { value } => value.len() <= 4096
+        .Boolean { .. } => true
+    }
+}
+
+priv fn check_edge(t: Transition) fails { WorkflowError } {
+    if !valid_id(t.id) || !unique_ids(t.required) { fail .InvalidBlueprint }
+    if t.required.len() > 64 || t.guards.len() > 64 { fail .LimitExceeded }
+    for guard in t.guards {
+        if !valid_id(guard.field) || !valid_value(guard.value) { fail .InvalidBlueprint }
+        if guard.op != .Eq && !(guard.value is .Integer { .. }) { fail .InvalidBlueprint }
+    }
+    if t.quorum is .Some(q) {
+        let seats = q.actors.len() + q.roles.len()
+        if seats > 64 || q.k == 0 || q.k.to_u64() > seats || !unique_ids(q.actors) || !unique_ids(q.roles) {
+            fail .InvalidBlueprint
+        }
+    }
+}
+
+priv fn finished(kind: Kind) -> bool { kind is .Terminal | .Cancelled }
+
+priv fn node(i: u64) -> graph.NodeId { graph.NodeId.from_u32(i.to_u32()) }
+
+pub fn validate_blueprint(blueprint: Blueprint) -> str fails { WorkflowError } {
+    let count = blueprint.states.len()
+    if count > 256 || blueprint.transitions.len() > 1024 { fail .LimitExceeded }
+    if !valid_id(blueprint.id) { fail .InvalidBlueprint }
+    let initial = count
+    let states: Map<str, u64> = Map.new()
+    let edges: Vec<(graph.NodeId, graph.NodeId)> = []
+    let reverse: Vec<(graph.NodeId, graph.NodeId)> = []
+    for i in 0..count {
+        let s = blueprint.states[i]
+        if !valid_id(s.id) || states.contains(s.id) { fail .InvalidBlueprint }
+        states.insert(s.id.clone(), i)
+        if s.kind == .Initial {
+            if initial != count { fail .InvalidBlueprint }
+            initial = i
+        }
+        if finished(s.kind) {
+            if s.sla.is_some() { fail .InvalidBlueprint }
+            reverse.push((node(count), node(i)))
+        }
+        if s.sla is .Some(sla) { check_policy(sla)? }
+    }
+    if initial == count { fail .InvalidBlueprint }
+    let ids: Set<str> = Set.new()
+    for t in blueprint.transitions {
+        check_edge(t)?
+        if !ids.insert(t.id.clone()) { fail .InvalidBlueprint }
+        let from = states.get(t.from) catch { _ => fail .InvalidBlueprint }
+        let to = states.get(t.to) catch { _ => fail .InvalidBlueprint }
+        if finished(blueprint.states[from].kind) { fail .InvalidBlueprint }
+        edges.push((node(from), node(to)))
+        reverse.push((node(to), node(from)))
+    }
+    let forward = graph.CsrDiGraph.from_edges(count, edges) catch { _ => fail .InvalidBlueprint }
+    let backward = graph.CsrDiGraph.from_edges(count + 1, reverse) catch { _ => fail .InvalidBlueprint }
+    let reached = forward.bfs_tree(node(initial)) catch { _ => fail .InvalidBlueprint }
+    let exits = backward.bfs_tree(node(count)) catch { _ => fail .InvalidBlueprint }
+    for i in 0..count {
+        if !reached.is_reachable(node(i)) { fail .Unreachable { state: blueprint.states[i].id.clone() } }
+    }
+    for i in 0..count {
+        if !exits.is_reachable(node(i)) { fail .DeadEnd { state: blueprint.states[i].id.clone() } }
+    }
+    blueprint.states[initial].id.clone()
+}

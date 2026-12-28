@@ -1,0 +1,147 @@
+namespace mayotray.link
+
+priv fn rev(tx: u64, digest: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") -> Revision {
+    Revision { digest: digest.clone(), engine: "mayotray.table/1", tx }
+}
+
+priv fn change(move element: ElementRef) -> ChangedElement { ChangedElement { element } }
+
+test "planner filters subscriptions by doc, enabled, and overlaps; gaps select all eligible links" {
+    let scoped = link("range", ep("book", area(1, 1, 1, 10, 5)), ep("facts", named("sum", "facts")))
+    let other = link("elsewhere", ep("book", cell(1, 11, 5)), ep("deck", named("chart", "deck")))
+    let state = add_link(add_link(empty_registry(), scoped)?, other)?
+    let state = add_link(add_link(state, edge("outside", "other", "doc"))?, edge("disabled", "book", "other", false))?
+    let changes: Vec<ChangedElement> = [change(cell(1, 3, 2)), change(cell(2, 11, 5)), change(cell(1, 3, 2))]
+    let plan = plan_propagation(state, "book", rev(0), changes, false)?
+    assert plan.deliveries.len() == 1
+    assert plan.deliveries[0].link == scoped
+    assert plan.deliveries[0].action is .Deliver
+    assert plan.deliveries[0].request_id == "link_range_0_0123456789abcdef"
+    let gap = plan_propagation(state, "book", rev(0), [], true)?
+    assert gap.deliveries.map { item => item.link.id.clone() } == ["elsewhere", "range"]
+    assert gap.deliveries.all { item => item.action is .FullResync }
+    assert gap.deliveries[1].request_id == plan.deliveries[0].request_id
+    let state = record_delivery(state, "range", rev(0), .Applied { target_tx: 7 })?
+    let gap = plan_propagation(state, "book", rev(0), [], true)?
+    assert gap.deliveries.map { item => item.link.id.clone() } == ["elsewhere"]
+    assert plan_propagation(state, "book", rev(0), changes, false)?.deliveries.is_empty()
+}
+
+test "topological order respects indirect dependencies through unselected links and breaks ties by ID" {
+    let a = link("a", ep("A", named("out")), ep("target", named("value")))
+    let bridge = link("p", ep("B", named("in")), ep("A", named("out")))
+    let b = link("b", ep("A", named("right")), ep("target", named("right")))
+    let upstream = link("z", ep("A", named("in")), ep("B", named("in")))
+    let unselected = link("zz", ep("C", named("out")), ep("A", named("right")))
+    let state = empty_registry()
+    for spec in [a.clone(), bridge.clone(), b.clone(), upstream.clone(), unselected.clone()] {
+        state = add_link(state, spec)?
+    }
+    let plan = plan_propagation(state, "A", rev(15), [], true)?
+    assert plan.deliveries.map { item => item.link.id.clone() } == ["b", "z", "a"]
+    let opposite = empty_registry()
+    for spec in [unselected, upstream, b, bridge, a] { opposite = add_link(opposite, spec)? }
+    assert plan_propagation(opposite, "A", rev(15), [], true)? == plan
+}
+
+test "request IDs fit Brain's maximum including u64 max, with stable retries and distinct revisions" {
+    let id = std.text.repeat("Ab0-_", 17)
+    let state = add_link(empty_registry(), edge(id, "from", "to"))?
+    let last = rev(std.u64.MAX)
+    let plan = plan_propagation(state, "from", last, [], true)?
+    let request_id = plan.deliveries[0].request_id
+    assert request_id.len() == 128
+    assert valid_id(id)
+    assert request_id == "link_${id}_18446744073709551615_0123456789abcdef"
+    for i in 0..request_id.len() {
+        let c = request_id.byte(i)
+        assert ascii_lower(c) || c >= 'A' && c <= 'Z' || ascii_digit(c) || c is '_' | '-'
+    }
+    let state = record_delivery(state, id, last, .Deferred { reason: "commit unknown" })?
+    assert plan_propagation(state, "from", last, [], true)? == plan
+    assert plan_propagation(state, "from", rev(std.u64.MAX - 1), [], true)?.deliveries.is_empty()
+}
+
+test "retry is bounded, terminal per revision, superseded by a new revision, and can accept late success" {
+    let start = add_link(empty_registry(), edge("id", "from", "to"))?
+    let state = start.clone()
+    for i in 1..=MAX_RETRIES {
+        state = record_delivery(state, "id", rev(1), .Deferred { reason: "commit unknown" })?
+        let .Some(retry) = state.cursors[0].retry else { assert false }
+        assert retry.attempts == i
+        assert retry.dead_letter == (i == MAX_RETRIES)
+        assert plan_propagation(state, "from", rev(1), [], true)?.deliveries.len() == (if i < MAX_RETRIES { 1 } else { 0 })
+    }
+    assert record_delivery(state, "id", rev(1), .DeadLetter { reason: "repeat" })? == state
+    let next = record_delivery(state, "id", rev(2), .Deferred { reason: "retry new revision" })?
+    let .Some(next_retry) = next.cursors[0].retry else { assert false }
+    assert next_retry.attempts == 1
+    assert !next_retry.dead_letter
+    let terminal = record_delivery(start, "id", rev(1), .DeadLetter { reason: "irreversible refusal" })?
+    let .Some(failed) = terminal.cursors[0].retry else { assert false }
+    assert failed.attempts == 1 && failed.dead_letter
+    assert plan_propagation(terminal, "from", rev(1), [], true)?.deliveries.is_empty()
+    let applied = record_delivery(terminal, "id", rev(1), .Applied { target_tx: 10 })?
+    assert applied.cursors[0].retry.is_none()
+    assert applied.cursors[0].last_applied == .Some(AppliedDelivery { source_rev: rev(1), target_tx: 10 })
+    assert record_delivery(applied, "id", rev(1), .Applied { target_tx: 10 })? == applied
+}
+
+test "delivery rejects regressions and same-tx revision mismatches and removes sparse cursors" {
+    let state = add_link(add_link(empty_registry(), edge("b", "from", "to"))?, edge("a", "from", "to"))?
+    let state = record_delivery(state, "b", rev(8), .Applied { target_tx: 20 })?
+    let state = record_delivery(state, "a", rev(11), .Deferred { reason: "offline" })?
+    assert state.cursors.map { cursor => cursor.link_id.clone() } == ["a", "b"]
+    let regression = LinkRefusal.RegressiveDelivery { link_id: "b" }
+    assert (try record_delivery(state, "b", rev(7), .Applied { target_tx: 21 })) == .Err(regression.clone())
+    assert (try record_delivery(state, "b", rev(9), .Applied { target_tx: 20 })) == .Err(regression.clone())
+    assert (try record_delivery(state, "b", rev(8), .Applied { target_tx: 21 })) == .Err(regression)
+    assert (try record_delivery(state, "a", rev(10), .Applied { target_tx: 21 })) ==
+        .Err(LinkRefusal.RegressiveDelivery { link_id: "a" })
+    let divergent = rev(8, std.text.repeat("f", 64))
+    assert (try record_delivery(state, "b", divergent, .Applied { target_tx: 20 })) ==
+        .Err(LinkRefusal.RevisionMismatch { tx: 8 })
+    assert (try plan_propagation(state, "from", divergent, [], true)) == .Err(LinkRefusal.RevisionMismatch { tx: 8 })
+    let state = set_enabled(state, "b", false)?
+    assert state.cursors.len() == 2
+    let state = remove_link(state, "b")?
+    assert state.cursors.map { cursor => cursor.link_id.clone() } == ["a"]
+    validate_registry(state)?
+}
+
+test "stale reports expose exact lag, provenance, pending status and an undelivered genesis" {
+    let state = add_link(add_link(empty_registry(), edge("a", "one", "two"))?, edge("b", "zero", "two"))?
+    let state = add_link(add_link(state, edge("disabled", "one", "two", false))?, edge("unknown", "unknown", "two"))?
+    let state = record_delivery(state, "a", rev(5), .Applied { target_tx: 12 })?
+    let state = record_delivery(state, "a", rev(13), .DeadLetter { reason: "bad transform" })?
+    let heads: Vec<DocHead> = [DocHead { doc: "zero", revision: rev(0) }, DocHead { doc: "one", revision: rev(13) }]
+    let stale = stale_targets(state, heads)?
+    assert stale.len() == 2
+    assert stale[0].link.id == "a" && stale[0].link.target.doc == "two"
+    assert stale[0].lag == 8 && stale[0].source_head == rev(13)
+    assert stale[0].last_applied == .Some(AppliedDelivery { source_rev: rev(5), target_tx: 12 })
+    let .Some(retry) = stale[0].retry else { assert false }
+    assert retry.dead_letter && retry.source_rev == rev(13)
+    assert stale[1].link.id == "b" && stale[1].lag == 0 && stale[1].last_applied.is_none()
+    assert stale_targets(state, [DocHead { doc: "one", revision: rev(5) }])?.is_empty()
+    assert (try stale_targets(state, [heads[0].clone(), heads[0].clone()])) == .Err(LinkRefusal.InvalidRequest)
+}
+
+test "search feed deduplicates selector identity and sorts grid coordinates numerically" {
+    let src = rev(std.u64.MAX)
+    let changes: Vec<ChangedElement> = [
+        change(named("alpha")), change(cell(3, 1, 1)), change(cell(1, 10, 1)), change(cell(1, 2, 2)),
+        change(.SheetName { name: "Revenue" }), change(cell(1, 2, 2)), change(.SheetName { name: "REVENUE" }),
+        change(area(1, 2, 2, 3, 3)), change(named("alpha", "facts")), change(named("alpha"))
+    ]
+    let events = project_search_events("book", src, changes)?
+    assert events.map { event => event.endpoint.element.clone() } == [
+        cell(1, 2, 2), area(1, 2, 2, 3, 3), cell(1, 10, 1), cell(3, 1, 1),
+        .SheetName { name: "REVENUE" }, named("alpha", "facts"), named("alpha")
+    ]
+    assert events.all { event => event.endpoint.doc == "book" && event.revision == src }
+    changes.reverse()
+    assert project_search_events("book", src, changes)? == events
+    assert project_search_events("book", src, [])?.is_empty()
+    assert (try project_search_events("book", src, [change(cell(1, 0, 0))])) == .Err(LinkRefusal.InvalidRequest)
+}

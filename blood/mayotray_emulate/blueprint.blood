@@ -1,0 +1,277 @@
+namespace mayotray.emulate
+
+priv fn valid_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_alnum(s.byte(i)) && !(s.byte(i) is '-' | '_') { return false }
+    }
+    true
+}
+
+priv fn valid_event(name: str) -> bool {
+    if name.len() > 128 { return false }
+    for part in name.split(".") {
+        if !valid_id(part) { return false }
+    }
+    !name.is_empty()
+}
+
+priv fn distinct(names: Vec<str>) -> bool {
+    let known: Set<str> = []
+    for name in names {
+        if !valid_id(name) || !known.insert(name.clone()) { return false }
+    }
+    true
+}
+
+priv fn method(name: str) -> bool { name is "GET" | "POST" | "PUT" | "PATCH" | "DELETE" }
+
+priv fn path_ok(path: str, pattern: bool) -> bool {
+    if path == "/" { return true }
+    if path.len() > 512 || !path.starts_with("/") || path.ends_with("/") || path.contains("//") { return false }
+    let names: Set<str> = []
+    let tail = path[1..path.len()].clone()
+    for part in tail.split("/") {
+        if pattern && part.starts_with(":") {
+            let key = part[1..part.len()]
+            if !valid_id(key) || !names.insert(key.clone()) { return false }
+        } else if !valid_id(part) { return false }
+    }
+    true
+}
+
+priv fn overlaps(a: str, b: str) -> bool {
+    let left = a.split("/")
+    let right = b.split("/")
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() {
+        if left[i] != right[i] && !left[i].starts_with(":") && !right[i].starts_with(":") { return false }
+    }
+    true
+}
+
+priv fn service_index(bp: Blueprint, id: str) -> u64 fails { Refusal } {
+    for i in 0..bp.services.len() {
+        if bp.services[i].id == id { return i }
+    }
+    fail .InvalidEdit
+}
+
+priv fn collection_index(s: Service, id: str) -> u64 fails { Refusal } {
+    for i in 0..s.collections.len() {
+        if s.collections[i].id == id { return i }
+    }
+    fail .InvalidBlueprint
+}
+
+priv fn has_rule(rules: Vec<Rule>, key: str) -> bool {
+    for rule in rules {
+        if rule.key == key { return true }
+    }
+    false
+}
+
+priv fn rules_ok(rules: Vec<Rule>) -> bool {
+    let names: Set<str> = []
+    for rule in rules {
+        if !valid_id(rule.key) || !names.insert(rule.key.clone()) ||
+            !(rule.r#type is "id" | "text" | "positive" | "i64" | "boolean" | "scalar") { return false }
+    }
+    true
+}
+
+priv fn source_ok(s: Service, r: Route, source: str) -> bool {
+    if source == "now" { return true }
+    let parts = source.split(".")
+    if parts.len() != 2 || !valid_id(parts[1]) { return false }
+    let name = parts[1]
+    match parts[0] {
+        "input" => s.inputs.contains(name)
+        "seq" => s.sequences.contains(name)
+        "singleton" => s.singletons.contains(name)
+        "body" => has_rule(r.body, name)
+        "query" => has_rule(r.query, name)
+        "headers" => has_rule(r.headers, name) && name != "authorization"
+        "params" => r.path.split("/").contains(":$name")
+        "row" | "const" => true
+        _ => false
+    }
+}
+
+priv fn terms_ok(s: Service, r: Route, terms: Vec<Term>) -> bool {
+    let names: Set<str> = []
+    for term in terms {
+        if !valid_id(term.key) || !names.insert(term.key.clone()) { return false }
+        if term.value is .Some(v) {
+            if !term.source.is_empty() || v is .ErrorCode { .. } { return false }
+            if (try mayotray.link.validate_scalar(v)).is_err() { return false }
+        } else if !source_ok(s, r, term.source) { return false }
+    }
+    true
+}
+
+priv fn step_error(s: Service, r: Route, step: Step) -> str {
+    if !(step.compare is "eq" | "ne" | "lt" | "gt") ||
+        step.op != "guard" && (!step.left.is_empty() || !step.right.is_empty() || !step.error.is_empty() || step.compare != "eq") ||
+        !(step.op is "guard" | "respond") && step.status != 0 ||
+        step.op != "respond" && !step.headers.is_empty() ||
+        step.op != "emit" && !step.event.is_empty() ||
+        step.op != "list" && (!step.filter.is_empty() || !step.sort.is_empty()) ||
+        step.op != "increment" && !step.sequence.is_empty() ||
+        step.op != "transition" && (!step.machine.is_empty() || !step.to.is_empty()) ||
+        !(step.op is "lookup" | "remove" | "patch" | "transition") && !step.key.is_empty() ||
+        !(step.op is "insert" | "patch" | "upsert" | "emit" | "respond") && !step.fields.is_empty() ||
+        !(step.op is "lookup" | "insert" | "upsert" | "remove" | "patch" | "list") && !step.collection.is_empty() {
+        return "InvalidStep"
+    }
+    if !terms_ok(s, r, step.fields) || !terms_ok(s, r, step.headers) { return "InvalidBinding" }
+    match step.op {
+        "lookup" | "insert" | "upsert" | "remove" | "patch" | "list" => {
+            let .Ok(i) = try collection_index(s, step.collection) else { return "MissingCollection" }
+            let c = s.collections[i]
+            if step.op is "lookup" | "remove" | "patch" && !source_ok(s, r, step.key) { return "InvalidBinding" }
+            if step.op == "list" && (!step.sort.is_empty() && !has_rule(c.fields, step.sort) ||
+                !step.filter.is_empty() && (!has_rule(c.fields, step.filter) || !has_rule(r.query, step.filter))) {
+                return "InvalidList"
+            }
+            for term in step.fields {
+                if !has_rule(c.fields, term.key) { return "InvalidBinding" }
+            }
+            if step.op is "insert" | "upsert" {
+                for rule in c.fields {
+                    let found = false
+                    for term in step.fields { if term.key == rule.key { found = true } }
+                    if !rule.optional && !found { return "InvalidBinding" }
+                }
+            }
+        }
+        "guard" => {
+            if !source_ok(s, r, step.left) ||
+                !source_ok(s, r, step.right) || step.status != 0 && (step.status < 400 || step.status > 599) {
+                return "InvalidGuard"
+            }
+        }
+        "increment" => { if !s.sequences.contains(step.sequence) { return "MissingSequence" } }
+        "transition" => {
+            if !source_ok(s, r, step.key) { return "InvalidBinding" }
+            for m in s.state_machines {
+                if m.id == step.machine {
+                    for edge in m.edges { if edge.to == step.to { return "" } }
+                }
+            }
+            return "InvalidTransition"
+        }
+        "emit" => {
+            for sub in s.subscriptions { if sub.events.contains(step.event) { return "" } }
+            return "MissingSubscription"
+        }
+        "respond" => {
+            if step.status != 0 && (step.status < 200 || step.status >= 400) { return "InvalidResponse" }
+        }
+        _ => return "InvalidStep"
+    }
+    ""
+}
+
+priv fn row_source(s: Service, current: str, source: str) -> bool {
+    if !source.starts_with("row.") { return true }
+    let .Ok(i) = try collection_index(s, current) else { return false }
+    has_rule(s.collections[i].fields, source[4..source.len()])
+}
+
+priv fn route_error(s: Service, r: Route) -> str {
+    let inbound = r.method == "WEBHOOK"
+    if inbound && !valid_event(r.path) || !inbound && (!method(r.method) || !path_ok(r.path, true)) {
+        return "InvalidPath"
+    }
+    let auth = ""
+    for scheme in s.auth_schemes { if scheme.id == r.auth { auth = scheme.kind.clone() } }
+    if inbound && auth != "attested" || !r.auth.is_empty() && auth.is_empty() ||
+        !r.scopes.is_empty() && auth != "bearer" { return "MissingAuthScheme" }
+    if !distinct(r.scopes) || !rules_ok(r.body) || !rules_ok(r.query) || !rules_ok(r.headers) { return "InvalidSchema" }
+    for rule in r.headers {
+        if rule.key != std.text.ascii_lower_str(rule.key) { return "InvalidSchema" }
+    }
+    if r.steps.is_empty() || r.steps.len() > 32 { return "InvalidPipeline" }
+    let current = ""
+    for i in 0..r.steps.len() {
+        let step = r.steps[i]
+        if (step.op == "respond") != (i + 1 == r.steps.len()) { return "InvalidPipeline" }
+        let code = step_error(s, r, step)
+        if !code.is_empty() { return code }
+        if !row_source(s, current, step.key) || !row_source(s, current, step.left) || !row_source(s, current, step.right) {
+            return "InvalidBinding"
+        }
+        for term in step.fields { if !row_source(s, current, term.source) { return "InvalidBinding" } }
+        for term in step.headers { if !row_source(s, current, term.source) { return "InvalidBinding" } }
+        if !step.collection.is_empty() {
+            current = if step.op == "list" { "" } else { step.collection.clone() }
+        }
+    }
+    ""
+}
+
+priv fn note(mut findings: Vec<Finding>, code: str, service: str, target: str) {
+    findings.push(Finding { code: code.clone(), service: service.clone(), target: target.clone() })
+}
+
+priv fn definitions(bp: Blueprint) -> Vec<Finding> fails { Refusal } {
+    if bp.services.len() > 8 || std.json.encode(bp).len() > 262144 { fail .LimitExceeded }
+    let findings: Vec<Finding> = []
+    let services: Set<str> = []
+    for s in bp.services {
+        if !services.insert(s.id.clone()) { note(mut findings, "DuplicateId", s.id, s.id) }
+        if !valid_id(s.id) || s.version == 0 || s.max_rows == 0 || s.max_rows > 1024 ||
+            s.max_events == 0 || s.max_events > 1024 || s.ttl_ms == 0 ||
+            !distinct(s.sequences) || !distinct(s.inputs) || !distinct(s.singletons) {
+            note(mut findings, "InvalidService", s.id, s.id)
+        }
+        let names: Set<str> = []
+        for c in s.collections {
+            if !names.insert("collection/${c.id}") { note(mut findings, "DuplicateId", s.id, c.id) }
+            let primary = false
+            for rule in c.fields {
+                if rule.key == c.primary_key && !rule.optional { primary = true }
+            }
+            if !valid_id(c.id) || !rules_ok(c.fields) || !primary { note(mut findings, "InvalidSchema", s.id, c.id) }
+        }
+        for a in s.auth_schemes {
+            if !names.insert("auth/${a.id}") { note(mut findings, "DuplicateId", s.id, a.id) }
+            if !valid_id(a.id) || !(a.kind is "bearer" | "attested") { note(mut findings, "InvalidAuthScheme", s.id, a.id) }
+        }
+        for m in s.state_machines {
+            if !names.insert("machine/${m.id}") { note(mut findings, "DuplicateId", s.id, m.id) }
+            if !valid_id(m.id) || !valid_id(m.initial) { note(mut findings, "InvalidMachine", s.id, m.id) }
+            for edge in m.edges {
+                if !valid_id(edge.from) || !valid_id(edge.to) { note(mut findings, "InvalidEdge", s.id, m.id) }
+            }
+        }
+        for sub in s.subscriptions {
+            if !names.insert("sub/${sub.id}") { note(mut findings, "DuplicateId", s.id, sub.id) }
+            if !valid_id(sub.id) || sub.target.is_empty() || sub.events.is_empty() {
+                note(mut findings, "InvalidSubscription", s.id, sub.id)
+            }
+            for event in sub.events { if !valid_event(event) { note(mut findings, "InvalidEvent", s.id, sub.id) } }
+            if sub.signing is .Some(x) {
+                if x.secret_ref.kind != "secret_ref" || x.secret_ref.key.is_empty() || x.secret_ref.scope.is_empty() ||
+                    !valid_id(x.header_name) || x.signing_input_template.is_empty() || !valid_id(x.scheme) {
+                    note(mut findings, "InvalidSigning", s.id, sub.id)
+                }
+            }
+        }
+        for i in 0..s.routes.len() {
+            let r = s.routes[i]
+            if !names.insert("route/${r.id}") { note(mut findings, "DuplicateId", s.id, r.id) }
+            if !valid_id(r.id) { note(mut findings, "InvalidId", s.id, r.id) }
+            let code = route_error(s, r)
+            if !code.is_empty() { note(mut findings, code, s.id, r.id) }
+            for j in 0..i {
+                if r.method == s.routes[j].method && overlaps(r.path, s.routes[j].path) {
+                    note(mut findings, "DuplicatePath", s.id, r.id)
+                    break
+                }
+            }
+        }
+    }
+    findings
+}

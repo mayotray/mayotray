@@ -1,0 +1,219 @@
+namespace mayotray.table
+
+priv fn test_ctx() -> Ctx {
+    Ctx { clock_ms: -1, seed: 42, time_zone: "UTC", tz_version: TZ_VERSION }
+}
+
+priv fn field(column: str, value: CellValue) -> Field {
+    Field { column: column.clone(), value: .Some(value.clone()) }
+}
+
+test "all seven value types round-trip through a canonical typed snapshot" {
+    let ctx = test_ctx()
+    let empty = init(ctx)?
+    let edits: Vec<Edit> = [
+        .CreateTable { name: "people", columns: [] },
+        .InsertRow { table: "people", id: "z", values: [] },
+        .CreateTable { name: "issues", columns: [
+            Column { name: "title", kind: .Text, required: true },
+            Column { name: "status", kind: .Select { options: ["open", "closed"] }, default: .Some(.Select("open")) },
+            Column { name: "ratio", kind: .Float64 },
+            Column { name: "owner", kind: .Ref { target_table: "people" } },
+            Column { name: "due", kind: .Date },
+            Column { name: "count", kind: .Int64 },
+            Column { name: "active", kind: .Bool }
+        ] },
+        .InsertRow { table: "issues", id: "z", values: [
+            field("title", .Text("résumé")), field("ratio", .Float64(0x8000000000000000)),
+            field("owner", .Ref("z")), field("due", .Date("2000-02-29")), field("count", .Int64(std.i64.MIN)),
+            field("active", .Bool(false))
+        ] },
+        .InsertRow { table: "issues", id: "0", values: [field("title", .Text(""))] }
+    ]
+    let result = apply(empty, 0, ctx, edits)?
+    let state = result.state
+    assert state.schema == 1 && state.engine == "mayotray.table/1" && state.tx == 1
+    assert validate(state)? == 1
+    assert state.tables[0].name == "issues"
+    assert state.tables[1].name == "people"
+    assert state.tables[0].rows[0] == Row { id: "0", cells: [
+        Cell { column: "status", value: .Select("open") }, Cell { column: "title", value: .Text("") }
+    ] }
+    assert state.tables[0].rows[1] == Row { id: "z", cells: [
+        Cell { column: "active", value: .Bool(false) },
+        Cell { column: "count", value: .Int64(std.i64.MIN) },
+        Cell { column: "due", value: .Date("2000-02-29") },
+        Cell { column: "owner", value: .Ref("z") },
+        Cell { column: "ratio", value: .Float64(0x8000000000000000) },
+        Cell { column: "status", value: .Select("open") },
+        Cell { column: "title", value: .Text("résumé") }
+    ] }
+    assert result.diff.rows.len() == 3 && result.diff.rows[0].before.is_none()
+    assert result.diff.rows[2].table == "people" && result.diff.schemas.len() == 2
+    assert empty.tables.is_empty()
+}
+
+test "required, unique, default, date, and select constraints refuse at the edit index" {
+    let ctx = test_ctx()
+    let opened = apply(init(ctx)?, 0, ctx, [
+        .CreateTable { name: "t", columns: [
+            Column { name: "label", kind: .Text, required: true, unique: true },
+            Column { name: "date", kind: .Date },
+            Column { name: "color", kind: .Select { options: ["red", "blue"] }, default: .Some(.Select("red")) }
+        ] },
+        .InsertRow { table: "t", id: "r", values: [field("label", .Text("one"))] }
+    ])?
+    let base = opened.state
+    let copy = base.clone()
+    assert (try apply(base, 1, ctx, [
+        .UpdateRow { table: "t", id: "r", patch: [field("label", .Text("two"))] },
+        .InsertRow { table: "t", id: "s", values: [field("label", .Text("two"))] }
+    ])) == .Err(.UniqueViolation { edit_index: .Some(1) })
+    assert base == copy
+    assert (try apply(base, 1, ctx, [.InsertRow { table: "t", id: "s", values: [] }])) ==
+        .Err(.RequiredViolation { edit_index: .Some(0) })
+    assert (try apply(base, 1, ctx, [.AddColumn { table: "t", column: Column { name: "new", kind: .Text, required: true } }])) ==
+        .Err(.RequiredViolation { edit_index: .Some(0) })
+    assert (try apply(base, 1, ctx, [.UpdateRow { table: "t", id: "r", patch: [field("date", .Date("1900-02-29"))] }])) ==
+        .Err(.TypeMismatch { edit_index: .Some(0) })
+    assert (try apply(base, 1, ctx, [.UpdateRow { table: "t", id: "r", patch: [field("color", .Select("Red"))] }])) ==
+        .Err(.TypeMismatch { edit_index: .Some(0) })
+    let backfilled = apply(base, 1, ctx, [
+        .AddColumn { table: "t", column: Column { name: "new", kind: .Text, required: true, default: .Some(.Text("ok")) } },
+        .UpsertRow { table: "t", id: "r", values: [Field { column: "color", value: .None }] },
+        .UpsertRow { table: "t", id: "s", values: [field("label", .Text("two"))] }
+    ])?
+    assert backfilled.state.tables[0].rows[0].cells == [
+        Cell { column: "label", value: .Text("one") }, Cell { column: "new", value: .Text("ok") }
+    ]
+    assert backfilled.state.tables[0].rows[1].cells[0].value == .Select("red")
+    assert backfilled.diff.rows.len() == 2 && backfilled.diff.schemas.len() == 1
+}
+
+test "foreign keys enforce ordered unlinking, drop restrictions, and SetNull changes" {
+    let ctx = test_ctx()
+    let opened = apply(init(ctx)?, 0, ctx, [
+        .CreateTable { name: "targets", columns: [] },
+        .CreateTable { name: "refs", columns: [
+            Column { name: "strict", kind: .Ref { target_table: "targets" } },
+            Column { name: "nullable", kind: .Ref { target_table: "targets" }, on_delete: .SetNull }
+        ] },
+        .InsertRow { table: "targets", id: "x", values: [] },
+        .InsertRow { table: "refs", id: "r", values: [field("strict", .Ref("x")), field("nullable", .Ref("x"))] }
+    ])?
+    let before = opened.state
+    assert (try apply(before, 1, ctx, [
+        .DeleteRow { table: "targets", id: "x" },
+        .DeleteRow { table: "refs", id: "r" }
+    ])) == .Err(.ReferentialIntegrityViolation { edit_index: .Some(0) })
+    assert (try apply(before, 1, ctx, [
+        .UpdateRow { table: "refs", id: "r", patch: [field("strict", .Ref("missing"))] }
+    ])) == .Err(.ReferentialIntegrityViolation { edit_index: .Some(0) })
+    let deleted = apply(before, 1, ctx, [
+        .UpdateRow { table: "refs", id: "r", patch: [Field { column: "strict", value: .None }] },
+        .DeleteRow { table: "targets", id: "x" }
+    ])?
+    assert deleted.diff.rows == [
+        RowChange { table: "refs", id: "r", before: .Some(before.tables[0].rows[0].clone()),
+            after: .Some(Row { id: "r", cells: [] }) },
+        RowChange { table: "targets", id: "x", before: .Some(Row { id: "x", cells: [] }), after: .None }
+    ]
+    assert (try apply(deleted.state, 2, ctx, [.DropTable { name: "targets" }])) ==
+        .Err(.ReferentialIntegrityViolation { edit_index: .Some(0) })
+    let dropped = apply(deleted.state, 2, ctx, [
+        .DropColumn { table: "refs", column: "strict" },
+        .DropColumn { table: "refs", column: "nullable" },
+        .DropTable { name: "targets" }
+    ])?
+    assert dropped.diff.schemas.len() == 2 && dropped.diff.schemas[1].after.is_none()
+    assert dropped.diff.rows.is_empty()
+}
+
+test "self references and Float64 uniqueness are bit exact" {
+    let ctx = test_ctx()
+    let opened = apply(init(ctx)?, 0, ctx, [
+        .CreateTable { name: "t", columns: [
+            Column { name: "self", kind: .Ref { target_table: "t" } },
+            Column { name: "number", kind: .Float64, unique: true }
+        ] },
+        .InsertRow { table: "t", id: "012", values: [field("self", .Ref("012")), field("number", .Float64(0))] },
+        .InsertRow { table: "t", id: "013", values: [field("number", .Float64(0x8000000000000000))] },
+        .InsertRow { table: "t", id: "014", values: [field("number", .Float64(0x7ff8000000000042))] }
+    ])?
+    assert (try apply(opened.state, 1, ctx, [
+        .InsertRow { table: "t", id: "x", values: [field("number", .Float64(0x7ff8000000000042))] }
+    ])) == .Err(.UniqueViolation { edit_index: .Some(0) })
+    let removed = apply(opened.state, 1, ctx, [.DeleteRow { table: "t", id: "012" }])?
+    assert removed.state.tables[0].rows.len() == 2
+}
+
+test "transition and fork validate detached state and preserve their separate revision rules" {
+    let ctx = test_ctx()
+    let empty = init(ctx)?
+    let a = apply(empty, 0, ctx, [
+        .CreateTable { name: "A", columns: [Column { name: "name", kind: .Text }] },
+        .InsertRow { table: "A", id: "r", values: [] },
+        .DefineView { table: "A", view: ViewSpec { name: "v" } }
+    ])?
+    let b = apply(a.state, 1, ctx, [
+        .UpdateRow { table: "A", id: "r", patch: [field("name", .Text("temporary"))] },
+        .UpdateRow { table: "A", id: "r", patch: [Field { column: "name", value: .None }] },
+        .DropView { table: "A", name: "v" }
+    ])?
+    assert b.diff.rows.is_empty() && b.diff.schemas.is_empty()
+    assert b.diff.views == [ViewChange { table: "A", name: "v", before: .Some(ViewSpec { name: "v" }), after: .None }]
+    let fresh = fork(a.state)?
+    assert fresh.tx == 0 && fresh.ctx == a.state.ctx && fresh.tables == a.state.tables
+    let next_ctx = Ctx { clock_ms: 5, ..ctx.clone() }
+    let restored = transition(b.state, 2, next_ctx, a.state)?
+    assert restored.state.tx == 3 && restored.state.ctx == next_ctx && restored.state.tables == a.state.tables
+    assert restored.diff.v == 1 && restored.diff.base_tx == 2 && restored.diff.tx == 3
+    assert restored.diff.views[0].after == .Some(ViewSpec { name: "v" })
+    assert (try transition(b.state, 1, next_ctx, a.state)) == .Err(.Conflict { head_tx: 2 })
+    let full = b.state.clone()
+    full.tx = std.u64.MAX
+    assert (try apply(full, std.u64.MAX, ctx, [])) == .Err(.LimitExceeded { edit_index: .None })
+    let invalid = a.state.clone()
+    invalid.schema = 2
+    assert (try fork(invalid)) == .Err(.UnsupportedVersion)
+    invalid.schema = 1
+    invalid.engine = "mayotray.sheet/1"
+    assert (try validate(invalid)) == .Err(.EngineMismatch)
+    assert (try init(Ctx { time_zone: "Other", ..ctx })) == .Err(.InvalidContext)
+}
+
+test "identifier, duplicate, and ordering violations are not normalized on open" {
+    let ctx = test_ctx()
+    let base = init(ctx)?
+    assert (try apply(base, 0, ctx, [.CreateTable { name: "a/b", columns: [] }])) == .Err(.InvalidEdit { edit_index: 0 })
+    assert (try apply(base, 0, ctx, [.CreateTable { name: "t", columns: [
+        Column { name: "x", kind: .Bool }, Column { name: "x", kind: .Int64 }
+    ] }])) == .Err(.InvalidEdit { edit_index: 0 })
+    let opened = apply(base, 0, ctx, [.CreateTable { name: "a-A_1", columns: [
+        Column { name: "x", kind: .Bool }, Column { name: "y", kind: .Bool }
+    ] }])?
+    let invalid = opened.state.clone()
+    invalid.tables[0].columns[0].name = "z"
+    assert (try validate(invalid)) == .Err(.InvalidRequest)
+    assert (try apply(opened.state, 1, ctx, [.InsertRow { table: "a-A_1", id: "r", values: [
+        field("x", .Bool(true)), field("x", .Bool(false))
+    ] }])) == .Err(.InvalidEdit { edit_index: 0 })
+}
+
+test "dropping a column preserves the dependency contract of saved views" {
+    let ctx = test_ctx()
+    let opened = apply(init(ctx)?, 0, ctx, [
+        .CreateTable { name: "t", columns: [Column { name: "x", kind: .Bool }] },
+        .DefineView { table: "t", view: ViewSpec { name: "v", filter: .Some(.IsNull("x")) } }
+    ])?
+    let before = opened.state
+    assert (try apply(before, 1, ctx, [.DropColumn { table: "t", column: "x" }])) ==
+        .Err(.InvalidView { edit_index: .Some(0) })
+    let removed = apply(before, 1, ctx, [
+        .DropView { table: "t", name: "v" },
+        .DropColumn { table: "t", column: "x" }
+    ])?
+    assert removed.diff.schemas == [SchemaChange { table: "t", before: .Some(before.tables[0].columns.clone()), after: .Some([]) }]
+    assert removed.diff.views[0].before == .Some(before.tables[0].views[0].clone()) && removed.diff.views[0].after.is_none()
+    assert validate(removed.state)? == 2
+}

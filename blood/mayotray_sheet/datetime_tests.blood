@@ -1,0 +1,193 @@
+namespace mayotray.sheet
+
+priv fn datetime_check_args(name: str, args: Vec<Arg>, expected: Value) needs { std.r#test.Asserts } fails { Refusal } {
+    assert is_datetime(name)
+    let work: u64 = 0
+    let elements: u64 = 0
+    let actual = full_datetime(name, args, mut work, mut elements)?
+    check_scalar(name, actual.values[0], expected)
+}
+
+priv fn datetime_check(name: str, values: Vec<Value>, expected: Value) needs { std.r#test.Asserts } fails { Refusal } {
+    let args: Vec<Arg> = []
+    for v in values { args.push(scalar_arg(v)) }
+    datetime_check_args(name, args, expected)?
+}
+
+test "M5 date and time registration uses the IronCalc epoch and exact argument errors" {
+    assert !is_datetime("NOW") && !is_datetime("TODAY") && !is_datetime("DATE")
+    assert map_datetime("ISOWEEKNUM") && !map_datetime("WEEKNUM")
+    for name in ["HOUR", "MINUTE", "SECOND"] { datetime_check(name, [.Number(-90.0)], .Number(0.0))? }
+    for name in ["DATEVALUE", "TIMEVALUE"] { datetime_check(name, [.Number(-90.0)], .Error("#VALUE!"))? }
+    for name in ["TIME", "DAYS", "DATEDIF", "DAYS360", "YEARFRAC", "WORKDAY", "WORKDAY.INTL",
+                 "NETWORKDAYS", "NETWORKDAYS.INTL"] {
+        datetime_check(name, [.Number(-90.0)], .Error("#ERROR!"))?
+    }
+    datetime_check("WEEKNUM", [.Number(-90.0)], .Number(40.0))?
+    datetime_check("ISOWEEKNUM", [.Number(-90.0)], .Number(39.0))?
+    datetime_check("WEEKNUM", [.Number(-100.0)], .Number(38.0))?
+    datetime_check("ISOWEEKNUM", [.Number(-100.0)], .Number(38.0))?
+    datetime_check("ISOWEEKNUM", [.Number(-39.0)], .Number(47.0))?
+    datetime_check("MINUTE", [.Number(491.0)], .Number(0.0))?
+    datetime_check("NETWORKDAYS.INTL", [.Number(-497.0)], .Error("#ERROR!"))?
+}
+
+test "TIME floors inputs, carries components and enforces limits before normalization" {
+    datetime_check("TIME", [.Number(24.9), .Number(90.6), .Number(1.9)], .Number(5401.0 / 86400.0))?
+    datetime_check("TIME", [.Number(1.0), .Number(-0.1), .Number(0.0)], .Number(3540.0 / 86400.0))?
+    datetime_check("TIME", [.Number(0.0), .Number(0.0), .Number(-1.0)], .Error("#NUM!"))?
+    datetime_check("TIME", [.Number(32768.0), .Blank, .Blank], .Error("#NUM!"))?
+    datetime_check("TIME", [.Number(32768.0), .Blank, .Error("#REF!")], .Error("#REF!"))?
+    datetime_check("TIME", [.Bool(true), .Text("30"), .Blank], .Number(0.0625))?
+}
+
+test "time parts round to nearest seconds with midnight carry and pre-epoch fractions" {
+    datetime_check("HOUR", [.Number(-0.25)], .Number(18.0))?
+    datetime_check("HOUR", [.Number(0.99999999)], .Number(0.0))?
+    datetime_check("MINUTE", [.Number(0.520833333)], .Number(30.0))?
+    datetime_check("SECOND", [.Number(43259.6 / 86400.0)], .Number(0.0))?
+    datetime_check("SECOND", [.Number(43259.3 / 86400.0)], .Number(59.0))?
+    datetime_check("HOUR", [.Text("6:35 PM")], .Number(18.0))?
+    datetime_check("HOUR", [.Text("4 : 35")], .Error("#VALUE!"))?
+    datetime_check("HOUR", [.Number(2958465.9999999)], .Error("#NUM!"))?
+    datetime_check("MINUTE", [.Number(2958466.0)], .Error("#NUM!"))?
+    datetime_check("SECOND", [.Text("invalid")], .Error("#VALUE!"))?
+}
+
+test "TIMEVALUE parses subsecond clocks, datetimes and normalization without timezone conversion" {
+    datetime_check("TIMEVALUE", [.Text("3 : 30 PM")], .Number(15.5 / 24.0))?
+    datetime_check("TIMEVALUE", [.Text("12 AM")], .Number(0.0))?
+    datetime_check("TIMEVALUE", [.Text("2  pM.")], .Number(14.0 / 24.0))?
+    datetime_check("TIMEVALUE", [.Text("4:35:00.999")], .Number(16500.999 / 86400.0))?
+    datetime_check("TIMEVALUE", [.Text("22-Aug-2011 6:35 AM")], .Number(23700.0 / 86400.0))?
+    datetime_check("TIMEVALUE", [.Text("22/8/2011 6:35:00.5 PM")], .Number(66900.5 / 86400.0))?
+    datetime_check("TIMEVALUE", [.Text("2023-1-1 1:30")], .Number(0.0625))?
+    datetime_check("TIMEVALUE", [.Text("2024-02-29T14:30:00.5-07:00")], .Number(52200.5 / 86400.0))?
+    datetime_check("TIMEVALUE", [.Text("9999-12-31T01:30:00+02:00")], .Number(0.0625))?
+    datetime_check("TIMEVALUE", [.Text("2024-02-29t12:00:00z")], .Number(0.5))?
+    datetime_check("TIMEVALUE", [.Text("2024-02-29T12:00:00+24:00")], .Error("#VALUE!"))?
+    datetime_check("TIMEVALUE", [.Text("24:30")], .Number(1.0 / 48.0))?
+    for t in ["23:60:00", "23:59:60", "24:00"] { datetime_check("TIMEVALUE", [.Text(t.clone())], .Number(0.0))? }
+    for t in ["", "14:70", "25:00", "2PM", "2 p.m.", "2023-02-29 11:30", "1:2:3.", "1:2:é"] {
+        datetime_check("TIMEVALUE", [.Text(t.clone())], .Error("#VALUE!"))?
+    }
+}
+
+test "DATEVALUE resolves ambiguous month/day order, two digit years, leap days and excess hours" {
+    for t in ["2024-02-29", "29/2/2024", "February-29-24", "29 - feb - 2024", "2024/Feb/29"] {
+        datetime_check("DATEVALUE", [.Text(t.clone())], .Number(45351.0))?
+    }
+    datetime_check("DATEVALUE", [.Text("01/02/23")], .Number(44928.0))?
+    datetime_check("DATEVALUE", [.Text("1-1-29")], .Number(47119.0))?
+    datetime_check("DATEVALUE", [.Text("1-1-30")], .Number(10959.0))?
+    datetime_check("DATEVALUE", [.Text("30-Sept-2020")], .Number(44104.0))?
+    datetime_check("DATEVALUE", [.Text("2026 - 01 - 01 23 : 59 : 60")], .Number(46024.0))?
+    datetime_check("DATEVALUE", [.Text("2026-01-01T48:00:00.1")], .Number(46025.0))?
+    datetime_check("DATEVALUE", [.Text("1899-09-21")], .Number(-100.0))?
+    for t in ["9999-12-31 24:00", "1900-02-29", "31/4/2024", "1/1/1", "NaN", ""] {
+        datetime_check("DATEVALUE", [.Text(t.clone())], .Error("#VALUE!"))?
+    }
+}
+
+test "week numbering respects the first weekday, ISO week year and invalid return types" {
+    datetime_check("WEEKNUM", [.Number(44197.0), .Number(21.0)], .Number(53.0))?
+    datetime_check("ISOWEEKNUM", [.Number(44200.9)], .Number(1.0))?
+    datetime_check("WEEKNUM", [.Number(45298.0), .Number(1.0)], .Number(2.0))?
+    datetime_check("WEEKNUM", [.Number(45298.0), .Number(2.9)], .Number(1.0))?
+    datetime_check("WEEKNUM", [.Text("2024-01-07"), .Number(11.0)], .Number(1.0))?
+    for i in 12..18 { datetime_check("WEEKNUM", [.Number(45298.0), .Number(i.to_f64())], .Number(2.0))? }
+    datetime_check("WEEKNUM", [.Number(44197.0), .Number(3.0)], .Error("#NUM!"))?
+    datetime_check("WEEKNUM", [.Bool(true)], .Error("#VALUE!"))?
+    datetime_check("ISOWEEKNUM", [.Number(-1e15)], .Error("#NUM!"))?
+}
+
+test "DAYS checks the serial bounds before conversion" {
+    datetime_check("DAYS", [.Number(1.0e25), .Number(1.0e24)], .Error("#NUM!"))?
+    datetime_check("DAYS", [.Number(0.0), .Number(-96439723.1)], .Error("#NUM!"))?
+    datetime_check("DAYS", [.Number(2958465.9), .Number(-96439723.0)], .Number(99398188.0))?
+    datetime_check("DAYS", [.Number(-0.0), .Number(0.0)], .Number(0.0))?
+}
+
+test "DATEDIF uses whole months and clamped anniversaries while DAYS floors both serials" {
+    datetime_check("DAYS", [.Number(-0.4), .Number(0.9)], .Number(-1.0))?
+    datetime_check("DAYS", [.Text("2024-03-01"), .Text("2/28/2024")], .Number(2.0))?
+    let units: Vec<(str, f64)> = [("y", 0.0), ("M", 11.0), ("D", 365.0), ("ym", 11.0), ("YD", 0.0), ("MD", 30.0)]
+    for (unit, n) in units {
+        datetime_check("DATEDIF", [.Text("29/2/24"), .Text("2/28/25"), .Text(unit.clone())], .Number(n))?
+    }
+    datetime_check("DATEDIF", [.Number(45322.0), .Number(45352.0), .Text("MD")], .Number(1.0))?
+    datetime_check("DATEDIF", [.Text("10"), .Number(11.0), .Text("D")], .Number(1.0))?
+    datetime_check("DATEDIF", [.Text(" 2024-01-10 "), .Number(45351.0), .Text("D")], .Error("#VALUE!"))?
+    datetime_check("DATEDIF", [.Number(10.0), .Number(9.0), .Text("M")], .Error("#NUM!"))?
+    datetime_check("DATEDIF", [.Number(10.0), .Number(19.0), .Text("W")], .Error("#NUM!"))?
+}
+
+test "DAYS360 and YEARFRAC distinguish February month ends, European dates and actual years" {
+    datetime_check("DAYS360", [.Number(45351.0), .Number(45382.0)], .Number(30.0))?
+    datetime_check("DAYS360", [.Number(45351.0), .Number(45382.0), .Text("TRUE")], .Number(31.0))?
+    datetime_check("DAYS360", [.Number(45351.0), .Number(45716.0)], .Number(358.0))?
+    datetime_check("DAYS360", [.Number(45350.9999999), .Number(45382.0)], .Number(30.0))?
+    datetime_check("DAYS360", [.Number(45351.0), .Number(45382.0), .Text("1")], .Error("#VALUE!"))?
+    datetime_check("DAYS360", [.Number(45351.0), .Number(45382.0), .Text(" TRUE ")], .Error("#VALUE!"))?
+    datetime_check("YEARFRAC", [.Number(45351.0), .Number(45716.0)], .Number(1.0))?
+    datetime_check("YEARFRAC", [.Number(45382.0), .Number(45351.0), .Number(0.0)], .Number(31.0 / 360.0))?
+    datetime_check("YEARFRAC", [.Number(45351.0), .Number(45716.0), .Number(1.0)], .Number(365.0 / 366.0))?
+    datetime_check("YEARFRAC", [.Number(45351.0), .Number(45716.0), .Number(2.0)], .Number(365.0 / 360.0))?
+    datetime_check("YEARFRAC", [.Number(45351.0), .Number(45716.0), .Number(3.0)], .Number(1.0))?
+    datetime_check("YEARFRAC", [.Number(45351.0), .Number(45716.0), .Number(4.0)], .Number(359.0 / 360.0))?
+    datetime_check("YEARFRAC", [.Number(45351.0), .Number(45716.0), .Number(5.0)], .Error("#NUM!"))?
+}
+
+test "workdays count unique holidays, include both ends and skip weekends in both directions" {
+    let monday = scalar_arg(.Number(45292.0))
+    let tuesday = scalar_arg(.Number(45300.0))
+    let holiday = Arg { width: 3, ranged: true, values: [.Number(45296.0), .Number(45296.7), .Number(45297.0)] }
+    datetime_check_args("NETWORKDAYS", [monday.clone(), tuesday.clone(), holiday.clone()], .Number(6.0))?
+    datetime_check_args("NETWORKDAYS", [tuesday.clone(), monday.clone(), holiday.clone()], .Number(-6.0))?
+    datetime_check_args("WORKDAY", [monday.clone(), scalar_arg(.Number(5.0)), holiday.clone()], .Number(45300.0))?
+    datetime_check_args("WORKDAY", [tuesday.clone(), scalar_arg(.Number(-4.1)), holiday.clone()], .Number(45292.0))?
+    datetime_check_args("WORKDAY.INTL", [monday.clone(), scalar_arg(.Number(6.0)), scalar_arg(.Blank), holiday.clone()], .Number(45301.0))?
+    datetime_check("WORKDAY", [.Number(45297.0), .Number(0.0)], .Number(45297.0))?
+    datetime_check("NETWORKDAYS", [.Number(45298.0), .Number(45297.0)], .Number(-0.0))?
+    datetime_check("WORKDAY", [.Number(2958465.0), .Number(1.0)], .Error("#NUM!"))?
+    datetime_check("WORKDAY", [.Number(45292.0), .Number(-1e9)], .Error("#NUM!"))?
+}
+
+test "international business days support every numeric weekend code and seven-day masks" {
+    for i in 1..8 { datetime_check("NETWORKDAYS.INTL", [.Number(45292.0), .Number(45298.0), .Number(i.to_f64())], .Number(5.0))? }
+    for i in 11..18 { datetime_check("NETWORKDAYS.INTL", [.Number(45292.0), .Number(45298.0), .Number(i.to_f64())], .Number(6.0))? }
+    datetime_check("WORKDAY.INTL", [.Number(45296.0), .Number(1.0), .Number(7.0)], .Number(45298.0))?
+    datetime_check("WORKDAY.INTL", [.Number(45296.0), .Number(1.0), .Text("0000000")], .Number(45297.0))?
+    datetime_check("WORKDAY.INTL", [.Number(45292.0), .Number(10.0), .Text("0111111")], .Number(45362.0))?
+    datetime_check("NETWORKDAYS.INTL", [.Number(45292.0), .Number(45298.0), .Text("1111111")], .Number(0.0))?
+    datetime_check("WORKDAY.INTL", [.Number(45292.0), .Number(0.0), .Text("1111111")], .Error("#VALUE!"))?
+    datetime_check("WORKDAY.INTL", [.Number(45292.0), .Number(1.0), .Number(1.5)], .Error("#NUM!"))?
+    datetime_check("NETWORKDAYS.INTL", [.Number(45292.0), .Number(45298.0), .Text("1111211")], .Error("#VALUE!"))?
+    datetime_check("WORKDAY", [.Number(45292.0), .Number(1.0), .Error("#REF!")], .Error("#REF!"))?
+    datetime_check("NETWORKDAYS", [.Blank, .Number(45292.0)], .Error("#N/A"))?
+}
+
+test "business days distinguish omitted arguments from blank cells and holiday ranges" {
+    let address = sample_addr(1, 1)
+    let ref = Mention { first: address, last: address }
+    let blank = Arg { reference: .Some(ref), values: [.Blank] }
+    let one = scalar_arg(.Number(1.0))
+    let monday = scalar_arg(.Number(45292.0))
+    datetime_check_args("WORKDAY", [blank.clone(), one.clone()], .Number(2.0))?
+    datetime_check_args("WORKDAY", [monday.clone(), one.clone(), blank.clone()], .Error("#VALUE!"))?
+    datetime_check_args("WORKDAY.INTL", [monday.clone(), one.clone(), blank.clone()], .Error("#NUM!"))?
+    let range = Arg { ranged: true, reference: .Some(ref), values: [.Blank] }
+    datetime_check_args("WORKDAY", [monday.clone(), one.clone(), range.clone()], .Number(45293.0))?
+}
+
+test "date text and holiday work are bounded independently of calendar length" {
+    let args: Vec<Arg> = [scalar_arg(.Number(45292.0)), scalar_arg(.Number(20.0)), scalar_arg(.Number(45296.0))]
+    let work = SCALAR_OP_LIMIT - 3
+    let elements: u64 = 0
+    assert (try full_datetime("WORKDAY", args, mut work, mut elements)) is .Err(.LimitExceeded(_))
+    work = 0
+    elements = ARRAY_ELEMENT_LIMIT
+    assert (try full_datetime("NETWORKDAYS", args, mut work, mut elements)) is .Err(.LimitExceeded(_))
+    work = SCALAR_OP_LIMIT - 2
+    assert (try full_datetime("DATEVALUE", [scalar_arg(.Text("2000-01-01"))], mut work, mut elements)) is .Err(.LimitExceeded(_))
+}

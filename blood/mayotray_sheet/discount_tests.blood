@@ -1,0 +1,89 @@
+namespace mayotray.sheet
+
+priv fn discount_check(name: str, numbers: Vec<f64>, expected: Value) needs { std.r#test.Asserts } fails { Refusal } {
+    let args: Vec<Arg> = []
+    for n in numbers { args.push(scalar_arg(.Number(n))) }
+    let work: u64 = 0
+    let actual = discount_function(name, args, mut work)?
+    check_scalar(name, actual.values[0], expected)
+}
+
+test "M5 discount, accrual and treasury registration answers match the pinned native bits" {
+    discount_check("ACCRINT", [43800.0, 43983.0, 44000.0, 0.04, 100.0, 2.0], .Number(std.f64.from_bits(0x400182d82d82d82e)))?
+    discount_check("ACCRINTM", [43800.0, 44000.0, 0.04, 100.0], .Number(std.f64.from_bits(0x400182d82d82d82e)))?
+    discount_check("DISC", [44000.0, 45000.0, 95.0, 100.0], .Number(std.f64.from_bits(0x3f92acbddc34e974)))?
+    discount_check("INTRATE", [44000.0, 45000.0, 95.0, 100.0], .Number(std.f64.from_bits(0x3f93a85c1037b254)))?
+    discount_check("PRICEDISC", [44000.0, 45000.0, 0.04, 100.0], .Number(std.f64.from_bits(0x4056422222222222)))?
+    discount_check("PRICEMAT", [44000.0, 45000.0, 43900.0, 0.04, 0.05], .Number(std.f64.from_bits(0x40585d491bf4e6cc)))?
+    discount_check("RECEIVED", [44000.0, 45000.0, 100.0, 0.04], .Number(std.f64.from_bits(0x405c1451a8c81f70)))?
+    discount_check("YIELDDISC", [44000.0, 45000.0, 96.0, 100.0], .Number(std.f64.from_bits(0x3f8f1fe719ad851e)))?
+    discount_check("YIELDMAT", [44000.0, 45000.0, 43900.0, 0.04, 96.0], .Number(std.f64.from_bits(0x3facc9b7a2088e9b)))?
+    discount_check("TBILLEQ", [44000.0, 44180.0, 0.04], .Number(std.f64.from_bits(0x3fa5302e709de54c)))?
+    discount_check("TBILLPRICE", [44000.0, 44180.0, 0.04], .Number(98.0))?
+    discount_check("TBILLYIELD", [44000.0, 44180.0, 96.0], .Number(std.f64.from_bits(0x3fb5555555555555)))?
+}
+
+test "discount fractions distinguish actual years, February ends and European 30/360" {
+    discount_check("ACCRINTM", [43800.0, 44000.0, 0.04], .Number(std.f64.from_bits(0x4035e38e38e38e3a)))?
+    discount_check("ACCRINTM", [43800.0, 44000.0, 0.04, 100.0, 1.0], .Number(std.f64.from_bits(0x40017c80b30f6353)))?
+    discount_check("ACCRINTM", [44000.0, 44365.0, 1.0, 1.0, 1.0], .Number(1.0))?
+    discount_check("ACCRINTM", [44000.0, 45000.0, 1.0, 1.0, 1.0], .Number(std.f64.from_bits(0x4005e71e50407b5b)))?
+    discount_check("ACCRINTM", [43800.0, 44000.0, 0.04, 100.0, 2.0], .Number(std.f64.from_bits(0x4001c71c71c71c72)))?
+    discount_check("ACCRINTM", [43800.0, 44000.0, 0.04, 100.0, 3.0], .Number(std.f64.from_bits(0x400188c46231188c)))?
+    discount_check("ACCRINTM", [43890.0, 44255.0, 1.0, 360.0, 0.0], .Number(360.0))?
+    discount_check("ACCRINTM", [43890.0, 44255.0, 1.0, 360.0, 4.0], .Number(359.0))?
+    discount_check("ACCRINTM", [43859.0, 43861.0, 1.0, 360.0, 0.0], .Number(2.0))?
+    discount_check("ACCRINTM", [43859.0, 43861.0, 1.0, 360.0, 4.0], .Number(1.0))?
+    discount_check("PRICEMAT", [44000.0, 45000.0, 43900.0, 0.04, 0.05, 1.0], .Number(std.f64.from_bits(0x40585dbf384773ad)))?
+    discount_check("YIELDMAT", [44000.0, 45000.0, 43900.0, 0.04, 96.0, 1.0], .Number(std.f64.from_bits(0x3facd0354691dd47)))?
+}
+
+test "ACCRINT uses coupon boundaries, clipped months and its calculation method" {
+    discount_check("ACCRINT", [43800.0, 44166.0, 44000.0, 0.04, 100.0, 2.0, 2.0, 0.0], .Number(std.f64.from_bits(0x3fc82d82d82d82d8)))?
+    discount_check("ACCRINT", [43800.0, 44166.0, 44000.0, 0.04, 100.0, 2.0, 2.0, 1.0], .Number(std.f64.from_bits(0x400182d82d82d82e)))?
+    discount_check("ACCRINT", [43800.0, 43983.0, 44600.0, 0.04, 100.0, 2.0, 1.0], .Number(std.f64.from_bits(0x402182192e29f79b)))?
+    discount_check("ACCRINT", [43800.0, 43983.0, 44600.0, 0.04, 100.0, 2.0, 3.0], .Number(std.f64.from_bits(0x40218327fa639832)))?
+    discount_check("ACCRINT", [42808.0, 42977.0, 43670.0, 1.0, 4.0, 4.0, 0.0, 1.0], .Number(std.f64.from_bits(0x4022ed1f8c274e18)))?
+    discount_check("ACCRINT", [43240.0, 43890.0, 43891.0, 1.0, 4.0, 4.0, 4.0, 0.0], .Number(std.f64.from_bits(0x3ff1eaba7f226174)))?
+}
+
+test "bills use raw fractional days and a separate long-term equivalent yield" {
+    discount_check("TBILLEQ", [44000.0, 44183.0, 0.04], .Number(std.f64.from_bits(0x3fa531b85ccf5dc1)))?
+    discount_check("TBILLEQ", [44000.0, 44365.0, 0.04], .Number(std.f64.from_bits(0x3fa56b0c9a2ae1a6)))?
+    discount_check("TBILLEQ", [43831.0, 44197.0, 0.04], .Number(std.f64.from_bits(0x3fa57a8c16798ddb)))?
+    discount_check("TBILLPRICE", [44000.3, 44180.0, 0.04], .Number(std.f64.from_bits(0x405880369d0369d2)))?
+    discount_check("TBILLYIELD", [44000.0, 44180.7, 102.7], .Number(std.f64.from_bits(0xbfaad11c8b121a5a)))?
+    discount_check("TBILLPRICE", [44000.0, 44000.0, 0.04], .Number(100.0))?
+    discount_check("TBILLYIELD", [44000.0, 44000.0, 96.0], .Error("#NUM!"))?
+    discount_check("TBILLEQ", [44000.0, 44180.0, 2.0], .Error("#DIV/0!"))?
+    discount_check("TBILLPRICE", [44000.0, 44366.0, 0.04], .Error("#NUM!"))?
+}
+
+test "discount argument and domain errors do not trap or hide input errors" {
+    discount_check("ACCRINT", [43800.0, 43983.0, 44000.0, 0.04, 100.0], .Error("#ERROR!"))?
+    discount_check("ACCRINT", [43800.0, 43983.0, 44000.0, 0.04, 100.0, 3.0], .Error("#NUM!"))?
+    discount_check("ACCRINTM", [44000.0, 44000.9, 0.04], .Error("#NUM!"))?
+    discount_check("DISC", [-1e16, 45000.0, 95.0, 100.0], .Error("#NUM!"))?
+    discount_check("DISC", [43860.0, 43861.0, 95.0, 100.0], .Error("#DIV/0!"))?
+    discount_check("INTRATE", [44000.0, 45000.0, 95.0, 100.0, 5.0], .Error("#NUM!"))?
+    discount_check("RECEIVED", [44000.0, 44360.0, 100.0, 1.0, 2.0], .Error("#NUM!"))?
+    discount_check("PRICEDISC", [44000.0, 45000.0, 0.9, 100.0], .Number(std.f64.from_bits(0xc062580000000001)))?
+    discount_check("PRICEMAT", [44000.0, 45000.0, 44000.0, 0.04, 0.05], .Error("#NUM!"))?
+    discount_check("YIELDMAT", [44000.0, 45000.0, 43900.0, 0.04, 0.0], .Error("#NUM!"))?
+    let work: u64 = 0
+    let args: Vec<Arg> = [scalar_arg(.Text("2020-06-18")), scalar_arg(.Text("3/15/2023")), scalar_arg(.Text("95")), scalar_arg(.Number(100.0))]
+    check_scalar("DISC", discount_function("DISC", args, mut work)?.values[0], .Number(std.f64.from_bits(0x3f92acbddc34e974)))
+    args[0] = scalar_arg(.Bool(true))
+    check_scalar("DISC", discount_function("DISC", args, mut work)?.values[0], .Error("#VALUE!"))
+    args[0] = scalar_arg(.Error("#N/A"))
+    check_scalar("DISC", discount_function("DISC", args, mut work)?.values[0], .Error("#N/A"))
+}
+
+test "ACCRINT charges its coupon walk against the caller's work limit" {
+    let work = SCALAR_OP_LIMIT - 6
+    let args: Vec<Arg> = [
+        scalar_arg(.Number(43800.0)), scalar_arg(.Number(43983.0)), scalar_arg(.Number(45000.0)),
+        scalar_arg(.Number(0.04)), scalar_arg(.Number(100.0)), scalar_arg(.Number(4.0))
+    ]
+    assert (try discount_function("ACCRINT", args, mut work)) is .Err(.LimitExceeded { .. })
+}

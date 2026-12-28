@@ -1,0 +1,117 @@
+namespace mayotray.sheet
+
+priv fn flows_range(move values: Vec<Value>) -> Arg {
+    Arg { height: values.len(), values, ranged: true }
+}
+
+priv fn flows_expect(name: str, args: Vec<Arg>, expected: Value) needs { std.r#test.Asserts } fails { Refusal } {
+    let work: u64 = 0
+    let answer = flows_function(name, args, mut work)?
+    assert answer.values.len() == 1 && !answer.ranged
+    check_scalar(name, answer.values[0], expected)
+}
+
+test "M5 periodic returns and reinvestment preserve binary64 order" {
+    let cash = flows_range([.Number(-90.0), .Number(35.0), .Number(150.0)])
+    let updated = flows_range([.Number(-90.0), .Number(36.0), .Number(150.0)])
+    let finance = scalar_arg(.Number(0.1))
+    let reinvest = scalar_arg(.Number(0.12))
+    flows_expect("IRR", [cash.clone()], .Number(std.f64.from_bits(0x3fdffffffffffffe)))?
+    flows_expect("IRR", [updated.clone()], .Number(std.f64.from_bits(0x3fe034624ce046cc)))?
+    flows_expect("MIRR", [cash, finance.clone(), reinvest.clone()], .Number(std.f64.from_bits(0x3fdccb3b0891ab20)))?
+    flows_expect("MIRR", [updated, finance, reinvest], .Number(std.f64.from_bits(0x3fdd1170357c051c)))?
+    let series = flows_range([.Number(-100.0), .Number(30.0), .Number(40.0), .Number(50.0), .Number(10.0)])
+    flows_expect("IRR", [series], .Number(std.f64.from_bits(0x3fbf84decbb27d37)))?
+    let project = flows_range([.Number(-100.0), .Number(20.0), .Number(90.0)])
+    flows_expect("MIRR", [project, scalar_arg(.Number(0.1)), scalar_arg(.Number(0.05))], .Number(std.f64.from_bits(0x3fab6cebbe18b000)))?
+    let funded = flows_range([.Number(-50.0), .Number(30.0), .Number(-40.0), .Number(100.0), .Number(35.0)])
+    flows_expect("MIRR", [funded, scalar_arg(.Number(0.07)), scalar_arg(.Number(0.09))], .Number(std.f64.from_bits(0x3fcb0ba8ef0b67b0)))?
+}
+
+test "M5 dated returns use 365 day years and native power rounding" {
+    let cash = flows_range([.Number(-90.0), .Number(35.0), .Number(150.0)])
+    let updated = flows_range([.Number(-90.0), .Number(36.0), .Number(150.0)])
+    let dates = flows_range([.Number(44000.0), .Number(44180.0), .Number(44360.0)])
+    let rate = scalar_arg(.Number(0.04))
+    flows_expect("XNPV", [rate.clone(), cash.clone(), dates.clone()], .Number(std.f64.from_bits(0x405628d221d797a2)))?
+    flows_expect("XNPV", [rate, updated.clone(), dates.clone()], .Number(std.f64.from_bits(0x40566798484c23c6)))?
+    flows_expect("XIRR", [cash, dates.clone()], .Number(std.f64.from_bits(0x3ff46862c45bc610)))?
+    flows_expect("XIRR", [updated, dates.clone()], .Number(std.f64.from_bits(0x3ff4b921ca2a19a5)))?
+    let irregular = flows_range([.Number(-1000.0), .Number(300.0), .Number(400.0), .Number(500.0)])
+    let payments = flows_range([.Number(45000.0), .Number(45200.0), .Number(45400.0), .Number(45700.0)])
+    flows_expect("XIRR", [irregular, payments], .Number(std.f64.from_bits(0x3fc39ca6daf49578)))?
+}
+
+test "M5 generated inputs preserve negative XIRR and XNPV after edits" {
+    let dates = flows_range([.Number(44000.0), .Number(44180.0), .Number(44360.0)])
+    let loss = flows_range([.Number(-425.0), .Number(12.0), .Number(150.0)])
+    let edited = flows_range([.Number(-425.0), .Number(13.0), .Number(150.0)])
+    flows_expect("XIRR", [loss, dates.clone()], .Number(std.f64.from_bits(0xbfe4518e127db0a0)))?
+    flows_expect("XIRR", [edited, dates.clone()], .Number(std.f64.from_bits(0xbfe44586af5580b4)))?
+    let cash = flows_range([.Number(-134.0), .Number(14.0), .Number(150.0)])
+    let updated = flows_range([.Number(-134.0), .Number(15.0), .Number(150.0)])
+    let rate = scalar_arg(.Number(0.04))
+    flows_expect("XNPV", [rate.clone(), cash, dates.clone()], .Number(std.f64.from_bits(0x40380a43e9206240)))?
+    flows_expect("XNPV", [rate, updated, dates], .Number(std.f64.from_bits(0x4039055c82f292d4)))?
+}
+
+test "cash flows ignore nonnumeric schedule entries but keep zeros and errors" {
+    let principal = scalar_arg(.Number(100.0))
+    let schedule = flows_range([.Number(0.02), .Number(0.03)])
+    flows_expect("FVSCHEDULE", [principal.clone(), schedule], .Number(std.f64.from_bits(0x405a43d70a3d70a4)))?
+    let mixed = flows_range([.Number(-1.0), .Bool(true), .Text("2"), .Blank, .Number(2.0)])
+    let zero = scalar_arg(.Number(0.0))
+    flows_expect("IRR", [mixed.clone()], .Number(std.f64.from_bits(0x3fefffffffffffff)))?
+    flows_expect("MIRR", [mixed, zero.clone(), zero.clone()], .Number(1.0))?
+    let skipped = flows_range([.Number(1.0), .Text("2"), .Bool(true), .Blank, .Number(3.0)])
+    flows_expect("FVSCHEDULE", [principal.clone(), skipped], .Number(800.0))?
+    let error = flows_range([.Number(-1.0), .Error("#N/A"), .Error("#REF!")])
+    flows_expect("FVSCHEDULE", [principal, error.clone()], .Error("#N/A"))?
+    flows_expect("IRR", [error.clone(), scalar_arg(.Error("#REF!"))], .Error("#N/A"))?
+    flows_expect("MIRR", [error, zero.clone(), zero], .Error("#N/A"))?
+}
+
+test "return solver handles missing signs, fallback, and explicit guesses" {
+    let zero = scalar_arg(.Number(0.0))
+    let positive = flows_range([.Number(1.0), .Number(2.0)])
+    flows_expect("IRR", [positive.clone()], .Error("#NUM!"))?
+    flows_expect("MIRR", [positive, zero.clone(), zero.clone()], .Error("#DIV/0!"))?
+    let losses = flows_range([.Number(-1.0), .Number(-2.0)])
+    flows_expect("MIRR", [losses, zero.clone(), zero], .Number(-1.0))?
+    let no_root = flows_range([.Number(-1.0), .Number(1.0), .Number(-1.0)])
+    flows_expect("IRR", [no_root], .Error("#NUM!"))?
+    let cash = flows_range([.Number(-100.0), .Number(50.0), .Number(60.0)])
+    flows_expect("IRR", [cash.clone(), scalar_arg(.Number(-1.0))], .Error("#VALUE!"))?
+    flows_expect("IRR", [cash.clone(), scalar_arg(.Number(1.0))], .Number(std.f64.from_bits(0x3fb05e7077b509c9)))?
+    flows_expect("IRR", [cash, scalar_arg(.Blank)], .Number(std.f64.from_bits(0x3fb05e7077e28d99)))?
+    flows_expect("IRR", [], .Error("#ERROR!"))?
+}
+
+test "dated ranges distinguish blank, nonnumeric, mismatched and invalid dates" {
+    let rate = scalar_arg(.Number(1.0))
+    let dates = flows_range([.Number(1.8), .Number(366.1)])
+    let cash = flows_range([.Number(-100.0), .Number(250.0)])
+    flows_expect("XNPV", [rate.clone(), cash.clone(), dates.clone()], .Number(25.0))?
+    flows_expect("XNPV", [scalar_arg(.Number(0.0)), cash.clone(), dates.clone()], .Error("#NUM!"))?
+    let text = flows_range([.Number(-100.0), .Text("250")])
+    flows_expect("XNPV", [rate.clone(), text.clone(), dates.clone()], .Error("#NUM!"))?
+    flows_expect("XIRR", [text, dates.clone()], .Error("#VALUE!"))?
+    flows_expect("XIRR", [rate.clone(), dates], .Error("#VALUE!"))?
+    let earlier = flows_range([.Number(2.0), .Number(1.0)])
+    flows_expect("XIRR", [cash.clone(), earlier], .Error("#NUM!"))?
+    let later = flows_range([.Number(2.0), .Number(2958466.0)])
+    flows_expect("XNPV", [rate, cash.clone(), later], .Error("#NUM!"))?
+    let distant = flows_range([.Number(0.0), .Number(36500.0)])
+    flows_expect("XIRR", [cash.clone(), distant], .Error("#NUM!"))?
+    flows_expect("XIRR", [cash, flows_range([.Number(1.0)])], .Error("#NUM!"))?
+    let sparse = flows_range([.Number(-1.0), .Blank, .Number(2.0)])
+    let annual = flows_range([.Number(1.0), .Number(366.0), .Number(731.0)])
+    flows_expect("XIRR", [sparse, annual], .Number(std.f64.from_bits(0x3fda827999fcef34)))?
+}
+
+test "return solver charges each discount pass against the scalar limit" {
+    let cash = flows_range([.Number(-100.0), .Number(50.0), .Number(60.0)])
+    let work = SCALAR_OP_LIMIT - 14
+    let result = try flows_function("IRR", [cash], mut work)
+    assert result is .Err(.LimitExceeded(.None))
+}

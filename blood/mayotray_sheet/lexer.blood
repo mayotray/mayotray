@@ -1,0 +1,196 @@
+namespace mayotray.sheet
+
+@derive(Copy)
+priv enum SyntaxIssue { Malformed, Depth, Limit }
+
+priv enum Lexeme {
+    Word(str)
+    Decimal(str)
+    Text(str)
+    Error(str)
+    Sheet(str)
+    Call(str)
+    Local(str)
+    LocalCall(str)
+    Op(str)
+    Invalid
+}
+
+priv const FORMULA_ERRORS: [str; 12] = [
+    "#REF!", "#NAME?", "#VALUE!", "#DIV/0!", "#N/A", "#NUM!",
+    "#ERROR!", "#N/IMPL!", "#SPILL!", "#CALC!", "#CIRC!", "#NULL!",
+]
+
+priv fn error_prefix(text: str, at: u64) -> Option<str> {
+    for code in FORMULA_ERRORS {
+        let end = at + code.len()
+        if end <= text.len() && text.is_char_boundary(end)
+            && std.text.eq_ignore_ascii_case(text[at..end], code) {
+            return .Some(code.clone())
+        }
+    }
+    .None
+}
+
+priv fn formula_text(move text: str) -> Value fails { SyntaxIssue } {
+    if text.len() > TEXT_SCALAR_LIMIT && text.char_count() > TEXT_SCALAR_LIMIT { fail .Limit }
+    .Text(text)
+}
+
+priv fn formula_number(text: str) -> Value fails { SyntaxIssue } {
+    let value = std.num.parse_f64(text) catch { _ => fail .Malformed }
+    if value.is_finite() { .Number(value) } else { .Error("#NUM!") }
+}
+
+priv fn skip_formula_space(input: str, start: u64) -> u64 {
+    let at = start
+    while at < input.len() {
+        let b = input.byte(at)
+        if b < 128 {
+            if b != 11 && !std.text.is_ascii_space(b) { break }
+            at += 1
+        } else {
+            let ch = std.text.decode_char(input, at)
+            if !std.text.is_whitespace(ch.c) { break }
+            at += ch.len
+        }
+    }
+    at
+}
+
+priv fn decimal_end(input: str, start: u64) -> u64 {
+    let at = start
+    while at < input.len() && std.text.is_ascii_digit(input.byte(at)) { at += 1 }
+    if at < input.len() && input.byte(at) == '.' {
+        at += 1
+        while at < input.len() && std.text.is_ascii_digit(input.byte(at)) { at += 1 }
+        if at == start + 1 { return start }
+    }
+    if at > start && at < input.len() && std.text.ascii_upper(input.byte(at)) == 'E' {
+        let exponent = at + 1
+        if exponent < input.len() && (input.byte(exponent) == '+' || input.byte(exponent) == '-') {
+            exponent += 1
+        }
+        if exponent < input.len() && std.text.is_ascii_digit(input.byte(exponent)) {
+            at = exponent + 1
+            while at < input.len() && std.text.is_ascii_digit(input.byte(at)) { at += 1 }
+        }
+    }
+    at
+}
+
+priv fn cell_literal(input: str) -> Option<Value> fails { SyntaxIssue } {
+    if input.is_empty() { return .Some(.Blank) }
+    if input.starts_with("=") { return .None }
+    if input.starts_with("'") {
+        return .Some(formula_text(input[1..].clone())?)
+    }
+    let text = input.trim_view()
+    let signed = text.starts_with("+") || text.starts_with("-")
+    let start: u64 = if signed { 1 } else { 0 }
+    if text.len() > start && decimal_end(text, start) == text.len() {
+        return .Some(formula_number(text)?)
+    }
+    if input.starts_with("+") || input.starts_with("-") { return .None }
+    if std.text.eq_ignore_ascii_case(text, "TRUE") { return .Some(.Bool(true)) }
+    if std.text.eq_ignore_ascii_case(text, "FALSE") { return .Some(.Bool(false)) }
+    if text.starts_with("#") && error_prefix(text, 0) is .Some(code) && code.len() == text.len() {
+        return .Some(.Error(code.clone()))
+    }
+    .Some(formula_text(input.clone())?)
+}
+
+priv fn call_spelling(name: str) -> str {
+    let upper = std.text.upper(name)
+    if upper.starts_with("_XLFN._XLWS.") { return upper[12..].clone() }
+    if upper.starts_with("_XLFN.") { return upper[6..].clone() }
+    upper
+}
+
+priv fn formula_quoted(input: str, mut at: u64, quote: u8) -> Lexeme {
+    at += 1
+    let start = at
+    let text: str = ""
+    while at < input.len() {
+        if input.byte(at) != quote {
+            at += 1
+            continue
+        }
+        text.push(input[start..at])
+        at += 1
+        if at < input.len() && input.byte(at) == quote {
+            start = at
+            at += 1
+            continue
+        }
+        if quote == '"' { return .Text(text) }
+        at = skip_formula_space(input, at)
+        if at < input.len() && input.byte(at) == '!' {
+            at += 1
+            return .Sheet(text)
+        }
+        return .Invalid
+    }
+    .Invalid
+}
+
+priv fn formula_word_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '$' || b == '\\' || b >= 128
+}
+
+priv fn formula_token(input: str, mut at: u64) -> Lexeme {
+    let start = at
+    let b = input.byte(at)
+    if b == '"' || b == '\'' { return formula_quoted(input, mut at, b) }
+    if b == '#' && error_prefix(input, at) is .Some(code) {
+        at += code.len()
+        return .Error(code.clone())
+    }
+    if std.text.is_ascii_digit(b) || b == '.' {
+        let end = decimal_end(input, at)
+        if end > at {
+            at = end
+            return .Decimal(input[start..at].clone())
+        }
+    }
+    if formula_word_byte(b) {
+        while at < input.len() && formula_word_byte(input.byte(at)) {
+            if input.byte(at) < 128 {
+                at += 1
+            } else {
+                let ch = std.text.decode_char(input, at)
+                if std.text.is_whitespace(ch.c) { break }
+                at += ch.len
+            }
+        }
+        let word: view str = input[start..at]
+        at = skip_formula_space(input, at)
+        if at < input.len() && input.byte(at) == '!' {
+            at += 1
+            return .Sheet(word.to_owned())
+        }
+        if at < input.len() && input.byte(at) == '(' && !word.contains("$") {
+            at += 1
+            return .Call(call_spelling(word.to_owned()))
+        }
+        return .Word(std.text.upper(word))
+    }
+    at += 1
+    if at < input.len() && (b == '<' || b == '>') {
+        let next = input.byte(at)
+        if next == '=' || (b == '<' && next == '>') { at += 1 }
+    }
+    .Op(input[start..at].clone())
+}
+
+priv fn formula_tokens(input: str) -> Vec<Lexeme> fails { SyntaxIssue } {
+    let tokens: Vec<Lexeme> = []
+    let at: u64 = if input.starts_with("=") { 1 } else { 0 }
+    while at < input.len() {
+        at = skip_formula_space(input, at)
+        if at == input.len() { break }
+        if tokens.len() >= FORMULA_NODE_LIMIT { fail .Limit }
+        tokens.push(formula_token(input, mut at))
+    }
+    tokens
+}

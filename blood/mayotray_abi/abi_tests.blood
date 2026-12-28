@@ -1,0 +1,46 @@
+namespace mayotray.abi
+
+test "ABI version starts at 1" {
+    assert VERSION == 1
+}
+
+test "write does not modify a short buffer and returns byte counts" {
+    let short: [u8; 1] = [42]
+    assert write("é", mut short) == 2
+    assert short[0] == 42
+    let exact: [u8; 2] = [0, 0]
+    assert write("é", mut exact) == 2
+    assert exact[0] == 195
+    assert exact[1] == 169
+}
+
+test "oversized replies become a small refusal before touching output" {
+    let bytes: [u8; 80] = [255; 80]
+    let limit = r#"{"code":"LimitExceeded","details":{},"ok":false,"v":1}"#
+    let n = write(std.text.repeat("x", FRAME_LIMIT + 1), mut bytes)
+    assert n.to_u64() == limit.len()
+    assert std.bytes.eq(bytes[0..limit.len()], limit)
+    assert bytes[limit.len()] == 255
+}
+
+priv fn sample_dispatch(input: [u8]) -> str {
+    if std.bytes.eq(input, r#"{"v":1,"op":"info"}"#) { return r#"{"ok":true,"v":1,"value":{"schema":2}}"# }
+    if std.bytes.eq(input, r#"{"op":"read","v":1}"#) { return r#"{"ok":true,"v":1,"value":42}"# }
+    r#"{"code":"InvalidRequest","details":{},"ok":false,"v":1}"#
+}
+
+priv fn sample_info() -> Info {
+    Info { kit: "example", schema: 2, capabilities: ["read"] }
+}
+
+test "run augments accepted info and forwards domain replies unchanged" {
+    let bytes: [u8; 128] = [255; 128]
+    let discover = r#"{"ok":true,"v":1,"value":{"abi":1,"capabilities":["read"],"hooks":[],"kit":"example","schema":2}}"#
+    let discovered = run(b"{\"v\":1,\"op\":\"info\"}", mut bytes, sample_dispatch, sample_info).to_u64()
+    assert std.bytes.eq(bytes[0..discovered], discover)
+    assert bytes[discovered] == 255
+    let read = run(b"{\"op\":\"read\",\"v\":1}", mut bytes, sample_dispatch, sample_info).to_u64()
+    assert std.bytes.eq(bytes[0..read], r#"{"ok":true,"v":1,"value":42}"#)
+    let refused = run(b"{\"op\":\"info\",\"v\":1,\"extra\":0}", mut bytes, sample_dispatch, sample_info).to_u64()
+    assert std.bytes.eq(bytes[0..refused], r#"{"code":"InvalidRequest","details":{},"ok":false,"v":1}"#)
+}

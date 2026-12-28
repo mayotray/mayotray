@@ -1,0 +1,61 @@
+namespace mayotray.sheet
+
+test "regular expressions match anchored alternatives, character classes and counted groups" {
+    strings_expect("REGEXTEST", [.Text("abc123"), .Text(r"^[a-z]+$")], .Bool(false))?
+    strings_expect("REGEXTEST", [.Text("abc123"), .Text(r"^[a-z0-9]+$")], .Bool(true))?
+    strings_expect("REGEXTEST", [.Text("!AbBAbB."), .Text(r"(?i)\b(a(b|c){2}){2}\b")], .Bool(true))?
+    strings_expect("REGEXTEST", [.Text("42"), .Text(r"^[^a-z]{1,2}$")], .Bool(true))?
+    strings_expect("REGEXTEST", [.Text("a\nb"), .Text(r"(?m)^b$")], .Bool(true))?
+    strings_expect("REGEXTEST", [.Text("a\nb"), .Text("a.b")], .Bool(false))?
+    strings_expect("REGEXTEST", [.Text("a\nb"), .Text("(?s)a.b")], .Bool(true))?
+    strings_expect("REGEXTEST", [.Text("a😀b"), .Text(r"a\x{1F600}b")], .Bool(true))?
+    strings_expect("REGEXTEST", [.Text("a 11"), .Text(r"(?x) [[:alpha:]] \s [[:digit:]]+")], .Bool(true))?
+    strings_expect("REGEXTEST", [.Text("a 11"), .Text(r"\<1+\>")], .Bool(true))?
+    strings_expect("REGEXTEST", [.Text("élan"), .Text(r"(?i)^É")], .Bool(true))?
+    strings_expect("REGEXTEST", [.Text("élan"), .Text(r"^[[:alpha:]]+$")], .Bool(false))?
+    strings_expect("REGEXTEST", [.Text("東京"), .Text(r"^\b\w+\b$")], .Bool(true))?
+    strings_expect("REGEXEXTRACT", [.Text("x ٣٤"), .Text(r"\s(\d+)")], .Text("٣٤"))?
+    strings_expect("REGEXREPLACE", [.Text("Été élève"), .Text(r"(?i)\bé"), .Text("X")], .Text("Xté Xlève"))?
+    for pattern in ["[", "(", "a)", "[x-a]", "*", "a{3,2}", "(?=a)", r"\1", "\\"] {
+        strings_expect("REGEXTEST", [.Text("test"), .Text(pattern.clone())], .Error("#VALUE!"))?
+    }
+}
+
+test "regular expression first capture, greedy, lazy, and horizontal all-match returns" {
+    strings_expect("REGEXEXTRACT", [.Text("2024-01-15"), .Text(r"(\d{4})-\d{2}-\d{2}")], .Text("2024"))?
+    strings_expect("REGEXEXTRACT", [.Text("a=b=c"), .Text("(.+)=")], .Text("a=b"))?
+    strings_expect("REGEXEXTRACT", [.Text("a=b=c"), .Text("(.+?)=")], .Text("a"))?
+    strings_expect("REGEXEXTRACT", [.Text("hello"), .Text("[0-9]+")], .Error("#N/A"))?
+    strings_expect("REGEXEXTRACT", [.Text("xyz"), .Text("(a)?x")], .Text(""))?
+    strings_expect("REGEXEXTRACT", [.Text("x123x"), .Text(r"(?:x)(\d+)x")], .Text("123"))?
+    strings_expect("REGEXEXTRACT", [.Text("Hello"), .Text("Hel|Hello")], .Text("Hel"))?
+    strings_expect("REGEXEXTRACT", [.Text("Hello"), .Text("Hello|Hel")], .Text("Hello"))?
+    let work: u64 = 0
+    let elements: u64 = 0
+    let all = full_strings("REGEXEXTRACT", [scalar_arg(.Text("LonelyPlanet")), scalar_arg(.Text("([A-Z])[a-z]+")),
+        scalar_arg(.Number(1.0))], mut work, mut elements)?
+    assert all.ranged && all.width == 2 && all.height == 1 && elements == 2
+    check_scalar("first", all.values[0], .Text("Lonely"))
+    check_scalar("second", all.values[1], .Text("Planet"))
+}
+
+test "regex replacement references numbered and named groups and advances past empty matches" {
+    strings_expect("REGEXREPLACE", [.Text("abc 123 def 456"), .Text(r"\d+"), .Text("N")], .Text("abc N def N"))?
+    strings_expect("REGEXREPLACE", [.Text("abc 123"), .Text(r"(\w+)\s+(\d+)"), .Text(r"$2=$1")], .Text("123=abc"))?
+    strings_expect("REGEXREPLACE", [.Text("abc"), .Text("(?P<key>ab)"), .Text(r"$$${key}:$0")], .Text(r"$ab:abc"))?
+    strings_expect("REGEXREPLACE", [.Text("😀a"), .Text(""), .Text("-")], .Text("-😀-a-"))?
+    strings_expect("REGEXREPLACE", [.Text("aaaa"), .Text("a*"), .Text("b")], .Text("b"))?
+    strings_expect("REGEXREPLACE", [.Text("abc"), .Text("z"), .Text("x")], .Text("abc"))?
+}
+
+test "text spills, costly patterns and replacement expansion respect evaluator budgets" {
+    let work: u64 = 0
+    let elements = ARRAY_ELEMENT_LIMIT - 1
+    let split = try full_strings("TEXTSPLIT", [scalar_arg(.Text("a,b")), scalar_arg(.Text(","))], mut work, mut elements)
+    assert split is .Err(.LimitExceeded(_))
+    let repeat = try strings_regex_test("abc", "(a{32000}){32000}", mut work)
+    assert repeat is .Err(.LimitExceeded(_))
+    let expanded = try full_strings("REGEXREPLACE", [scalar_arg(.Text("ab")), scalar_arg(.Text(".")),
+        scalar_arg(.Text(std.text.repeat("x", 16384)))], mut work, mut elements)
+    assert expanded is .Err(.LimitExceeded(_))
+}

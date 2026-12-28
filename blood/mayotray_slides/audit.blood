@@ -1,0 +1,168 @@
+namespace mayotray.slides
+
+priv struct Review {
+    findings: Vec<Finding> = []
+    slot_bytes: u64 = 0
+}
+
+priv fn Review.report(mut review: Review, code: str, location: str, detail: str) fails { Refusal } {
+    if review.findings.len() >= 8192 { fail .LimitExceeded }
+    review.findings.push(Finding { code: code.clone(), location: location.clone(), detail: detail.clone() })
+}
+
+priv fn unique_id(mut review: Review, mut seen: Set<str>, id: str, location: str) fails { Refusal } {
+    if !seen.insert(id.clone()) { review.report("duplicate_id", location, id)? }
+}
+
+priv fn audit_token(mut review: Review, state: Snapshot, raw: str, kind: TokenKind, at: str) fails { Refusal } {
+    if !raw.starts_with("@") { return }
+    for token in state.deck.theme {
+        if token.kind == kind && token.key == raw[1..raw.len()] { return }
+    }
+    review.report("missing_theme_token", at, raw)?
+}
+
+priv fn audit_bounds(mut review: Review, deck: Deck, b: Bounds, at: str) fails { Refusal } {
+    if b.width <= 0 || b.height <= 0 {
+        review.report("invalid_dimensions", at, "${b.width} x ${b.height} EMU")?
+    }
+    if b.x < 0 || b.y < 0 || b.x > deck.width || b.y > deck.height ||
+        b.x + b.width > deck.width || b.y + b.height > deck.height {
+        review.report("off_canvas", at, "Bounds extend beyond the slide")?
+    }
+}
+
+priv fn audit_templates(mut review: Review, state: Snapshot) fails { Refusal } {
+    let keys: Set<str> = Set.new()
+    for token in state.deck.theme {
+        unique_id(mut review, mut keys, token.key, "theme/${token.key}")?
+    }
+    let masters: Set<str> = Set.new()
+    for master in state.deck.masters {
+        let at = "masters/${master.id}"
+        unique_id(mut review, mut masters, master.id, at)?
+        audit_token(mut review, state, master.background, .Color, at)?
+    }
+    let layouts: Set<str> = Set.new()
+    for layout in state.deck.layouts {
+        let at = "layouts/${layout.id}"
+        unique_id(mut review, mut layouts, layout.id, at)?
+        if !masters.contains(layout.master_id) { review.report("missing_master", at, layout.master_id)? }
+        let ids: Set<str> = Set.new()
+        for p in layout.placeholders {
+            let path = "$at/placeholders/${p.id}"
+            unique_id(mut review, mut ids, p.id, path)?
+            audit_bounds(mut review, state.deck, p.bounds, path)?
+        }
+    }
+}
+
+priv fn audit_text_fit(mut review: Review, state: Snapshot, runs: Vec<Run>, b: Bounds, at: str) fails { Refusal } {
+    for run in runs {
+        audit_token(mut review, state, run.color, .Color, at)?
+        audit_token(mut review, state, run.font, .Font, at)?
+        audit_token(mut review, state, run.size, .Size, at)?
+    }
+    if b.width <= 0 || b.height <= 0 { return }
+    for line in text_lines(state, runs)? {
+        if line.width > b.width || line.baseline > b.height {
+            review.report("text_overflow", at, "Estimated text extent exceeds bounds")?
+            return
+        }
+    }
+}
+
+priv fn audit_slot(mut review: Review, state: Snapshot, key: str, asset: bool, b: Bounds, at: str) fails { Refusal } {
+    let missing = if asset { "missing_asset" } else { "unresolved_slot" }
+    let .Some(value) = slot_value(state, key) else {
+        review.report(missing, at, key)?
+        return
+    }
+    if value is .Text { value: text } {
+        review.slot_bytes += text.len()
+        if review.slot_bytes > 2097152 { fail .LimitExceeded }
+    }
+    if value is .ErrorCode { value: code } {
+        review.report("slot_error", at, "$key: $code")?
+    } else if asset {
+        if !(value is .Text { .. }) || scalar_text(value).trim().is_empty() { review.report(missing, at, key)? }
+    } else if !(value is .Blank) {
+        audit_text_fit(mut review, state, [Run { text: scalar_text(value) }], b, at)?
+    }
+}
+
+priv fn audit_content(mut review: Review, state: Snapshot, content: Content, b: Bounds, at: str) fails { Refusal } {
+    match content {
+        .TextBox { runs, .. } => audit_text_fit(mut review, state, runs, b, at)?
+        .Shape { paint, .. } => {
+            audit_token(mut review, state, paint.fill, .Color, at)?
+            audit_token(mut review, state, paint.stroke, .Color, at)?
+        }
+        .AssetSlot { slot_key } => audit_slot(mut review, state, slot_key, true, b, at)?
+        .LinkSlot { slot_key } => audit_slot(mut review, state, slot_key, false, b, at)?
+        .Table { rows } => {
+            for i in 0..rows.len() {
+                for j in 0..rows[i].len() {
+                    if rows[i][j] is .ErrorCode { value: code } {
+                        review.report("table_error", "$at/rows/$i/$j", code)?
+                    }
+                }
+            }
+        }
+        .ChartSpec { .. } => {}
+    }
+}
+
+priv fn intersects(a: Bounds, b: Bounds) -> bool {
+    a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
+}
+
+pub fn audit(state: Snapshot) -> Vec<Finding> fails { Refusal } {
+    let _ = validate_draft(state)?
+    let review = Review {}
+    audit_templates(mut review, state)?
+    let slots: Set<str> = Set.new()
+    for slot in state.slots {
+        unique_id(mut review, mut slots, slot.slot_key, "slots/${slot.slot_key}")?
+    }
+    let slides: Set<str> = Set.new()
+    let elements: Set<str> = Set.new()
+    for slide in state.slides {
+        let path = "slides/${slide.id}"
+        unique_id(mut review, mut slides, slide.id, path)?
+        audit_token(mut review, state, slide.background, .Color, path)?
+        let placeholders: Set<str> = Set.new()
+        if !slide.layout_id.is_empty() {
+            let found = false
+            for layout in state.deck.layouts {
+                if layout.id != slide.layout_id { continue }
+                found = true
+                for p in layout.placeholders { let _ = placeholders.insert(p.id.clone()) }
+                break
+            }
+            if !found { review.report("missing_layout", path, slide.layout_id)? }
+        }
+        let boxes: Vec<Bounds> = []
+        let siblings: Vec<u64> = []
+        for i in 0..slide.elements.len() {
+            let e = slide.elements[i]
+            let at = "$path/elements/${e.id}"
+            unique_id(mut review, mut elements, e.id, at)?
+            if !e.placeholder.is_empty() && !placeholders.contains(e.placeholder) {
+                review.report("missing_placeholder", at, e.placeholder)?
+            }
+            let b = geometry(state, slide, e)
+            audit_bounds(mut review, state.deck, b, at)?
+            audit_content(mut review, state, e.content, b, at)?
+            if e.allow_overlap || e.background || b.width <= 0 || b.height <= 0 { continue }
+            for j in 0..boxes.len() {
+                if intersects(b, boxes[j]) {
+                    review.report("overlap", at, slide.elements[siblings[j]].id)?
+                }
+            }
+            boxes.push(b)
+            siblings.push(i)
+        }
+    }
+    review.findings
+}

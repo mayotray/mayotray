@@ -1,0 +1,78 @@
+namespace mayotray.brain
+
+@derive(Eq, Show)
+pub struct Revision {
+    pub tx: u64
+    pub digest: str
+    pub engine: str
+}
+
+@derive(Eq, Show)
+pub struct Prior {
+    pub engine: Option<str> = .None
+    pub fingerprint: str
+    pub tx: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Method { Create, Apply, RevertTo, Fork }
+
+pub struct Request {
+    pub engine: Option<str> = .None
+    pub method: Method
+    pub head: Option<Revision>
+    pub base_tx: Option<u64>
+    pub at: Option<u64>
+    pub source_head: Option<u64>
+    pub fingerprint: str
+    pub prior: Option<Prior>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Plan {
+    Reuse { tx: u64 }
+    Stage { base_tx: Option<u64>, tx: u64, at: Option<u64>, checkpoint: bool }
+}
+
+@derive(Eq, Show)
+pub enum Refusal {
+    InvalidRequest
+    RequestMismatch
+    Conflict { head_tx: Option<u64> }
+    LimitExceeded
+    ChangesUnavailable { reason: str }
+    CorruptHistory
+    EngineMismatch
+}
+
+pub fn plan(request: Request) -> Plan fails { Refusal } {
+    if request.engine is .Some(engine) {
+        if engine.is_empty() { fail .InvalidRequest }
+        if request.head is .Some(head) && head.engine != engine { fail .EngineMismatch }
+    }
+    if request.prior is .Some(prior) {
+        if prior.engine != request.engine { fail .EngineMismatch }
+        if prior.fingerprint != request.fingerprint { fail .RequestMismatch }
+        return .Reuse { tx: prior.tx }
+    }
+    let fork = request.method is .Fork
+    let genesis = fork || request.method is .Create
+    if (fork || request.method is .RevertTo) != request.at.is_some() ||
+        fork != request.source_head.is_some() || genesis == request.base_tx.is_some() {
+        fail .InvalidRequest
+    }
+    if genesis {
+        if request.head is .Some(head) { fail .Conflict { head_tx: .Some(head.tx) } }
+        if request.at is .Some(at) && request.source_head is .Some(source) && at > source {
+            fail .InvalidRequest
+        }
+        return .Stage { base_tx: .None, tx: 0, at: request.at, checkpoint: true }
+    }
+    let .Some(head) = request.head else { fail .Conflict { head_tx: .None } }
+    if request.base_tx != .Some(head.tx) { fail .Conflict { head_tx: .Some(head.tx) } }
+    if request.at is .Some(at) && at > head.tx { fail .InvalidRequest }
+    if head.tx == std.u64.MAX { fail .LimitExceeded }
+    let tx = head.tx + 1
+    .Stage { base_tx: request.base_tx, tx, at: request.at, checkpoint: tx % 64 == 0 }
+}

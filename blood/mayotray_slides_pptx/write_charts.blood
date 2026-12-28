@@ -1,0 +1,51 @@
+namespace mayotray.slides.pptx
+
+priv fn write_series(mut out: std.bytes.Bytes, series: mayotray.slides.Series, index: u64) fails { PptxError } {
+    let count = series.values.len()
+    out.push_str("<c:ser><c:idx val=\"$index\"/><c:order val=\"$index\"/><c:tx><c:v>")
+    write_xml_value(mut out, series.name, false)?
+    out.push_str("</c:v></c:tx><c:cat><c:strLit><c:ptCount val=\"$count\"/>")
+    for i in 0..count {
+        out.push_str("<c:pt idx=\"$i\"><c:v>${i + 1}</c:v></c:pt>")
+    }
+    out.push_str("</c:strLit></c:cat><c:val><c:numLit><c:formatCode>General</c:formatCode><c:ptCount val=\"$count\"/>")
+    for i in 0..count {
+        out.push_str("<c:pt idx=\"$i\"><c:v>${series.values[i]}</c:v></c:pt>")
+    }
+    out.push_str("</c:numLit></c:val></c:ser>")
+}
+
+priv fn write_axis(mut out: std.bytes.Bytes, tag: str, side: str, id: u64, cross: u64) {
+    out.push_str("<c:$tag><c:axId val=\"$id\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling>")
+    out.push_str("<c:axPos val=\"$side\"/><c:crossAx val=\"$cross\"/><c:crosses val=\"autoZero\"/></c:$tag>")
+}
+
+priv fn write_chart(mut writer: PptxWriter, plot: mayotray.slides.Plot, series: Vec<mayotray.slides.Series>, id: str) fails { PptxError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<c:chartSpace xmlns:c=\"$WRITE_DML/chart\"><c:chart><c:plotArea>")
+    match plot {
+        .Bar => out.push_str("<c:barChart><c:barDir val=\"bar\"/><c:grouping val=\"clustered\"/>")
+        .Line => out.push_str("<c:lineChart><c:grouping val=\"standard\"/>")
+        .Pie => out.push_str("<c:pieChart><c:varyColors val=\"1\"/>")
+    }
+    for i in 0..series.len() {
+        if plot is .Pie && i > 0 {
+            report_export_loss(mut writer, "PieSeries", id, "PowerPoint pie charts display only the first series")?
+            break
+        }
+        write_series(mut out, series[i], i)?
+    }
+    if plot is .Pie {
+        out.push_str("</c:pieChart>")
+    } else {
+        if plot is .Line { out.push_str("<c:smooth val=\"0\"/>") }
+        out.push_str("<c:axId val=\"1\"/><c:axId val=\"2\"/>")
+        if plot is .Bar { out.push_str("</c:barChart>") } else { out.push_str("</c:lineChart>") }
+        write_axis(mut out, "catAx", if plot is .Bar { "l" } else { "b" }, 1, 2)
+        write_axis(mut out, "valAx", if plot is .Bar { "b" } else { "l" }, 2, 1)
+    }
+    out.push_str("</c:plotArea><c:legend><c:legendPos val=\"b\"/></c:legend></c:chart></c:chartSpace>")
+    writer.charts += 1
+    let path = "ppt/charts/chart${writer.charts}.xml"
+    write_part(mut writer, path, out, "$WRITE_MIME.drawingml.chart+xml")?
+}

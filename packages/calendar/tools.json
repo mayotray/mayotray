@@ -1,0 +1,3171 @@
+[
+  {
+    "name": "mayotray.calendar.inspect",
+    "description": "Validate via CalendarKit.validate and page compact calendar, event, holiday-set and zone summaries projected from the canonical snapshot, in that order. Zone data bytes and recurrence payloads are not returned. Resolve and verify a history source in the host before calling the SDK. For each reported page, omitted is total minus returned rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "$defs": {
+        "Calendar": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "name": {"type":"string","minLength":1,"maxLength":512}
+          },
+          "required": ["id","name"]
+        },
+        "CivilDate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+            "month": {"type":"integer","minimum":1,"maximum":12},
+            "day": {"type":"integer","minimum":1,"maximum":31}
+          },
+          "required": ["year","month","day"]
+        },
+        "Context": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "clockMs": {"$ref":"#/$defs/Millis"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "timeZone": {"type":"string"},
+            "tzVersion": {"type":"string"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"]
+        },
+        "Coordinate": {"type":"string","pattern":"^-?(0|[1-9][0-9]{0,2})([.][0-9]{1,6})?$"},
+        "Event": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "calendarId": {"type":"string","minLength":1,"maxLength":128},
+            "start": {"$ref":"#/$defs/LocalDateTime"},
+            "zone": {"type":"string","minLength":1,"maxLength":128},
+            "durationMs": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "busy": {"type":"boolean"},
+            "policy": {"type":"string","enum":["first","second","reject"]},
+            "rrule": {"oneOf":[{"type":"string","minLength":1,"maxLength":4096},{"type":"null"}]},
+            "rdates": {"type":"array","items":{"$ref":"#/$defs/LocalDateTime"},"maxItems":4096},
+            "exdates": {"type":"array","items":{"$ref":"#/$defs/LocalDateTime"},"maxItems":4096},
+            "overrides": {"type":"array","items":{"$ref":"#/$defs/Override"},"maxItems":1024},
+            "title": {"type":"string","maxLength":512},
+            "categories": {"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"maxItems":16},
+            "tentative": {"type":"boolean"},
+            "state": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "set": {
+                  "type": "object",
+                  "minProperties": 1,
+                  "maxProperties": 16,
+                  "propertyNames": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[ -~]+$"},
+                  "additionalProperties": {"type":"string","maxLength":256}
+                },
+                "priority": {"type":"integer","minimum":-2147483648,"maximum":2147483647}
+              },
+              "required": ["set"]
+            },
+            "solar": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "at": {
+                  "type": "string",
+                  "enum": [
+                    "sunrise",
+                    "sunset",
+                    "solarNoon",
+                    "civilDawn",
+                    "civilDusk",
+                    "nauticalDawn",
+                    "nauticalDusk",
+                    "astronomicalDawn",
+                    "astronomicalDusk"
+                  ]
+                },
+                "lat": {"$ref":"#/$defs/Coordinate"},
+                "lon": {"$ref":"#/$defs/Coordinate"},
+                "durationMinutes": {"type":"integer","minimum":1,"maximum":5270400},
+                "offsetMinutes": {"type":"integer","minimum":-720,"maximum":720}
+              },
+              "required": ["at","lat","lon"]
+            },
+            "gap": {"type":"string","enum":["skip","shift"]}
+          },
+          "required": [
+            "id",
+            "calendarId",
+            "start",
+            "zone",
+            "durationMs",
+            "busy",
+            "policy",
+            "rrule",
+            "rdates",
+            "exdates",
+            "overrides"
+          ]
+        },
+        "HolidaySet": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "dates": {"type":"array","items":{"$ref":"#/$defs/CivilDate"},"maxItems":4096}
+          },
+          "required": ["id","dates"]
+        },
+        "LocalDateTime": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "date": {"$ref":"#/$defs/CivilDate"},
+            "hour": {"type":"integer","minimum":0,"maximum":23},
+            "minute": {"type":"integer","minimum":0,"maximum":59},
+            "second": {"type":"integer","minimum":0,"maximum":59},
+            "millisecond": {"type":"integer","minimum":0,"maximum":999}
+          },
+          "required": ["date","hour","minute","second","millisecond"]
+        },
+        "Millis": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+        "Override": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "recurrenceId": {"$ref":"#/$defs/LocalDateTime"},
+            "replacement": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "start": {"$ref":"#/$defs/LocalDateTime"},
+                    "durationMs": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"}
+                  },
+                  "required": ["start","durationMs"]
+                },
+                {"type":"null"}
+              ]
+            },
+            "state": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "set": {
+                  "type": "object",
+                  "minProperties": 1,
+                  "maxProperties": 16,
+                  "propertyNames": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[ -~]+$"},
+                  "additionalProperties": {"type":"string","maxLength":256}
+                },
+                "priority": {"type":"integer","minimum":-2147483648,"maximum":2147483647}
+              },
+              "required": ["set"]
+            }
+          },
+          "required": ["recurrenceId","replacement"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.calendar/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "ctx": {"$ref":"#/$defs/Context"},
+            "calendars": {"type":"array","items":{"$ref":"#/$defs/Calendar"},"maxItems":256},
+            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":4096},
+            "zones": {"type":"array","items":{"$ref":"#/$defs/Zone"},"maxItems":64},
+            "holidaySets": {"type":"array","items":{"$ref":"#/$defs/HolidaySet"},"maxItems":256}
+          },
+          "required": ["engine","schema","tx","ctx","calendars","events","zones","holidaySets"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "Zone": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "source": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"mode":{"const":"fixed"},"offset":{"type":"string","minLength":1,"maxLength":16}},
+                  "required": ["mode","offset"]
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "mode": {"const":"tzif"},
+                    "bytes": {"type":"string","pattern":"^([0-9a-f]{2})+$","maxLength":131072}
+                  },
+                  "required": ["mode","bytes"]
+                }
+              ]
+            }
+          },
+          "required": ["id","source"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "counts": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "calendars": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "events": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "holidaySets": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "zones": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["calendars","events","holidaySets","zones"]
+        },
+        "rows": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"kind":{"const":"calendar"},"calendar":{"$ref":"#/$defs/Calendar"}},
+                "required": ["kind","calendar"]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {"const":"event"},
+                  "id": {"type":"string","minLength":1},
+                  "calendarId": {"type":"string","minLength":1},
+                  "zone": {"type":"string","minLength":1},
+                  "recurring": {"type":"boolean"},
+                  "busy": {"type":"boolean"}
+                },
+                "required": ["kind","id","calendarId","zone","recurring","busy"]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {"const":"holidaySet"},
+                  "id": {"type":"string","minLength":1},
+                  "dateCount": {"type":"integer","minimum":0,"maximum":9007199254740991}
+                },
+                "required": ["kind","id","dateCount"]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {"const":"zone"},
+                  "id": {"type":"string","minLength":1},
+                  "mode": {"type":"string","enum":["fixed","tzif"]}
+                },
+                "required": ["kind","id","mode"]
+              }
+            ]
+          },
+          "maxItems": 256
+        },
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","counts","rows","total","omitted"],
+      "$defs": {
+        "Calendar": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "name": {"type":"string","minLength":1,"maxLength":512}
+          },
+          "required": ["id","name"]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.calendar.audit",
+    "description": "Use CalendarKit.validate, then proposalDelta from CalendarKit.init with the same context except for a UTC timeZone to the supplied state to obtain all busy conflict pairs (including soft pairs) in the interval. Use expand and trace on gap-shift candidates to report occurrences whose trace says shifted. Conflict findings precede shift findings. A CalendarError is a typed refusal. Clean means no findings before paging. Resolve and verify a history source in the host before calling the SDK. For each reported page, omitted is total minus returned rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "window": {"$ref":"#/$defs/Interval"}
+      },
+      "required": ["source","limit","skip","window"],
+      "$defs": {
+        "Calendar": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "name": {"type":"string","minLength":1,"maxLength":512}
+          },
+          "required": ["id","name"]
+        },
+        "CivilDate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+            "month": {"type":"integer","minimum":1,"maximum":12},
+            "day": {"type":"integer","minimum":1,"maximum":31}
+          },
+          "required": ["year","month","day"]
+        },
+        "Context": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "clockMs": {"$ref":"#/$defs/Millis"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "timeZone": {"type":"string"},
+            "tzVersion": {"type":"string"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"]
+        },
+        "Coordinate": {"type":"string","pattern":"^-?(0|[1-9][0-9]{0,2})([.][0-9]{1,6})?$"},
+        "Event": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "calendarId": {"type":"string","minLength":1,"maxLength":128},
+            "start": {"$ref":"#/$defs/LocalDateTime"},
+            "zone": {"type":"string","minLength":1,"maxLength":128},
+            "durationMs": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "busy": {"type":"boolean"},
+            "policy": {"type":"string","enum":["first","second","reject"]},
+            "rrule": {"oneOf":[{"type":"string","minLength":1,"maxLength":4096},{"type":"null"}]},
+            "rdates": {"type":"array","items":{"$ref":"#/$defs/LocalDateTime"},"maxItems":4096},
+            "exdates": {"type":"array","items":{"$ref":"#/$defs/LocalDateTime"},"maxItems":4096},
+            "overrides": {"type":"array","items":{"$ref":"#/$defs/Override"},"maxItems":1024},
+            "title": {"type":"string","maxLength":512},
+            "categories": {"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"maxItems":16},
+            "tentative": {"type":"boolean"},
+            "state": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "set": {
+                  "type": "object",
+                  "minProperties": 1,
+                  "maxProperties": 16,
+                  "propertyNames": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[ -~]+$"},
+                  "additionalProperties": {"type":"string","maxLength":256}
+                },
+                "priority": {"type":"integer","minimum":-2147483648,"maximum":2147483647}
+              },
+              "required": ["set"]
+            },
+            "solar": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "at": {
+                  "type": "string",
+                  "enum": [
+                    "sunrise",
+                    "sunset",
+                    "solarNoon",
+                    "civilDawn",
+                    "civilDusk",
+                    "nauticalDawn",
+                    "nauticalDusk",
+                    "astronomicalDawn",
+                    "astronomicalDusk"
+                  ]
+                },
+                "lat": {"$ref":"#/$defs/Coordinate"},
+                "lon": {"$ref":"#/$defs/Coordinate"},
+                "durationMinutes": {"type":"integer","minimum":1,"maximum":5270400},
+                "offsetMinutes": {"type":"integer","minimum":-720,"maximum":720}
+              },
+              "required": ["at","lat","lon"]
+            },
+            "gap": {"type":"string","enum":["skip","shift"]}
+          },
+          "required": [
+            "id",
+            "calendarId",
+            "start",
+            "zone",
+            "durationMs",
+            "busy",
+            "policy",
+            "rrule",
+            "rdates",
+            "exdates",
+            "overrides"
+          ]
+        },
+        "HolidaySet": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "dates": {"type":"array","items":{"$ref":"#/$defs/CivilDate"},"maxItems":4096}
+          },
+          "required": ["id","dates"]
+        },
+        "Interval": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"startMs":{"$ref":"#/$defs/Millis"},"endMs":{"$ref":"#/$defs/Millis"}},
+          "required": ["startMs","endMs"]
+        },
+        "LocalDateTime": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "date": {"$ref":"#/$defs/CivilDate"},
+            "hour": {"type":"integer","minimum":0,"maximum":23},
+            "minute": {"type":"integer","minimum":0,"maximum":59},
+            "second": {"type":"integer","minimum":0,"maximum":59},
+            "millisecond": {"type":"integer","minimum":0,"maximum":999}
+          },
+          "required": ["date","hour","minute","second","millisecond"]
+        },
+        "Millis": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+        "Override": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "recurrenceId": {"$ref":"#/$defs/LocalDateTime"},
+            "replacement": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "start": {"$ref":"#/$defs/LocalDateTime"},
+                    "durationMs": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"}
+                  },
+                  "required": ["start","durationMs"]
+                },
+                {"type":"null"}
+              ]
+            },
+            "state": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "set": {
+                  "type": "object",
+                  "minProperties": 1,
+                  "maxProperties": 16,
+                  "propertyNames": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[ -~]+$"},
+                  "additionalProperties": {"type":"string","maxLength":256}
+                },
+                "priority": {"type":"integer","minimum":-2147483648,"maximum":2147483647}
+              },
+              "required": ["set"]
+            }
+          },
+          "required": ["recurrenceId","replacement"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.calendar/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "ctx": {"$ref":"#/$defs/Context"},
+            "calendars": {"type":"array","items":{"$ref":"#/$defs/Calendar"},"maxItems":256},
+            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":4096},
+            "zones": {"type":"array","items":{"$ref":"#/$defs/Zone"},"maxItems":64},
+            "holidaySets": {"type":"array","items":{"$ref":"#/$defs/HolidaySet"},"maxItems":256}
+          },
+          "required": ["engine","schema","tx","ctx","calendars","events","zones","holidaySets"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "Zone": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "source": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"mode":{"const":"fixed"},"offset":{"type":"string","minLength":1,"maxLength":16}},
+                  "required": ["mode","offset"]
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "mode": {"const":"tzif"},
+                    "bytes": {"type":"string","pattern":"^([0-9a-f]{2})+$","maxLength":131072}
+                  },
+                  "required": ["mode","bytes"]
+                }
+              ]
+            }
+          },
+          "required": ["id","source"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "clean": {"type":"boolean"},
+        "rows": {"type":"array","items":{"$ref":"#/$defs/Finding"},"maxItems":256},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","clean","rows","total","omitted"],
+      "$defs": {
+        "CivilDate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+            "month": {"type":"integer","minimum":1,"maximum":12},
+            "day": {"type":"integer","minimum":1,"maximum":31}
+          },
+          "required": ["year","month","day"]
+        },
+        "ConflictPair": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "startMs": {"$ref":"#/$defs/Millis"},
+            "endMs": {"$ref":"#/$defs/Millis"},
+            "calendarId": {"type":"string","minLength":1},
+            "eventId": {"type":"string","minLength":1},
+            "recurrenceId": {"$ref":"#/$defs/LocalDateTime"},
+            "otherEventId": {"type":"string","minLength":1},
+            "otherRecurrenceId": {"$ref":"#/$defs/LocalDateTime"},
+            "soft": {"type":"boolean"}
+          },
+          "required": [
+            "startMs",
+            "endMs",
+            "calendarId",
+            "eventId",
+            "recurrenceId",
+            "otherEventId",
+            "otherRecurrenceId",
+            "soft"
+          ]
+        },
+        "Finding": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"conflict"},"pair":{"$ref":"#/$defs/ConflictPair"}},
+              "required": ["kind","pair"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"shift"},
+                "occurrence": {"$ref":"#/$defs/Occurrence"},
+                "trace": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "exists": {"const":true},
+                    "startMs": {"$ref":"#/$defs/Millis"},
+                    "endMs": {"$ref":"#/$defs/Millis"},
+                    "reason": {"const":"shifted"},
+                    "solar": {"type":"null"}
+                  },
+                  "required": ["exists","startMs","endMs","reason","solar"]
+                }
+              },
+              "required": ["kind","occurrence","trace"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"refusal"},
+                "code": {
+                  "type": "string",
+                  "enum": [
+                    "InvalidRequest",
+                    "UnsupportedVersion",
+                    "EngineMismatch",
+                    "InvalidSnapshot",
+                    "InvalidContext",
+                    "InvalidDate",
+                    "InvalidZone",
+                    "InvalidRule",
+                    "InvalidEvent",
+                    "InvalidSchedule",
+                    "AmbiguousLocalTime",
+                    "NonexistentLocalTime",
+                    "LimitExceeded"
+                  ]
+                },
+                "details": {"type":"object","additionalProperties":false,"properties":{},"required":[]}
+              },
+              "required": ["kind","code","details"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"refusal"},
+                "code": {"const":"InvalidEdit"},
+                "details": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"editIndex":{"type":"integer","minimum":0,"maximum":4095},"reason":{"type":"string"}},
+                  "required": ["editIndex","reason"]
+                }
+              },
+              "required": ["kind","code","details"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"refusal"},
+                "code": {"const":"Conflict"},
+                "details": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"headTx":{"$ref":"#/$defs/Tx"}},
+                  "required": ["headTx"]
+                }
+              },
+              "required": ["kind","code","details"]
+            }
+          ]
+        },
+        "LocalDateTime": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "date": {"$ref":"#/$defs/CivilDate"},
+            "hour": {"type":"integer","minimum":0,"maximum":23},
+            "minute": {"type":"integer","minimum":0,"maximum":59},
+            "second": {"type":"integer","minimum":0,"maximum":59},
+            "millisecond": {"type":"integer","minimum":0,"maximum":999}
+          },
+          "required": ["date","hour","minute","second","millisecond"]
+        },
+        "Millis": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+        "Occurrence": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "startMs": {"$ref":"#/$defs/Millis"},
+            "endMs": {"$ref":"#/$defs/Millis"},
+            "busy": {"type":"boolean"},
+            "calendarId": {"type":"string","minLength":1},
+            "eventId": {"type":"string","minLength":1},
+            "recurrenceId": {"$ref":"#/$defs/LocalDateTime"}
+          },
+          "required": ["startMs","endMs","busy","calendarId","eventId","recurrenceId"]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.calendar.trace",
+    "description": "Use CalendarKit.trace for one event and its original local recurrence ID, returning a page over one native InstanceTrace. Distinguishes absent, excluded, cancelled, shifted, overridden, and solar instances. Resolve and verify a history source in the host before calling the SDK. For each reported page, omitted is total minus returned rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "query": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"eventId":{"type":"string","minLength":1},"recurrenceId":{"$ref":"#/$defs/LocalDateTime"}},
+          "required": ["eventId","recurrenceId"]
+        }
+      },
+      "required": ["source","limit","skip","query"],
+      "$defs": {
+        "Calendar": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "name": {"type":"string","minLength":1,"maxLength":512}
+          },
+          "required": ["id","name"]
+        },
+        "CivilDate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+            "month": {"type":"integer","minimum":1,"maximum":12},
+            "day": {"type":"integer","minimum":1,"maximum":31}
+          },
+          "required": ["year","month","day"]
+        },
+        "Context": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "clockMs": {"$ref":"#/$defs/Millis"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "timeZone": {"type":"string"},
+            "tzVersion": {"type":"string"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"]
+        },
+        "Coordinate": {"type":"string","pattern":"^-?(0|[1-9][0-9]{0,2})([.][0-9]{1,6})?$"},
+        "Event": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "calendarId": {"type":"string","minLength":1,"maxLength":128},
+            "start": {"$ref":"#/$defs/LocalDateTime"},
+            "zone": {"type":"string","minLength":1,"maxLength":128},
+            "durationMs": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "busy": {"type":"boolean"},
+            "policy": {"type":"string","enum":["first","second","reject"]},
+            "rrule": {"oneOf":[{"type":"string","minLength":1,"maxLength":4096},{"type":"null"}]},
+            "rdates": {"type":"array","items":{"$ref":"#/$defs/LocalDateTime"},"maxItems":4096},
+            "exdates": {"type":"array","items":{"$ref":"#/$defs/LocalDateTime"},"maxItems":4096},
+            "overrides": {"type":"array","items":{"$ref":"#/$defs/Override"},"maxItems":1024},
+            "title": {"type":"string","maxLength":512},
+            "categories": {"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"maxItems":16},
+            "tentative": {"type":"boolean"},
+            "state": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "set": {
+                  "type": "object",
+                  "minProperties": 1,
+                  "maxProperties": 16,
+                  "propertyNames": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[ -~]+$"},
+                  "additionalProperties": {"type":"string","maxLength":256}
+                },
+                "priority": {"type":"integer","minimum":-2147483648,"maximum":2147483647}
+              },
+              "required": ["set"]
+            },
+            "solar": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "at": {
+                  "type": "string",
+                  "enum": [
+                    "sunrise",
+                    "sunset",
+                    "solarNoon",
+                    "civilDawn",
+                    "civilDusk",
+                    "nauticalDawn",
+                    "nauticalDusk",
+                    "astronomicalDawn",
+                    "astronomicalDusk"
+                  ]
+                },
+                "lat": {"$ref":"#/$defs/Coordinate"},
+                "lon": {"$ref":"#/$defs/Coordinate"},
+                "durationMinutes": {"type":"integer","minimum":1,"maximum":5270400},
+                "offsetMinutes": {"type":"integer","minimum":-720,"maximum":720}
+              },
+              "required": ["at","lat","lon"]
+            },
+            "gap": {"type":"string","enum":["skip","shift"]}
+          },
+          "required": [
+            "id",
+            "calendarId",
+            "start",
+            "zone",
+            "durationMs",
+            "busy",
+            "policy",
+            "rrule",
+            "rdates",
+            "exdates",
+            "overrides"
+          ]
+        },
+        "HolidaySet": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "dates": {"type":"array","items":{"$ref":"#/$defs/CivilDate"},"maxItems":4096}
+          },
+          "required": ["id","dates"]
+        },
+        "LocalDateTime": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "date": {"$ref":"#/$defs/CivilDate"},
+            "hour": {"type":"integer","minimum":0,"maximum":23},
+            "minute": {"type":"integer","minimum":0,"maximum":59},
+            "second": {"type":"integer","minimum":0,"maximum":59},
+            "millisecond": {"type":"integer","minimum":0,"maximum":999}
+          },
+          "required": ["date","hour","minute","second","millisecond"]
+        },
+        "Millis": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+        "Override": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "recurrenceId": {"$ref":"#/$defs/LocalDateTime"},
+            "replacement": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "start": {"$ref":"#/$defs/LocalDateTime"},
+                    "durationMs": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"}
+                  },
+                  "required": ["start","durationMs"]
+                },
+                {"type":"null"}
+              ]
+            },
+            "state": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "set": {
+                  "type": "object",
+                  "minProperties": 1,
+                  "maxProperties": 16,
+                  "propertyNames": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[ -~]+$"},
+                  "additionalProperties": {"type":"string","maxLength":256}
+                },
+                "priority": {"type":"integer","minimum":-2147483648,"maximum":2147483647}
+              },
+              "required": ["set"]
+            }
+          },
+          "required": ["recurrenceId","replacement"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.calendar/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "ctx": {"$ref":"#/$defs/Context"},
+            "calendars": {"type":"array","items":{"$ref":"#/$defs/Calendar"},"maxItems":256},
+            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":4096},
+            "zones": {"type":"array","items":{"$ref":"#/$defs/Zone"},"maxItems":64},
+            "holidaySets": {"type":"array","items":{"$ref":"#/$defs/HolidaySet"},"maxItems":256}
+          },
+          "required": ["engine","schema","tx","ctx","calendars","events","zones","holidaySets"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "Zone": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "source": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"mode":{"const":"fixed"},"offset":{"type":"string","minLength":1,"maxLength":16}},
+                  "required": ["mode","offset"]
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "mode": {"const":"tzif"},
+                    "bytes": {"type":"string","pattern":"^([0-9a-f]{2})+$","maxLength":131072}
+                  },
+                  "required": ["mode","bytes"]
+                }
+              ]
+            }
+          },
+          "required": ["id","source"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "rows": {"type":"array","items":{"$ref":"#/$defs/InstanceTrace"},"maxItems":256},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","rows","total","omitted"],
+      "$defs": {
+        "CivilDate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+            "month": {"type":"integer","minimum":1,"maximum":12},
+            "day": {"type":"integer","minimum":1,"maximum":31}
+          },
+          "required": ["year","month","day"]
+        },
+        "InstanceTrace": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "exists": {"const":true},
+                "startMs": {"$ref":"#/$defs/Millis"},
+                "endMs": {"$ref":"#/$defs/Millis"},
+                "reason": {"type":"string","enum":["scheduled","shifted","override","solar"]},
+                "solar": {"oneOf":[{"$ref":"#/$defs/SolarTime"},{"type":"null"}]}
+              },
+              "required": ["exists","startMs","endMs","reason","solar"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "exists": {"const":false},
+                "startMs": {"type":"null"},
+                "endMs": {"type":"null"},
+                "reason": {
+                  "type": "string",
+                  "enum": ["notInSeries","nonexistentLocalTime","noSolarEvent","excluded","cancelled"]
+                },
+                "solar": {"oneOf":[{"$ref":"#/$defs/SolarTime"},{"type":"null"}]}
+              },
+              "required": ["exists","startMs","endMs","reason","solar"]
+            }
+          ]
+        },
+        "LocalDateTime": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "date": {"$ref":"#/$defs/CivilDate"},
+            "hour": {"type":"integer","minimum":0,"maximum":23},
+            "minute": {"type":"integer","minimum":0,"maximum":59},
+            "second": {"type":"integer","minimum":0,"maximum":59},
+            "millisecond": {"type":"integer","minimum":0,"maximum":999}
+          },
+          "required": ["date","hour","minute","second","millisecond"]
+        },
+        "Millis": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+        "SolarTime": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "at": {
+                  "type": "string",
+                  "enum": [
+                    "sunrise",
+                    "sunset",
+                    "solarNoon",
+                    "civilDawn",
+                    "civilDusk",
+                    "nauticalDawn",
+                    "nauticalDusk",
+                    "astronomicalDawn",
+                    "astronomicalDusk"
+                  ]
+                },
+                "date": {"$ref":"#/$defs/CivilDate"},
+                "instantMs": {"$ref":"#/$defs/Millis"},
+                "local": {"$ref":"#/$defs/LocalDateTime"},
+                "none": {"type":"null"}
+              },
+              "required": ["at","date","instantMs","local","none"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "at": {
+                  "type": "string",
+                  "enum": [
+                    "sunrise",
+                    "sunset",
+                    "solarNoon",
+                    "civilDawn",
+                    "civilDusk",
+                    "nauticalDawn",
+                    "nauticalDusk",
+                    "astronomicalDawn",
+                    "astronomicalDusk"
+                  ]
+                },
+                "date": {"$ref":"#/$defs/CivilDate"},
+                "instantMs": {"type":"null"},
+                "local": {"type":"null"},
+                "none": {"type":"string","enum":["alwaysAbove","alwaysBelow"]}
+              },
+              "required": ["at","date","instantMs","local","none"]
+            }
+          ]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.calendar.impact",
+    "description": "Filter CalendarKit.expand for the selected event, calendar, or zone (zone membership comes from the source snapshot). With edits, use detached apply in the source context and return an independently paged matching expansion from the new state and proposalDelta conflict changes across the full requested interval, without committing. Resolve and verify a history source in the host before calling the SDK. For each reported page, omitted is total minus returned rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "window": {"$ref":"#/$defs/Interval"},
+        "selector": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"event"},"id":{"type":"string","minLength":1}},
+              "required": ["kind","id"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"calendar"},"id":{"type":"string","minLength":1}},
+              "required": ["kind","id"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"zone"},"id":{"type":"string","minLength":1}},
+              "required": ["kind","id"]
+            }
+          ]
+        },
+        "edits": {"type":"array","items":{"$ref":"#/$defs/Edit"},"maxItems":4096}
+      },
+      "required": ["source","limit","skip","window","selector"],
+      "$defs": {
+        "Calendar": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "name": {"type":"string","minLength":1,"maxLength":512}
+          },
+          "required": ["id","name"]
+        },
+        "CivilDate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+            "month": {"type":"integer","minimum":1,"maximum":12},
+            "day": {"type":"integer","minimum":1,"maximum":31}
+          },
+          "required": ["year","month","day"]
+        },
+        "Context": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "clockMs": {"$ref":"#/$defs/Millis"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "timeZone": {"type":"string"},
+            "tzVersion": {"type":"string"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"]
+        },
+        "Coordinate": {"type":"string","pattern":"^-?(0|[1-9][0-9]{0,2})([.][0-9]{1,6})?$"},
+        "Edit": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"createCalendar"},"calendar":{"$ref":"#/$defs/Calendar"}},
+              "required": ["op","calendar"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"deleteCalendar"},"calendarId":{"type":"string","minLength":1}},
+              "required": ["op","calendarId"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"upsertEvent"},"event":{"$ref":"#/$defs/Event"}},
+              "required": ["op","event"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"deleteEvent"},"eventId":{"type":"string","minLength":1}},
+              "required": ["op","eventId"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "op": {"const":"addException"},
+                "eventId": {"type":"string","minLength":1},
+                "recurrenceId": {"$ref":"#/$defs/LocalDateTime"}
+              },
+              "required": ["op","eventId","recurrenceId"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "op": {"const":"overrideOccurrence"},
+                "eventId": {"type":"string","minLength":1},
+                "instance": {"$ref":"#/$defs/Override"}
+              },
+              "required": ["op","eventId","instance"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"defineHolidaySet"},"holidaySet":{"$ref":"#/$defs/HolidaySet"}},
+              "required": ["op","holidaySet"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"registerZone"},"zone":{"$ref":"#/$defs/Zone"}},
+              "required": ["op","zone"]
+            }
+          ]
+        },
+        "Event": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "calendarId": {"type":"string","minLength":1,"maxLength":128},
+            "start": {"$ref":"#/$defs/LocalDateTime"},
+            "zone": {"type":"string","minLength":1,"maxLength":128},
+            "durationMs": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "busy": {"type":"boolean"},
+            "policy": {"type":"string","enum":["first","second","reject"]},
+            "rrule": {"oneOf":[{"type":"string","minLength":1,"maxLength":4096},{"type":"null"}]},
+            "rdates": {"type":"array","items":{"$ref":"#/$defs/LocalDateTime"},"maxItems":4096},
+            "exdates": {"type":"array","items":{"$ref":"#/$defs/LocalDateTime"},"maxItems":4096},
+            "overrides": {"type":"array","items":{"$ref":"#/$defs/Override"},"maxItems":1024},
+            "title": {"type":"string","maxLength":512},
+            "categories": {"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"maxItems":16},
+            "tentative": {"type":"boolean"},
+            "state": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "set": {
+                  "type": "object",
+                  "minProperties": 1,
+                  "maxProperties": 16,
+                  "propertyNames": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[ -~]+$"},
+                  "additionalProperties": {"type":"string","maxLength":256}
+                },
+                "priority": {"type":"integer","minimum":-2147483648,"maximum":2147483647}
+              },
+              "required": ["set"]
+            },
+            "solar": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "at": {
+                  "type": "string",
+                  "enum": [
+                    "sunrise",
+                    "sunset",
+                    "solarNoon",
+                    "civilDawn",
+                    "civilDusk",
+                    "nauticalDawn",
+                    "nauticalDusk",
+                    "astronomicalDawn",
+                    "astronomicalDusk"
+                  ]
+                },
+                "lat": {"$ref":"#/$defs/Coordinate"},
+                "lon": {"$ref":"#/$defs/Coordinate"},
+                "durationMinutes": {"type":"integer","minimum":1,"maximum":5270400},
+                "offsetMinutes": {"type":"integer","minimum":-720,"maximum":720}
+              },
+              "required": ["at","lat","lon"]
+            },
+            "gap": {"type":"string","enum":["skip","shift"]}
+          },
+          "required": [
+            "id",
+            "calendarId",
+            "start",
+            "zone",
+            "durationMs",
+            "busy",
+            "policy",
+            "rrule",
+            "rdates",
+            "exdates",
+            "overrides"
+          ]
+        },
+        "HolidaySet": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "dates": {"type":"array","items":{"$ref":"#/$defs/CivilDate"},"maxItems":4096}
+          },
+          "required": ["id","dates"]
+        },
+        "Interval": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"startMs":{"$ref":"#/$defs/Millis"},"endMs":{"$ref":"#/$defs/Millis"}},
+          "required": ["startMs","endMs"]
+        },
+        "LocalDateTime": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "date": {"$ref":"#/$defs/CivilDate"},
+            "hour": {"type":"integer","minimum":0,"maximum":23},
+            "minute": {"type":"integer","minimum":0,"maximum":59},
+            "second": {"type":"integer","minimum":0,"maximum":59},
+            "millisecond": {"type":"integer","minimum":0,"maximum":999}
+          },
+          "required": ["date","hour","minute","second","millisecond"]
+        },
+        "Millis": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+        "Override": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "recurrenceId": {"$ref":"#/$defs/LocalDateTime"},
+            "replacement": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "start": {"$ref":"#/$defs/LocalDateTime"},
+                    "durationMs": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"}
+                  },
+                  "required": ["start","durationMs"]
+                },
+                {"type":"null"}
+              ]
+            },
+            "state": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "set": {
+                  "type": "object",
+                  "minProperties": 1,
+                  "maxProperties": 16,
+                  "propertyNames": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[ -~]+$"},
+                  "additionalProperties": {"type":"string","maxLength":256}
+                },
+                "priority": {"type":"integer","minimum":-2147483648,"maximum":2147483647}
+              },
+              "required": ["set"]
+            }
+          },
+          "required": ["recurrenceId","replacement"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.calendar/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "ctx": {"$ref":"#/$defs/Context"},
+            "calendars": {"type":"array","items":{"$ref":"#/$defs/Calendar"},"maxItems":256},
+            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":4096},
+            "zones": {"type":"array","items":{"$ref":"#/$defs/Zone"},"maxItems":64},
+            "holidaySets": {"type":"array","items":{"$ref":"#/$defs/HolidaySet"},"maxItems":256}
+          },
+          "required": ["engine","schema","tx","ctx","calendars","events","zones","holidaySets"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "Zone": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "source": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"mode":{"const":"fixed"},"offset":{"type":"string","minLength":1,"maxLength":16}},
+                  "required": ["mode","offset"]
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "mode": {"const":"tzif"},
+                    "bytes": {"type":"string","pattern":"^([0-9a-f]{2})+$","maxLength":131072}
+                  },
+                  "required": ["mode","bytes"]
+                }
+              ]
+            }
+          },
+          "required": ["id","source"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "rows": {"type":"array","items":{"$ref":"#/$defs/Occurrence"},"maxItems":256},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "after": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "rows": {"type":"array","items":{"$ref":"#/$defs/Occurrence"},"maxItems":256},
+            "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["rows","total","omitted"]
+        },
+        "delta": {"$ref":"#/$defs/ConflictDelta"}
+      },
+      "required": ["tx","rows","total","omitted"],
+      "$defs": {
+        "CivilDate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+            "month": {"type":"integer","minimum":1,"maximum":12},
+            "day": {"type":"integer","minimum":1,"maximum":31}
+          },
+          "required": ["year","month","day"]
+        },
+        "ConflictDelta": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "newHard": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "newSoft": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "resolvedHard": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "resolvedSoft": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "added": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "rows": {"type":"array","items":{"$ref":"#/$defs/ConflictPair"},"maxItems":256},
+                "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+                "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+              },
+              "required": ["rows","total","omitted"]
+            },
+            "resolved": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "rows": {"type":"array","items":{"$ref":"#/$defs/ConflictPair"},"maxItems":256},
+                "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+                "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+              },
+              "required": ["rows","total","omitted"]
+            }
+          },
+          "required": ["newHard","newSoft","resolvedHard","resolvedSoft","added","resolved"]
+        },
+        "ConflictPair": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "startMs": {"$ref":"#/$defs/Millis"},
+            "endMs": {"$ref":"#/$defs/Millis"},
+            "calendarId": {"type":"string","minLength":1},
+            "eventId": {"type":"string","minLength":1},
+            "recurrenceId": {"$ref":"#/$defs/LocalDateTime"},
+            "otherEventId": {"type":"string","minLength":1},
+            "otherRecurrenceId": {"$ref":"#/$defs/LocalDateTime"},
+            "soft": {"type":"boolean"}
+          },
+          "required": [
+            "startMs",
+            "endMs",
+            "calendarId",
+            "eventId",
+            "recurrenceId",
+            "otherEventId",
+            "otherRecurrenceId",
+            "soft"
+          ]
+        },
+        "LocalDateTime": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "date": {"$ref":"#/$defs/CivilDate"},
+            "hour": {"type":"integer","minimum":0,"maximum":23},
+            "minute": {"type":"integer","minimum":0,"maximum":59},
+            "second": {"type":"integer","minimum":0,"maximum":59},
+            "millisecond": {"type":"integer","minimum":0,"maximum":999}
+          },
+          "required": ["date","hour","minute","second","millisecond"]
+        },
+        "Millis": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+        "Occurrence": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "startMs": {"$ref":"#/$defs/Millis"},
+            "endMs": {"$ref":"#/$defs/Millis"},
+            "busy": {"type":"boolean"},
+            "calendarId": {"type":"string","minLength":1},
+            "eventId": {"type":"string","minLength":1},
+            "recurrenceId": {"$ref":"#/$defs/LocalDateTime"}
+          },
+          "required": ["startMs","endMs","busy","calendarId","eventId","recurrenceId"]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.calendar.preview",
+    "description": "Use CalendarKit.apply on the resolved state with its transaction as baseTx and the supplied context. Return the unmodified native MutationDiff and the same complete window audit (paged only after deriving clean) on the result state. Do not commit. Resolve and verify a history source in the host before calling the SDK. For each reported page, omitted is total minus returned rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "window": {"$ref":"#/$defs/Interval"},
+        "ctx": {"$ref":"#/$defs/Context"},
+        "edits": {"type":"array","items":{"$ref":"#/$defs/Edit"},"maxItems":4096}
+      },
+      "required": ["source","limit","skip","window","ctx","edits"],
+      "$defs": {
+        "Calendar": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "name": {"type":"string","minLength":1,"maxLength":512}
+          },
+          "required": ["id","name"]
+        },
+        "CivilDate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+            "month": {"type":"integer","minimum":1,"maximum":12},
+            "day": {"type":"integer","minimum":1,"maximum":31}
+          },
+          "required": ["year","month","day"]
+        },
+        "Context": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "clockMs": {"$ref":"#/$defs/Millis"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "timeZone": {"type":"string"},
+            "tzVersion": {"type":"string"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"]
+        },
+        "Coordinate": {"type":"string","pattern":"^-?(0|[1-9][0-9]{0,2})([.][0-9]{1,6})?$"},
+        "Edit": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"createCalendar"},"calendar":{"$ref":"#/$defs/Calendar"}},
+              "required": ["op","calendar"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"deleteCalendar"},"calendarId":{"type":"string","minLength":1}},
+              "required": ["op","calendarId"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"upsertEvent"},"event":{"$ref":"#/$defs/Event"}},
+              "required": ["op","event"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"deleteEvent"},"eventId":{"type":"string","minLength":1}},
+              "required": ["op","eventId"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "op": {"const":"addException"},
+                "eventId": {"type":"string","minLength":1},
+                "recurrenceId": {"$ref":"#/$defs/LocalDateTime"}
+              },
+              "required": ["op","eventId","recurrenceId"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "op": {"const":"overrideOccurrence"},
+                "eventId": {"type":"string","minLength":1},
+                "instance": {"$ref":"#/$defs/Override"}
+              },
+              "required": ["op","eventId","instance"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"defineHolidaySet"},"holidaySet":{"$ref":"#/$defs/HolidaySet"}},
+              "required": ["op","holidaySet"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"registerZone"},"zone":{"$ref":"#/$defs/Zone"}},
+              "required": ["op","zone"]
+            }
+          ]
+        },
+        "Event": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "calendarId": {"type":"string","minLength":1,"maxLength":128},
+            "start": {"$ref":"#/$defs/LocalDateTime"},
+            "zone": {"type":"string","minLength":1,"maxLength":128},
+            "durationMs": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "busy": {"type":"boolean"},
+            "policy": {"type":"string","enum":["first","second","reject"]},
+            "rrule": {"oneOf":[{"type":"string","minLength":1,"maxLength":4096},{"type":"null"}]},
+            "rdates": {"type":"array","items":{"$ref":"#/$defs/LocalDateTime"},"maxItems":4096},
+            "exdates": {"type":"array","items":{"$ref":"#/$defs/LocalDateTime"},"maxItems":4096},
+            "overrides": {"type":"array","items":{"$ref":"#/$defs/Override"},"maxItems":1024},
+            "title": {"type":"string","maxLength":512},
+            "categories": {"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"maxItems":16},
+            "tentative": {"type":"boolean"},
+            "state": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "set": {
+                  "type": "object",
+                  "minProperties": 1,
+                  "maxProperties": 16,
+                  "propertyNames": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[ -~]+$"},
+                  "additionalProperties": {"type":"string","maxLength":256}
+                },
+                "priority": {"type":"integer","minimum":-2147483648,"maximum":2147483647}
+              },
+              "required": ["set"]
+            },
+            "solar": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "at": {
+                  "type": "string",
+                  "enum": [
+                    "sunrise",
+                    "sunset",
+                    "solarNoon",
+                    "civilDawn",
+                    "civilDusk",
+                    "nauticalDawn",
+                    "nauticalDusk",
+                    "astronomicalDawn",
+                    "astronomicalDusk"
+                  ]
+                },
+                "lat": {"$ref":"#/$defs/Coordinate"},
+                "lon": {"$ref":"#/$defs/Coordinate"},
+                "durationMinutes": {"type":"integer","minimum":1,"maximum":5270400},
+                "offsetMinutes": {"type":"integer","minimum":-720,"maximum":720}
+              },
+              "required": ["at","lat","lon"]
+            },
+            "gap": {"type":"string","enum":["skip","shift"]}
+          },
+          "required": [
+            "id",
+            "calendarId",
+            "start",
+            "zone",
+            "durationMs",
+            "busy",
+            "policy",
+            "rrule",
+            "rdates",
+            "exdates",
+            "overrides"
+          ]
+        },
+        "HolidaySet": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "dates": {"type":"array","items":{"$ref":"#/$defs/CivilDate"},"maxItems":4096}
+          },
+          "required": ["id","dates"]
+        },
+        "Interval": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"startMs":{"$ref":"#/$defs/Millis"},"endMs":{"$ref":"#/$defs/Millis"}},
+          "required": ["startMs","endMs"]
+        },
+        "LocalDateTime": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "date": {"$ref":"#/$defs/CivilDate"},
+            "hour": {"type":"integer","minimum":0,"maximum":23},
+            "minute": {"type":"integer","minimum":0,"maximum":59},
+            "second": {"type":"integer","minimum":0,"maximum":59},
+            "millisecond": {"type":"integer","minimum":0,"maximum":999}
+          },
+          "required": ["date","hour","minute","second","millisecond"]
+        },
+        "Millis": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+        "Override": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "recurrenceId": {"$ref":"#/$defs/LocalDateTime"},
+            "replacement": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "start": {"$ref":"#/$defs/LocalDateTime"},
+                    "durationMs": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"}
+                  },
+                  "required": ["start","durationMs"]
+                },
+                {"type":"null"}
+              ]
+            },
+            "state": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "set": {
+                  "type": "object",
+                  "minProperties": 1,
+                  "maxProperties": 16,
+                  "propertyNames": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[ -~]+$"},
+                  "additionalProperties": {"type":"string","maxLength":256}
+                },
+                "priority": {"type":"integer","minimum":-2147483648,"maximum":2147483647}
+              },
+              "required": ["set"]
+            }
+          },
+          "required": ["recurrenceId","replacement"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.calendar/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "ctx": {"$ref":"#/$defs/Context"},
+            "calendars": {"type":"array","items":{"$ref":"#/$defs/Calendar"},"maxItems":256},
+            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":4096},
+            "zones": {"type":"array","items":{"$ref":"#/$defs/Zone"},"maxItems":64},
+            "holidaySets": {"type":"array","items":{"$ref":"#/$defs/HolidaySet"},"maxItems":256}
+          },
+          "required": ["engine","schema","tx","ctx","calendars","events","zones","holidaySets"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "Zone": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "source": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"mode":{"const":"fixed"},"offset":{"type":"string","minLength":1,"maxLength":16}},
+                  "required": ["mode","offset"]
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "mode": {"const":"tzif"},
+                    "bytes": {"type":"string","pattern":"^([0-9a-f]{2})+$","maxLength":131072}
+                  },
+                  "required": ["mode","bytes"]
+                }
+              ]
+            }
+          },
+          "required": ["id","source"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "diff": {"$ref":"#/$defs/MutationDiff"},
+        "audit": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "tx": {"$ref":"#/$defs/Tx"},
+            "clean": {"type":"boolean"},
+            "rows": {"type":"array","items":{"$ref":"#/$defs/Finding"},"maxItems":256},
+            "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["tx","clean","rows","total","omitted"]
+        }
+      },
+      "required": ["diff","audit"],
+      "$defs": {
+        "Calendar": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "name": {"type":"string","minLength":1,"maxLength":512}
+          },
+          "required": ["id","name"]
+        },
+        "CivilDate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+            "month": {"type":"integer","minimum":1,"maximum":12},
+            "day": {"type":"integer","minimum":1,"maximum":31}
+          },
+          "required": ["year","month","day"]
+        },
+        "ConflictPair": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "startMs": {"$ref":"#/$defs/Millis"},
+            "endMs": {"$ref":"#/$defs/Millis"},
+            "calendarId": {"type":"string","minLength":1},
+            "eventId": {"type":"string","minLength":1},
+            "recurrenceId": {"$ref":"#/$defs/LocalDateTime"},
+            "otherEventId": {"type":"string","minLength":1},
+            "otherRecurrenceId": {"$ref":"#/$defs/LocalDateTime"},
+            "soft": {"type":"boolean"}
+          },
+          "required": [
+            "startMs",
+            "endMs",
+            "calendarId",
+            "eventId",
+            "recurrenceId",
+            "otherEventId",
+            "otherRecurrenceId",
+            "soft"
+          ]
+        },
+        "Coordinate": {"type":"string","pattern":"^-?(0|[1-9][0-9]{0,2})([.][0-9]{1,6})?$"},
+        "Event": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "calendarId": {"type":"string","minLength":1,"maxLength":128},
+            "start": {"$ref":"#/$defs/LocalDateTime"},
+            "zone": {"type":"string","minLength":1,"maxLength":128},
+            "durationMs": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "busy": {"type":"boolean"},
+            "policy": {"type":"string","enum":["first","second","reject"]},
+            "rrule": {"oneOf":[{"type":"string","minLength":1,"maxLength":4096},{"type":"null"}]},
+            "rdates": {"type":"array","items":{"$ref":"#/$defs/LocalDateTime"},"maxItems":4096},
+            "exdates": {"type":"array","items":{"$ref":"#/$defs/LocalDateTime"},"maxItems":4096},
+            "overrides": {"type":"array","items":{"$ref":"#/$defs/Override"},"maxItems":1024},
+            "title": {"type":"string","maxLength":512},
+            "categories": {"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"maxItems":16},
+            "tentative": {"type":"boolean"},
+            "state": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "set": {
+                  "type": "object",
+                  "minProperties": 1,
+                  "maxProperties": 16,
+                  "propertyNames": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[ -~]+$"},
+                  "additionalProperties": {"type":"string","maxLength":256}
+                },
+                "priority": {"type":"integer","minimum":-2147483648,"maximum":2147483647}
+              },
+              "required": ["set"]
+            },
+            "solar": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "at": {
+                  "type": "string",
+                  "enum": [
+                    "sunrise",
+                    "sunset",
+                    "solarNoon",
+                    "civilDawn",
+                    "civilDusk",
+                    "nauticalDawn",
+                    "nauticalDusk",
+                    "astronomicalDawn",
+                    "astronomicalDusk"
+                  ]
+                },
+                "lat": {"$ref":"#/$defs/Coordinate"},
+                "lon": {"$ref":"#/$defs/Coordinate"},
+                "durationMinutes": {"type":"integer","minimum":1,"maximum":5270400},
+                "offsetMinutes": {"type":"integer","minimum":-720,"maximum":720}
+              },
+              "required": ["at","lat","lon"]
+            },
+            "gap": {"type":"string","enum":["skip","shift"]}
+          },
+          "required": [
+            "id",
+            "calendarId",
+            "start",
+            "zone",
+            "durationMs",
+            "busy",
+            "policy",
+            "rrule",
+            "rdates",
+            "exdates",
+            "overrides"
+          ]
+        },
+        "Finding": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"conflict"},"pair":{"$ref":"#/$defs/ConflictPair"}},
+              "required": ["kind","pair"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"shift"},
+                "occurrence": {"$ref":"#/$defs/Occurrence"},
+                "trace": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "exists": {"const":true},
+                    "startMs": {"$ref":"#/$defs/Millis"},
+                    "endMs": {"$ref":"#/$defs/Millis"},
+                    "reason": {"const":"shifted"},
+                    "solar": {"type":"null"}
+                  },
+                  "required": ["exists","startMs","endMs","reason","solar"]
+                }
+              },
+              "required": ["kind","occurrence","trace"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"refusal"},
+                "code": {
+                  "type": "string",
+                  "enum": [
+                    "InvalidRequest",
+                    "UnsupportedVersion",
+                    "EngineMismatch",
+                    "InvalidSnapshot",
+                    "InvalidContext",
+                    "InvalidDate",
+                    "InvalidZone",
+                    "InvalidRule",
+                    "InvalidEvent",
+                    "InvalidSchedule",
+                    "AmbiguousLocalTime",
+                    "NonexistentLocalTime",
+                    "LimitExceeded"
+                  ]
+                },
+                "details": {"type":"object","additionalProperties":false,"properties":{},"required":[]}
+              },
+              "required": ["kind","code","details"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"refusal"},
+                "code": {"const":"InvalidEdit"},
+                "details": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"editIndex":{"type":"integer","minimum":0,"maximum":4095},"reason":{"type":"string"}},
+                  "required": ["editIndex","reason"]
+                }
+              },
+              "required": ["kind","code","details"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"refusal"},
+                "code": {"const":"Conflict"},
+                "details": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"headTx":{"$ref":"#/$defs/Tx"}},
+                  "required": ["headTx"]
+                }
+              },
+              "required": ["kind","code","details"]
+            }
+          ]
+        },
+        "HolidaySet": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "dates": {"type":"array","items":{"$ref":"#/$defs/CivilDate"},"maxItems":4096}
+          },
+          "required": ["id","dates"]
+        },
+        "LocalDateTime": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "date": {"$ref":"#/$defs/CivilDate"},
+            "hour": {"type":"integer","minimum":0,"maximum":23},
+            "minute": {"type":"integer","minimum":0,"maximum":59},
+            "second": {"type":"integer","minimum":0,"maximum":59},
+            "millisecond": {"type":"integer","minimum":0,"maximum":999}
+          },
+          "required": ["date","hour","minute","second","millisecond"]
+        },
+        "Millis": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+        "MutationDiff": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "v": {"const":1},
+            "baseTx": {"$ref":"#/$defs/Tx"},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "changedCalendars": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "id": {"type":"string","minLength":1,"maxLength":128},
+                  "before": {"oneOf":[{"$ref":"#/$defs/Calendar"},{"type":"null"}]},
+                  "after": {"oneOf":[{"$ref":"#/$defs/Calendar"},{"type":"null"}]}
+                },
+                "required": ["id","before","after"]
+              }
+            },
+            "changedEvents": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "id": {"type":"string","minLength":1,"maxLength":128},
+                  "before": {"oneOf":[{"$ref":"#/$defs/Event"},{"type":"null"}]},
+                  "after": {"oneOf":[{"$ref":"#/$defs/Event"},{"type":"null"}]}
+                },
+                "required": ["id","before","after"]
+              }
+            },
+            "changedHolidaySets": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "id": {"type":"string","minLength":1,"maxLength":128},
+                  "before": {"oneOf":[{"$ref":"#/$defs/HolidaySet"},{"type":"null"}]},
+                  "after": {"oneOf":[{"$ref":"#/$defs/HolidaySet"},{"type":"null"}]}
+                },
+                "required": ["id","before","after"]
+              }
+            }
+          },
+          "required": ["v","baseTx","tx","changedCalendars","changedEvents","changedHolidaySets"]
+        },
+        "Occurrence": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "startMs": {"$ref":"#/$defs/Millis"},
+            "endMs": {"$ref":"#/$defs/Millis"},
+            "busy": {"type":"boolean"},
+            "calendarId": {"type":"string","minLength":1},
+            "eventId": {"type":"string","minLength":1},
+            "recurrenceId": {"$ref":"#/$defs/LocalDateTime"}
+          },
+          "required": ["startMs","endMs","busy","calendarId","eventId","recurrenceId"]
+        },
+        "Override": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "recurrenceId": {"$ref":"#/$defs/LocalDateTime"},
+            "replacement": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "start": {"$ref":"#/$defs/LocalDateTime"},
+                    "durationMs": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"}
+                  },
+                  "required": ["start","durationMs"]
+                },
+                {"type":"null"}
+              ]
+            },
+            "state": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "set": {
+                  "type": "object",
+                  "minProperties": 1,
+                  "maxProperties": 16,
+                  "propertyNames": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[ -~]+$"},
+                  "additionalProperties": {"type":"string","maxLength":256}
+                },
+                "priority": {"type":"integer","minimum":-2147483648,"maximum":2147483647}
+              },
+              "required": ["set"]
+            }
+          },
+          "required": ["recurrenceId","replacement"]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.calendar.expand",
+    "description": "Call CalendarKit.expand for the explicit UTC interval and page native occurrence rows in SDK order. Resolve and verify a history source in the host before calling the SDK. For each reported page, omitted is total minus returned rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "window": {"$ref":"#/$defs/Interval"}
+      },
+      "required": ["source","limit","skip","window"],
+      "$defs": {
+        "Calendar": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "name": {"type":"string","minLength":1,"maxLength":512}
+          },
+          "required": ["id","name"]
+        },
+        "CivilDate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+            "month": {"type":"integer","minimum":1,"maximum":12},
+            "day": {"type":"integer","minimum":1,"maximum":31}
+          },
+          "required": ["year","month","day"]
+        },
+        "Context": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "clockMs": {"$ref":"#/$defs/Millis"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "timeZone": {"type":"string"},
+            "tzVersion": {"type":"string"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"]
+        },
+        "Coordinate": {"type":"string","pattern":"^-?(0|[1-9][0-9]{0,2})([.][0-9]{1,6})?$"},
+        "Event": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "calendarId": {"type":"string","minLength":1,"maxLength":128},
+            "start": {"$ref":"#/$defs/LocalDateTime"},
+            "zone": {"type":"string","minLength":1,"maxLength":128},
+            "durationMs": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "busy": {"type":"boolean"},
+            "policy": {"type":"string","enum":["first","second","reject"]},
+            "rrule": {"oneOf":[{"type":"string","minLength":1,"maxLength":4096},{"type":"null"}]},
+            "rdates": {"type":"array","items":{"$ref":"#/$defs/LocalDateTime"},"maxItems":4096},
+            "exdates": {"type":"array","items":{"$ref":"#/$defs/LocalDateTime"},"maxItems":4096},
+            "overrides": {"type":"array","items":{"$ref":"#/$defs/Override"},"maxItems":1024},
+            "title": {"type":"string","maxLength":512},
+            "categories": {"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"maxItems":16},
+            "tentative": {"type":"boolean"},
+            "state": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "set": {
+                  "type": "object",
+                  "minProperties": 1,
+                  "maxProperties": 16,
+                  "propertyNames": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[ -~]+$"},
+                  "additionalProperties": {"type":"string","maxLength":256}
+                },
+                "priority": {"type":"integer","minimum":-2147483648,"maximum":2147483647}
+              },
+              "required": ["set"]
+            },
+            "solar": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "at": {
+                  "type": "string",
+                  "enum": [
+                    "sunrise",
+                    "sunset",
+                    "solarNoon",
+                    "civilDawn",
+                    "civilDusk",
+                    "nauticalDawn",
+                    "nauticalDusk",
+                    "astronomicalDawn",
+                    "astronomicalDusk"
+                  ]
+                },
+                "lat": {"$ref":"#/$defs/Coordinate"},
+                "lon": {"$ref":"#/$defs/Coordinate"},
+                "durationMinutes": {"type":"integer","minimum":1,"maximum":5270400},
+                "offsetMinutes": {"type":"integer","minimum":-720,"maximum":720}
+              },
+              "required": ["at","lat","lon"]
+            },
+            "gap": {"type":"string","enum":["skip","shift"]}
+          },
+          "required": [
+            "id",
+            "calendarId",
+            "start",
+            "zone",
+            "durationMs",
+            "busy",
+            "policy",
+            "rrule",
+            "rdates",
+            "exdates",
+            "overrides"
+          ]
+        },
+        "HolidaySet": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "dates": {"type":"array","items":{"$ref":"#/$defs/CivilDate"},"maxItems":4096}
+          },
+          "required": ["id","dates"]
+        },
+        "Interval": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"startMs":{"$ref":"#/$defs/Millis"},"endMs":{"$ref":"#/$defs/Millis"}},
+          "required": ["startMs","endMs"]
+        },
+        "LocalDateTime": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "date": {"$ref":"#/$defs/CivilDate"},
+            "hour": {"type":"integer","minimum":0,"maximum":23},
+            "minute": {"type":"integer","minimum":0,"maximum":59},
+            "second": {"type":"integer","minimum":0,"maximum":59},
+            "millisecond": {"type":"integer","minimum":0,"maximum":999}
+          },
+          "required": ["date","hour","minute","second","millisecond"]
+        },
+        "Millis": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+        "Override": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "recurrenceId": {"$ref":"#/$defs/LocalDateTime"},
+            "replacement": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "start": {"$ref":"#/$defs/LocalDateTime"},
+                    "durationMs": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"}
+                  },
+                  "required": ["start","durationMs"]
+                },
+                {"type":"null"}
+              ]
+            },
+            "state": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "set": {
+                  "type": "object",
+                  "minProperties": 1,
+                  "maxProperties": 16,
+                  "propertyNames": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[ -~]+$"},
+                  "additionalProperties": {"type":"string","maxLength":256}
+                },
+                "priority": {"type":"integer","minimum":-2147483648,"maximum":2147483647}
+              },
+              "required": ["set"]
+            }
+          },
+          "required": ["recurrenceId","replacement"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.calendar/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "ctx": {"$ref":"#/$defs/Context"},
+            "calendars": {"type":"array","items":{"$ref":"#/$defs/Calendar"},"maxItems":256},
+            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":4096},
+            "zones": {"type":"array","items":{"$ref":"#/$defs/Zone"},"maxItems":64},
+            "holidaySets": {"type":"array","items":{"$ref":"#/$defs/HolidaySet"},"maxItems":256}
+          },
+          "required": ["engine","schema","tx","ctx","calendars","events","zones","holidaySets"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "Zone": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "source": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"mode":{"const":"fixed"},"offset":{"type":"string","minLength":1,"maxLength":16}},
+                  "required": ["mode","offset"]
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "mode": {"const":"tzif"},
+                    "bytes": {"type":"string","pattern":"^([0-9a-f]{2})+$","maxLength":131072}
+                  },
+                  "required": ["mode","bytes"]
+                }
+              ]
+            }
+          },
+          "required": ["id","source"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "rows": {"type":"array","items":{"$ref":"#/$defs/Occurrence"},"maxItems":256},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","rows","total","omitted"],
+      "$defs": {
+        "CivilDate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+            "month": {"type":"integer","minimum":1,"maximum":12},
+            "day": {"type":"integer","minimum":1,"maximum":31}
+          },
+          "required": ["year","month","day"]
+        },
+        "LocalDateTime": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "date": {"$ref":"#/$defs/CivilDate"},
+            "hour": {"type":"integer","minimum":0,"maximum":23},
+            "minute": {"type":"integer","minimum":0,"maximum":59},
+            "second": {"type":"integer","minimum":0,"maximum":59},
+            "millisecond": {"type":"integer","minimum":0,"maximum":999}
+          },
+          "required": ["date","hour","minute","second","millisecond"]
+        },
+        "Millis": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+        "Occurrence": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "startMs": {"$ref":"#/$defs/Millis"},
+            "endMs": {"$ref":"#/$defs/Millis"},
+            "busy": {"type":"boolean"},
+            "calendarId": {"type":"string","minLength":1},
+            "eventId": {"type":"string","minLength":1},
+            "recurrenceId": {"$ref":"#/$defs/LocalDateTime"}
+          },
+          "required": ["startMs","endMs","busy","calendarId","eventId","recurrenceId"]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "mode": "read"
+  },
+  {
+    "name": "mayotray.calendar.proposeSlots",
+    "description": "Call CalendarKit.proposeSlots with the explicit query and page the ranked proposed slots. The proposed native booking edits are not applied. maxResults bounds the ranked candidate list before paging. Resolve and verify a history source in the host before calling the SDK. For each reported page, omitted is total minus returned rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "query": {"$ref":"#/$defs/ProposalQuery"}
+      },
+      "required": ["source","limit","skip","query"],
+      "$defs": {
+        "Calendar": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "name": {"type":"string","minLength":1,"maxLength":512}
+          },
+          "required": ["id","name"]
+        },
+        "CivilDate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+            "month": {"type":"integer","minimum":1,"maximum":12},
+            "day": {"type":"integer","minimum":1,"maximum":31}
+          },
+          "required": ["year","month","day"]
+        },
+        "Context": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "clockMs": {"$ref":"#/$defs/Millis"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "timeZone": {"type":"string"},
+            "tzVersion": {"type":"string"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"]
+        },
+        "Coordinate": {"type":"string","pattern":"^-?(0|[1-9][0-9]{0,2})([.][0-9]{1,6})?$"},
+        "Event": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "calendarId": {"type":"string","minLength":1,"maxLength":128},
+            "start": {"$ref":"#/$defs/LocalDateTime"},
+            "zone": {"type":"string","minLength":1,"maxLength":128},
+            "durationMs": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "busy": {"type":"boolean"},
+            "policy": {"type":"string","enum":["first","second","reject"]},
+            "rrule": {"oneOf":[{"type":"string","minLength":1,"maxLength":4096},{"type":"null"}]},
+            "rdates": {"type":"array","items":{"$ref":"#/$defs/LocalDateTime"},"maxItems":4096},
+            "exdates": {"type":"array","items":{"$ref":"#/$defs/LocalDateTime"},"maxItems":4096},
+            "overrides": {"type":"array","items":{"$ref":"#/$defs/Override"},"maxItems":1024},
+            "title": {"type":"string","maxLength":512},
+            "categories": {"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"maxItems":16},
+            "tentative": {"type":"boolean"},
+            "state": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "set": {
+                  "type": "object",
+                  "minProperties": 1,
+                  "maxProperties": 16,
+                  "propertyNames": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[ -~]+$"},
+                  "additionalProperties": {"type":"string","maxLength":256}
+                },
+                "priority": {"type":"integer","minimum":-2147483648,"maximum":2147483647}
+              },
+              "required": ["set"]
+            },
+            "solar": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "at": {
+                  "type": "string",
+                  "enum": [
+                    "sunrise",
+                    "sunset",
+                    "solarNoon",
+                    "civilDawn",
+                    "civilDusk",
+                    "nauticalDawn",
+                    "nauticalDusk",
+                    "astronomicalDawn",
+                    "astronomicalDusk"
+                  ]
+                },
+                "lat": {"$ref":"#/$defs/Coordinate"},
+                "lon": {"$ref":"#/$defs/Coordinate"},
+                "durationMinutes": {"type":"integer","minimum":1,"maximum":5270400},
+                "offsetMinutes": {"type":"integer","minimum":-720,"maximum":720}
+              },
+              "required": ["at","lat","lon"]
+            },
+            "gap": {"type":"string","enum":["skip","shift"]}
+          },
+          "required": [
+            "id",
+            "calendarId",
+            "start",
+            "zone",
+            "durationMs",
+            "busy",
+            "policy",
+            "rrule",
+            "rdates",
+            "exdates",
+            "overrides"
+          ]
+        },
+        "HolidaySet": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "dates": {"type":"array","items":{"$ref":"#/$defs/CivilDate"},"maxItems":4096}
+          },
+          "required": ["id","dates"]
+        },
+        "LocalDateTime": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "date": {"$ref":"#/$defs/CivilDate"},
+            "hour": {"type":"integer","minimum":0,"maximum":23},
+            "minute": {"type":"integer","minimum":0,"maximum":59},
+            "second": {"type":"integer","minimum":0,"maximum":59},
+            "millisecond": {"type":"integer","minimum":0,"maximum":999}
+          },
+          "required": ["date","hour","minute","second","millisecond"]
+        },
+        "Millis": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+        "Override": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "recurrenceId": {"$ref":"#/$defs/LocalDateTime"},
+            "replacement": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "start": {"$ref":"#/$defs/LocalDateTime"},
+                    "durationMs": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"}
+                  },
+                  "required": ["start","durationMs"]
+                },
+                {"type":"null"}
+              ]
+            },
+            "state": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "set": {
+                  "type": "object",
+                  "minProperties": 1,
+                  "maxProperties": 16,
+                  "propertyNames": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[ -~]+$"},
+                  "additionalProperties": {"type":"string","maxLength":256}
+                },
+                "priority": {"type":"integer","minimum":-2147483648,"maximum":2147483647}
+              },
+              "required": ["set"]
+            }
+          },
+          "required": ["recurrenceId","replacement"]
+        },
+        "Participant": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "calendarId": {"type":"string","minLength":1},
+            "zone": {"type":"string","minLength":1},
+            "optional": {"type":"boolean"},
+            "hours": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "startMinute": {"type":"integer","minimum":0,"maximum":1439},
+                "endMinute": {"type":"integer","minimum":1,"maximum":1440}
+              },
+              "required": ["startMinute","endMinute"]
+            },
+            "schedule": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "holidaySets": {"type":"array","items":{"type":"string","minLength":1},"maxItems":256},
+                "workweek": {
+                  "type": "array",
+                  "items": {"type":"string","enum":["mo","tu","we","th","fr","sa","su"]},
+                  "maxItems": 7,
+                  "minItems": 1,
+                  "uniqueItems": true
+                }
+              },
+              "required": ["holidaySets","workweek"]
+            },
+            "basePpm": {"type":"integer","minimum":0,"maximum":1000000},
+            "burdenPpm": {"type":"integer","minimum":0,"maximum":1000000},
+            "multipliers": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "backToBack": {"type":"integer","minimum":0,"maximum":10000000},
+                "busy": {"type":"integer","minimum":0,"maximum":10000000},
+                "closed": {"type":"integer","minimum":0,"maximum":10000000},
+                "dstWeek": {"type":"integer","minimum":0,"maximum":10000000},
+                "earlyEdge": {"type":"integer","minimum":0,"maximum":10000000},
+                "lateEdge": {"type":"integer","minimum":0,"maximum":10000000},
+                "nearBuffer": {"type":"integer","minimum":0,"maximum":10000000},
+                "outsideHours": {"type":"integer","minimum":0,"maximum":10000000},
+                "tentative": {"type":"integer","minimum":0,"maximum":10000000}
+              },
+              "required": []
+            }
+          },
+          "required": ["calendarId"]
+        },
+        "ProposalQuery": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "startMs": {"$ref":"#/$defs/Millis"},
+            "endMs": {"$ref":"#/$defs/Millis"},
+            "durationMs": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "stepMs": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "meetingId": {"type":"string","minLength":1},
+            "participants": {"type":"array","items":{"$ref":"#/$defs/Participant"},"maxItems":64,"minItems":1},
+            "title": {"type":"string"},
+            "rooms": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "calendarId": {"type":"string","minLength":1},
+                  "capacity": {"type":"integer","minimum":1,"maximum":2147483647}
+                },
+                "required": ["calendarId","capacity"]
+              },
+              "maxItems": 64
+            },
+            "headcount": {"type":"integer","minimum":1,"maximum":2147483647},
+            "maxResults": {"type":"integer","minimum":1,"maximum":20},
+            "distinct": {"type":"boolean"},
+            "allowTentative": {"type":"boolean"},
+            "scoreClosures": {"type":"boolean"}
+          },
+          "required": ["startMs","endMs","durationMs","stepMs","meetingId","participants"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.calendar/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "ctx": {"$ref":"#/$defs/Context"},
+            "calendars": {"type":"array","items":{"$ref":"#/$defs/Calendar"},"maxItems":256},
+            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":4096},
+            "zones": {"type":"array","items":{"$ref":"#/$defs/Zone"},"maxItems":64},
+            "holidaySets": {"type":"array","items":{"$ref":"#/$defs/HolidaySet"},"maxItems":256}
+          },
+          "required": ["engine","schema","tx","ctx","calendars","events","zones","holidaySets"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "Zone": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "source": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"mode":{"const":"fixed"},"offset":{"type":"string","minLength":1,"maxLength":16}},
+                  "required": ["mode","offset"]
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "mode": {"const":"tzif"},
+                    "bytes": {"type":"string","pattern":"^([0-9a-f]{2})+$","maxLength":131072}
+                  },
+                  "required": ["mode","bytes"]
+                }
+              ]
+            }
+          },
+          "required": ["id","source"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "searched": {"type":"integer","minimum":0,"maximum":10000},
+        "feasible": {"type":"integer","minimum":0,"maximum":10000},
+        "rows": {"type":"array","items":{"$ref":"#/$defs/ProposedSlot"},"maxItems":256},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","searched","feasible","rows","total","omitted"],
+      "$defs": {
+        "CivilDate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "year": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+            "month": {"type":"integer","minimum":1,"maximum":12},
+            "day": {"type":"integer","minimum":1,"maximum":31}
+          },
+          "required": ["year","month","day"]
+        },
+        "Coordinate": {"type":"string","pattern":"^-?(0|[1-9][0-9]{0,2})([.][0-9]{1,6})?$"},
+        "Event": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":128},
+            "calendarId": {"type":"string","minLength":1,"maxLength":128},
+            "start": {"$ref":"#/$defs/LocalDateTime"},
+            "zone": {"type":"string","minLength":1,"maxLength":128},
+            "durationMs": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "busy": {"type":"boolean"},
+            "policy": {"type":"string","enum":["first","second","reject"]},
+            "rrule": {"oneOf":[{"type":"string","minLength":1,"maxLength":4096},{"type":"null"}]},
+            "rdates": {"type":"array","items":{"$ref":"#/$defs/LocalDateTime"},"maxItems":4096},
+            "exdates": {"type":"array","items":{"$ref":"#/$defs/LocalDateTime"},"maxItems":4096},
+            "overrides": {"type":"array","items":{"$ref":"#/$defs/Override"},"maxItems":1024},
+            "title": {"type":"string","maxLength":512},
+            "categories": {"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"maxItems":16},
+            "tentative": {"type":"boolean"},
+            "state": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "set": {
+                  "type": "object",
+                  "minProperties": 1,
+                  "maxProperties": 16,
+                  "propertyNames": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[ -~]+$"},
+                  "additionalProperties": {"type":"string","maxLength":256}
+                },
+                "priority": {"type":"integer","minimum":-2147483648,"maximum":2147483647}
+              },
+              "required": ["set"]
+            },
+            "solar": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "at": {
+                  "type": "string",
+                  "enum": [
+                    "sunrise",
+                    "sunset",
+                    "solarNoon",
+                    "civilDawn",
+                    "civilDusk",
+                    "nauticalDawn",
+                    "nauticalDusk",
+                    "astronomicalDawn",
+                    "astronomicalDusk"
+                  ]
+                },
+                "lat": {"$ref":"#/$defs/Coordinate"},
+                "lon": {"$ref":"#/$defs/Coordinate"},
+                "durationMinutes": {"type":"integer","minimum":1,"maximum":5270400},
+                "offsetMinutes": {"type":"integer","minimum":-720,"maximum":720}
+              },
+              "required": ["at","lat","lon"]
+            },
+            "gap": {"type":"string","enum":["skip","shift"]}
+          },
+          "required": [
+            "id",
+            "calendarId",
+            "start",
+            "zone",
+            "durationMs",
+            "busy",
+            "policy",
+            "rrule",
+            "rdates",
+            "exdates",
+            "overrides"
+          ]
+        },
+        "LocalDateTime": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "date": {"$ref":"#/$defs/CivilDate"},
+            "hour": {"type":"integer","minimum":0,"maximum":23},
+            "minute": {"type":"integer","minimum":0,"maximum":59},
+            "second": {"type":"integer","minimum":0,"maximum":59},
+            "millisecond": {"type":"integer","minimum":0,"maximum":999}
+          },
+          "required": ["date","hour","minute","second","millisecond"]
+        },
+        "Millis": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+        "Override": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "recurrenceId": {"$ref":"#/$defs/LocalDateTime"},
+            "replacement": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "start": {"$ref":"#/$defs/LocalDateTime"},
+                    "durationMs": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"}
+                  },
+                  "required": ["start","durationMs"]
+                },
+                {"type":"null"}
+              ]
+            },
+            "state": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "set": {
+                  "type": "object",
+                  "minProperties": 1,
+                  "maxProperties": 16,
+                  "propertyNames": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[ -~]+$"},
+                  "additionalProperties": {"type":"string","maxLength":256}
+                },
+                "priority": {"type":"integer","minimum":-2147483648,"maximum":2147483647}
+              },
+              "required": ["set"]
+            }
+          },
+          "required": ["recurrenceId","replacement"]
+        },
+        "ProposalPerson": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "calendarId": {"type":"string","minLength":1},
+            "zone": {"type":"string","minLength":1},
+            "basePpm": {"type":"integer","minimum":0,"maximum":1000000},
+            "optional": {"type":"boolean"},
+            "ppm": {"type":"integer","minimum":0,"maximum":1000000},
+            "reasons": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "feature": {
+                    "type": "string",
+                    "enum": [
+                      "backToBack",
+                      "busy",
+                      "closed",
+                      "dstWeek",
+                      "earlyEdge",
+                      "lateEdge",
+                      "nearBuffer",
+                      "outsideHours",
+                      "tentative"
+                    ]
+                  },
+                  "factorPpm": {"type":"integer","minimum":0,"maximum":10000000},
+                  "detail": {"type":"string","minLength":1}
+                },
+                "required": ["feature","factorPpm","detail"]
+              }
+            }
+          },
+          "required": ["calendarId","zone","basePpm","optional","ppm","reasons"]
+        },
+        "ProposedSlot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "startMs": {"$ref":"#/$defs/Millis"},
+            "endMs": {"$ref":"#/$defs/Millis"},
+            "allRequiredPpm": {"type":"integer","minimum":0,"maximum":1000000},
+            "optionalExpectedPpm": {"type":"integer","minimum":0,"maximum":64000000},
+            "burdenPpm": {"type":"integer","minimum":0,"maximum":64000000},
+            "burden": {"type":"array","items":{"type":"string","minLength":1},"maxItems":64},
+            "people": {"type":"array","items":{"$ref":"#/$defs/ProposalPerson"},"maxItems":64,"minItems":1},
+            "room": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "calendarId": {"type":"string","minLength":1},
+                    "capacity": {"type":"integer","minimum":1,"maximum":2147483647},
+                    "fit": {"type":"string","enum":["exact","fits","oversized"]}
+                  },
+                  "required": ["calendarId","capacity","fit"]
+                },
+                {"type":"null"}
+              ]
+            },
+            "edits": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"op":{"const":"upsertEvent"},"event":{"$ref":"#/$defs/Event"}},
+                "required": ["op","event"]
+              },
+              "maxItems": 65,
+              "minItems": 1
+            }
+          },
+          "required": [
+            "startMs",
+            "endMs",
+            "allRequiredPpm",
+            "optionalExpectedPpm",
+            "burdenPpm",
+            "burden",
+            "people",
+            "room",
+            "edits"
+          ]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "mode": "read"
+  }
+]

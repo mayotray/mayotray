@@ -1,0 +1,42 @@
+namespace mayotray.sheet
+
+test "full tier resolves addresses without reading reference bases" {
+    expect_higher("=ROW(OFFSET(A1,3,2))", .Number(4.0))?
+    expect_higher("=COLUMNS(OFFSET(B3:D3,-1,0))", .Number(3.0))?
+    expect_higher("=ROWS(INDIRECT(\"R[-3]C:R[1]C\",FALSE))", .Number(5.0))?
+    expect_higher("=ROW(INDIRECT(\"RC[1]\",FALSE))", .Number(12.0))?
+    expect_higher("=COLUMN(INDIRECT(\"R1C-1\",FALSE))", .Error("#REF!"))?
+    expect_higher("=INDIRECT(\"A1+1\")", .Error("#REF!"))?
+    expect_higher("=OFFSET(A1,0,-1)", .Error("#REF!"))?
+    expect_higher("=OFFSET(A1,0,0,0)", .Error("#REF!"))?
+    expect_higher("=OFFSET(A1,0,0,-1)", .Error("#VALUE!"))?
+    expect_higher("=ISREF(INDEX(A1:A5,3))", .Bool(true))?
+    expect_higher("=ISREF(3)", .Bool(false))?
+    expect_higher("=AREAS(A1:C3)", .Number(1.0))?
+    expect_higher_array("=COLUMN(C1:E1)", 1, 3, [.Number(3.0), .Number(4.0), .Number(5.0)])?
+    expect_higher_array("=ROW(B2:B3)", 2, 1, [.Number(2.0), .Number(3.0)])?
+}
+
+test "full tier reference formatting, error types and omitted lambda inputs" {
+    expect_higher("=ADDRESS(5,27)", .Text(r"$AA$5"))?
+    expect_higher("=ADDRESS(5,27,2,FALSE,\"A B\")", .Text("'A B'!R5C[27]"))?
+    expect_higher("=CELL(\"address\",A2)", .Text(r"$A$2"))?
+    expect_higher("=HYPERLINK(\"https://mayotray.dev\",1)", .Number(1.0))?
+    expect_higher("=ERROR.TYPE(NA())", .Number(7.0))?
+    expect_higher("=TYPE({2,3})", .Number(64.0))?
+    expect_higher("=ISERR(NA())", .Bool(false))?
+    expect_higher("=N(FALSE)", .Number(0.0))?
+    expect_higher("=LAMBDA(a,[b],IF(ISOMITTED(b),a/2,a*b))(12)", .Number(6.0))?
+    expect_higher("=LAMBDA(a,[b],IF(ISOMITTED(b),a/2,a*b))(12,3)", .Number(36.0))?
+    expect_higher_array("=ISNUMBER({2,TRUE,\"3\"})", 1, 3, [.Bool(true), .Bool(false), .Bool(false)])?
+}
+
+test "only value queries demand a cell; empty spill values become zero at publication" {
+    let frame = higher_frame("=CELL(\"type\",B2:C3)")?
+    assert eval_next(mut frame, .None)? is .NeedValue(point) && point == sample_addr(2, 2)
+    assert eval_next(mut frame, .Some(.Blank))? is .Done(.Scalar(.Text("b")))
+    let transposed = higher_frame("=TRANSPOSE(A1)")?
+    assert eval_next(mut transposed, .None)? is .NeedValue(point) && point == sample_addr(1, 1)
+    let .Done(.Array { values, .. }) = eval_next(mut transposed, .Some(.Blank))? else { fail Refusal.InvalidRequest }
+    check_scalar("empty spill", values[0], .Number(0.0))
+}

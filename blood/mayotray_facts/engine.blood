@@ -1,0 +1,337 @@
+namespace mayotray.facts
+
+priv struct Proof { depth: u64, rule: u64, premises: Vec<u64> }
+
+priv struct Database {
+    facts: Vec<Fact>
+    ids: Map<Fact, u64>
+    relations: Map<str, Vec<u64>>
+    by_first: Map<(str, AtomVal), Vec<u64>>
+    proofs: Vec<Proof>
+    base_count: u64
+}
+
+@derive(Copy)
+priv struct Budget {
+    steps: u64 = 2000000
+    value_bytes: u64 = 67108864
+    result_bytes: u64 = mayotray.abi.FRAME_LIMIT
+    index: Option<u64> = .None
+}
+
+priv fn spend(mut work: Budget, cost: u64) fails { FactsRefusal } {
+    if work.steps < cost { fail .LimitExceeded { edit_index: work.index } }
+    work.steps -= cost
+}
+
+priv fn charge_value(mut work: Budget, value: AtomVal) fails { FactsRefusal } {
+    let cost: u64 = match value {
+        .Str(s) => s.len()
+        .Entity(s) => s.len()
+        _ => 8
+    }
+    if cost > work.value_bytes { fail .LimitExceeded { edit_index: work.index } }
+    work.value_bytes -= cost
+}
+
+priv fn json_size<T: std.Json>(item: T) -> u64 {
+    let scratch: [u8; 0] = []
+    let size: u64 = 0
+    std.Json.to_json(item, mut scratch, mut size)
+    size
+}
+
+priv fn reserve_result(mut work: Budget, cost: u64) fails { FactsRefusal } {
+    if cost > work.result_bytes { fail .LimitExceeded { edit_index: work.index } }
+    work.result_bytes -= cost
+}
+
+priv fn add_fact(mut db: Database, move fact: Fact, move proof: Proof) -> u64 {
+    let id = db.facts.len()
+    db.ids.insert(fact.clone(), id)
+    db.relations.push_entry(fact.predicate.clone(), id)
+    if !fact.args.is_empty() {
+        db.by_first.push_entry((fact.predicate.clone(), fact.args[0].clone()), id)
+    }
+    db.facts.push(move fact)
+    db.proofs.push(move proof)
+    id
+}
+
+priv fn conclusions(db: Database) -> Vec<Fact> {
+    let facts = db.facts.slice(db.base_count, db.facts.len())
+    facts.sort()
+    facts
+}
+
+priv struct Goal { positive: Vec<AtomPattern>, negative: Vec<AtomPattern> }
+
+priv fn compile(body: Vec<Literal>) -> Goal {
+    let goal = Goal { positive: [], negative: [] }
+    for literal in body {
+        match literal {
+            .Pos(atom) => goal.positive.push(atom.clone())
+            .Neg(atom) => goal.negative.push(atom.clone())
+        }
+    }
+    goal
+}
+
+priv struct Bindings { values: Map<str, AtomVal>, names: Vec<str> }
+
+priv fn unbind(mut env: Bindings, saved: u64) {
+    for i in saved..env.names.len() {
+        let _ = env.values.remove(env.names[i])
+    }
+    env.names.truncate(saved)
+}
+
+priv fn unify(
+    pattern: AtomPattern, fact: Fact, mut env: Bindings, mut work: Budget
+) -> bool fails { FactsRefusal } {
+    spend(mut work, pattern.args.len() + 1)?
+    for i in 0..pattern.args.len() {
+        let arg = fact.args[i]
+        charge_value(mut work, arg)?
+        match pattern.args[i] {
+            .Const(value) => if value != arg { return false }
+            .Var(name) => {
+                if env.values.get_view(name) is .Some(value) {
+                    if value != arg { return false }
+                } else {
+                    env.values.insert(name.clone(), arg.clone())
+                    env.names.push(name.clone())
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn resolve(term: Term, env: Bindings) -> view AtomVal fails { FactsRefusal } {
+    match term {
+        .Const(value) => value
+        .Var(name) => {
+            let .Some(value) = env.values.get_view(name) else { fail .InvalidRequest }
+            value
+        }
+    }
+}
+
+priv fn ground(pattern: AtomPattern, env: Bindings, mut work: Budget) -> Fact fails { FactsRefusal } {
+    spend(mut work, pattern.args.len() + 1)?
+    let args: Vec<AtomVal> = []
+    for term in pattern.args {
+        let arg = resolve(term, env)?
+        charge_value(mut work, arg)?
+        args.push(arg.to_owned())
+    }
+    Fact { predicate: pattern.predicate.clone(), args }
+}
+
+priv fn accepts(
+    db: Database, goal: Goal, filters: Vec<Comparison>, env: Bindings, mut work: Budget
+) -> bool fails { FactsRefusal } {
+    spend(mut work, filters.len() + 1)?
+    for filter in filters {
+        let left = resolve(filter.left, env)?
+        let right = resolve(filter.right, env)?
+        charge_value(mut work, left)?
+        charge_value(mut work, right)?
+        let pass = match filter.op {
+            .Eq => left == right
+            .Ne => left != right
+            .Lt => left < right
+            .Lte => left <= right
+            .Gt => left > right
+            .Gte => left >= right
+        }
+        if !pass { return false }
+    }
+    for pattern in goal.negative {
+        if db.ids.contains(ground(pattern, env, mut work)?) { return false }
+    }
+    true
+}
+
+priv fn candidates(
+    db: Database, delta: Map<str, Vec<u64>>, use_delta: bool, pattern: AtomPattern, env: Bindings, mut work: Budget
+) -> Option<view Vec<u64>> from { db, delta } fails { FactsRefusal } {
+    if use_delta { return delta.get_view(pattern.predicate) }
+    if !pattern.args.is_empty() {
+        let first = pattern.args[0]
+        if first is .Const || (first is .Var(name) && env.values.contains(name)) {
+            let value = resolve(first, env)?
+            charge_value(mut work, value)?
+            return db.by_first.get_view((pattern.predicate.clone(), value.to_owned()))
+        }
+    }
+    db.relations.get_view(pattern.predicate)
+}
+
+priv fn join(
+    db: Database, goal: Goal, filters: Vec<Comparison>, delta: Map<str, Vec<u64>>,
+    pivot: Option<u64>, mut work: Budget, emit: (Bindings, Vec<u64>, mut Budget) -> Result<(), FactsRefusal>
+) fails { FactsRefusal } {
+    let n = goal.positive.len()
+    let next = Vec.filled<u64>(n, 0)
+    let saved = Vec.filled<u64>(n, 0)
+    let ids = Vec.filled<u64>(n, 0)
+    let env = Bindings { values: [], names: [] }
+    let depth: u64 = 0
+    loop {
+        spend(mut work, 1)?
+        if depth == n {
+            if accepts(db, goal, filters, env, mut work)? { emit(env, ids, mut work)? }
+        } else {
+            unbind(mut env, saved[depth])
+            let pattern = goal.positive[depth]
+            let matches = candidates(db, delta, pivot == .Some(depth), pattern, env, mut work)?
+            if matches is .Some(rows) && next[depth] < rows.len() {
+                let id = rows[next[depth]]
+                next[depth] += 1
+                if unify(pattern, db.facts[id], mut env, mut work)? {
+                    ids[depth] = id
+                    depth += 1
+                    if depth < n {
+                        next[depth] = 0
+                        saved[depth] = env.names.len()
+                    }
+                }
+                continue
+            }
+        }
+        if depth == 0 { break }
+        depth -= 1
+    }
+}
+
+priv struct Round { pending: Map<Fact, Proof>, added: u64 }
+
+priv fn derive(
+    db: Database, rule: Rule, rule_id: u64, goal: Goal, delta: Map<str, Vec<u64>>, pivot: Option<u64>,
+    mut batch: Round, mut work: Budget
+) fails { FactsRefusal } {
+    join(db, goal, rule.filters, delta, pivot, mut work) { env, ids, mut fuel =>
+        try propose(db, rule.head, rule_id, env, ids, mut batch, mut fuel)
+    }?
+}
+
+priv fn propose(
+    db: Database, head: AtomPattern, rule_id: u64, env: Bindings, ids: Vec<u64>, mut batch: Round, mut work: Budget
+) fails { FactsRefusal } {
+    let fact = ground(head, env, mut work)?
+    let depth: u64 = 1
+    for id in ids { depth = std.num.max(depth, db.proofs[id].depth + 1) }
+    let known = db.ids.lookup(fact)
+    if known is .Some(id) && db.proofs[id].depth <= depth { return }
+    if batch.pending.get_view(fact) is .Some(prior) {
+        if prior.depth <= depth { return }
+    } else if known.is_none() {
+        batch.added += 1
+        if db.facts.len() - db.base_count + batch.added > MAX_DERIVED_FACTS {
+            fail .LimitExceeded { edit_index: work.index }
+        }
+        reserve_result(mut work, json_size(fact) + 1)?
+    }
+    batch.pending.insert(move fact, Proof { depth, rule: rule_id, premises: ids.clone() })
+}
+
+priv fn evaluate(
+    state: Snapshot, strata: Vec<Vec<u64>>, index: Option<u64>
+) -> Database fails { FactsRefusal } {
+    let db = Database { facts: [], ids: [], relations: [], by_first: [], proofs: [], base_count: state.facts.len() }
+    for fact in state.facts {
+        let _ = add_fact(mut db, fact.clone(), Proof { depth: 0, rule: 0, premises: [] })
+    }
+    let goals: Vec<Goal> = []
+    for rule in state.rules { goals.push(compile(rule.body)) }
+    let work = Budget { index }
+    for stratum in strata {
+        let delta: Map<str, Vec<u64>> = []
+        let iteration: u64 = 0
+        loop {
+            if iteration >= MAX_ITERATIONS { fail .LimitExceeded { edit_index: index } }
+            let batch = Round { pending: [], added: 0 }
+            for i in stratum {
+                let goal = goals[i]
+                spend(mut work, goal.positive.len() + 1)?
+                if iteration == 0 {
+                    derive(db, state.rules[i], i, goal, delta, .None, mut batch, mut work)?
+                } else {
+                    for j in 0..goal.positive.len() {
+                        if delta.contains(goal.positive[j].predicate) {
+                            derive(db, state.rules[i], i, goal, delta, .Some(j), mut batch, mut work)?
+                        }
+                    }
+                }
+            }
+            if batch.pending.is_empty() { break }
+            delta = []
+            for (fact, proof) in move Map.into_entries(move batch.pending) {
+                let name = fact.predicate.clone()
+                let id = if db.ids.lookup(fact) is .Some(existing) {
+                    db.proofs[existing] = move proof
+                    existing
+                } else {
+                    add_fact(mut db, move fact, move proof)
+                }
+                delta.push_entry(move name, id)
+            }
+            iteration += 1
+        }
+    }
+    db
+}
+
+priv fn project(
+    select: Vec<str>, env: Bindings, mut distinct: Set<Vec<AtomVal>>, mut work: Budget
+) fails { FactsRefusal } {
+    spend(mut work, select.len() + 1)?
+    let values: Vec<AtomVal> = []
+    for name in select {
+        let .Some(value) = env.values.get_view(name) else { fail .InvalidRequest }
+        charge_value(mut work, value)?
+        values.push(value.to_owned())
+    }
+    if distinct.contains(values) { return }
+    if distinct.len() >= MAX_DERIVED_FACTS { fail .LimitExceeded { edit_index: .None } }
+    reserve_result(mut work, json_size(values) + 1)?
+    let _ = distinct.insert(move values)
+}
+
+pub fn query(
+    state: Snapshot, goal: Vec<Literal>, filters: Vec<Comparison>, select: Vec<str>, limit: Option<u32>
+) -> Vec<BindingRow> fails { FactsRefusal } {
+    if select.len() > MAX_ARITY || (limit is .Some(n) && n.to_u64() > MAX_ROWS) {
+        fail .LimitExceeded { edit_index: .None }
+    }
+    let opened = open_state(state)?
+    let bound = check_goal(mut opened.signatures, goal, filters, .None)?
+    let names: Set<str> = []
+    for name in select {
+        if !bound.contains(name) { fail .UnsafeRule { edit_index: .None, variable: name.clone() } }
+        if !names.insert(name.clone()) { fail .InvalidRequest }
+    }
+    if limit == .Some(0) { return [] }
+    let work = Budget {}
+    let distinct: Set<Vec<AtomVal>> = []
+    join(opened.db, compile(goal), filters, [], .None, mut work) { env, _, mut fuel =>
+        try project(select, env, mut distinct, mut fuel)
+    }?
+    let values = distinct.items()
+    if limit.is_none() && values.len() > MAX_ROWS { fail .LimitExceeded { edit_index: .None } }
+    values.sort()
+    let count = if limit is .Some(n) { std.num.min(n.to_u64(), values.len()) } else { values.len() }
+    let rows: Vec<BindingRow> = []
+    work.result_bytes = mayotray.abi.FRAME_LIMIT
+    for i in 0..count {
+        let row = BindingRow { bindings: [] }
+        for j in 0..select.len() {
+            row.bindings.push(Binding { name: select[j].clone(), value: values[i][j].clone() })
+        }
+        reserve_result(mut work, json_size(row) + 1)?
+        rows.push(move row)
+    }
+    rows
+}

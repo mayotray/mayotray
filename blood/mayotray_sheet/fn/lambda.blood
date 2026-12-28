@@ -1,0 +1,168 @@
+namespace mayotray.sheet
+
+priv struct Binding {
+    parent: u64
+    name: str
+    arg: Arg
+}
+
+priv struct Closure {
+    origin: str
+    scope: u64
+    parameters: Vec<str>
+    required: u64
+    body: u32
+}
+
+priv enum FinanceAction {
+    Local(str)
+    Bind(str)
+    Restore(u64)
+    Invoke { callee: u32, args: Vec<u32> }
+    Enter(u64)
+    Return(u64)
+    Discount
+    Higher(HigherAction)
+    ChooseIndex(Vec<u32>)
+}
+
+priv fn local_arg(bindings: Vec<Binding>, scope: u64, name: str, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    let link = scope
+    while link != 0 {
+        charge(mut work, 1)?
+        let binding = bindings[link - 1]
+        if binding.name == name ||
+            (binding.name.starts_with("_XLOP.") || binding.name.starts_with("_XLPM.")) && binding.name[6..] == name {
+            let arg = binding.arg
+            if arg.ranged { reserve_elements(mut elements, arg.values.len())? }
+            charge(mut work, arg.values.len())?
+            for v in arg.values {
+                if v is .Text(s) { charge(mut work, s.len())? }
+            }
+            return arg.clone()
+        }
+        link = binding.parent
+    }
+    scalar_arg(.Error("#NAME?"))
+}
+
+priv fn bind_local(mut frame: EvalFrame, name: str, move arg: Arg) fails { Refusal } {
+    charge(mut frame.work, name.len())?
+    if frame.bindings.len() >= ARRAY_ELEMENT_LIMIT { fail .LimitExceeded(.None) }
+    frame.bindings.push(Binding { name: name.clone(), parent: frame.scope, arg })
+    frame.scope = frame.bindings.len()
+}
+
+priv fn schedule_let(mut frame: EvalFrame, args: Vec<u32>) fails { Refusal } {
+    let n = args.len()
+    if n < 3 || n % 2 == 0 {
+        frame.data.push(scalar_arg(.Error("#ERROR!")))
+        return
+    }
+    let seen: Set<str> = []
+    let bindings: Vec<str> = []
+    for i in 0..(n / 2) {
+        let .Local(name) = eval_node(frame, args[2 * i])? else {
+            frame.data.push(scalar_arg(.Error("#VALUE!")))
+            return
+        }
+        if !seen.insert(name.clone()) {
+            frame.data.push(scalar_arg(.Error("#ERROR!")))
+            return
+        }
+        bindings.push(name.clone())
+    }
+    frame.tasks.push(.Finance(.Restore(frame.scope)))
+    frame.tasks.push(.Visit(args[n - 1]))
+    for i in 0..(n / 2) {
+        let pos = n - 3 - 2 * i
+        let name = bindings.pop() catch { _ => fail .InvalidRequest }
+        frame.tasks.push(.Finance(.Bind(name)))
+        frame.tasks.push(.Visit(args[pos + 1]))
+    }
+}
+
+priv fn capture_lambda(mut frame: EvalFrame, args: Vec<u32>) fails { Refusal } {
+    if args.is_empty() {
+        frame.data.push(scalar_arg(.Error("#ERROR!")))
+        return
+    }
+    let parameters: Vec<str> = []
+    let required: u64 = 0
+    for i in 0..(args.len() - 1) {
+        let .Local(name) = eval_node(frame, args[i])? else {
+            frame.data.push(scalar_arg(.Error("#ERROR!")))
+            return
+        }
+        charge(mut frame.work, name.len())?
+        if !name.starts_with("_XLOP.") { required += 1 }
+        parameters.push(name.clone())
+    }
+    let origin = if frame.names.is_empty() { "" } else { frame.names[frame.names.len() - 1].clone() }
+    let id = frame.closures.len()
+    if id >= ARRAY_ELEMENT_LIMIT { fail .LimitExceeded(.None) }
+    frame.closures.push(Closure { origin, scope: frame.scope, parameters, required, body: args[args.len() - 1] })
+    frame.data.push(Arg { values: [.Error("#CALC!")], closure: .Some(id) })
+}
+
+priv fn schedule_invoke(mut frame: EvalFrame, args: Vec<u32>) {
+    frame.tasks.push(.Finance(.Enter(args.len())))
+    for i in 0..args.len() { frame.tasks.push(.Visit(args[args.len() - i - 1])) }
+}
+
+priv fn enter_lambda(mut frame: EvalFrame, count: u64) fails { Refusal } {
+    if frame.data.len() <= count { fail .InvalidRequest }
+    let base = frame.data.len() - count - 1
+    let .Some(id) = frame.data[base].closure else {
+        let value = frame.data[base].values.get_cloned(0) ?? .Blank
+        frame.data.truncate(base)
+        frame.data.push(scalar_arg(if value is .Error(_) { value.clone() } else { .Error("#VALUE!") }))
+        return
+    }
+    let total = frame.closures[id].parameters.len()
+    if count < frame.closures[id].required || count > total {
+        frame.data.truncate(base)
+        frame.data.push(scalar_arg(.Error("#VALUE!")))
+        return
+    }
+    if frame.calls >= FORMULA_DEPTH { fail .LimitExceeded(.None) }
+    frame.calls += 1
+    frame.tasks.push(.Finance(.Return(frame.scope)))
+    frame.tasks.push(.Visit(frame.closures[id].body))
+    frame.names.push(frame.closures[id].origin.clone())
+    frame.scope = frame.closures[id].scope
+    for i in 0..total {
+        let pos = total - i - 1
+        let name = frame.closures[id].parameters[pos].clone()
+        let value = if pos < count { pop_arg(mut frame)? } else { scalar_arg(.Blank) }
+        bind_local(mut frame, name, move value)?
+    }
+    frame.data.truncate(base)
+}
+
+priv fn step_finance(mut frame: EvalFrame, task: FinanceAction) fails { Refusal } {
+    match task {
+        .Local(name) => {
+            let value = local_arg(frame.bindings, frame.scope, name, mut frame.work, mut frame.elements)?
+            frame.data.push(move value)
+        }
+        .Bind(name) => {
+            let value = pop_arg(mut frame)?
+            bind_local(mut frame, name, move value)?
+        }
+        .Restore(scope) => { frame.scope = scope }
+        .Invoke { callee, args } => {
+            charge(mut frame.work, args.len())?
+            schedule_invoke(mut frame, args)
+            frame.tasks.push(.Visit(callee))
+        }
+        .Enter(count) => enter_lambda(mut frame, count)?
+        .Return(scope) => {
+            frame.scope = scope
+            frame.calls -= 1
+            let _ = frame.names.pop() catch { _ => fail .InvalidRequest }
+        }
+        .Discount => set_discount(mut frame)?
+        .Higher(_) | .ChooseIndex(_) => fail .InvalidRequest
+    }
+}

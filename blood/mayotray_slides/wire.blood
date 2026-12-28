@@ -1,0 +1,79 @@
+namespace mayotray.slides
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+priv struct Context { clock_ms: str, seed: str, time_zone: str, tz_version: str }
+
+priv fn check_context(ctx: Context) fails { Refusal } {
+    let clock = std.num.parse_i64(ctx.clock_ms) catch { _ => fail .InvalidContext }
+    let seed = unsigned(ctx.seed) catch { _ => fail .InvalidContext }
+    if "$clock" != ctx.clock_ms || seed > std.i64.MAX.to_u64() || ctx.time_zone != "UTC" || ctx.tz_version != "2026e" {
+        fail .InvalidContext
+    }
+}
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
+priv enum Request {
+    Info { v: u32 }
+    Init { v: u32, ctx: Context }
+    Validate { v: u32, state: Snapshot }
+    Fork { v: u32, state: Snapshot }
+    Apply { v: u32, state: Snapshot, base_tx: str, ctx: Context, edits: Vec<Edit> }
+    Transition { v: u32, state: Snapshot, base_tx: str, ctx: Context, target: Snapshot }
+    DiffRevisions { v: u32, before: Snapshot, after: Snapshot }
+    Audit { v: u32, state: Snapshot }
+    Trace { v: u32, state: Snapshot, target: str }
+    Impact { v: u32, state: Snapshot, target: str }
+    RenderSlideSvg { v: u32, state: Snapshot, slide_id: str }
+    RenderDeckSvg { v: u32, state: Snapshot }
+}
+
+@derive(std.Json)
+priv struct Genesis { state: Snapshot }
+
+@derive(std.Json)
+priv struct Valid { tx: str }
+
+priv fn route(input: [u8]) -> str fails { Refusal } {
+    check_frame(input) catch { std.json.Bad { .. } => fail .InvalidRequest, _ => ? }
+    let request = std.json.decode_bytes<Request>(input) catch { _ => fail .InvalidRequest }
+    match move request {
+        .Info { .. } => success_frame(mayotray.abi.Info {
+            kit: "mayotray.slides", schema: SCHEMA, capabilities: [
+                "apply", "audit", "diffRevisions", "fork", "impact", "init",
+                "renderDeckSvg", "renderSlideSvg", "trace", "transition", "validate"
+            ]
+        })
+        .Init { ctx, .. } => {
+            check_context(ctx)?
+            success_frame(Genesis { state: init() })
+        }
+        .Validate { state, .. } => {
+            let _ = validate(state)?
+            success_frame(Valid { tx: state.tx })
+        }
+        .Fork { state, .. } => success_frame(Genesis { state: fork(state)? })
+        .Apply { state, base_tx, ctx, edits, .. } => {
+            check_context(ctx)?
+            success_frame(apply(state, unsigned(base_tx)?, edits)?)
+        }
+        .Transition { state, base_tx, ctx, target, .. } => {
+            check_context(ctx)?
+            success_frame(transition(state, unsigned(base_tx)?, target)?)
+        }
+        .DiffRevisions { before, after, .. } => success_frame(diff_revisions(before, after)?)
+        .Audit { state, .. } => success_frame(audit(state)?)
+        .Trace { state, target, .. } => success_frame(trace(state, target)?)
+        .Impact { state, target, .. } => success_frame(impact(state, target)?)
+        .RenderSlideSvg { state, slide_id, .. } => success_frame(render_slide_svg(state, slide_id)?)
+        .RenderDeckSvg { state, .. } => success_frame(render_deck_svg(state)?)
+    }
+}
+
+pub fn dispatch(input: [u8]) -> str {
+    match try route(input) {
+        .Ok(frame) => frame
+        .Err(reason) => error_frame(move reason)
+    }
+}

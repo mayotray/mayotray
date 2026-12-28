@@ -1,0 +1,153 @@
+namespace mayotray.workflow
+
+priv fn matches(guard: Guard, actual: Value) -> bool {
+    if guard.op == .Eq { return guard.value == actual }
+    let .Integer { value: expected } = guard.value else { return false }
+    let .Integer { value } = actual else { return false }
+    match guard.op {
+        .Lt => value < expected
+        .Lte => value <= expected
+        .Gt => value > expected
+        .Gte => value >= expected
+        .Eq => value == expected
+    }
+}
+
+priv fn check_fields(edge: Transition, fields: Vec<Field>) fails { WorkflowError } {
+    if fields.len() > 64 { fail .LimitExceeded }
+    let index: Map<str, u64> = Map.new()
+    for i in 0..fields.len() {
+        let field = fields[i]
+        if !valid_id(field.name) || index.contains(field.name) || !valid_value(field.value) { fail .InvalidRequest }
+        index.insert(field.name.clone(), i)
+    }
+    for name in edge.required {
+        if !index.contains(name) { fail .MissingField { field: name.clone() } }
+    }
+    for guard in edge.guards {
+        let i = index.get(guard.field) catch { _ => fail .MissingField { field: guard.field.clone() } }
+        if !matches(guard, fields[i].value) { fail .GuardFailed { field: guard.field.clone() } }
+    }
+}
+
+priv fn check_votes(q: Quorum, requester: str, event: Event) -> Status fails { WorkflowError } {
+    let voters: Vec<str> = []
+    let roles: Vec<str> = []
+    let last = event.at_utc
+    for vote in event.approvals {
+        if vote.at_utc < last || vote.at_utc > MAX_UTC { fail .InvalidTimestamp }
+        last = vote.at_utc
+        if !valid_id(vote.actor) { fail .InvalidRequest }
+        if q.distinct_from_requester && (vote.actor == requester || vote.actor == event.actor) {
+            fail .SelfApproval { actor: vote.actor.clone() }
+        }
+        if voters.contains(vote.actor) { fail .DuplicateApproval { actor: vote.actor.clone() } }
+        voters.push(vote.actor.clone())
+        if vote.role is .Some(role) {
+            if !q.roles.contains(role) { fail .Ineligible { actor: vote.actor.clone() } }
+            if roles.contains(role) { fail .DuplicateApproval { actor: vote.actor.clone() } }
+            roles.push(role.clone())
+        } else {
+            if !q.actors.contains(vote.actor) { fail .Ineligible { actor: vote.actor.clone() } }
+        }
+    }
+    let k = q.k.to_u64()
+    if voters.len() >= k {
+        if event.staged && voters.len() > k { fail .InvalidSnapshot }
+        return .Approved
+    }
+    let missing_actors: Vec<str> = []
+    let missing_roles: Vec<str> = []
+    for id in q.actors {
+        if voters.contains(id) || (q.distinct_from_requester && (id == requester || id == event.actor)) { continue }
+        missing_actors.push(id.clone())
+    }
+    for role in q.roles {
+        if !roles.contains(role) { missing_roles.push(role.clone()) }
+    }
+    let needed = k - voters.len()
+    if event.staged && missing_actors.len() + missing_roles.len() >= needed { return .Pending }
+    fail .QuorumMissing { actors: missing_actors, roles: missing_roles, needed }
+}
+
+priv struct Cursor { entered: i64, state: str, status: Status }
+
+priv fn step(blueprint: Blueprint, requester: str, mut cursor: Cursor, event: Event) fails { WorkflowError } {
+    if cursor.status == .Pending { fail .PendingApproval }
+    if !valid_id(event.key) || !valid_id(event.actor) || event.cause.is_empty() || event.cause.len() > 1024 {
+        fail .InvalidRequest
+    }
+    if event.at_utc < cursor.entered || event.at_utc > MAX_UTC { fail .InvalidTimestamp }
+    if event.approvals.len() > 64 { fail .LimitExceeded }
+    for edge in blueprint.transitions {
+        if edge.id != event.transition { continue }
+        if edge.from != cursor.state { fail .InvalidTransition }
+        check_fields(edge, event.fields)?
+        if edge.quorum is .Some(q) {
+            cursor.status = check_votes(q, requester, event)?
+        } else {
+            if event.staged || !event.approvals.is_empty() { fail .InvalidRequest }
+            cursor.status = .NotRequired
+        }
+        if cursor.status != .Pending {
+            cursor.state = edge.to.clone()
+            cursor.entered = if event.approvals.is_empty() { event.at_utc }
+                else { event.approvals[event.approvals.len() - 1].at_utc }
+        }
+        return
+    }
+    fail .InvalidTransition
+}
+
+priv fn replay(blueprint: Blueprint, initial: str, item: Instance) fails { WorkflowError } {
+    if !valid_id(item.id) || !valid_id(item.requester) || item.started_utc < 0 || item.started_utc > MAX_UTC {
+        fail .InvalidSnapshot
+    }
+    if item.log.len() > 1024 { fail .LimitExceeded }
+    let cursor = Cursor { entered: item.started_utc, state: initial.clone(), status: .NotRequired }
+    let keys: Set<str> = Set.new()
+    for event in item.log {
+        if !keys.insert(event.key.clone()) { fail .InvalidSnapshot }
+        step(blueprint, item.requester, mut cursor, event)?
+    }
+    if cursor.state != item.state || cursor.entered != item.entered_utc || cursor.status != item.status {
+        fail .InvalidSnapshot
+    }
+}
+
+priv fn append(blueprint: Blueprint, mut item: Instance, event: Event) fails { WorkflowError } {
+    if event.staged && !event.approvals.is_empty() { fail .InvalidRequest }
+    for old in item.log {
+        if old.key != event.key { continue }
+        let submitted = old.clone()
+        if submitted.staged { submitted.approvals = [] }
+        if submitted != event { fail .KeyMismatch }
+        return
+    }
+    if item.log.len() >= 1024 { fail .LimitExceeded }
+    let cursor = Cursor { entered: item.entered_utc, state: item.state.clone(), status: item.status }
+    step(blueprint, item.requester, mut cursor, event)?
+    item.log.push(event.clone())
+    item.entered_utc = cursor.entered
+    item.state = cursor.state
+    item.status = cursor.status
+}
+
+priv fn approve(blueprint: Blueprint, mut item: Instance, key: str, vote: Approval) fails { WorkflowError } {
+    for i in 0..item.log.len() {
+        if item.log[i].key != key { continue }
+        if !item.log[i].staged { fail .InvalidTransition }
+        if item.log[i].approvals.contains(vote) { return }
+        if item.status != .Pending || i + 1 != item.log.len() { fail .InvalidTransition }
+        let event = item.log[i].clone()
+        event.approvals.push(vote.clone())
+        let cursor = Cursor { entered: item.entered_utc, state: item.state.clone(), status: .NotRequired }
+        step(blueprint, item.requester, mut cursor, event)?
+        item.log[i] = move event
+        item.entered_utc = cursor.entered
+        item.state = cursor.state
+        item.status = cursor.status
+        return
+    }
+    fail .InvalidTransition
+}

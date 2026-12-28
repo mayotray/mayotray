@@ -1,0 +1,235 @@
+namespace mayotray.sheet
+
+priv struct StringsThread {
+    pc: u64 = 0
+    slots: Vec<u64>
+}
+
+priv fn strings_word(c: std.text.Char) -> bool {
+    c == '_' || std.text.is_alphanumeric(c)
+}
+
+priv fn strings_posix(kind: u32, c: u32, fold: bool) -> bool {
+    if c >= 128 { return false }
+    let b = c.to_u8()
+    match kind {
+        'n' => std.text.is_ascii_alnum(b)
+        'a' => std.text.is_ascii_alpha(b)
+        'A' => true
+        'b' => c is 9 | 32
+        'c' => c < 32 || c == 127
+        'd' => std.text.is_ascii_digit(b)
+        'g' => c > 32 && c < 127
+        'l' => std.text.is_ascii_lower(b) || (fold && std.text.is_ascii_upper(b))
+        'p' => c >= 32 && c < 127
+        'P' => c > 32 && c < 127 && !std.text.is_ascii_alnum(b)
+        's' => strings_space(c)
+        'u' => std.text.is_ascii_upper(b) || (fold && std.text.is_ascii_lower(b))
+        'w' => c == '_' || std.text.is_ascii_alnum(b)
+        _ => std.text.is_ascii_hexdigit(b)
+    }
+}
+
+priv fn strings_anchor(kind: u32, multiline: bool, s: str, at: u64) -> bool {
+    if kind is '^' | 'A' { return at == 0 || (multiline && s.byte(at - 1) == '\n') }
+    if kind is '$' | 'z' { return at == s.len() || (multiline && s.byte(at) == '\n') }
+    let left = at > 0 && strings_word(std.text.decode_char(s, std.text.char_start_before(s, at)).c)
+    let right = at < s.len() && strings_word(std.text.decode_char(s, at).c)
+    if kind == '<' { return !left && right }
+    if kind == '>' { return left && !right }
+    (left != right) == (kind == 'b')
+}
+
+priv fn strings_range(item: StringsRange, c: std.text.Char, fold: bool) -> bool {
+    match item {
+        .Span(lo, hi) => {
+            if lo <= c && c <= hi { return true }
+            if !fold { return false }
+            if lo == hi { return std.text.fold_char(c) == std.text.fold_char(std.text.Char(lo)) }
+            let lower = std.text.lower_char(c)
+            let upper = std.text.upper_char(c)
+            (lo <= lower && lower <= hi) || (lo <= upper && upper <= hi)
+        }
+        .Posix(kind, negated) => strings_posix(kind, c, fold) != negated
+        .Class(kind) => {
+            let ok = match kind {
+                'd' | 'D' => std.text.is_alphanumeric(c) && !std.text.is_alphabetic(c)
+                'w' | 'W' => strings_word(c)
+                _ => std.text.is_whitespace(c)
+            }
+            ok == (kind is 'd' | 'w' | 's')
+        }
+    }
+}
+
+priv fn strings_scan(p: StringsPattern, s: str, from: u64, mut work: u64) -> Option<Vec<u64>> fails { Refusal } {
+    charge(mut work, p.code.len() + 1)?
+    let seen = Vec.filled(p.code.len(), std.u64.MAX)
+    let pending: Vec<StringsThread> = []
+    let next: Vec<StringsThread> = []
+    let best: Option<Vec<u64>> = .None
+    let at = from
+    loop {
+        if best.is_none() {
+            charge(mut work, p.names.len() * 2)?
+            let slots = Vec.filled(p.names.len() * 2, std.u64.MAX)
+            slots[0] = at
+            pending.push(StringsThread { slots })
+        }
+        pending.reverse()
+        while !pending.is_empty() {
+            let thread = pending.pop() ?? fail .InvalidRequest
+            loop {
+                charge(mut work, 1)?
+                let pc = thread.pc
+                if pc == p.code.len() {
+                    thread.slots[1] = at
+                    best = .Some(thread.slots)
+                    pending.clear()
+                    break
+                }
+                if seen[pc] == at { break }
+                seen[pc] = at
+                thread.pc += 1
+                match p.code[pc] {
+                    .Save(slot) => thread.slots[slot] = at
+                    .Skip(offset) => thread.pc = pc + offset
+                    .Back(offset) => thread.pc = pc - offset
+                    .Fork(offset, greedy) => {
+                        charge(mut work, thread.slots.len())?
+                        let alt = if greedy { pc + offset } else { pc + 1 }
+                        pending.push(StringsThread { pc: alt, slots: thread.slots.clone() })
+                        if !greedy { thread.pc = pc + offset }
+                    }
+                    .Anchor(kind, multi) => {
+                        if !strings_anchor(kind, multi, s, at) { break }
+                    }
+                    .Test { start, end, inverted, fold } => {
+                        if at == s.len() { break }
+                        let c = std.text.decode_char(s, at).c
+                        let hit = for i in start..end {
+                            charge(mut work, 1)?
+                            if strings_range(p.ranges[i], c, fold) { break true }
+                        } else { false }
+                        if hit != inverted { next.push(move thread) }
+                        break
+                    }
+                }
+            }
+        }
+        if at == s.len() || (best.is_some() && next.is_empty()) { return best }
+        at += std.text.decode_char(s, at).len
+        std.mem.swap(mut pending, mut next)
+    }
+}
+
+priv fn strings_regex_test(text: str, pattern: str, mut work: u64) -> Value fails { Refusal } {
+    let p = strings_compile(pattern, mut work) catch {
+        TextError { code } => return .Error(code)
+        _ => ?
+    }
+    .Bool(strings_scan(p, text, 0, mut work)?.is_some())
+}
+
+priv fn strings_capture(text: str, slots: Vec<u64>, group: u64) -> view str from { text } {
+    if group >= slots.len() / 2 { return "" }
+    let start = slots[group * 2]
+    let end = slots[group * 2 + 1]
+    if start > end || end > text.len() { return "" }
+    text[start..end]
+}
+
+priv fn strings_expand(mut out: TextOutput, replacement: str, p: StringsPattern, s: str, slots: Vec<u64>, mut work: u64) fails { Refusal } {
+    charge(mut work, replacement.len())?
+    let at: u64 = 0
+    while at < replacement.len() {
+        let dollar = replacement.find_from(r"$", at) ?? replacement.len()
+        strings_append(mut out, replacement[at..dollar])?
+        if dollar == replacement.len() { break }
+        at = dollar + 1
+        if replacement.matches_at(at, r"$") {
+            strings_append(mut out, r"$")?
+            at += 1
+            continue
+        }
+        let braced = replacement.matches_at(at, "{")
+        let start = if braced { at + 1 } else { at }
+        let end = start
+        if braced {
+            end = replacement.find_from("}", start) ?? replacement.len()
+            charge(mut work, end - start)?
+            if end == replacement.len() {
+                strings_append(mut out, r"$")?
+                continue
+            }
+        } else {
+            while end < replacement.len() {
+                let b = replacement.byte(end)
+                if b != '_' && !std.text.is_ascii_alnum(b) { break }
+                end += 1
+            }
+            if start == end {
+                strings_append(mut out, r"$")?
+                continue
+            }
+        }
+        let key = replacement[start..end]
+        let group = std.num.parse_u64(key) ?? std.u64.MAX
+        if group == std.u64.MAX {
+            charge(mut work, p.names.len())?
+            for i in 1..p.names.len() {
+                if p.names[i] == key {
+                    group = i
+                    break
+                }
+            }
+        }
+        strings_append(mut out, strings_capture(s, slots, group))?
+        at = if braced { end + 1 } else { end }
+    }
+}
+
+priv fn strings_regex(name: str, args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { TextError, Refusal } {
+    let text = strings_read(args[0], mut work)?
+    let source = strings_read(args[1], mut work)?
+    if name == "REGEXTEST" { return scalar_arg(strings_regex_test(text, source, mut work)?) }
+    let replace = name == "REGEXREPLACE"
+    let all = !replace && args.len() == 3 && strings_number(args[2])? != 0.0
+    let replacement = if replace { strings_read(args[2], mut work)? } else { "" }
+    let p = strings_compile(source, mut work)?
+    let values: Vec<Value> = []
+    let out = TextOutput {}
+    let previous: u64 = 0
+    let from: u64 = 0
+    let matched = false
+    while strings_scan(p, text, from, mut work)? is .Some(slots) {
+        let start = slots[0]
+        let end = slots[1]
+        if !replace && !all {
+            let group: u64 = if p.names.len() > 1 { 1 } else { 0 }
+            return scalar_arg(.Text(strings_capture(text, slots, group).to_owned()))
+        }
+        if !matched || end != previous {
+            if replace {
+                strings_append(mut out, text[previous..start])?
+                strings_expand(mut out, replacement, p, text, slots, mut work)?
+            } else {
+                reserve_elements(mut elements, 1)?
+                values.push(.Text(text[start..end].clone()))
+            }
+            matched = true
+            previous = end
+        }
+        from = end
+        if start == end {
+            if end == text.len() { break }
+            from += std.text.decode_char(text, end).len
+        }
+    }
+    if replace {
+        strings_append(mut out, text[previous..])?
+        return scalar_arg(.Text(out.text))
+    }
+    if values.is_empty() { return scalar_arg(.Error("#N/A")) }
+    Arg { width: values.len(), values, ranged: true }
+}

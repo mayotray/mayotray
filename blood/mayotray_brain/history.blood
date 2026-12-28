@@ -1,0 +1,84 @@
+namespace mayotray.brain
+
+pub const VERIFY_LIMIT: u64 = 4096
+
+@derive(Copy, Eq, Show)
+pub struct Window {
+    pub after: u64
+    pub through: u64
+    pub count: u32
+}
+
+@derive(Eq, Show)
+pub struct Link {
+    pub base: Revision
+    pub revision: Revision
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReadRefusal { BelowFloor { floor: u64 }, InvalidRequest, CorruptHistory }
+
+@derive(Eq, Show)
+pub struct HistoryEntry {
+    pub base: Option<Revision>
+    pub revision: Revision
+    pub receipt_id: Option<str> = .None
+    pub actor: Option<str> = .None
+}
+
+pub struct History { entries: Vec<HistoryEntry> }
+
+pub fn check_read(floor: u64, at: u64, head: u64) fails { ReadRefusal } {
+    if floor > head { fail .CorruptHistory }
+    if at < floor { fail .BelowFloor { floor } }
+    if at > head { fail .InvalidRequest }
+}
+
+pub fn History.at(history: History, tx: u64) -> HistoryEntry fails { ReadRefusal } {
+    let floor = history.entries[0].revision.tx
+    check_read(floor, tx, history.entries[history.entries.len() - 1].revision.tx)?
+    history.entries[tx - floor].clone()
+}
+
+pub fn window(after: u64, through: u64) -> Window fails { Refusal } {
+    if after > through { fail .InvalidRequest }
+    let count = through - after
+    if count > 1000 { fail .ChangesUnavailable { reason: "gap" } }
+    Window { after, through, count: count.to_u32() }
+}
+
+priv fn check_step(previous: Revision, base: Revision, revision: Revision) fails { Refusal } {
+    if base.engine != previous.engine || revision.engine != previous.engine { fail .EngineMismatch }
+    if base != previous || previous.tx == std.u64.MAX || revision.tx != previous.tx + 1 {
+        fail .CorruptHistory
+    }
+}
+
+pub fn verify(start: Revision, links: Vec<Link>, end: Revision) -> u64 fails { Refusal } {
+    if links.len() > VERIFY_LIMIT { fail .LimitExceeded }
+    if start.engine != end.engine { fail .EngineMismatch }
+    let previous = start.clone()
+    for link in links {
+        check_step(previous, link.base, link.revision)?
+        previous = link.revision.clone()
+    }
+    if previous != end { fail .CorruptHistory }
+    end.tx
+}
+
+pub fn verify_retained(anchor: Revision, move entries: Vec<HistoryEntry>, end: Revision)
+    -> History fails { Refusal } {
+    if entries.len() > VERIFY_LIMIT + 1 { fail .LimitExceeded }
+    if entries.is_empty() { fail .CorruptHistory }
+    if entries[0].revision.engine != anchor.engine || end.engine != anchor.engine { fail .EngineMismatch }
+    if entries[0].revision != anchor { fail .CorruptHistory }
+    if entries[0].base is .Some(base) {
+        check_step(base, base, anchor)?
+    } else if anchor.tx != 0 { fail .CorruptHistory }
+    for i in 1..entries.len() {
+        let .Some(base) = entries[i].base else { fail .CorruptHistory }
+        check_step(entries[i - 1].revision, base, entries[i].revision)?
+    }
+    if entries[entries.len() - 1].revision != end { fail .CorruptHistory }
+    History { entries }
+}

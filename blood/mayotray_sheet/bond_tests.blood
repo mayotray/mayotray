@@ -1,0 +1,96 @@
+namespace mayotray.sheet
+
+priv fn bond_args(input: Vec<f64>) -> Vec<Arg> {
+    let args: Vec<Arg> = []
+    for n in input { args.push(scalar_arg(.Number(n))) }
+    args
+}
+
+priv fn bond_expect(name: str, input: Vec<f64>, expected: Value) needs { std.r#test.Asserts } fails { Refusal } {
+    let work: u64 = 0
+    let result = bond_function(name, bond_args(input), mut work)?
+    check_scalar(name, result.values[0], expected)
+}
+
+test "bond coupon dates are anchored to maturity and include a settlement-day coupon" {
+    let args: Vec<f64> = [44000.0, 45000.0, 2.0]
+    bond_expect("COUPPCD", args, .Number(43905.0))?
+    bond_expect("COUPNCD", args, .Number(44089.0))?
+    bond_expect("COUPNUM", args, .Number(6.0))?
+    bond_expect("COUPDAYBS", args, .Number(93.0))?
+    bond_expect("COUPDAYS", args, .Number(180.0))?
+    bond_expect("COUPDAYSNC", args, .Number(87.0))?
+    bond_expect("COUPPCD", [45351.0, 45535.0, 2.0], .Number(45351.0))?
+    bond_expect("COUPNCD", [45504.0, 45716.0, 2.0], .Number(45535.0))?
+    bond_expect("COUPNUM", [45351.0, 45535.0, 2.0], .Number(1.0))?
+    bond_expect("COUPDAYBS", [45351.0, 45535.0, 2.0], .Number(0.0))?
+}
+
+test "bond day counts distinguish US, actual, fixed-year, and European conventions" {
+    bond_expect("COUPDAYSNC", [45504.0, 45716.0, 2.0, 0.0], .Number(29.0))?
+    bond_expect("COUPDAYS", [45504.0, 45716.0, 2.0, 1.0], .Number(182.0))?
+    bond_expect("COUPDAYSNC", [45504.0, 45716.0, 2.0, 2.0], .Number(31.0))?
+    bond_expect("COUPDAYS", [45504.0, 45716.0, 2.0, 3.0], .Number(182.5))?
+    bond_expect("COUPDAYSNC", [45504.0, 45716.0, 2.0, 4.0], .Number(30.0))?
+    bond_expect("COUPDAYBS", [45017.0, 45900.0, 2.0, 0.0], .Number(31.0))?
+    bond_expect("COUPDAYBS", [45017.0, 45900.0, 2.0, 4.0], .Number(33.0))?
+    bond_expect("COUPDAYS", [45167.0, 45534.0, 2.0, 1.0], .Number(184.0))?
+}
+
+test "bond regular price, duration and modified duration discount each payment" {
+    let args: Vec<f64> = [44000.0, 45000.0, 0.04, 0.05, 2.0]
+    bond_expect("DURATION", args, .Number(std.f64.from_bits(0x4004c49444e87644)))?
+    bond_expect("MDURATION", args, .Number(std.f64.from_bits(0x400442e81146b1d2)))?
+    bond_expect("PRICE", [44000.0, 45000.0, 0.04, 0.05, 100.0, 2.0], .Number(std.f64.from_bits(0x40585d84507380da)))?
+    bond_expect("PRICE", [44900.0, 45000.0, 0.04, 0.05, 100.0, 2.0], .Number(std.f64.from_bits(0x4058edafbb6beedc)))?
+}
+
+test "bond yields solve clean price for one or multiple coupons" {
+    bond_expect("YIELD", [44000.0, 45000.0, 0.04, 96.0, 100.0, 2.0], .Number(std.f64.from_bits(0x3faca072a574f62a)))?
+    bond_expect("YIELD", [44900.0, 45000.0, 0.04, 96.0, 100.0, 2.0], .Number(std.f64.from_bits(0x3fc84ee9ec4584ef)))?
+    bond_expect("YIELD", [44900.0, 45000.0, 0.04, 130.0, 100.0, 2.0], .Number(std.f64.from_bits(0xbfe96d17e7b082db)))?
+    bond_expect("YIELD", [44900.0, 45000.0, 0.04, 150.0, 100.0, 2.0], .Error("#NUM!"))?
+}
+
+test "bond odd first coupons split the long period and prorate a short period" {
+    bond_expect("ODDFPRICE", [43891.0, 47543.0, 43845.0, 44256.0, 0.075, 0.07, 100.0, 1.0, 2.0], .Number(std.f64.from_bits(0x4059d67747124ecf)))?
+    bond_expect("ODDFYIELD", [43891.0, 47543.0, 43845.0, 44256.0, 0.075, 96.0, 100.0, 1.0, 2.0], .Number(std.f64.from_bits(0x3fb4a9dffc779ccb)))?
+    bond_expect("ODDFPRICE", [44000.0, 47543.0, 43900.0, 44256.0, 0.075, 0.0, 100.0, 1.0, 2.0], .Number(std.f64.from_bits(0x40659aaaaaaaaaab)))?
+}
+
+test "long first coupons distinguish calendar anchors from clipped accrual dates" {
+    bond_expect("ODDFPRICE", [42472.0, 45077.0, 42221.0, 43251.0, 0.04, 0.05, 100.0, 1.0, 0.0], .Number(std.f64.from_bits(0x4056435401310fb0)))?
+    bond_expect("ODDFPRICE", [43958.0, 45596.0, 43509.0, 44135.0, 0.04, 0.05, 100.0, 2.0, 3.0], .Number(std.f64.from_bits(0x40575b3919d78647)))?
+    bond_expect("ODDFPRICE", [45744.0, 46112.0, 45577.0, 45930.0, 0.04, 0.05, 100.0, 4.0, 1.0], .Number(std.f64.from_bits(0x4058bcfcb7b2263f)))?
+    bond_expect("ODDFPRICE", [45168.0, 45990.0, 44975.0, 45806.0, 0.04, 0.05, 100.0, 4.0, 1.0], .Number(std.f64.from_bits(0x40580e6bf0c4612d)))?
+    bond_expect("ODDFPRICE", [43462.0, 45230.0, 43164.0, 44135.0, 0.04, 0.05, 100.0, 1.0, 0.0], .Number(std.f64.from_bits(0x4056ab44e1b930f6)))?
+    bond_expect("ODDFPRICE", [43959.0, 45596.0, 43810.0, 44135.0, 0.04, 0.05, 100.0, 2.0, 1.0], .Number(std.f64.from_bits(0x405767476d752f17)))?
+}
+
+test "bond odd last coupons measure accrued and remaining periods independently" {
+    let args: Vec<f64> = [44900.0, 45000.0, 44800.0, 0.04, 0.05, 100.0, 2.0]
+    bond_expect("ODDLPRICE", args, .Number(std.f64.from_bits(0x4058ed82d82d82d9)))?
+    bond_expect("ODDLYIELD", args, .Number(std.f64.from_bits(0x4073f73a3173a317)))?
+    args.push(1.0)
+    bond_expect("ODDLPRICE", args, .Number(std.f64.from_bits(0x4058eddcaae9a99c)))?
+    bond_expect("ODDLPRICE", [44355.0, 44865.0, 44074.0, 0.04, 0.05, 100.0, 4.0], .Number(std.f64.from_bits(0x4058a067010b3903)))?
+}
+
+test "bond domain and coercion errors do not consume unbounded work" {
+    bond_expect("PRICE", [], .Error("#ERROR!"))?
+    bond_expect("COUPNUM", [45000.0, 45000.0, 1.0], .Error("#NUM!"))?
+    bond_expect("COUPNUM", [44000.0, 45000.0, 3.0], .Error("#NUM!"))?
+    bond_expect("COUPNUM", [44000.0, 45000.0, 4.0, 5.0], .Error("#NUM!"))?
+    bond_expect("COUPNUM", [44000.9, 45000.9, 2.9, -1.0], .Number(6.0))?
+    bond_expect("YIELD", [44000.0, 45000.0, 0.04, 0.0, 100.0, 2.0], .Error("#NUM!"))?
+    bond_expect("ODDFPRICE", [43891.0, 47543.0, 43845.0, 44257.0, 0.075, 0.07, 100.0, 1.0], .Error("#NUM!"))?
+    let work: u64 = 0
+    let args = bond_args([44000.0, 45000.0])
+    args.push(scalar_arg(.Bool(true)))
+    assert bond_function("COUPNUM", args, mut work)?.values[0] is .Error("#VALUE!")
+    args[2] = scalar_arg(.Error("#DIV/0!"))
+    assert bond_function("COUPNUM", args, mut work)?.values[0] is .Error("#DIV/0!")
+    work = SCALAR_OP_LIMIT - 6
+    let yield_args = bond_args([44000.0, 45000.0, 0.04, 96.0, 100.0, 2.0])
+    assert (try bond_function("YIELD", yield_args, mut work)) is .Err(.LimitExceeded(.None))
+}

@@ -1,0 +1,125 @@
+namespace mayotray.sheet
+
+priv const UNIX_EPOCH_SERIAL: i64 = 25569
+priv const LAST_DATE_SERIAL: i64 = 2958465
+
+priv fn serial_date(serial: i64) -> Option<std.time.Date> {
+    if serial < 0 || serial > LAST_DATE_SERIAL { return .None }
+    .Some(std.time.civil_from_days(serial - UNIX_EPOCH_SERIAL))
+}
+
+priv fn date_serial(date: std.time.Date) -> Value {
+    let serial = std.time.days_from_civil(date) + UNIX_EPOCH_SERIAL
+    if serial < 0 || serial > LAST_DATE_SERIAL { return .Error("#NUM!") }
+    .Number(serial.to_f64())
+}
+
+priv fn parse_calendar_date(s: str) -> Option<std.time.Date> {
+    if !s.contains("/") { return (try std.time.parse_date(s)).ok() }
+    let fields = s.splitn("/", 4)
+    if fields.len() != 3 || fields[2].len() != 4 { return .None }
+    let month = std.num.parse_u8(fields[0]) ?? return .None
+    let day = std.num.parse_u8(fields[1]) ?? return .None
+    let year = std.num.parse_u16(fields[2]) ?? return .None
+    if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    (try std.time.date(year.to_i32(), std.time.Month(month), std.time.Day(day))).ok()
+}
+
+priv fn normalized_date(year: i64, month: i64, day: i64) -> Value {
+    if year < 0 || year > 9999 { return .Error("#NUM!") }
+    let y = if year < 1900 { year + 1900 } else { year }
+    let jan = std.time.date(y.to_i32(), std.time.Month(1), std.time.Day(1)) ?? return .Error("#NUM!")
+    let months = month.checked_sub(1) ?? return .Error("#NUM!")
+    let days = day.checked_sub(1) ?? return .Error("#NUM!")
+    let first = std.time.add_months_checked(jan, months) ?? return .Error("#NUM!")
+    let date = std.time.add_days_checked(first, days) ?? return .Error("#NUM!")
+    date_serial(date)
+}
+
+priv fn serial_weekday(serial: i64, mode: i64) -> Value {
+    let monday = (serial + 5) % 7
+    let day = match mode {
+        1 => (monday + 1) % 7 + 1
+        2 => monday + 1
+        3 => monday
+        n if n >= 11 && n <= 17 => (monday + 18 - n) % 7 + 1
+        _ => return .Error("#NUM!")
+    }
+    .Number(day.to_f64())
+}
+
+priv fn rounded_serial_seconds(serial: f64) -> Option<u64> {
+    if !serial.is_finite() || serial < 0.0 || serial >= (LAST_DATE_SERIAL + 1).to_f64() { return .None }
+    let total = (serial * 86400.0).round().to_u64()
+    if total / 86400 > LAST_DATE_SERIAL.to_u64() { return .None }
+    .Some(total)
+}
+
+priv fn calendar_text(total: u64, code: u8, width: u64, minute: bool, twelve: bool) -> Option<str> {
+    let date = serial_date((total / 86400).to_i64())?
+    let seconds = total % 86400
+    let hour = seconds / 3600
+    let number: u64 = match code {
+        'y' if width <= 2 => date.year.to_u64() % 100
+        'y' if width <= 4 => date.year.to_u64()
+        'd' if width == 4 => return .Some(std.time.weekday_long(std.time.weekday(date)))
+        'd' if width == 3 => return .Some(std.time.weekday_short(std.time.weekday(date)))
+        'd' if width <= 2 => date.day.to_u64()
+        'm' if width == 5 => return .Some(std.time.month_long(date.month)[0..1].clone())
+        'm' if width == 4 => return .Some(std.time.month_long(date.month))
+        'm' if width == 3 => return .Some(std.time.month_short(date.month))
+        'm' if width <= 2 && minute => seconds / 60 % 60
+        'm' if width <= 2 => date.month.to_u64()
+        'h' if width <= 2 => if twelve { (hour + 11) % 12 + 1 } else { hour }
+        's' if width <= 2 => seconds % 60
+        'a' => return .Some(if hour < 12 { "AM" } else { "PM" })
+        _ => return .None
+    }
+    let out: str = ""
+    out.push_u64_pad_start(number, width, std.text.Char('0'))
+    .Some(out)
+}
+
+priv fn date_function(name: str, args: Vec<Arg>, mut work: u64) -> Arg fails { Refusal } {
+    let valid = match name {
+        "DATE" => args.len() == 3
+        "DAY" | "MONTH" | "YEAR" => args.len() == 1
+        "EDATE" | "EOMONTH" => args.len() == 2
+        "WEEKDAY" => args.len() == 1 || args.len() == 2
+        _ => false
+    }
+    if !valid { return scalar_arg(.Error("#ERROR!")) }
+    charge(mut work, args.len())?
+    let parts: [i64; 3] = [0, 1, 0]
+    for i in 0..args.len() {
+        if args[i].values.len() != 1 { return scalar_arg(.Error("#VALUE!")) }
+        let value = if i == 0 && name != "DATE" && args[i].values[0] is .Text(s) && parse_calendar_date(s.trim_view()) is .Some(date) {
+            date_serial(date)
+        } else {
+            to_number(args[i].values[0])
+        }
+        let .Number(n) = value else { return scalar_arg(value) }
+        if !n.is_finite() || (i == 0 && n < 0.0) { return scalar_arg(.Error("#NUM!")) }
+        parts[i] = n.to_i64()
+    }
+    if name == "DATE" { return scalar_arg(normalized_date(parts[0], parts[1], parts[2])) }
+    let .Some(date) = serial_date(parts[0]) else { return scalar_arg(.Error("#NUM!")) }
+    let result: Value = match name {
+        "DAY" => .Number(date.day.to_f64())
+        "MONTH" => .Number(date.month.to_f64())
+        "YEAR" => .Number(date.year.to_f64())
+        "WEEKDAY" => serial_weekday(parts[0], parts[1])
+        _ => {
+            let .Some(shifted) = std.time.add_months_checked(date, parts[1]) else {
+                return scalar_arg(.Error("#NUM!"))
+            }
+            if name == "EDATE" {
+                date_serial(shifted)
+            } else {
+                let last = std.time.days_in_month(shifted.year, shifted.month)
+                date_serial(std.time.Date { day: std.time.Day(last), ..shifted })
+            }
+        }
+    }
+    scalar_arg(result)
+}

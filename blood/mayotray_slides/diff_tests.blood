@@ -1,0 +1,170 @@
+namespace mayotray.slides
+
+priv fn diff_sample() -> Snapshot {
+    let state = init()
+    let box = Bounds { x: 100000, y: 200000, width: 2000000, height: 300000 }
+    state.deck.theme = [
+        Token { key: "accent", kind: .Color, value: "#abcdef" },
+        Token { key: "face", kind: .Font, value: "Arial" },
+        Token { key: "page", kind: .Color, value: "#aaaaaa" },
+        Token { key: "size", kind: .Size, value: "228600" }
+    ]
+    state.deck.masters = [Master { id: "brand", name: "Brand", background: "@page" }]
+    state.deck.layouts = [Layout { id: "main", name: "Main", master_id: "brand", placeholders: [
+        Placeholder { id: "top", bounds: box }
+    ] }]
+    state.slides = [
+        Slide { id: "intro", layout_id: "main", elements: [
+            Element { id: "title", bounds: box, placeholder: "top", content: .TextBox { text_align: .Left, runs: [
+                Run { text: "Report", font: "@face", size: "@size", color: "@accent" },
+                Run { text: " 2026", color: "@accent" }
+            ] } },
+            Element { id: "amount", bounds: box, content: .LinkSlot { slot_key: "sales" } }
+        ] },
+        Slide { id: "end", layout_id: "main", background: "#ffffff", elements: [
+            Element { id: "mark", bounds: box, content: .AssetSlot { slot_key: "logo" } },
+            Element { id: "rule", bounds: box, content: .Shape { paint: Paint { stroke: "@accent" }, shape: .Line } }
+        ] }
+    ]
+    state.slots = [Slot {
+        slot_key: "sales", source_doc: "ledger", value: .I64Decimal { value: "42" },
+        source_rev: Revision { engine: "mayotray.ledger/1", tx: "1",
+            digest: "abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd" }
+    }]
+    state
+}
+
+priv fn change_keys(changes: Vec<mayotray.link.ChangedElement>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for change in changes {
+        if change.element is .Named { key, r#namespace: "mayotray.slides" } { keys.push(key.clone()) }
+        else { keys.push("invalid selector") }
+    }
+    keys
+}
+
+test "trace and impact return exact sorted inputs and consumers including unresolved selectors" {
+    let state = diff_sample()
+    assert trace(state, "element/title")?.selectors == ["layout/main", "theme/accent", "theme/face", "theme/size"]
+    assert trace(state, "slide/intro")?.selectors == [
+        "deck", "element/amount", "element/title", "layout/main", "master/brand",
+        "slot/sales", "theme/accent", "theme/face", "theme/page", "theme/size"
+    ]
+    assert trace(state, "slide/end")?.selectors == ["deck", "element/mark", "element/rule", "layout/main", "slot/logo", "theme/accent"]
+    assert impact(state, "slot/logo")?.selectors == ["element/mark", "slide/end"]
+    assert impact(state, "theme/accent")?.selectors == ["element/rule", "element/title", "slide/end", "slide/intro"]
+    assert impact(state, "layout/main")?.selectors == ["element/title", "slide/end", "slide/intro"]
+    assert impact(state, "master/brand")?.selectors == ["layout/main", "slide/intro"]
+    assert impact(state, "theme/page")?.selectors == ["layout/main", "master/brand", "slide/intro"]
+    assert impact(state, "element/mark")?.selectors == ["slide/end"]
+    assert trace(state, "slot/sales")?.selectors.is_empty()
+    assert (try trace(state, "element/unknown")).err() is .Some(.InvalidRequest)
+    assert (try impact(state, "slide/")).err() is .Some(.InvalidRequest)
+    state.engine = "other"
+    assert (try trace(state, "slot/sales")).err() is .Some(.EngineMismatch)
+    assert (try impact(state, "deck")).err() is .Some(.EngineMismatch)
+    assert (try diff_revisions(init(), state)).err() is .Some(.EngineMismatch)
+    assert (try diff_revisions(state, init())).err() is .Some(.EngineMismatch)
+}
+
+test "identical slot text at another source revision still invalidates just its consumers" {
+    let before = diff_sample()
+    let next = before.clone()
+    next.tx = "1"
+    let unchanged = diff_revisions(before, next)?
+    assert unchanged.base_tx == "0" && unchanged.tx == "1"
+    assert unchanged.changed_inputs.is_empty() && unchanged.recomputed_dependents.is_empty()
+    next.slots[0].source_rev.tx = "2"
+    let diff = diff_revisions(before, next)?
+    assert change_keys(diff.changed_inputs) == ["slot/sales"]
+    assert change_keys(diff.recomputed_dependents) == ["element/amount", "slide/intro"]
+    assert diff.elements == ["amount"] && diff.slides == ["intro"]
+    next.slots.clear()
+    assert diff_revisions(before, next)? == diff
+    let reverse = diff_revisions(next, before)?
+    assert reverse.changed_inputs == diff.changed_inputs && reverse.recomputed_dependents == diff.recomputed_dependents
+}
+
+test "theme and geometry diffs account for inheritance, overrides and equal fallback bounds" {
+    let before = diff_sample()
+    let next = before.clone()
+    next.deck.theme[2].value = "#999999"
+    let page = diff_revisions(before, next)?
+    assert change_keys(page.changed_inputs) == ["theme/page"]
+    assert change_keys(page.recomputed_dependents) == ["layout/main", "master/brand", "slide/intro"]
+    assert page.elements.is_empty() && page.slides == ["intro"]
+    next = before.clone()
+    next.deck.theme[0].value = "#ffaabb"
+    let accent = diff_revisions(before, next)?
+    assert accent.elements == ["rule", "title"] && accent.slides == ["end", "intro"]
+    next = before.clone()
+    next.deck.layouts[0].placeholders[0].bounds.x += 1
+    let moved = diff_revisions(before, next)?
+    assert change_keys(moved.changed_inputs) == ["layout/main"]
+    assert change_keys(moved.recomputed_dependents) == ["element/title", "slide/intro"]
+    next.deck.layouts[0].placeholders.clear()
+    assert diff_revisions(before, next)? == moved
+    next = before.clone()
+    next.deck.layouts[0].name = "New label"
+    assert diff_revisions(before, next)?.slides.is_empty()
+}
+
+test "slide order is independent of element order, moves, removals and authored edits" {
+    let before = diff_sample()
+    let next = before.clone()
+    next.slides = [before.slides[1].clone(), before.slides[0].clone()]
+    let order = diff_revisions(before, next)?
+    assert change_keys(order.changed_inputs) == ["slide/end", "slide/intro"]
+    assert order.elements.is_empty() && order.recomputed_dependents.is_empty()
+    next = before.clone()
+    let amount = next.slides[0].elements.pop()?
+    next.slides[1].elements.push(move amount)
+    let moved = diff_revisions(before, next)?
+    assert change_keys(moved.changed_inputs) == ["element/amount"]
+    assert change_keys(moved.recomputed_dependents) == ["slide/end", "slide/intro"]
+    next = before.clone()
+    next.slides[0].elements = [before.slides[0].elements[1].clone(), before.slides[0].elements[0].clone()]
+    let layers = diff_revisions(before, next)?
+    assert change_keys(layers.changed_inputs) == ["element/amount", "element/title"]
+    assert change_keys(layers.recomputed_dependents) == ["slide/intro"]
+    next.slides[0].notes = "Narration"
+    let _ = next.slides.pop()?
+    let removed = diff_revisions(before, next)?
+    assert removed.elements == ["amount", "mark", "rule", "title"]
+    assert removed.slides == ["end", "intro"] && removed.recomputed_dependents.is_empty()
+}
+
+test "catalog order, title and page dimensions are distinct from element changes" {
+    let state = diff_sample()
+    let next = state.clone()
+    let token = next.deck.theme.remove(0)?
+    next.deck.theme.push(move token)
+    let reordered = diff_revisions(state, next)?
+    assert change_keys(reordered.changed_inputs) == ["deck"]
+    assert reordered.recomputed_dependents.is_empty()
+    next = state.clone()
+    next.deck.title = "Report"
+    let renamed = diff_revisions(state, next)?
+    assert renamed.changed_inputs == reordered.changed_inputs
+    assert change_keys(renamed.recomputed_dependents) == ["slide/end", "slide/intro"]
+    next = state.clone()
+    next.deck.width += 1
+    let resized = diff_revisions(state, next)?
+    assert resized.elements.is_empty() && resized.slides == ["end", "intro"]
+    assert change_keys(resized.recomputed_dependents) == ["slide/end", "slide/intro"]
+}
+
+test "a disjoint replacement cannot emit more selectors than Link can observe" {
+    let before = init()
+    let after = init()
+    let box = Bounds { x: 0, y: 0, width: 200000, height: 300000 }
+    before.slides = [Slide { id: "page" }]
+    after.slides = [Slide { id: "page" }]
+    for i in 0..MAX_ELEMENTS {
+        let e = Element { id: "a$i", bounds: box, content: .LinkSlot { slot_key: "name" } }
+        before.slides[0].elements.push(e.clone())
+        e.id = "b$i"
+        after.slides[0].elements.push(move e)
+    }
+    assert (try diff_revisions(before, after)).err() is .Some(.LimitExceeded)
+}

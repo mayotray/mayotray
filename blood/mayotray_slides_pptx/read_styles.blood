@@ -1,0 +1,186 @@
+namespace mayotray.slides.pptx
+
+priv fn numeric(doc: mayotray.ooxml.Document, i: u64, key: str) -> i64 fails { PptxError } {
+    let value = std.num.parse_i64(required(doc, i, key)?) catch { _ => fail .InvalidPresentation }
+    if value < -1000000000 || value > 1000000000 { fail .LimitExceeded }
+    value
+}
+
+priv fn rgb(raw: str) -> str fails { PptxError } {
+    if raw.len() != 6 { fail .InvalidPresentation }
+    for i in 0..6 { if !std.text.is_ascii_hexdigit(raw.byte(i)) { fail .InvalidPresentation } }
+    "#${std.text.ascii_lower_str(raw)}"
+}
+
+priv fn scheme_key(key: str) -> str {
+    match key {
+        "bg1" => "lt1"
+        "bg2" => "lt2"
+        "tx1" => "dk1"
+        "tx2" => "dk2"
+        _ => key.clone()
+    }
+}
+
+priv fn color_value(doc: mayotray.ooxml.Document, i: u64, mut policy: ImportPolicy) -> str fails { PptxError } {
+    let values = children(doc, i, "")
+    if values.len() != 1 { fail .InvalidPresentation }
+    let n = values[0]
+    match doc.nodes[n].name {
+        "a:srgbClr" => rgb(required(doc, n, "val")?)?
+        "a:sysClr" => rgb(required(doc, n, "lastClr")?)?
+        "a:schemeClr" => {
+            let key = scheme_key(required(doc, n, "val")?)
+            if key.contains(" ") || !member("lt1 lt2 dk1 dk2 accent1 accent2 accent3 accent4 accent5 accent6 hlink folHlink", key) {
+                fail .InvalidPresentation
+            }
+            "@$key"
+        }
+        _ => {
+            dropped(mut policy, "UnsupportedColor", "${doc.path}#$n", "Replaced ${doc.nodes[n].name} with black")?
+            "#000000"
+        }
+    }
+}
+
+priv fn read_theme(parts: Map<str, Vec<u8>>, path: str, mut policy: ImportPolicy) -> Vec<mayotray.slides.Token> fails { PptxError } {
+    let doc = document(parts, path, "a:theme")?
+    let group = need(doc, 0, "a:themeElements")?
+    let tokens: Vec<mayotray.slides.Token> = []
+    if child(doc, group, "a:clrScheme")? is .Some(colors) {
+        for key in ["dk1", "lt1", "dk2", "lt2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink"] {
+            if child(doc, colors, "a:$key")? is .Some(i) {
+                let value = color_value(doc, i, mut policy)?
+                if value.starts_with("@") { fail .InvalidPresentation }
+                tokens.push(mayotray.slides.Token { key: key.clone(), kind: .Color, value })
+            }
+        }
+    }
+    if child(doc, group, "a:fontScheme")? is .Some(fonts) {
+        for key in ["majorFont", "minorFont"] {
+            if child(doc, fonts, "a:$key")? is .Some(i) {
+                let value = required(doc, need(doc, i, "a:latin")?, "typeface")?
+                tokens.push(mayotray.slides.Token { key: key.clone(), kind: .Font, value })
+            }
+        }
+    }
+    tokens
+}
+
+priv fn read_background(doc: mayotray.ooxml.Document, slide: u64, mut policy: ImportPolicy) -> str fails { PptxError } {
+    let .Some(bg) = child(doc, slide, "p:bg")? else { return "" }
+    if child(doc, bg, "p:bgRef")? is .Some(i) {
+        return color_value(doc, i, mut policy)?
+    }
+    if child(doc, bg, "p:bgPr")? is .Some(props) {
+        if child(doc, props, "a:solidFill")? is .Some(i) {
+            return color_value(doc, i, mut policy)?
+        }
+    }
+    dropped(mut policy, "UnsupportedBackground", doc.path, "Background is not a solid color")?
+    ""
+}
+
+priv struct TextStyle {
+    run: mayotray.slides.Run = mayotray.slides.Run { text: "" }
+    align: mayotray.slides.Align = .Left
+}
+
+priv fn read_run_style(doc: mayotray.ooxml.Document, i: u64, mut run: mayotray.slides.Run, mut policy: ImportPolicy) fails { PptxError } {
+    run.bold = flag(doc, i, "b", run.bold)?
+    run.italic = flag(doc, i, "i", run.italic)?
+    if doc.nodes[i].attrs.contains("sz") {
+        let size = numeric(doc, i, "sz")?
+        if size < 1 || size > 78740 { fail .InvalidPresentation }
+        run.size = "${size * 127}"
+    }
+    if child(doc, i, "a:solidFill")? is .Some(fill) {
+        run.color = color_value(doc, fill, mut policy)?
+    }
+    if child(doc, i, "a:latin")? is .Some(font) {
+        let name = required(doc, font, "typeface")?
+        if name.starts_with("@") || name.len() > 128 { fail .InvalidPresentation }
+        run.font = match name {
+            "+mj-lt" => "@majorFont"
+            "+mn-lt" => "@minorFont"
+            _ => name.clone()
+        }
+    }
+}
+
+priv fn read_paragraph_style(doc: mayotray.ooxml.Document, i: u64, mut style: TextStyle, mut policy: ImportPolicy) fails { PptxError } {
+    if doc.nodes[i].attrs.lookup("algn") is .Some(align) {
+        style.align = match align {
+            "l" => .Left
+            "r" => .Right
+            "ctr" => .Center
+            _ => {
+                dropped(mut policy, "Alignment", "${doc.path}#$i", "Unsupported paragraph alignment")?
+                .Left
+            }
+        }
+    }
+    if child(doc, i, "a:defRPr")? is .Some(props) {
+        read_run_style(doc, props, mut style.run, mut policy)?
+    }
+}
+
+priv fn read_text(doc: mayotray.ooxml.Document, body: u64, defaults: TextStyle, mut policy: ImportPolicy) -> mayotray.slides.Content fails { PptxError } {
+    let runs: Vec<mayotray.slides.Run> = []
+    let align = defaults.align
+    let paragraphs = children(doc, body, "a:p")
+    for n in 0..paragraphs.len() {
+        let p = paragraphs[n]
+        let style = defaults.clone()
+        if child(doc, p, "a:pPr")? is .Some(props) {
+            read_paragraph_style(doc, props, mut style, mut policy)?
+        }
+        if n == 0 {
+            align = style.align
+        } else {
+            if style.align != align {
+                dropped(mut policy, "Alignment", "${doc.path}#$p", "Flattened paragraph alignment to first paragraph")?
+            }
+            if runs.is_empty() { runs.push(style.run.clone()) }
+            let last = runs.len() - 1
+            runs[last].text.push("\n")
+        }
+        for i in children(doc, p, "") {
+            let name = doc.nodes[i].name
+            if !(name is "a:r" | "a:br" | "a:fld") { continue }
+            let run = style.run.clone()
+            if child(doc, i, "a:rPr")? is .Some(props) {
+                read_run_style(doc, props, mut run, mut policy)?
+            }
+            run.text = if name == "a:br" { "\n" } else { doc.nodes[need(doc, i, "a:t")?].text.clone() }
+            if runs.len() >= 256 { fail .LimitExceeded }
+            runs.push(move run)
+        }
+    }
+    .TextBox { runs, text_align: align }
+}
+
+priv fn plain_text(doc: mayotray.ooxml.Document, body: u64, mut policy: ImportPolicy) -> str fails { PptxError } {
+    let text = ""
+    for i in body + 1..doc.nodes[body].after {
+        let node = doc.nodes[i]
+        if (node.name is "a:rPr" | "a:defRPr") && (node.attrs.contains("b") || node.attrs.contains("i") ||
+            node.attrs.contains("sz") || node.after != i + 1) || node.name == "a:pPr" && node.attrs.contains("algn") {
+            dropped(mut policy, "PlainText", "${doc.path}#$i", "Flattened formatting in notes or table cell")?
+            break
+        }
+    }
+    let paragraphs = children(doc, body, "a:p")
+    for n in 0..paragraphs.len() {
+        if n > 0 { text.push("\n") }
+        for i in children(doc, paragraphs[n], "") {
+            match doc.nodes[i].name {
+                "a:r" | "a:fld" => text.push(doc.nodes[need(doc, i, "a:t")?].text)
+                "a:br" => text.push("\n")
+                _ => {}
+            }
+        }
+    }
+    if text.len() > mayotray.slides.MAX_TEXT { fail .LimitExceeded }
+    text
+}

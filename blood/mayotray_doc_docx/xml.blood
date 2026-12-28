@@ -1,0 +1,28 @@
+namespace mayotray.doc.docx
+
+priv const WML: str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+priv const DML: str = "http://schemas.openxmlformats.org/drawingml/2006/main"
+priv const OFFICE_REL: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+priv const PACKAGE_REL: str = "http://schemas.openxmlformats.org/package/2006/relationships"
+priv const CONTENT_TYPES: str = "http://schemas.openxmlformats.org/package/2006/content-types"
+
+priv fn document(parts: Map<str, Vec<u8>>, path: str, root: str) -> mayotray.ooxml.Document fails { DocxError } {
+    mayotray.ooxml.document(.Word, parts, path, root) catch { e => fail package_error(e) }
+}
+
+priv fn required(doc: mayotray.ooxml.Document, i: u64, name: str) -> str fails { DocxError } {
+    mayotray.ooxml.required(doc, i, name) catch { e => fail package_error(e) }
+}
+
+priv fn children(doc: mayotray.ooxml.Document, i: u64, name: str) -> Vec<u64> {
+    mayotray.ooxml.children(doc, i, name)
+}
+
+priv fn child(doc: mayotray.ooxml.Document, i: u64, name: str) -> Option<u64> fails { DocxError } {
+    mayotray.ooxml.child(doc, i, name) catch { e => fail package_error(e) }
+}
+
+priv fn need(doc: mayotray.ooxml.Document, i: u64, name: str) -> u64 fails { DocxError } {
+    let .Some(value) = child(doc, i, name)? else { fail .InvalidDocument }
+    value
+}

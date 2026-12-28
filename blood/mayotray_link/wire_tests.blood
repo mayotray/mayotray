@@ -1,0 +1,172 @@
+namespace mayotray.link
+
+priv const BAD_FRAME: str = r#"{"code":"InvalidRequest","details":{},"ok":false,"v":1}"#
+priv const BAD_VERSION: str = r#"{"code":"UnsupportedVersion","details":{},"ok":false,"v":1}"#
+priv const LIMIT: str = r#"{"code":"LimitExceeded","details":{},"ok":false,"v":1}"#
+priv const EMPTY: str = r#"{"cursors":[],"links":[],"schema":1}"#
+priv const EXAMPLE_LINK: str = r#"{"enabled":true,"id":"r-1","mode":"pull","source":{"doc":"book","element":{"sheetRange":{"c1":2,"c2":5,"r1":1,"r2":10,"sheetId":1}}},"target":{"doc":"docs","element":{"named":{"key":"chart","namespace":"doc"}}},"transform":""}"#
+
+priv fn value_of(frame: str) -> str fails { std.json.Bad, std.Malformed } {
+    std.json.Cursor.new(frame).field("value")?.raw()?.to_str()?
+}
+
+priv fn sample_state() -> str { "{\"cursors\":[],\"links\":[$EXAMPLE_LINK],\"schema\":1}" }
+
+test "tagged scalars preserve distinct text, errors and all binary64 and signed i64 bits" {
+    for scalar in [
+        r#"{"kind":"blank"}"#, r#"{"kind":"text","value":""}"#, r#"{"kind":"bool","value":false}"#,
+        r##"{"kind":"text","value":"#N/A"}"##, r##"{"kind":"errorCode","value":"#N/A"}"##,
+        r#"{"kind":"floatBits","value":"8000000000000000"}"#, r#"{"kind":"floatBits","value":"7ff8000000000001"}"#,
+        r#"{"kind":"i64Decimal","value":"-9223372036854775808"}"#, r#"{"kind":"i64Decimal","value":"9223372036854775807"}"#
+    ] {
+        assert value_of(dispatch("{\"op\":\"link.validateScalar\",\"scalar\":$scalar,\"v\":1}"))? == scalar
+    }
+    for invalid in [
+        r#"{"kind":"blank","value":""}"#, r#"{"kind":"bool","value":"false"}"#,
+        r#"{"kind":"floatBits","value":"000000000000000G"}"#, r#"{"kind":"floatBits","value":"0"}"#,
+        r#"{"kind":"i64Decimal","value":"9223372036854775808"}"#, r#"{"kind":"i64Decimal","value":"-0"}"#,
+        r#"{"kind":"i64Decimal","value":"01"}"#, r#"{"kind":"errorCode","value":""}"#
+    ] {
+        assert dispatch("{\"op\":\"link.validateScalar\",\"scalar\":$invalid,\"v\":1}") == BAD_FRAME
+    }
+}
+
+test "applied provenance is optional, stable across retries and checked on registry import" {
+    let state = sample_state()
+    let source = std.json.encode(to_revision(rev(3)))
+    let target = std.json.encode(to_revision(rev(5)))
+    let fields = "\"mappingVersion\":\"v1\",\"requestId\":\"receipt\",\"targetRev\":$target,\"targetTx\":\"5\""
+    let request = "{\"linkId\":\"r-1\",\"op\":\"link.recordDelivery\",\"outcome\":{\"kind\":\"applied\",$fields},\"sourceRev\":$source,\"state\":$state,\"v\":1}"
+    let stored = value_of(dispatch(request))?
+    assert stored.contains("\"lastApplied\":{\"mappingVersion\":\"v1\",\"requestId\":\"receipt\",\"sourceRev\":$source,\"targetRev\":$target,\"targetTx\":\"5\"}")
+    let replay = request.replace(state, stored)
+    assert value_of(dispatch(replay))? == stored
+    assert dispatch(request.replace("\"targetTx\":\"5\"", "\"targetTx\":\"6\"")) == BAD_FRAME
+    assert dispatch(request.replace("receipt", "bad/id")) == BAD_FRAME
+    assert dispatch(request.replace("v1", "")) == BAD_FRAME
+    assert dispatch(request.replace("v1", "v2").replace(state, stored)) == BAD_FRAME
+    let broken = stored.replace("\"targetTx\":\"5\"", "\"targetTx\":\"6\"")
+    assert dispatch("{\"op\":\"link.validate\",\"state\":$broken,\"v\":1}") ==
+        r#"{"code":"InvalidRegistry","details":{},"ok":false,"v":1}"#
+}
+
+test "wire uses versioned closed envelopes and canonical bytes for every nested selector" {
+    assert dispatch(r#"{"v":1,"op":"info"}"#) == r#"{"ok":true,"v":1,"value":{"abi":1,"engine":"mayotray.link/1","schema":1}}"#
+    assert dispatch(r#"{"op":"link.init","v":1}"#) == "{\"ok\":true,\"v\":1,\"value\":$EMPTY}"
+    let add = "{\"op\":\"link.add\",\"state\":$EMPTY,\"link\":$EXAMPLE_LINK,\"v\":1}"
+    let stored = value_of(dispatch(add))?
+    assert stored == sample_state()
+    assert dispatch("{\"op\":\"link.validate\",\"state\":$stored,\"v\":1}") == r#"{"ok":true,"v":1,"value":{"schema":1}}"#
+    let overlap = r#"{"changed":{"sheetCell":{"sheetId":1,"row":10,"col":5}},"op":"link.selectorOverlaps","subscription":{"sheetRange":{"c1":2,"c2":5,"r1":1,"r2":10,"sheetId":1}},"v":1}"#
+    assert dispatch(overlap) == r#"{"ok":true,"v":1,"value":{"overlaps":true}}"#
+    let from = value_of(dispatch("{\"doc\":\"book\",\"op\":\"link.linksFrom\",\"state\":$stored,\"v\":1}"))?
+    let to = value_of(dispatch("{\"doc\":\"docs\",\"op\":\"link.linksTo\",\"state\":$stored,\"v\":1}"))?
+    assert from == "[$EXAMPLE_LINK]" && to == from
+    let disabled = value_of(dispatch("{\"enabled\":false,\"linkId\":\"r-1\",\"op\":\"link.setEnabled\",\"state\":$stored,\"v\":1}"))?
+    assert disabled == stored.replace("\"enabled\":true", "\"enabled\":false")
+    let removed = value_of(dispatch("{\"linkId\":\"r-1\",\"op\":\"link.remove\",\"state\":$disabled,\"v\":1}"))?
+    assert removed == EMPTY
+}
+
+test "wire plans and updates canonical snapshots with string u64 transactions" {
+    let state = sample_state()
+    let r = std.json.encode(to_revision(rev(std.u64.MAX)))
+    let plan = value_of(dispatch("{\"changes\":[],\"gap\":true,\"op\":\"link.plan\",\"sourceDoc\":\"book\",\"sourceRev\":$r,\"state\":$state,\"v\":1}"))?
+    let id = "link_r-1_18446744073709551615_0123456789abcdef"
+    assert plan == "{\"deliveries\":[{\"action\":\"fullResync\",\"link\":$EXAMPLE_LINK,\"requestId\":\"$id\"}],\"sourceDoc\":\"book\",\"sourceRev\":$r}"
+    let deferred = value_of(dispatch("{\"linkId\":\"r-1\",\"op\":\"link.recordDelivery\",\"outcome\":{\"kind\":\"deferred\",\"reason\":\"offline\"},\"sourceRev\":$r,\"state\":$state,\"v\":1}"))?
+    let retry = "{\"attempts\":1,\"deadLetter\":false,\"reason\":\"offline\",\"sourceRev\":$r}"
+    assert deferred == "{\"cursors\":[{\"lastApplied\":null,\"linkId\":\"r-1\",\"retry\":$retry}],\"links\":[$EXAMPLE_LINK],\"schema\":1}"
+    let heads = "[{\"doc\":\"book\",\"revision\":$r}]"
+    let stale = value_of(dispatch("{\"op\":\"link.staleTargets\",\"sourceHeads\":$heads,\"state\":$deferred,\"v\":1}"))?
+    assert stale == "[{\"lag\":\"18446744073709551615\",\"lastApplied\":null,\"link\":$EXAMPLE_LINK,\"retry\":$retry,\"sourceHead\":$r}]"
+    let result = dispatch("{\"linkId\":\"r-1\",\"op\":\"link.recordDelivery\",\"outcome\":{\"kind\":\"applied\",\"targetTx\":\"9007199254740993\"},\"sourceRev\":$r,\"state\":$deferred,\"v\":1}")
+    let applied = value_of(result)?
+    assert applied == "{\"cursors\":[{\"lastApplied\":{\"sourceRev\":$r,\"targetTx\":\"9007199254740993\"},\"linkId\":\"r-1\",\"retry\":null}],\"links\":[$EXAMPLE_LINK],\"schema\":1}"
+    assert value_of(dispatch("{\"op\":\"link.staleTargets\",\"sourceHeads\":$heads,\"state\":$applied,\"v\":1}"))? == "[]"
+    let search_change = r#"{"element":{"sheetCell":{"col":2,"row":10,"sheetId":1}}}"#
+    let search = value_of(dispatch("{\"changes\":[$search_change,$search_change],\"op\":\"link.projectSearchEvents\",\"sourceDoc\":\"book\",\"sourceRev\":$r,\"v\":1}"))?
+    assert search == "[{\"endpoint\":{\"doc\":\"book\",\"element\":{\"sheetCell\":{\"col\":2,\"row\":10,\"sheetId\":1}}},\"revision\":$r}]"
+}
+
+test "wire refusal carries only typed, canonical cycle details" {
+    let a = std.json.encode(edge("a", "A", "B"))
+    let b = std.json.encode(edge("b", "B", "A"))
+    let state = "{\"cursors\":[],\"links\":[$a],\"schema\":1}"
+    assert dispatch("{\"op\":\"link.add\",\"state\":$state,\"link\":$b,\"v\":1}") ==
+        r#"{"code":"CycleDetected","details":{"path":["a","b","a"]},"ok":false,"v":1}"#
+}
+
+test "wire accepts legacy receipts and emits canonical sparse observations and cut results at u64 max" {
+    let state = sample_state()
+    let before = std.json.encode(to_revision(rev(std.u64.MAX - 1)))
+    let after = std.json.encode(to_revision(rev(std.u64.MAX)))
+    let receipt = "{\"sourceRev\":$before,\"targetTx\":\"8\"}"
+    let apply = "{\"linkId\":\"r-1\",\"op\":\"link.recordDelivery\",\"outcome\":{\"kind\":\"applied\",\"targetTx\":\"8\"},\"sourceRev\":$before,\"state\":$state,\"v\":1}"
+    let applied = value_of(dispatch(apply))?
+    let observe = "{\"changes\":[],\"gap\":false,\"linkId\":\"r-1\",\"op\":\"link.ackObserved\",\"sourceRev\":$after,\"state\":$applied,\"v\":1}"
+    let observed = value_of(dispatch(observe))?
+    assert observed == "{\"cursors\":[{\"lastApplied\":$receipt,\"linkId\":\"r-1\",\"observedThrough\":$after,\"retry\":null}],\"links\":[$EXAMPLE_LINK],\"schema\":1}"
+    let source = "{\"digest\":\"${rev(0).digest}\",\"doc\":\"book\",\"tx\":\"18446744073709551615\"}"
+    let target = "{\"digest\":\"${std.text.repeat("a", 64)}\",\"doc\":\"docs\",\"tx\":\"8\"}"
+    let request = "{\"members\":[$source,$target],\"op\":\"link.checkCut\",\"state\":$observed,\"v\":1}"
+    assert value_of(dispatch(request))? == r#"{"blockers":[],"consistent":true,"settled":true}"#
+    assert value_of(dispatch(request.replace(observed, applied)))? ==
+        r#"{"blockers":[{"linkId":"r-1","reason":"unobserved"}],"consistent":true,"settled":false}"#
+}
+
+test "wire rejects nonframes, duplicate keys, unknown fields and lone surrogates" {
+    for invalid in [
+        "", "null", "[]", " {}\n", "\u{feff}{\"op\":\"info\",\"v\":1}",
+        r#"{"op":"info","v":1}{"op":"info","v":1}"#,
+        r#"{"op":"info","v":1} trailing }"#,
+        r#"{"op":"info","v":1,"v":1}"#,
+        r#"{"op":"info","v":1,"\u0076":1}"#,
+        r#"{"op":"info","v":1,"extra":null}"#,
+        r#"{"op":"info","v":1.0}"#,
+        r#"{"op":"info","v":-0}"#,
+        r#"{"op":"info","v":1e0}"#,
+        r#"{"op":"info","v":"1"}"#,
+        r#"{"op":"unknown","v":1}"#,
+        r#"{"op":"info"}"#,
+        r#"{"op":"info","v":1,"\uD800":1}"#,
+        r#"{"op":"link.linksFrom","v":1,"state":{"cursors":[],"links":[],"schema":1},"doc":"\uD800"}"#,
+        r#"{"op":"link.validate","v":1,"state":{"cursors":[],"links":[],"schema":1,"extra":[]}}"#,
+        r#"{"op":"link.selectorOverlaps","v":1,"subscription":{"sheetName":{"name":"x","extra":1}},"changed":{"sheetName":{"name":"x"}}}"#,
+        r#"{"op":"link.selectorOverlaps","v":1,"subscription":{"sheetName":{"name":"x"},"extra":1},"changed":{"sheetName":{"name":"x"}}}"#
+    ] {
+        assert dispatch(invalid) == BAD_FRAME
+    }
+    assert dispatch(b"{\"op\":\"\xff\",\"v\":1}") == BAD_FRAME
+    assert dispatch(r#"{"op":"info","v":2}"#) == BAD_VERSION
+    assert dispatch(r#"{"op":"link.validate","v":1,"state":{"cursors":[],"links":[],"schema":2}}"#) == BAD_VERSION
+    for mode in [r#"{"pull":{"unknown":true}}"#, r#"{"pull":{}}"#, r#""Push""#, "null"] {
+        let link_json = EXAMPLE_LINK.replace(r#""pull""#, mode)
+        assert dispatch("{\"op\":\"link.add\",\"state\":$EMPTY,\"link\":$link_json,\"v\":1}") == BAD_FRAME
+    }
+    assert dispatch(std.text.repeat("x", mayotray.abi.FRAME_LIMIT + 1)) == LIMIT
+    let deep = std.text.repeat("[", 32)
+    let end = std.text.repeat("]", 32)
+    assert dispatch("{\"op\":\"info\",\"v\":1,\"extra\":${deep}0$end}") == BAD_FRAME
+}
+
+test "wire rejects malformatted revision identity, invalid cursor shapes and change overflows" {
+    let state = sample_state()
+    let d = rev(0).digest
+    for tx_token in ["0", "\"01\"", "\"-0\"", "\"+1\"", "\"18446744073709551616\"", "\"1e1\"", "\"\""] {
+        let r = "{\"digest\":\"$d\",\"engine\":\"mayotray.sheet/1\",\"tx\":$tx_token}"
+        assert dispatch("{\"changes\":[],\"gap\":true,\"op\":\"link.plan\",\"sourceDoc\":\"book\",\"sourceRev\":$r,\"state\":$state,\"v\":1}") == BAD_FRAME
+    }
+    let r = std.json.encode(to_revision(rev(1)))
+    let upper = r.replace(d, std.text.upper(d))
+    assert dispatch("{\"changes\":[],\"op\":\"link.projectSearchEvents\",\"sourceDoc\":\"book\",\"sourceRev\":$upper,\"v\":1}") == BAD_FRAME
+    let malformed = "{\"cursors\":[{\"linkId\":\"r-1\",\"retry\":null}],\"links\":[$EXAMPLE_LINK],\"schema\":1}"
+    assert dispatch("{\"op\":\"link.validate\",\"state\":$malformed,\"v\":1}") == BAD_FRAME
+    let mismatched = "{\"cursors\":[{\"lastApplied\":null,\"linkId\":\"r-1\",\"retry\":{\"attempts\":5,\"deadLetter\":false,\"reason\":\"offline\",\"sourceRev\":$r}}],\"links\":[$EXAMPLE_LINK],\"schema\":1}"
+    assert dispatch("{\"op\":\"link.validate\",\"state\":$mismatched,\"v\":1}") ==
+        r#"{"code":"InvalidRegistry","details":{},"ok":false,"v":1}"#
+    let change_json = r#"{"element":{"sheetName":{"name":"x"}}}"#
+    let repeated = std.text.repeat("$change_json,", CHANGE_LIMIT)
+    let changes = "[$repeated$change_json]"
+    assert dispatch("{\"changes\":$changes,\"op\":\"link.projectSearchEvents\",\"sourceDoc\":\"book\",\"sourceRev\":$r,\"v\":1}") == LIMIT
+}

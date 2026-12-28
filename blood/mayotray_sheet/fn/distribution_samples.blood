@@ -1,0 +1,149 @@
+namespace mayotray.sheet
+
+@derive(Copy)
+priv struct DistSample {
+    count: f64 = 0.0
+    mean: f64 = 0.0
+    variance: f64 = 0.0
+}
+
+priv fn dist_sample(first: Arg, second: Arg, paired: bool) -> DistSample {
+    let stats = DistSample {}
+    let len = if paired { std.num.min(first.values.len(), second.values.len()) } else { first.values.len() }
+    for pass in 0..2 {
+        for i in 0..len {
+            let .Number(x) = first.values[i] else { continue }
+            let value = x
+            if paired {
+                let .Number(y) = second.values[i] else { continue }
+                value -= y
+            }
+            if pass == 0 {
+                stats.count += 1.0
+                stats.mean += value
+            } else {
+                let diff = value - stats.mean
+                stats.variance += diff * diff
+            }
+        }
+        if pass == 0 && stats.count > 0.0 { stats.mean /= stats.count }
+    }
+    if stats.count > 1.0 { stats.variance /= stats.count - 1.0 }
+    stats
+}
+
+priv fn dist_z_test(args: Vec<Arg>) -> Value {
+    let sample = dist_sample(args[0], args[0], false)
+    if sample.count == 0.0 { return .Error("#N/A") }
+    let sigma = sample.variance.sqrt()
+    let mean = 0.0
+    for i in 1..args.len() {
+        let v = finance_scalar(args[i])
+        if v is .Error(_) { return v }
+        let .Number(x) = v else { return .Error("#VALUE!") }
+        if i == 1 { mean = x } else { sigma = x }
+    }
+    if sigma == 0.0 { return .Error(if args.len() == 3 { "#NUM!" } else { "#DIV/0!" }) }
+    let denominator = sigma / sample.count.sqrt()
+    if denominator == 0.0 { return .Error("#DIV/0!") }
+    finite_number(1.0 - dist_normal_cdf((sample.mean - mean) / denominator))
+}
+
+priv fn dist_chi_test(left: Arg, right: Arg, mut work: u64) -> Value fails { Refusal } {
+    let n = left.values.len()
+    if n < 2 { return .Error("#NUM!") }
+    let statistic = 0.0
+    for i in 0..n {
+        let .Number(x) = left.values[i] else { continue }
+        let .Number(y) = right.values[i] else { continue }
+        if x < 0.0 || y < 0.0 { return .Error("#NUM!") }
+        if y == 0.0 { return .Error("#DIV/0!") }
+        statistic += (x - y) * (x - y) / y
+    }
+    let df = if left.width > 1 && left.height > 1 { (left.width - 1) * (left.height - 1) } else { n - 1 }
+    finite_number(dist_gamma_tail(statistic * 0.5, df.to_f64() * 0.5, true, mut work)?)
+}
+
+priv fn dist_f_test(left: DistSample, right: DistSample, mut work: u64) -> Value fails { Refusal } {
+    if left.variance <= 0.0 || right.variance <= 0.0 { return .Error("#DIV/0!") }
+    let ratio = left.variance / right.variance
+    let p = if ratio < 1.0 {
+        dist_f_tail(1.0 / ratio, right.count - 1.0, left.count - 1.0, mut work)?
+    } else {
+        dist_f_tail(ratio, left.count - 1.0, right.count - 1.0, mut work)?
+    }
+    finite_number(2.0 * p)
+}
+
+priv fn dist_t_test(args: Vec<Arg>, mut work: u64) -> Value fails { Refusal } {
+    let tails_arg = finance_number(args[2], false, false)
+    let .Number(raw_tails) = tails_arg else { return tails_arg }
+    let tails = raw_tails.trunc()
+    if tails != 1.0 && tails != 2.0 { return .Error("#NUM!") }
+    let kind_arg = finance_number(args[3], false, false)
+    let .Number(raw_kind) = kind_arg else { return kind_arg }
+    let kind = raw_kind.trunc()
+    if kind < 1.0 || kind > 3.0 { return .Error("#NUM!") }
+    let first = dist_sample(args[0], args[1], kind == 1.0)
+    let n = first.count
+    if n < 2.0 { return .Error("#DIV/0!") }
+    let diff = first.mean
+    let df = n - 1.0
+    let se = first.variance.sqrt() / n.sqrt()
+    if kind != 1.0 {
+        let second = dist_sample(args[1], args[1], false)
+        let m = second.count
+        if m < 2.0 { return .Error("#DIV/0!") }
+        diff -= second.mean
+        if kind == 2.0 {
+            df = n + m - 2.0
+            let pooled = ((n - 1.0) * first.variance + (m - 1.0) * second.variance) / df
+            se = (pooled * (1.0 / n + 1.0 / m)).sqrt()
+        } else {
+            let a = first.variance / n
+            let b = second.variance / m
+            let denom = a * a / (n - 1.0) + b * b / (m - 1.0)
+            if denom == 0.0 { return .Error("#DIV/0!") }
+            df = (a + b) * (a + b) / denom
+            se = (a + b).sqrt()
+        }
+    }
+    if se <= 0.0 || df <= 0.0 { return .Error("#DIV/0!") }
+    finite_number(tails * dist_student_tail(diff.abs() / se, df, mut work)?)
+}
+
+priv fn dist_samples(name: str, args: Vec<Arg>, mut work: u64) -> Value fails { Refusal } {
+    let z_test = name == "Z.TEST" || name == "ZTEST"
+    let chi_test = name == "CHISQ.TEST" || name == "CHITEST"
+    if chi_test {
+        let a = args[0].width
+        let b = args[0].height
+        let c = args[1].width
+        let d = args[1].height
+        if args[0].values.len() != args[1].values.len() ||
+            ((a != c || b != d) && !((a == 1 && d == 1) || (b == 1 && c == 1))) { return .Error("#VALUE!") }
+        if args[0].reference is .Some(x) && args[1].reference is .Some(y) &&
+            x.first.sheet_id != y.first.sheet_id { return .Error("#VALUE!") }
+    }
+    let arrays: u64 = if z_test { 1 } else { 2 }
+    for i in 0..arrays {
+        if !args[i].ranged {
+            if !z_test { return .Error("#VALUE!") }
+            let scalar = finance_scalar(args[i])
+            if scalar is .Error(_) { return scalar }
+            if !(scalar is .Number(_)) { return .Error("#VALUE!") }
+        }
+        charge(mut work, args[i].values.len())?
+        for value in args[i].values {
+            if value is .Error(_) {
+                return if args[i].reference.is_some() { value.clone() } else { .Error("#VALUE!") }
+            }
+        }
+    }
+    if z_test { return dist_z_test(args) }
+    if chi_test { return dist_chi_test(args[0], args[1], mut work)? }
+    if name == "F.TEST" || name == "FTEST" {
+        return dist_f_test(dist_sample(args[0], args[0], false), dist_sample(args[1], args[1], false), mut work)?
+    }
+    dist_t_test(args, mut work)?
+}

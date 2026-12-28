@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: MIT
+namespace mayotray.slides
+
+priv fn sorted_keys(keys: Set<str>) -> Vec<str> {
+    let result = keys.items()
+    result.sort()
+    result
+}
+
+priv fn theme_source(mut sources: Set<str>, raw: str) {
+    if raw.starts_with("@") { let _ = sources.insert("theme/${raw[1..]}") }
+}
+
+priv fn content_sources(content: Content) -> Set<str> {
+    let sources: Set<str> = []
+    match content {
+        .TextBox { runs, .. } => {
+            for run in runs {
+                theme_source(mut sources, run.color)
+                theme_source(mut sources, run.font)
+                theme_source(mut sources, run.size)
+            }
+        }
+        .Shape { paint, .. } => {
+            theme_source(mut sources, paint.fill)
+            theme_source(mut sources, paint.stroke)
+        }
+        .LinkSlot { slot_key } | .AssetSlot { slot_key } => {
+            let _ = sources.insert("slot/$slot_key")
+        }
+        .Table { .. } | .ChartSpec { .. } => {}
+    }
+    sources
+}
+
+priv fn source_layout(deck: Deck, id: str) -> Option<view Layout> {
+    for i in 0..deck.layouts.len() {
+        if deck.layouts[i].id == id { return deck.layouts.get_view(i) }
+    }
+    .None
+}
+
+priv fn source_master(deck: Deck, id: str) -> Option<view Master> {
+    for i in 0..deck.masters.len() {
+        if deck.masters[i].id == id { return deck.masters.get_view(i) }
+    }
+    .None
+}
+
+priv fn inherited_sources(mut sources: Set<str>, deck: Deck, master_id: str) {
+    if master_id.is_empty() { return }
+    let _ = sources.insert("master/$master_id")
+    if source_master(deck, master_id) is .Some(master) {
+        theme_source(mut sources, master.background)
+    }
+}
+
+priv struct Inquiry {
+    target: str
+    downstream: bool
+    found: bool = false
+    selectors: Set<str> = []
+}
+
+priv fn relate(mut query: Inquiry, selector: str, sources: Set<str>) {
+    if query.target == selector {
+        query.found = true
+        if !query.downstream { query.selectors = sources.clone() }
+    }
+    if sources.contains(query.target) {
+        query.found = true
+        if query.downstream { let _ = query.selectors.insert(selector.clone()) }
+    }
+}
+
+priv fn explain(state: Snapshot, target: str, downstream: bool) -> Explanation fails { Refusal } {
+    let _ = validate(state)?
+    if target.is_empty() || target.len() > 104 { fail .InvalidRequest }
+    let query = Inquiry { target: target.clone(), downstream, found: target == "deck" }
+    for token in state.deck.theme {
+        if target == "theme/${token.key}" { query.found = true }
+    }
+    for slot in state.slots {
+        if target == "slot/${slot.slot_key}" { query.found = true }
+    }
+    for master in state.deck.masters {
+        let sources: Set<str> = []
+        theme_source(mut sources, master.background)
+        relate(mut query, "master/${master.id}", sources)
+    }
+    for layout in state.deck.layouts {
+        let sources: Set<str> = []
+        inherited_sources(mut sources, state.deck, layout.master_id)
+        relate(mut query, "layout/${layout.id}", sources)
+    }
+    for slide in state.slides {
+        let sources: Set<str> = ["deck"]
+        if !slide.layout_id.is_empty() {
+            let _ = sources.insert("layout/${slide.layout_id}")
+            if slide.background.is_empty() && source_layout(state.deck, slide.layout_id) is .Some(layout) {
+                inherited_sources(mut sources, state.deck, layout.master_id)
+            }
+        }
+        theme_source(mut sources, slide.background)
+        for element in slide.elements {
+            let key = "element/${element.id}"
+            let inputs = content_sources(element.content)
+            if !element.placeholder.is_empty() && !slide.layout_id.is_empty() {
+                let _ = inputs.insert("layout/${slide.layout_id}")
+            }
+            relate(mut query, key, inputs)
+            let _ = sources.insert(move key)
+            for input in inputs.items_view() { let _ = sources.insert(input.clone()) }
+        }
+        relate(mut query, "slide/${slide.id}", sources)
+    }
+    if !query.found { fail .InvalidRequest }
+    Explanation { selectors: sorted_keys(query.selectors), target: target.clone() }
+}
+
+pub fn trace(state: Snapshot, target: str) -> Explanation fails { Refusal } {
+    explain(state, target, false)?
+}
+
+pub fn impact(state: Snapshot, target: str) -> Explanation fails { Refusal } {
+    explain(state, target, true)?
+}

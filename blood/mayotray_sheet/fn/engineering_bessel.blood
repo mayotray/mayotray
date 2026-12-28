@@ -1,0 +1,219 @@
+namespace mayotray.sheet
+
+priv fn eng_chebyshev(t: f64, coefficients: [f64; 30]) -> f64 {
+    let a = 0.0
+    let b = 0.0
+    for k in 1..30 {
+        let next = coefficients[30 - k] + 2.0 * t * a - b
+        b = a
+        a = next
+    }
+    coefficients[0] + t * a - b
+}
+
+priv fn eng_hankel(x: f64, second: bool) -> (f64, f64) {
+    let t = 4.0 / x - 1.0
+    let p0 = eng_chebyshev(t, ENG_HANKEL_0P)
+    let q0 = eng_chebyshev(t, ENG_HANKEL_0Q)
+    let p1 = eng_chebyshev(t, ENG_HANKEL_1P)
+    let q1 = eng_chebyshev(t, ENG_HANKEL_1Q)
+    let (s, c) = x.sin_cos()
+    let a = s + c
+    let b = s - c
+    if x < std.f64.MAX / 2.0 {
+        if s * c < 0.0 { a = -(2.0 * x).cos() / b } else { b = -(2.0 * x).cos() / a }
+    }
+    let scale = 0.5641895835477563 / x.sqrt()
+    if second {
+        (scale * (p0 * b + q0 * a), scale * (q1 * b - p1 * a))
+    } else {
+        (scale * (p0 * a - q0 * b), scale * (p1 * b + q1 * a))
+    }
+}
+
+priv fn eng_cylinder_seeds(x: f64, second: bool) -> (f64, f64) {
+    if x >= 2.0 { return eng_hankel(x, second) }
+    let z = -x * x / 4.0
+    let j0 = 1.0
+    let j1 = 1.0
+    let harmonic = 0.0
+    let series = 0.0
+    let derivative = 0.0
+    let term = 1.0
+    for k in 1..20 {
+        let m = k.to_f64()
+        term *= z / (m * m)
+        j0 += term
+        j1 += term / (m + 1.0)
+        harmonic += 1.0 / m
+        series += harmonic * term
+        derivative += m * harmonic * term
+        if term.abs() < 1e-20 { break }
+    }
+    j1 *= x / 2.0
+    if !second { return (j0, j1) }
+    let log_term = x.ln() - 0.11593151565841245
+    let factor = 2.0 * std.f64.INV_PI
+    (factor * (log_term * j0 - series), factor * log_term * j1 + factor * (2.0 * derivative - j0) / x)
+}
+
+priv fn eng_i_seeds(x: f64) -> (f64, f64) {
+    if x < 3.75 {
+        let z = (x / 3.75) * (x / 3.75)
+        let p = 1.0 + z * (3.5156229 + z * (3.0899424 + z * (1.2067492 + z * (0.2659732 + z * (0.0360768 + z * 0.0045813)))))
+        let q = 0.5 + z * (0.87890594 + z * (0.51498869 + z * (0.15084934 + z * (0.02658733 + z * (0.00301532 + z * 0.00032411)))))
+        return (p, x * q)
+    }
+    let z = 3.75 / x
+    let scale = x.exp() / x.sqrt()
+    let p = 0.00916281 + z * (-0.02057706 + z * (0.02635537 + z * (-0.01647633 + z * 0.00392377)))
+    let q = -0.01031555 + z * (0.02282967 + z * (-0.02895312 + z * (0.01787654 - z * 0.00420059)))
+    let i0 = 0.39894228 + z * (0.01328592 + z * (0.00225319 + z * (-0.00157565 + z * p)))
+    let i1 = 0.39894228 + z * (-0.03988024 + z * (-0.00362018 + z * (0.00163801 + z * q)))
+    (i0 * scale, i1 * scale)
+}
+
+priv fn eng_k_seeds(x: f64) -> (f64, f64) {
+    if x <= 2.0 {
+        let (i0, i1) = eng_i_seeds(x)
+        let z = x * x / 4.0
+        let log_term = (x / 2.0).ln()
+        let p = -0.57721566 + z * (0.42278420 + z * (0.23069756 + z * (0.03488590 + z * (0.00262698 + z * (0.00010750 + z * 0.0000074)))))
+        let q = 1.0 + z * (0.15443144 + z * (-0.67278579 + z * (-0.18156897 + z * (-0.01919402 + z * (-0.00110404 - z * 0.00004686)))))
+        return (p - log_term * i0, log_term * i1 + (1.0 / x) * q)
+    }
+    let z = 2.0 / x
+    let scale = (-x).exp() / x.sqrt()
+    let p = 1.25331414 + z * (-0.07832358 + z * (0.02189568 + z * (-0.01062446 + z * (0.00587872 + z * (-0.00251540 + z * 0.00053208)))))
+    let q = 1.25331414 + z * (0.23498619 + z * (-0.03655620 + z * (0.01504268 + z * (-0.00780353 + z * (0.00325614 - z * 0.00068245)))))
+    (scale * p, scale * q)
+}
+
+priv fn eng_miller(x: f64, n: u64, modified: bool, seed0: f64, seed1: f64, mut work: u64) -> f64 fails { Refusal } {
+    if x < 1e-8 {
+        let term = 1.0
+        for k in 1..=n {
+            charge(mut work, 1)?
+            term *= x / (2.0 * k.to_f64())
+            if term == 0.0 { break }
+        }
+        return term
+    }
+    let extra = (40.0 * n.to_f64()).sqrt().to_u64()
+    let top = if modified { 2 * (n + extra) } else { n + extra + 32 }
+    charge(mut work, top)?
+    let step = 2.0 / x
+    let previous: f64 = 0.0
+    let current: f64 = 1.0
+    let result: f64 = 0.0
+    for i in 0..top {
+        let k = top - i
+        let next = k.to_f64() * step * current + (if modified { previous } else { -previous })
+        previous = current
+        current = next
+        while current.abs() > 1e10 {
+            previous *= 1e-10
+            current *= 1e-10
+            result *= 1e-10
+        }
+        if k == n { result = previous }
+    }
+    if !modified && seed1.abs() > seed0.abs() {
+        result * (seed1 / previous)
+    } else {
+        result * (seed0 / current)
+    }
+}
+
+priv fn eng_bessel(name: str, input: f64, order: f64, mut work: u64) -> Value fails { Refusal } {
+    let second = name == "BESSELY" || name == "BESSELK"
+    if order < 0.0 || (second && input <= 0.0) { return .Error("#NUM!") }
+    if input == 0.0 { return .Number(if order == 0.0 { 1.0 } else { 0.0 }) }
+    let x = input.abs()
+    if order > 2048.0 && order >= 4.0 * x {
+        return if second { .Error("#NUM!") } else { .Number(0.0) }
+    }
+    if order > SCALAR_OP_LIMIT.to_f64() { fail .LimitExceeded(.None) }
+    let n = order.to_u64()
+    if name == "BESSELI" && n > 1 && x > 1e10 { return .Number(0.0) }
+    let (a, b) = match name {
+        "BESSELI" => eng_i_seeds(x)
+        "BESSELK" => eng_k_seeds(x)
+        _ => eng_cylinder_seeds(x, second)
+    }
+    let result = if n == 0 {
+        a
+    } else if n == 1 {
+        b
+    } else if name == "BESSELI" || (name == "BESSELJ" && order > x) {
+        eng_miller(x, n, name == "BESSELI", a, b, mut work)?
+    } else {
+        charge(mut work, n)?
+        let previous = a
+        let current = b
+        for k in 1..n {
+            let next = if name == "BESSELK" {
+                previous + k.to_f64() * (2.0 / x) * current
+            } else {
+                (2.0 * k.to_f64() / x) * current - previous
+            }
+            previous = current
+            current = next
+            if !current.is_finite() { break }
+        }
+        current
+    }
+    finite_number(if input < 0.0 && n % 2 == 1 { -result } else { result })
+}
+
+priv const ENG_HANKEL_0P: [f64; 30] = [
+    0.9945328421743971, -0.007045604761914115, -0.0014229491014675656,
+    0.00015630928025361614, -2.6593048916720895e-06, -2.7187116462561885e-06,
+    6.844135604713496e-07, -8.161075020933458e-08, -5.695293211283894e-09,
+    6.1039516033204336e-09, -1.884290318027554e-09, 3.3728531820090705e-10,
+    -4.77794415966306e-12, -2.4346767745970153e-11, 1.1683243275078659e-11,
+    -3.457517741253179e-12, 6.210239606004279e-13, 2.600351828445054e-14,
+    -8.016887838224732e-14, 4.167163933172077e-14, -1.448990883606685e-14,
+    3.452765378534269e-15, -2.53792838441424e-16, -2.92989439880102e-16,
+    2.1777565678107813e-16, -9.868546528062281e-17, 3.324855788239716e-17,
+    -7.589344052688465e-18, 1.198903980593354e-19, 1.0855480683472112e-18,
+]
+
+priv const ENG_HANKEL_0Q: [f64; 30] = [
+    -0.029229160537281442, -0.028319016371842, 0.0010132846634110927,
+    7.771998589692846e-05, -2.308730348592562e-05, 2.5657230232067426e-06,
+    8.278351432440158e-08, -1.1521824765430337e-07, 3.092500015801958e-08,
+    -4.364607446164512e-09, -2.2862315177972678e-10, 3.7555296742117454e-10,
+    -1.4015027271612725e-10, 3.235126086560742e-11, -3.146824106242322e-12,
+    -1.3981410296495278e-12, 1.0060538300975114e-12, -3.8364729911671963e-13,
+    9.983606269354849e-14, -1.2721923084174006e-14, -4.345970526629458e-15,
+    4.088692413148434e-15, -1.9097504177964727e-15, 6.412359049086269e-16,
+    -1.4564565046600992e-16, 4.371443856896136e-18, 1.789658681534092e-17,
+    -1.2497896026810403e-17, 5.73094931123336e-18, -1.997778214703147e-18,
+]
+
+priv const ENG_HANKEL_1P: [f64; 30] = [
+    1.0094860031506094, 0.012317308904779665, 0.002617670537073075,
+    -0.00021711607216421118, 1.1145036986052927e-06, 3.6909657228288593e-06,
+    -8.339548124481927e-07, 8.913776023492824e-08, 8.870574603247647e-09,
+    -7.3687269322808346e-09, 2.147371115629023e-09, -3.6143244350399366e-10,
+    -2.3035315745897855e-12, 2.8929593476162792e-11, -1.3149126765172395e-11,
+    3.757431683184379e-12, -6.374003518821732e-13, -4.5499882710103365e-14,
+    9.181847926638645e-14, -4.58781776783088e-14, 1.5546465482120066e-14,
+    -3.576494698694109e-15, 2.0178807605480283e-16, 3.3890032455557764e-16,
+    -2.390911591703443e-16, 1.0591892348007591e-16, -3.495745232479645e-17,
+    7.68894064709196e-18, 5.800169664436455e-20, -1.2186455237392281e-18,
+]
+
+priv const ENG_HANKEL_1Q: [f64; 30] = [
+    0.09080615667815752, 0.08946321693423996, -0.0015092043617894488,
+    -0.0001324871658816799, 3.1111894725708854e-05, -3.0080944468629157e-06,
+    -1.5851706854433405e-07, 1.4435595248509319e-07, -3.601345116835027e-08,
+    4.667110074932519e-09, 3.776433374803678e-10, -4.461195452433648e-10,
+    1.581699388757829e-10, -3.492345547703747e-11, 2.9160894628647968e-12,
+    1.711921723984327e-12, -1.136091721497969e-12, 4.1941222411631175e-13,
+    -1.056002735412783e-13, 1.2122728420458578e-14, 5.295290225960187e-15,
+    -4.55739339906338e-15, 2.070191634699205e-15, -6.794699406832503e-16,
+    1.4864092595802578e-16, -1.2487724741301323e-18, -2.0273202133051194e-17,
+    1.3596412672608966e-17, -6.1127684612550445e-18, 2.0917205570644936e-18,
+]

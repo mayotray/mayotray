@@ -1,0 +1,280 @@
+namespace mayotray.config
+
+priv fn unsigned(text: str) -> u64 fails { Refusal } {
+    let n = std.num.parse_u64(text) catch { _ => fail .InvalidRequest }
+    if "$n" != text { fail .InvalidRequest }
+    n
+}
+
+priv fn signed(text: str) -> Option<i64> {
+    let result: Option<i64> = try std.num.parse_i64(text)
+    let .Some(n) = result else { return .None }
+    if "$n" == text { .Some(n) } else { .None }
+}
+
+priv fn access_key(text: str) -> bool {
+    if text.len() < 20 { return false }
+    for start in 0..=(text.len() - 20) {
+        if text.byte(start) != 'A' || text.byte(start + 2) != 'I' || text.byte(start + 3) != 'A' ||
+            !(text.byte(start + 1) is 'K' | 'S') { continue }
+        let valid = true
+        for i in (start + 4)..(start + 20) {
+            let c = text.byte(i)
+            if !(c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') { valid = false }
+        }
+        if valid { return true }
+    }
+    false
+}
+
+priv fn credential(text: str) -> bool {
+    let s = std.text.ascii_lower_str(text)
+    s.starts_with("sk_") || s.starts_with("sk-") || s.contains("sk_live_") || s.contains("sk_test_") ||
+        s.contains("sk-proj-") || s.contains("rk_live_") || s.contains("ghp_") || s.contains("gho_") ||
+        s.contains("ghu_") || s.contains("ghs_") || s.contains("ghr_") || s.contains("github_pat_") ||
+        s.contains("xoxb-") || s.contains("xoxp-") || s.contains("xoxa-") || s.contains("xoxr-") || s.contains("xoxs-") ||
+        access_key(text) ||
+        s.contains("bearer ") || s.contains("basic ") || s.contains("-----begin") ||
+        s.contains("eyj") && s.contains(".") || s.contains("://") && s.contains("@") ||
+        s.contains("password=") || s.contains("token=") || s.contains("api_key=")
+}
+
+priv fn sensitive(key: str) -> bool {
+    let parts = std.text.ascii_lower_str(key).split(".")
+    let tail = parts[parts.len() - 1]
+    tail is "password" | "secret" | "token" | "apikey" | "api_key" | "private_key" | "privatekey" ||
+        tail.ends_with("_password") || tail.ends_with("_secret") || tail.ends_with("_token") || tail.ends_with("_api_key")
+}
+
+priv fn identifier(s: str, dotted: bool = false) -> bool {
+    if s.is_empty() || s.len() > 96 || credential(s) { return false }
+    let first = true
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if dotted && !first && c == '.' { first = true }
+        else {
+            if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+                !first && (c == '_' || c == '-' || c >= '0' && c <= '9')) { return false }
+            first = false
+        }
+    }
+    !first
+}
+
+priv fn handle(s: str) -> bool {
+    identifier(s) && s.len() <= 64 && std.text.ascii_lower_str(s) == s
+}
+
+priv struct Analysis {
+    findings: Vec<Finding> = []
+    symbols: Map<str, Symbol> = Map.new()
+    schemas: Map<str, u64> = Map.new()
+    rows: Map<str, u64> = Map.new()
+    invalid: Set<str> = []
+    traces: Map<str, Trace> = Map.new()
+}
+
+priv fn issue(mut a: Analysis, code: str, location: str) {
+    let severity = if code == "deprecated_member" { "warning" } else { "error" }
+    if severity == "error" { let _ = a.invalid.insert(location.clone()) }
+    a.findings.push(Finding { code: code.clone(), location: location.clone(), severity })
+}
+
+priv fn check_schema(mut a: Analysis, key: Key, names: Set<str>) {
+    let location = "schema/${key.key}"
+    if !identifier(key.key, true) { issue(mut a, "invalid_key", location) }
+    if names.contains(key.key) { issue(mut a, "namespace_collision", location) }
+    if key.flag == .Some(true) && key.kind != .Bool { issue(mut a, "invalid_flag", location) }
+    if key.kind is .EnumRef {
+        let id = key.enum_id ?? ""
+        if !names.contains(id) { issue(mut a, "unknown_enum", location) }
+        if key.allowed_values is .Some(values) {
+            let seen: Set<str> = []
+            if values.is_empty() { issue(mut a, "empty_allowed_values", location) }
+            for member in values {
+                if !seen.insert(member.clone()) { issue(mut a, "duplicate_member", location) }
+                if !a.symbols.contains("$id/$member") { issue(mut a, "unknown_member", location) }
+            }
+        }
+    } else if key.enum_id.is_some() || key.allowed_values.is_some() {
+        issue(mut a, "invalid_schema", location)
+    }
+    if key.min.is_some() || key.max.is_some() {
+        let lo = signed(key.min ?? "-9223372036854775808")
+        let hi = signed(key.max ?? "9223372036854775807")
+        if !(key.kind is .I64 | .DecimalBps) || lo.is_none() || hi.is_none() || (lo ?? 0) > (hi ?? 0) {
+            issue(mut a, "invalid_bounds", location)
+        }
+    }
+}
+
+priv fn check_number(mut a: Analysis, key: Key, raw: str, location: str) {
+    let .Some(n) = signed(raw) else {
+        issue(mut a, "invalid_i64", location)
+        return
+    }
+    if key.min is .Some(low) && n < (signed(low) ?? n) ||
+        key.max is .Some(high) && n > (signed(high) ?? n) {
+        issue(mut a, "out_of_bounds", location)
+    }
+}
+
+priv fn check_assignment(mut a: Analysis, key: Key, row: Assignment, location: str) fails { Refusal } {
+    let kind: Kind = match row.value.data {
+        .Bool { .. } => .Bool
+        .Text { value } => {
+            if credential(value) || sensitive(row.key) { fail .UnsafeSecret }
+            if value.len() > 4096 { fail .LimitExceeded }
+            .Text
+        }
+        .I64 { value } => {
+            check_number(mut a, key, value, location)
+            .I64
+        }
+        .DecimalBps { value } => {
+            check_number(mut a, key, value, location)
+            .DecimalBps
+        }
+        .SecretRef { key: name, scope } => {
+            if credential(name) || credential(scope) { fail .UnsafeSecret }
+            if !handle(name) || !handle(scope) { issue(mut a, "invalid_secret_ref", location) }
+            .SecretRef
+        }
+        .EnumRef { enum_id, member } => {
+            if key.enum_id != .Some(enum_id.clone()) || !identifier(member) || !a.symbols.contains("$enum_id/$member") {
+                issue(mut a, "unknown_member", location)
+            }
+            if key.allowed_values is .Some(values) && !values.contains(member) {
+                issue(mut a, "not_allowed", location)
+            }
+            .EnumRef
+        }
+    }
+    if key.kind == .SecretRef && kind != .SecretRef { fail .UnsafeSecret }
+    if key.kind != kind { issue(mut a, "type_mismatch", location) }
+}
+
+priv fn resolve(mut a: Analysis, state: Snapshot, key: str) {
+    let steps: Vec<Step> = []
+    let overridden: Vec<str> = []
+    let winner: Option<u64> = .None
+    let seal: Option<str> = .None
+    for layer in state.layers {
+        let location = "layer/$layer/$key"
+        let .Some(index) = a.rows.lookup(location) else {
+            steps.push(Step { layer: layer.clone(), status: "absent", value: .None })
+            continue
+        }
+        let row = state.assignments[index]
+        let status = "winning"
+        if seal.is_some() {
+            issue(mut a, "sealed_override", location)
+            status = "sealed"
+        } else if a.invalid.contains(location) || a.invalid.contains("schema/$key") {
+            status = "invalid"
+        } else {
+            if winner is .Some(old) {
+                overridden.push(steps[old].layer.clone())
+                steps[old].status = "overridden"
+            }
+            winner = .Some(steps.len())
+            if row.sealed == .Some(true) { seal = .Some(layer.clone()) }
+        }
+        let hidden = a.invalid.contains(location) && row.value.data is .SecretRef { .. }
+        steps.push(Step { layer: layer.clone(), status, value: if hidden { .None } else { .Some(row.value.clone()) } })
+    }
+    let effective: Option<Effective> = .None
+    if winner is .Some(i) && steps[i].value is .Some(value) {
+        if value.data is .EnumRef { enum_id, member } &&
+            a.symbols.get_view("$enum_id/$member") is .Some(symbol) && symbol.status == .Deprecated {
+            issue(mut a, "deprecated_member", "key/$key")
+        }
+        effective = .Some(Effective {
+            overridden_layers: overridden, sealed_by: seal, value: value.clone(), winning_layer: steps[i].layer.clone()
+        })
+    }
+    a.traces.insert(key.clone(), Trace { effective, key: key.clone(), steps })
+}
+
+priv fn analyze(state: Snapshot) -> Analysis fails { Refusal } {
+    if state.engine != ENGINE || state.schema != SCHEMA { fail .EngineMismatch }
+    let _ = unsigned(state.tx)?
+    if state.layers.len() > MAX_LAYERS || state.enums.len() > MAX_ENUMS ||
+        state.keys.len() > MAX_KEYS || state.assignments.len() > MAX_ASSIGNMENTS { fail .LimitExceeded }
+    let a = Analysis {}
+    let layers: Set<str> = []
+    if state.layers.is_empty() { issue(mut a, "empty_layers", "layers") }
+    for layer in state.layers {
+        if !identifier(layer) || !layers.insert(layer.clone()) { issue(mut a, "invalid_layer", "layers") }
+    }
+    let names: Set<str> = []
+    let members: u64 = 0
+    for vocabulary in state.enums {
+        let id = vocabulary.id
+        let location = "enum/$id"
+        if !identifier(id, true) || !id.contains(".") || vocabulary.members.is_empty() {
+            issue(mut a, "invalid_enum", location)
+        }
+        if !names.insert(id.clone()) { issue(mut a, "namespace_collision", location) }
+        if !layers.contains(vocabulary.layer) { issue(mut a, "unknown_layer", location) }
+        members += vocabulary.members.len()
+        if vocabulary.members.len() > MAX_MEMBERS || members > 2048 { fail .LimitExceeded }
+        for member in vocabulary.members {
+            if !identifier(member.name) { issue(mut a, "invalid_member", location) }
+            let symbol = Symbol {
+                enum_id: id.clone(), layer: vocabulary.layer.clone(), member: member.name.clone(), status: member.status
+            }
+            let path = "$id/${member.name}"
+            if a.symbols.contains(path) { issue(mut a, "duplicate_member", location) }
+            a.symbols.insert(move path, move symbol)
+        }
+    }
+    let options: u64 = 0
+    for i in 0..state.keys.len() {
+        let schema = state.keys[i]
+        if schema.allowed_values is .Some(values) {
+            options += values.len()
+            if values.len() > MAX_MEMBERS || options > 4096 { fail .LimitExceeded }
+        }
+        if a.schemas.contains(schema.key) { issue(mut a, "duplicate_key", "schema/${schema.key}") }
+        a.schemas.insert(schema.key.clone(), i)
+        check_schema(mut a, schema, names)
+    }
+    for i in 0..state.assignments.len() {
+        let row = state.assignments[i]
+        let location = "layer/${row.layer}/${row.key}"
+        if !layers.contains(row.layer) { issue(mut a, "unknown_layer", location) }
+        if a.rows.contains(location) { issue(mut a, "duplicate_assignment", location) }
+        a.rows.insert(location.clone(), i)
+        if a.schemas.lookup(row.key) is .Some(index) {
+            check_assignment(mut a, state.keys[index], row, location)?
+        } else { issue(mut a, "unknown_key", location) }
+    }
+    for key in state.keys {
+        if !a.traces.contains(key.key) { resolve(mut a, state, key.key) }
+    }
+    a
+}
+
+pub fn audit(state: Snapshot) -> Vec<Finding> fails { Refusal } {
+    let a = analyze(state)?
+    a.findings
+}
+
+pub fn trace(state: Snapshot, key: str) -> Trace fails { Refusal } {
+    let a = analyze(state)?
+    let .Some(result) = a.traces.lookup(key) else { fail .InvalidRequest }
+    result
+}
+
+pub fn inspect(state: Snapshot) -> Summary fails { Refusal } {
+    let _ = analyze(state)?
+    let flags: u64 = 0
+    let handles: u64 = 0
+    for key in state.keys { if key.flag == .Some(true) { flags += 1 } }
+    for row in state.assignments { if row.value.data is .SecretRef { .. } { handles += 1 } }
+    Summary {
+        enums: state.enums.len(), flags, keys: state.keys.len(), layers: state.layers.len(),
+        secret_refs: handles, tx: state.tx.clone()
+    }
+}

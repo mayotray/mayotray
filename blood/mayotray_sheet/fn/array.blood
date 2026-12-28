@@ -1,0 +1,141 @@
+namespace mayotray.sheet
+
+priv fn table_shapes(args: Vec<Arg>, mut work: u64) -> bool fails { Refusal } {
+    charge(mut work, args.len())?
+    for a in args {
+        if a.width == 0 || a.height == 0 { return false }
+        if a.height > ARRAY_ELEMENT_LIMIT / a.width { fail .LimitExceeded { edit_index: .None } }
+        if a.values.len() != a.width * a.height { return false }
+    }
+    true
+}
+
+priv fn table_option(args: Vec<Arg>, index: u64, fallback: Value) -> Value {
+    if index >= args.len() { return fallback.clone() }
+    if args[index].height != 1 || args[index].width != 1 || args[index].values.len() != 1 {
+        return .Error("#VALUE!")
+    }
+    if args[index].values[0] is .Blank { return fallback.clone() }
+    if fallback is .Bool(_) { to_bool(args[index].values[0]) }
+    else { to_number(args[index].values[0]) }
+}
+
+priv fn table_offset(source: Arg, columns: bool, line: u64, field: u64) -> u64 {
+    if columns { field * source.width + line } else { line * source.width + field }
+}
+
+priv fn array_select(source: Arg, columns: bool, indices: Vec<u64>, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    let height = if columns { source.height } else { indices.len() }
+    let width = if columns { indices.len() } else { source.width }
+    reserve_elements(mut elements, height * width)?
+    charge(mut work, height * width)?
+    let values = Vec.with_capacity<Value>(height * width)
+    for r in 0..height {
+        for c in 0..width {
+            let row = if columns { r } else { indices[r] }
+            let col = if columns { indices[c] } else { c }
+            values.push(source.values[row * source.width + col].clone())
+        }
+    }
+    Arg { height, width, values, ranged: true }
+}
+
+priv fn filter_array(source: Arg, mask: Arg, fallback: Option<view Arg>, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    let rows = mask.width == 1 && mask.height == source.height
+    if !rows && (mask.height != 1 || mask.width != source.width) {
+        return scalar_arg(.Error("#VALUE!"))
+    }
+    let indices: Vec<u64> = []
+    charge(mut work, mask.values.len())?
+    for i in 0..mask.values.len() {
+        let flag = to_bool(mask.values[i])
+        let .Bool(keep) = flag else { return scalar_arg(flag) }
+        if keep { indices.push(i) }
+    }
+    if indices.is_empty() {
+        let .Some(other) = fallback else { return scalar_arg(.Error("#CALC!")) }
+        if other.ranged { reserve_elements(mut elements, other.values.len())? }
+        charge(mut work, other.values.len())?
+        return other.to_owned()
+    }
+    array_select(source, !rows, indices, mut work, mut elements)?
+}
+
+priv fn array_order(a: Value, b: Value, descending: bool) -> Ordering {
+    if a is .Blank { return if b is .Blank { .Equal } else { .Greater } }
+    if b is .Blank { return .Less }
+    let order = value_cmp(a, b)
+    if descending { order.reverse() } else { order }
+}
+
+priv fn array_compare(source: Arg, columns: bool, left: u64, right: u64, mut work: u64) -> Ordering fails { Refusal } {
+    let fields = if columns { source.height } else { source.width }
+    for k in 0..fields {
+        charge(mut work, 1)?
+        let a = table_offset(source, columns, left, k)
+        let b = table_offset(source, columns, right, k)
+        let order = array_order(source.values[a], source.values[b], false)
+        if !(order is .Equal) { return order }
+    }
+    .Equal
+}
+
+priv fn unique_array(source: Arg, columns: bool, once: bool, mut indices: Vec<u64>, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    indices.sort_by { a, b => array_compare(source, columns, a, b, mut work)? }?
+    let keep = Vec.filled(indices.len(), false)
+    let first: u64 = 0
+    while first < indices.len() {
+        let end = first + 1
+        while end < indices.len() {
+            let order = array_compare(source, columns, indices[first], indices[end], mut work)?
+            if !(order is .Equal) { break }
+            end += 1
+        }
+        keep[indices[first]] = !once || end == first + 1
+        first = end
+    }
+    indices.clear()
+    for i in 0..keep.len() {
+        if keep[i] { indices.push(i) }
+    }
+    if indices.is_empty() { return scalar_arg(.Error("#CALC!")) }
+    array_select(source, columns, indices, mut work, mut elements)?
+}
+
+priv fn array_function(name: str, args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    let valid = match name {
+        "FILTER" => args.len() >= 2 && args.len() <= 3
+        "SORT" => args.len() >= 1 && args.len() <= 4
+        "UNIQUE" => args.len() >= 1 && args.len() <= 3
+        _ => false
+    }
+    if !valid { return scalar_arg(.Error("#ERROR!")) }
+    if !table_shapes(args, mut work)? { return scalar_arg(.Error("#VALUE!")) }
+    if name == "FILTER" { return filter_array(args[0], args[1], args.get_view(2), mut work, mut elements)? }
+    let by_col = table_option(args, if name == "SORT" { 3 } else { 1 }, .Bool(false))
+    let .Bool(columns) = by_col else { return scalar_arg(by_col) }
+    let count = if columns { args[0].width } else { args[0].height }
+    let indices = Vec.with_capacity<u64>(count)
+    for i in 0..count { indices.push(i) }
+    if name == "UNIQUE" {
+        let exact = table_option(args, 2, .Bool(false))
+        let .Bool(once) = exact else { return scalar_arg(exact) }
+        return unique_array(args[0], columns, once, mut indices, mut work, mut elements)?
+    }
+    let index = table_option(args, 1, .Number(1.0))
+    let .Number(key) = index else { return scalar_arg(index) }
+    let order = table_option(args, 2, .Number(1.0))
+    let .Number(direction) = order else { return scalar_arg(order) }
+    let fields = if columns { args[0].height } else { args[0].width }
+    if key < 1.0 || key > fields.to_f64() || key != key.trunc() || (direction != 1.0 && direction != -1.0) {
+        return scalar_arg(.Error("#VALUE!"))
+    }
+    let field = key.to_u64() - 1
+    indices.sort_by { a, b =>
+        charge(mut work, 1)?
+        let left = table_offset(args[0], columns, a, field)
+        let right = table_offset(args[0], columns, b, field)
+        array_order(args[0].values[left], args[0].values[right], direction < 0.0)
+    }?
+    array_select(args[0], columns, indices, mut work, mut elements)?
+}

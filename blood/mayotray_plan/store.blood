@@ -1,0 +1,255 @@
+namespace mayotray.plan
+
+@derive(Eq, std.Json)
+pub struct Named { pub key: str, pub r#namespace: str }
+
+@derive(Eq, std.Json)
+pub struct Element { pub named: Named }
+
+@derive(Eq, std.Json)
+pub struct Change { pub element: Element }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MutationDiff {
+    pub base_tx: str
+    pub changed_inputs: Vec<Change>
+    pub recomputed_dependents: Vec<Change>
+    pub tx: str
+    pub v: u32
+}
+
+@derive(std.Json)
+pub struct Mutation { pub diff: MutationDiff, pub state: Snapshot }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Shift { pub finish_delta: i64, pub id: str, pub start_delta: i64 }
+
+@derive(Eq, std.Json)
+pub struct ProgressChange { pub after: u8, pub before: u8, pub id: str }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Comparison {
+    pub baseline: Schedule
+    pub current: Schedule
+    pub delayed_milestones: Vec<Shift>
+    pub entered_critical: Vec<str>
+    pub left_critical: Vec<str>
+    pub makespan_delta: i64
+    pub progress_changes: Vec<ProgressChange>
+    pub shifts: Vec<Shift>
+}
+
+priv fn task_index(tasks: Vec<Task>, id: str) -> u64 {
+    std.slice.partition_point<Task>(tasks) { t => t.id < id }
+}
+
+priv fn resource_index(resources: Vec<Resource>, id: str) -> u64 {
+    std.slice.partition_point<Resource>(resources) { r => r.id < id }
+}
+
+priv fn transaction(text: str) -> u64 fails { PlanError } {
+    let n = std.num.parse_u64(text) catch { _ => fail .InvalidRequest }
+    if "$n" != text { fail .InvalidRequest }
+    n
+}
+
+priv fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 96 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c is '-' | '_' | '.') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn check_snapshot(state: Snapshot) fails { PlanError } {
+    if state.engine != ENGINE || state.schema != SCHEMA { fail .EngineMismatch }
+    let _ = transaction(state.tx) catch { _ => fail .InvalidSnapshot }
+    if state.tasks.len() > TASK_LIMIT || state.resources.len() > RESOURCE_LIMIT { fail .LimitExceeded }
+    for i in 0..state.tasks.len() {
+        if !valid_id(state.tasks[i].id) { fail .InvalidTask }
+        if i > 0 && state.tasks[i - 1].id >= state.tasks[i].id { fail .InvalidSnapshot }
+    }
+    for i in 0..state.resources.len() {
+        if !valid_id(state.resources[i].id) || state.resources[i].capacity == 0 { fail .InvalidResource }
+        if i > 0 && state.resources[i - 1].id >= state.resources[i].id { fail .InvalidSnapshot }
+    }
+    if std.json.encode(state).len() > SNAPSHOT_LIMIT { fail .LimitExceeded }
+}
+
+pub fn validate(state: Snapshot) fails { PlanError } { let _ = schedule(state)? }
+
+pub fn init(ctx: Context, calendar: Calendar) -> Snapshot fails { PlanError } {
+    let state = Snapshot {
+        ctx: ctx.clone(), calendar: calendar.clone(), engine: ENGINE, resources: [], schema: SCHEMA, tasks: [], tx: "0"
+    }
+    validate(state)?
+    state
+}
+
+pub fn fork(state: Snapshot) -> Snapshot fails { PlanError } {
+    validate(state)?
+    let copy = state.clone()
+    copy.tx = "0"
+    copy
+}
+
+priv fn stage(mut state: Snapshot, edit: Edit) fails { PlanError } {
+    match edit {
+        .SetCalendar { calendar } => state.calendar = calendar.clone()
+        .UpsertTask { task } => {
+            let i = task_index(state.tasks, task.id)
+            let row = task.clone()
+            row.dependencies.sort_by(dependency_order)
+            row.assignments.sort_by { a, b => Ord.cmp(a.resource, b.resource) }
+            if i < state.tasks.len() && state.tasks[i].id == task.id {
+                state.tasks[i] = move row
+            } else {
+                if state.tasks.len() >= TASK_LIMIT { fail .LimitExceeded }
+                state.tasks.insert(i, move row) catch { _ => fail .InvalidTask }
+            }
+        }
+        .DeleteTask { id } => {
+            let i = task_index(state.tasks, id)
+            if i == state.tasks.len() || state.tasks[i].id != id { fail .InvalidTask }
+            let _ = state.tasks.remove(i) catch { _ => fail .InvalidTask }
+        }
+        .UpsertResource { resource } => {
+            let i = resource_index(state.resources, resource.id)
+            if i < state.resources.len() && state.resources[i].id == resource.id {
+                state.resources[i] = resource.clone()
+            } else {
+                if state.resources.len() >= RESOURCE_LIMIT { fail .LimitExceeded }
+                state.resources.insert(i, resource.clone()) catch { _ => fail .InvalidResource }
+            }
+        }
+        .DeleteResource { id } => {
+            let i = resource_index(state.resources, id)
+            if i == state.resources.len() || state.resources[i].id != id { fail .InvalidResource }
+            let _ = state.resources.remove(i) catch { _ => fail .InvalidResource }
+        }
+    }
+}
+
+priv fn change(scope: str, id: str) -> Change {
+    Change { element: Element { named: Named { key: id.clone(), r#namespace: "mayotray.plan.$scope" } } }
+}
+
+priv fn differences(old: Snapshot, new: Snapshot, before: Schedule, after: Schedule) -> MutationDiff {
+    let inputs: Vec<Change> = []
+    let dependents: Vec<Change> = []
+    if old.calendar != new.calendar || old.ctx.time_zone != new.ctx.time_zone {
+        inputs.push(change("project", "calendar"))
+    }
+    for r in old.resources {
+        let j = resource_index(new.resources, r.id)
+        if j == new.resources.len() || new.resources[j].id != r.id || new.resources[j] != r {
+            inputs.push(change("resource", r.id))
+        }
+    }
+    for r in new.resources {
+        let i = resource_index(old.resources, r.id)
+        if i == old.resources.len() || old.resources[i].id != r.id { inputs.push(change("resource", r.id)) }
+    }
+    for i in 0..old.tasks.len() {
+        let t = old.tasks[i]
+        let j = task_index(new.tasks, t.id)
+        if j == new.tasks.len() || new.tasks[j].id != t.id || new.tasks[j] != t {
+            inputs.push(change("task", t.id))
+        } else if before.tasks[i] != after.tasks[j] {
+            dependents.push(change("task", t.id))
+        }
+    }
+    for t in new.tasks {
+        let i = task_index(old.tasks, t.id)
+        if i == old.tasks.len() || old.tasks[i].id != t.id { inputs.push(change("task", t.id)) }
+    }
+    if before.conflicts != after.conflicts { dependents.push(change("project", "conflicts")) }
+    if before.critical_tasks != after.critical_tasks || before.critical_edges != after.critical_edges ||
+        before.makespan != after.makespan || before.finish_ms != after.finish_ms {
+        dependents.push(change("project", "criticalPath"))
+    }
+    MutationDiff {
+        base_tx: old.tx.clone(), changed_inputs: inputs, recomputed_dependents: dependents, tx: new.tx.clone(), v: 1
+    }
+}
+
+priv fn successor(state: Snapshot, base_tx: str, ctx: Context) -> str fails { PlanError } {
+    let n = transaction(base_tx)?
+    if base_tx != state.tx { fail .Conflict { head_tx: state.tx.clone() } }
+    if n == std.u64.MAX { fail .LimitExceeded }
+    if state.ctx.tz_version != ctx.tz_version || state.ctx.time_zone != ctx.time_zone { fail .InvalidContext }
+    "${n + 1}"
+}
+
+priv fn commit(state: Snapshot, before: Schedule, move next: Snapshot) -> Mutation fails { PlanError } {
+    let after = schedule(next)?
+    let diff = differences(state, next, before, after)
+    Mutation { diff, state: next }
+}
+
+pub fn apply(state: Snapshot, base_tx: str, ctx: Context, edits: Vec<Edit>) -> Mutation fails { PlanError } {
+    if edits.len() > EDIT_LIMIT { fail .LimitExceeded }
+    let before = schedule(state)?
+    let next = state.clone()
+    next.tx = successor(state, base_tx, ctx)?
+    next.ctx = ctx.clone()
+    for edit in edits { stage(mut next, edit)? }
+    commit(state, before, move next)?
+}
+
+pub fn transition(state: Snapshot, base_tx: str, ctx: Context, target: Snapshot) -> Mutation fails { PlanError } {
+    let before = schedule(state)?
+    let tx = successor(state, base_tx, ctx)?
+    validate(target)?
+    if target.ctx.tz_version != ctx.tz_version || target.ctx.time_zone != ctx.time_zone { fail .InvalidContext }
+    let next = target.clone()
+    next.ctx = ctx.clone()
+    next.tx = tx
+    commit(state, before, move next)?
+}
+
+pub fn compare(baseline: Snapshot, state: Snapshot) -> Comparison fails { PlanError } {
+    if baseline.calendar != state.calendar || baseline.ctx.time_zone != state.ctx.time_zone ||
+        baseline.ctx.tz_version != state.ctx.tz_version { fail .InvalidCalendar }
+    let before = schedule(baseline)?
+    let after = schedule(state)?
+    let entered: Vec<str> = []
+    let left: Vec<str> = []
+    let shifts: Vec<Shift> = []
+    let milestones: Vec<Shift> = []
+    let progress_changes: Vec<ProgressChange> = []
+    for id in before.critical_tasks {
+        if !after.critical_tasks.contains(id) { left.push(id.clone()) }
+    }
+    for id in after.critical_tasks {
+        if !before.critical_tasks.contains(id) { entered.push(id.clone()) }
+    }
+    for j in 0..after.tasks.len() {
+        let t = after.tasks[j]
+        let i = task_index(baseline.tasks, t.id)
+        if i == baseline.tasks.len() || baseline.tasks[i].id != t.id { continue }
+        if baseline.tasks[i].progress != state.tasks[j].progress {
+            progress_changes.push(ProgressChange {
+                after: state.tasks[j].progress, before: baseline.tasks[i].progress, id: t.id.clone()
+            })
+        }
+        let old = before.tasks[i]
+        let start_delta = t.early_start.hour - old.early_start.hour
+        let finish_delta = t.early_finish.hour - old.early_finish.hour
+        if start_delta == 0 && finish_delta == 0 { continue }
+        let shift = Shift { id: t.id.clone(), start_delta, finish_delta }
+        if t.early_start.hour == t.early_finish.hour && finish_delta > 0 { milestones.push(shift.clone()) }
+        shifts.push(move shift)
+    }
+    let makespan_delta = after.makespan - before.makespan
+    Comparison {
+        baseline: before, current: after, delayed_milestones: milestones, entered_critical: entered,
+        left_critical: left, makespan_delta, progress_changes, shifts
+    }
+}

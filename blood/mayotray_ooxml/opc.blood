@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: MIT
+namespace mayotray.ooxml
+
+@derive(Copy)
+pub enum Profile { Word, Slides }
+
+pub struct Loss { pub code: str, pub location: str, pub detail: str }
+
+pub struct ImportPolicy {
+    pub partial: bool
+    pub losses: Vec<Loss> = []
+}
+
+priv fn dropped(mut policy: ImportPolicy, code: str, path: str, detail: str) fails { Error } {
+    if !policy.partial { fail .Unsupported }
+    if policy.losses.len() >= 4096 || detail.len() > 512 || path.len() > 512 { fail .LimitExceeded }
+    policy.losses.push(Loss { code: code.clone(), location: path.clone(), detail: detail.clone() })
+}
+
+pub struct Edge { pub kind: str, pub target: str }
+
+pub struct PackageIndex {
+    pub roles: Map<str, str> = Map.new()
+    pub edges: Map<str, Map<str, Edge>> = Map.new()
+    pub targets: Set<str> = Set.new()
+}
+
+priv fn index_types(profile: Profile, role: str -> str, parts: Map<str, Vec<u8>>, mut policy: ImportPolicy) -> PackageIndex fails { Error } {
+    let doc = document(profile, parts, "[Content_Types].xml", "ct:Types")?
+    if !doc.nodes[0].attrs.is_empty() || !doc.nodes[0].text.trim().is_empty() { fail .InvalidXml }
+    let overrides: Map<str, str> = Map.new()
+    let defaults: Map<str, str> = Map.new()
+    for i in children(doc, 0, "") {
+        let content = required(doc, i, "ContentType")?
+        if content.is_empty() || content.len() > 256 || doc.nodes[i].after != i + 1 ||
+            doc.nodes[i].attrs.len() != 2 || !doc.nodes[i].text.trim().is_empty() { fail .InvalidXml }
+        if doc.nodes[i].name == "ct:Override" {
+            if overrides.len() == MAX_ENTRIES { fail .LimitExceeded }
+            let name = required(doc, i, "PartName")?
+            if !name.starts_with("/") { fail .InvalidPath }
+            let path = name[1..name.len()].clone()
+            check_path(path, .Strict, true)?
+            if overrides.contains(path) { fail .InvalidPackage }
+            if !parts.contains(path) { fail .MissingPart }
+            overrides.insert(move path, move content)
+        } else if doc.nodes[i].name == "ct:Default" {
+            if defaults.len() == MAX_ENTRIES { fail .LimitExceeded }
+            let ext = std.text.ascii_lower_str(required(doc, i, "Extension")?)
+            if ext.is_empty() || defaults.contains(ext) { fail .InvalidPackage }
+            defaults.insert(move ext, move content)
+        } else { fail .InvalidXml }
+    }
+    let index = PackageIndex {}
+    for path in parts.keys_view() {
+        if path == "[Content_Types].xml" || path.ends_with("/") { continue }
+        let pieces = path.split(".")
+        let suffix = std.text.ascii_lower_str(pieces[pieces.len() - 1])
+        let content = overrides.lookup(path) ?? defaults.lookup(suffix) ?? ""
+        let kind = role(content)
+        if profile is .Word {
+            if path == "word/mayotray.json" && content == "application/json" { kind = "snapshot" }
+            if path == "word/document.xml" && content == "application/vnd.ms-word.document.macroEnabled.main+xml" {
+                dropped(mut policy, "Macros", path, "Macro-enabled document imported as static content")?
+                kind = "officeDocument"
+            }
+        } else {
+            if path == "ppt/mayotray.json" && content == "application/json" { kind = "snapshot" }
+            if path == "ppt/presentation.xml" && content == "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml" {
+                dropped(mut policy, "Macros", path, "Macro-enabled presentation imported as static slides")?
+                kind = "officeDocument"
+            }
+        }
+        if (kind == "rels") != (suffix == "rels") { fail .InvalidPackage }
+        if kind == "unknown" {
+            dropped(mut policy, "UnsupportedPart", path, "Dropped package part: $content")?
+            if profile is .Word && content.ends_with("+xml") && suffix != "xml" { let _ = document(profile, parts, path, "")? }
+        }
+        index.roles.insert(path.clone(), move kind)
+    }
+    index
+}
+
+priv fn source_path(path: str) -> str fails { Error } {
+    if path == "_rels/.rels" { return "" }
+    let pieces = path.split("/")
+    if pieces.len() < 2 || pieces[pieces.len() - 2] != "_rels" { fail .InvalidPath }
+    let last = pieces[pieces.len() - 1]
+    if last.len() <= 5 { fail .InvalidPath }
+    let base = path[0..path.len() - last.len() - 6]
+    "$base${last[0..last.len() - 5]}"
+}
+
+priv fn resolve_target(source: str, target: str) -> str fails { Error } {
+    if target.len() > MAX_PATH { fail .LimitExceeded }
+    if target.is_empty() || target.ends_with("/") || target.ends_with(".") { fail .InvalidPath }
+    let segments: Vec<str> = []
+    if !target.starts_with("/") && !source.is_empty() {
+        segments = source.split("/")
+        let _ = segments.pop() catch { _ => fail .InvalidPath }
+    }
+    let start: u64 = if target.starts_with("/") { 1 } else { 0 }
+    let relative = target[start..target.len()].clone()
+    for part in relative.split("/") {
+        if part == ".." {
+            let _ = segments.pop() catch { _ => fail .InvalidPath }
+        } else if part != "." {
+            if part.is_empty() { fail .InvalidPath }
+            segments.push(part.clone())
+        }
+    }
+    let path = std.text.join(segments, "/")
+    check_path(path, .Strict, true)?
+    path
+}
+
+pub fn index_package(profile: Profile, role: str -> str, permitted_edge: (str, str, str) -> bool,
+    parts: Map<str, Vec<u8>>, mut policy: ImportPolicy) -> PackageIndex fails { Error } {
+    let index = index_types(profile, role, parts, mut policy)?
+    let count: u64 = 0
+    for path in index.roles.keys_view() {
+        if (index.roles.get(path) ?? "") != "rels" { continue }
+        let source = source_path(path)?
+        let role_name = if source.is_empty() { "" } else { index.roles.get(source) catch { _ => fail .MissingPart } }
+        let doc = document(profile, parts, path, "rel:Relationships")?
+        if !doc.nodes[0].attrs.is_empty() || !doc.nodes[0].text.trim().is_empty() { fail .InvalidXml }
+        let edges: Map<str, Edge> = Map.new()
+        let ids: Set<str> = Set.new()
+        for i in children(doc, 0, "") {
+            count += 1
+            if count > 8192 || ids.len() >= MAX_ENTRIES { fail .LimitExceeded }
+            if doc.nodes[i].name != "rel:Relationship" || doc.nodes[i].after != i + 1 ||
+                !doc.nodes[i].text.trim().is_empty() { fail .InvalidXml }
+            for key in doc.nodes[i].attrs.keys_view() {
+                if !(key is "Id" | "Type" | "Target" | "TargetMode") { fail .InvalidXml }
+            }
+            let id = required(doc, i, "Id")?
+            let uri = required(doc, i, "Type")?
+            let raw = required(doc, i, "Target")?
+            if id.is_empty() || id.len() > 128 || !ids.insert(id.clone()) || uri.is_empty() || uri.len() > 384 { fail .InvalidPackage }
+            let mode = doc.nodes[i].attrs.lookup("TargetMode") ?? "Internal"
+            if mode == "External" {
+                dropped(mut policy, "ExternalRelationship", path, "Ignored external relationship $id")?
+                continue
+            }
+            if mode != "Internal" { fail .InvalidPath }
+            let target = resolve_target(source, raw)?
+            let kind = index.roles.get(target) catch { _ => fail .MissingPart }
+            if !permitted_edge(role_name, kind, uri) {
+                dropped(mut policy, "UnsupportedRelationship", path, "Dropped relationship $uri")?
+                continue
+            }
+            let _ = index.targets.insert(target.clone())
+            edges.insert(move id, Edge { kind, target })
+        }
+        index.edges.insert(move source, move edges)
+    }
+    index
+}
+
+pub fn related(index: PackageIndex, source: str, kind: str) -> Option<str> fails { Error } {
+    let .Some(edges) = index.edges.get_view(source) else { return .None }
+    let result: Option<str> = .None
+    for id in edges.keys_view() {
+        let .Some(edge) = edges.get_view(id) else { fail .MissingPart }
+        if edge.kind == kind {
+            if result.is_some() { fail .InvalidPackage }
+            result = .Some(edge.target.clone())
+        }
+    }
+    result
+}

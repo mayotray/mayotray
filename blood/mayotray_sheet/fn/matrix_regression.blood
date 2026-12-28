@@ -1,0 +1,143 @@
+namespace mayotray.sheet
+
+priv struct MatrixData {
+    y: Vec<f64>
+    x: Vec<f64>
+    p: u64
+    rows: bool
+    width: u64
+}
+
+priv fn matrix_index(rows: bool, n: u64, p: u64, r: u64, j: u64) -> u64 {
+    if rows { j * n + r } else { r * p + j }
+}
+
+priv fn matrix_data(args: Vec<Arg>, exponential: bool, mut work: u64) -> Result<MatrixData, Value> fails { Refusal } {
+    let y = match matrix_numbers(args[0], false, mut work)? {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let width = args[0].width
+    let height = args[0].height
+    let rows = height == 1 && width > 1
+    let x: Vec<f64> = []
+    let p: u64 = 1
+    if matrix_omitted(args, 1) {
+        for i in 1..=y.len() { x.push(i.to_f64()) }
+    } else {
+        x = match matrix_numbers(args[1], false, mut work)? {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if width == 1 && args[1].height == height { p = args[1].width }
+        else if rows && args[1].width == width { p = args[1].height }
+        else if args[1].height != height || args[1].width != width { return .Err(.Error("#REF!")) }
+    }
+    if exponential {
+        for yi in mut y {
+            if yi <= 0.0 { return .Err(.Error("#NUM!")) }
+            yi = yi.ln()
+        }
+    }
+    .Ok(MatrixData { y, x, p, rows, width })
+}
+
+priv fn matrix_predict(qr: MatrixQr, points: Vec<f64>, width: u64, rows: bool, p: u64, exponential: bool, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    let n = points.len() / p
+    let offset = qr.k - p
+    reserve_elements(mut elements, n)?
+    charge(mut work, points.len())?
+    let values = Vec.with_capacity<Value>(n)
+    for r in 0..n {
+        let y = if offset == 1 { qr.beta[0] } else { 0.0 }
+        for j in 0..p { y += qr.beta[j + offset] * points[matrix_index(rows, n, p, r, j)] }
+        values.push(finite_number(if exponential { y.exp() } else { y }))
+    }
+    Arg { height: n / width, width, values, ranged: true }
+}
+
+priv fn matrix_model(name: str, args: Vec<Arg>, predict: bool, intercept: bool, stats: bool, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    let exponential = name == "LOGEST" || name == "GROWTH"
+    let data = match matrix_data(args, exponential, mut work)? {
+        .Ok(d) => d
+        .Err(e) => return scalar_arg(e)
+    }
+    let offset: u64 = if intercept { 1 } else { 0 }
+    let qr = matrix_fit(data, offset, mut work)?
+    if predict {
+        if matrix_omitted(args, 2) {
+            return matrix_predict(qr, data.x, data.width, data.rows, data.p, exponential, mut work, mut elements)?
+        }
+        let points = match matrix_numbers(args[2], false, mut work)? {
+            .Ok(v) => v
+            .Err(e) => return scalar_arg(e)
+        }
+        let width = args[2].width
+        if data.p > 1 {
+            if data.rows && args[2].height != data.p || !data.rows && args[2].width != data.p {
+                return scalar_arg(.Error("#REF!"))
+            }
+            if !data.rows { width = 1 }
+        }
+        return matrix_predict(qr, points, width, data.rows, data.p, exponential, mut work, mut elements)?
+    }
+    let width = data.p + 1
+    let height: u64 = if stats { 5 } else { 1 }
+    reserve_elements(mut elements, height * width)?
+    charge(mut work, height * width)?
+    let values = Vec.filled<Value>(height * width, .Error("#N/A"))
+    for i in 0..width {
+        let coefficient = if i < data.p { qr.beta[qr.k - 1 - i] }
+            else if intercept { qr.beta[0] } else { 0.0 }
+        values[i] = finite_number(if exponential { coefficient.exp() } else { coefficient })
+    }
+    if stats { matrix_statistics(qr, data, offset, mut values, mut work)? }
+    Arg { height, width, values, ranged: true }
+}
+
+priv fn matrix_flag(args: Vec<Arg>, index: u64, fallback: bool) -> Arg {
+    if matrix_omitted(args, index) { return scalar_arg(.Bool(fallback)) }
+    if args[index].reference.is_some() || args[index].values.len() == 1 {
+        return scalar_arg(to_bool(args[index].values[0]))
+    }
+    args[index].clone()
+}
+
+priv fn matrix_regression(name: str, args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    let predict = name == "TREND" || name == "GROWTH"
+    let intercept = matrix_flag(args, if predict { 3 } else { 2 }, true)
+    let stats = if predict { scalar_arg(.Bool(false)) } else { matrix_flag(args, 3, false) }
+    if !intercept.ranged && intercept.values[0] is .Error(_) { return intercept }
+    if !stats.ranged && stats.values[0] is .Error(_) { return stats }
+    if !intercept.ranged && !stats.ranged {
+        return matrix_model(name, args, predict, intercept.values[0] is .Bool(true), stats.values[0] is .Bool(true), mut work, mut elements)?
+    }
+    let height = std.num.max(intercept.height, stats.height)
+    let width = std.num.max(intercept.width, stats.width)
+    reserve_elements(mut elements, height * width)?
+    charge(mut work, height * width)?
+    let values = Vec.with_capacity<Value>(height * width)
+    let cache: Vec<Option<Value>> = [.None, .None]
+    for r in 0..height {
+        for c in 0..width {
+            let flag = to_bool(selected_value(intercept, r, c, mut work)?)
+            let .Bool(include) = flag else {
+                values.push(move flag)
+                continue
+            }
+            let detail = to_bool(selected_value(stats, r, c, mut work)?)
+            if detail is .Error(_) {
+                values.push(move detail)
+                continue
+            }
+            let index: u64 = if include { 1 } else { 0 }
+            if cache[index] is .Some(v) { values.push(v.clone()) }
+            else {
+                let result = matrix_model(name, args, predict, include, false, mut work, mut elements)?
+                cache[index] = .Some(result.values[0].clone())
+                values.push(result.values[0].clone())
+            }
+        }
+    }
+    Arg { height, width, values, ranged: true }
+}

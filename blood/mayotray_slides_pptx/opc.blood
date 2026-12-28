@@ -1,0 +1,124 @@
+namespace mayotray.slides.pptx
+
+priv const MAX_XML_BYTES: u64 = mayotray.ooxml.MAX_XML_BYTES
+priv const OFFICE_MIME: str = "application/vnd.openxmlformats-officedocument"
+priv const PACKAGE_MIME: str = "application/vnd.openxmlformats-package"
+
+priv struct ImportPolicy {
+    partial: bool
+    losses: Vec<mayotray.slides.Finding> = []
+}
+
+priv fn dropped(mut policy: ImportPolicy, code: str, path: str, detail: str) fails { PptxError } {
+    loss(mut policy.losses, policy.partial, code, path, detail)?
+}
+
+priv fn package_error(e: mayotray.ooxml.Error) -> PptxError {
+    match e {
+        .InvalidZip => .InvalidZip
+        .InvalidPath => .InvalidPath
+        .LimitExceeded => .LimitExceeded
+        .MissingPart => .MissingPart
+        .InvalidXml => .InvalidXml
+        .InvalidPackage => .InvalidPresentation
+        .Unsupported => .Unsupported
+    }
+}
+
+pub fn open_parts(bytes: [u8]) -> Map<str, Vec<u8>> fails { PptxError } {
+    mayotray.ooxml.open_parts(bytes) catch { e => fail package_error(e) }
+}
+
+priv fn role(content: str) -> str {
+    if content == "$PACKAGE_MIME.relationships+xml" { return "rels" }
+    if content == "$PACKAGE_MIME.core-properties+xml" { return "core" }
+    if content == "$OFFICE_MIME.extended-properties+xml" { return "extended-properties" }
+    if content == "$OFFICE_MIME.theme+xml" { return "theme" }
+    if content == "$OFFICE_MIME.presentationml.presentation.main+xml" { return "officeDocument" }
+    if content == "$OFFICE_MIME.presentationml.printerSettings" { return "printerSettings" }
+    let known: Vec<str> = ["slide", "notesSlide", "slideMaster", "slideLayout", "notesMaster", "presProps", "viewProps", "tableStyles"]
+    for kind in known {
+        if content == "$OFFICE_MIME.presentationml.$kind+xml" { return kind.clone() }
+    }
+    if content is "image/png" | "image/jpeg" { return "image" }
+    "unknown"
+}
+
+priv fn permitted_edge(source: str, kind: str, uri: str) -> bool {
+    if source == "" {
+        if kind == "core" { return uri == "$PACKAGE_REL/metadata/core-properties" }
+        if kind == "image" { return uri == "$PACKAGE_REL/metadata/thumbnail" }
+        return (kind is "officeDocument" | "extended-properties") && uri == "$OFFICE_REL/$kind"
+    }
+    if kind == "snapshot" { return source == "officeDocument" && uri == "https://mayotray.dev/slides/snapshot" }
+    if uri != "$OFFICE_REL/$kind" { return false }
+    match source {
+        "officeDocument" => kind is "slide" | "slideMaster" | "notesMaster" | "theme" |
+            "viewProps" | "presProps" | "tableStyles" | "printerSettings"
+        "slideMaster" => kind is "theme" | "slideLayout"
+        "slideLayout" => kind == "slideMaster"
+        "slide" => kind is "slideLayout" | "notesSlide"
+        "notesSlide" => kind is "slide" | "notesMaster"
+        "notesMaster" => kind == "theme"
+        _ => false
+    }
+}
+
+priv fn index_package(parts: Map<str, Vec<u8>>, mut policy: ImportPolicy) -> mayotray.ooxml.PackageIndex fails { PptxError } {
+    let package_policy = mayotray.ooxml.ImportPolicy { partial: policy.partial }
+    let index = mayotray.ooxml.index_package(.Slides, role, permitted_edge, parts, mut package_policy) catch { e => fail package_error(e) }
+    for item in package_policy.losses {
+        policy.losses.push(mayotray.slides.Finding { code: item.code.clone(), detail: item.detail.clone(), location: item.location.clone() })
+    }
+    let .Some(main) = related(index, "", "officeDocument")? else { fail .MissingPart }
+    if main != "ppt/presentation.xml" { fail .InvalidPresentation }
+    for path in index.roles.keys_view() {
+        let kind = index.roles.get(path) ?? ""
+        if !(kind is "rels" | "unknown") && !index.targets.contains(path) {
+            dropped(mut policy, "OrphanPart", path, "Unreferenced $kind part")?
+        }
+        let root = match kind {
+            "core" => "cp:coreProperties"
+            "extended-properties" => "ep:Properties"
+            "viewProps" => "p:viewPr"
+            "presProps" => "p:presentationPr"
+            "tableStyles" => "a:tblStyleLst"
+            "notesMaster" => "p:notesMaster"
+            "theme" => "a:theme"
+            _ => ""
+        }
+        if !root.is_empty() || kind == "unknown" && std.text.ascii_lower_str(path).ends_with(".xml") {
+            let doc = document(parts, path, root)?
+            if kind == "tableStyles" && doc.nodes.len() > 1 {
+                dropped(mut policy, "TableStyles", path, "Dropped custom table styles")?
+            }
+            if kind == "notesMaster" { inspect_markup(doc, mut policy)? }
+        }
+    }
+    index
+}
+
+priv fn related(index: mayotray.ooxml.PackageIndex, source: str, kind: str) -> Option<str> fails { PptxError } {
+    mayotray.ooxml.related(index, source, kind) catch { e => fail package_error(e) }
+}
+
+priv fn references(index: mayotray.ooxml.PackageIndex, doc: mayotray.ooxml.Document, tag: str, kind: str) -> Vec<str> fails { PptxError } {
+    let paths: Vec<str> = []
+    let ids: Set<u64> = Set.new()
+    let used: Set<str> = Set.new()
+    if child(doc, 0, "${tag}Lst")? is .Some(list) {
+        let .Some(edges) = index.edges.get_view(doc.path) else {
+            if doc.nodes[list].after != list + 1 { fail .MissingPart }
+            return paths
+        }
+        for i in children(doc, list, tag) {
+            let id = std.num.parse_u64(required(doc, i, "id")?) catch { _ => fail .InvalidPresentation }
+            if id > 4294967295 || !ids.insert(id) { fail .InvalidPresentation }
+            let rid = required(doc, i, "r:id")?
+            let .Some(edge) = edges.get_view(rid) else { fail .MissingPart }
+            if edge.kind != kind || !used.insert(edge.target.clone()) { fail .InvalidPresentation }
+            paths.push(edge.target.clone())
+        }
+    }
+    paths
+}

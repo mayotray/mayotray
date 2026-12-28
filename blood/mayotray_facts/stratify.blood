@@ -1,0 +1,219 @@
+namespace mayotray.facts
+
+@derive(Copy)
+priv struct Signature { arity: u64, uses: u64 }
+
+priv fn invalid(index: Option<u64>) -> FactsRefusal {
+    if index is .Some(edit_index) { return .InvalidEdit { edit_index } }
+    .InvalidRequest
+}
+
+priv fn predicate_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 'a' && c <= 'z' { continue }
+        if i == 0 || !(c >= '0' && c <= '9' || c == '_') { return false }
+    }
+    true
+}
+
+priv fn identifier(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+            c == '_' || c == '-' || c == '.' || c == ':' || c == '/') { return false }
+    }
+    true
+}
+
+priv fn check_value(value: AtomVal, index: Option<u64>) fails { FactsRefusal } {
+    if value is .Entity(id) && !identifier(id) { fail invalid(index) }
+    if value is .Str(text) && text.len() > MAX_TEXT_BYTES { fail .LimitExceeded { edit_index: index } }
+}
+
+priv fn register(mut signatures: Map<str, Signature>, name: str, arity: u64, index: Option<u64>) fails { FactsRefusal } {
+    if !predicate_name(name) { fail invalid(index) }
+    if arity > MAX_ARITY { fail .LimitExceeded { edit_index: index } }
+    let sig = signatures.lookup(name) ?? Signature { arity, uses: 0 }
+    if sig.arity != arity { fail .ArityMismatch { edit_index: index, predicate: name.clone() } }
+    sig.uses += 1
+    signatures.insert(name.clone(), sig)
+}
+
+priv fn release_signature(mut signatures: Map<str, Signature>, name: str) {
+    if signatures.remove(name) is .Some(sig) && sig.uses > 1 {
+        signatures.insert(name.clone(), Signature { arity: sig.arity, uses: sig.uses - 1 })
+    }
+}
+
+priv fn check_fact(mut signatures: Map<str, Signature>, fact: Fact, index: Option<u64>) fails { FactsRefusal } {
+    register(mut signatures, fact.predicate, fact.args.len(), index)?
+    for arg in fact.args { check_value(arg, index)? }
+}
+
+priv fn pattern_of(literal: Literal) -> view AtomPattern {
+    match literal {
+        .Pos(pattern) => pattern
+        .Neg(pattern) => pattern
+    }
+}
+
+priv fn check_term(term: Term, bound: Set<str>, index: Option<u64>) fails { FactsRefusal } {
+    match term {
+        .Const(value) => check_value(value, index)?
+        .Var(name) => {
+            if !identifier(name) { fail invalid(index) }
+            if !bound.contains(name) { fail .UnsafeRule { edit_index: index, variable: name.clone() } }
+        }
+    }
+}
+
+priv fn check_rule(mut signatures: Map<str, Signature>, rule: Rule, index: Option<u64>) fails { FactsRefusal } {
+    if !identifier(rule.id) { fail invalid(index) }
+    register(mut signatures, rule.head.predicate, rule.head.args.len(), index)?
+    let bound = check_goal(mut signatures, rule.body, rule.filters, index)?
+    for arg in rule.head.args { check_term(arg, bound, index)? }
+}
+
+priv fn check_goal(
+    mut signatures: Map<str, Signature>, body: Vec<Literal>, filters: Vec<Comparison>, index: Option<u64>
+) -> Set<str> fails { FactsRefusal } {
+    if body.len() > MAX_LITERALS || filters.len() > MAX_LITERALS {
+        fail .LimitExceeded { edit_index: index }
+    }
+    let bound: Set<str> = []
+    for literal in body {
+        let pattern = pattern_of(literal)
+        register(mut signatures, pattern.predicate, pattern.args.len(), index)?
+        if literal is .Pos {
+            for arg in pattern.args {
+                if arg is .Var(name) { let _ = bound.insert(name.clone()) }
+            }
+        }
+    }
+    for literal in body {
+        for arg in pattern_of(literal).args { check_term(arg, bound, index)? }
+    }
+    for filter in filters {
+        check_term(filter.left, bound, index)?
+        check_term(filter.right, bound, index)?
+    }
+    bound
+}
+
+@derive(Copy)
+priv struct Edge { dependency: u64, negative: bool }
+
+@derive(Copy)
+priv struct Visit { node: u64, next: u64 }
+
+priv fn finish_order(edges: Vec<Vec<Edge>>) -> Vec<u64> {
+    let seen = Vec.filled<bool>(edges.len(), false)
+    let order: Vec<u64> = []
+    let stack: Vec<Visit> = []
+    for root in 0..edges.len() {
+        if seen[root] { continue }
+        seen[root] = true
+        stack.push(Visit { node: root, next: 0 })
+        while !stack.is_empty() {
+            let top = stack.len() - 1
+            let visit = stack[top]
+            if visit.next == edges[visit.node].len() {
+                stack.truncate(top)
+                order.push(visit.node)
+                continue
+            }
+            stack[top].next += 1
+            let child = edges[visit.node][visit.next].dependency
+            if !seen[child] {
+                seen[child] = true
+                stack.push(Visit { node: child, next: 0 })
+            }
+        }
+    }
+    order
+}
+
+priv fn components(edges: Vec<Vec<Edge>>, reverse: Vec<Vec<u64>>) -> Vec<Vec<u64>> {
+    let order = finish_order(edges)
+    let seen = Vec.filled<bool>(edges.len(), false)
+    let groups: Vec<Vec<u64>> = []
+    for i in 0..order.len() {
+        let root = order[order.len() - 1 - i]
+        if seen[root] { continue }
+        seen[root] = true
+        let group: Vec<u64> = [root]
+        let pos: u64 = 0
+        while pos < group.len() {
+            let node = group[pos]
+            pos += 1
+            for parent in reverse[node] {
+                if !seen[parent] {
+                    seen[parent] = true
+                    group.push(parent)
+                }
+            }
+        }
+        groups.push(move group)
+    }
+    groups
+}
+
+priv fn stratify(rules: Vec<Rule>, index: Option<u64>, mut work: u64) -> Vec<Vec<u64>> fails { FactsRefusal } {
+    let ids: Map<str, u64> = []
+    for rule in rules {
+        let cost = rule.body.len() + 1
+        if work < cost { fail .LimitExceeded { edit_index: index } }
+        work -= cost
+        if !ids.contains(rule.head.predicate) {
+            let id = ids.len()
+            ids.insert(rule.head.predicate.clone(), id)
+        }
+    }
+    let edges = Vec.filled<Vec<Edge>>(ids.len(), [])
+    let reverse = Vec.filled<Vec<u64>>(ids.len(), [])
+    for rule in rules {
+        let head = ids.get(rule.head.predicate) catch { _ => fail .InvalidRequest }
+        for literal in rule.body {
+            if ids.lookup(pattern_of(literal).predicate) is .Some(dependency) {
+                edges[head].push(Edge { dependency, negative: literal is .Neg })
+                reverse[dependency].push(head)
+            }
+        }
+    }
+    let groups = components(edges, reverse)
+    let levels = Vec.filled<u64>(ids.len(), 0)
+    let settled = Vec.filled<bool>(ids.len(), false)
+    let strata: Vec<Vec<u64>> = []
+    for i in 0..groups.len() {
+        let group = groups[groups.len() - 1 - i]
+        let level: u64 = 0
+        for head in group {
+            for edge in edges[head] {
+                if !settled[edge.dependency] {
+                    if edge.negative {
+                        let predicates: Vec<str> = []
+                        for node in group { predicates.push(ids.keys_view()[node].clone()) }
+                        predicates.sort()
+                        fail .Unstratifiable { edit_index: index, predicates }
+                    }
+                    continue
+                }
+                let penalty: u64 = if edge.negative { 1 } else { 0 }
+                level = std.num.max(level, levels[edge.dependency] + penalty)
+            }
+        }
+        for head in group {
+            settled[head] = true
+            levels[head] = level
+        }
+        if strata.len() <= level { strata.push([]) }
+    }
+    for i in 0..rules.len() {
+        let head = ids.get(rules[i].head.predicate) catch { _ => fail .InvalidRequest }
+        strata[levels[head]].push(i)
+    }
+    strata
+}

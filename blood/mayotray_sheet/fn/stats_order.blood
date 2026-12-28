@@ -1,0 +1,128 @@
+namespace mayotray.sheet
+
+priv fn stats_query(name: str, kind: StatsCall, args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    let data: u64 = if kind is .Rank { 1 } else { 0 }
+    let param: u64 = if kind is .Rank { 0 } else if kind is .Probability { 2 } else { 1 }
+    let option: u64 = if kind is .Probability { 3 } else { 2 }
+    let xs: Vec<f64> = []
+    let probabilities: Vec<f64> = []
+    if kind is .Rank && !args[0].ranged {
+        let number = finance_number(args[0], true, false)
+        if number is .Error(_) { return scalar_arg(number) }
+    }
+    if stats_flat(name, args[data], mut xs, mut work)? is .Some(err) { return scalar_arg(err) }
+    if kind is .Probability {
+        if stats_flat(name, args[1], mut probabilities, mut work)? is .Some(err) { return scalar_arg(err) }
+        if xs.len() != probabilities.len() { return scalar_arg(.Error("#N/A")) }
+        if xs.is_empty() { return scalar_arg(.Error("#DIV/0!")) }
+        charge(mut work, probabilities.len())?
+        let sum = 0.0
+        for p in probabilities {
+            if p < 0.0 || p > 1.0 { return scalar_arg(.Error("#NUM!")) }
+            sum += p
+        }
+        if (sum - 1.0).abs() > 1e-14 { return scalar_arg(.Error("#NUM!")) }
+    } else {
+        if kind is .PercentRank && (xs.is_empty() || (xs.len() == 1 && name != "PERCENTRANK.EXC")) {
+            return scalar_arg(.Error("#N/A"))
+        }
+        if xs.is_empty() { return scalar_arg(.Error("#NUM!")) }
+        if !(kind is .Rank) { stats_sort(mut xs, mut work)? }
+    }
+    let height = args[param].height
+    let width = args[param].width
+    let ranged = args[param].ranged
+    if option < args.len() {
+        if height != 1 && args[option].height != 1 && args[option].height != height ||
+            width != 1 && args[option].width != 1 && args[option].width != width {
+            return scalar_arg(.Error("#VALUE!"))
+        }
+        height = std.num.max(height, args[option].height)
+        width = std.num.max(width, args[option].width)
+        ranged = ranged || args[option].ranged
+    }
+    if ranged { reserve_elements(mut elements, height * width)? }
+    charge(mut work, height * width)?
+    let values = Vec.with_capacity<Value>(height * width)
+    for r in 0..height {
+        for c in 0..width {
+            let first = at_offset(args[param], r, c)
+            let second = if option < args.len() { at_offset(args[option], r, c).to_owned() }
+                else if kind is .Probability { first.to_owned() }
+                else if kind is .PercentRank { Value.Number(3.0) } else { Value.Number(0.0) }
+            values.push(stats_answer(name, kind, xs, probabilities, first, second, mut work)?)
+        }
+    }
+    Arg { height, width, ranged, values }
+}
+
+priv fn stats_answer(name: str, kind: StatsCall, xs: Vec<f64>, probabilities: Vec<f64>, first: Value, second: Value, mut work: u64) -> Value fails { Refusal } {
+    if kind is .Rank && first is .Bool(_) { return .Error("#VALUE!") }
+    let param = to_number(first)
+    let .Number(x) = param else { return param }
+    if kind is .Rank && second is .Bool(_) { return .Error("#VALUE!") }
+    let option = to_number(second)
+    let .Number(y) = option else { return option }
+    let count = xs.len()
+    let n = count.to_f64()
+    if kind is .Probability {
+        charge(mut work, count)?
+        let sum = 0.0
+        for i in 0..count {
+            if xs[i] >= x && xs[i] <= y { sum += probabilities[i] }
+        }
+        return finite_number(sum)
+    }
+    if kind is .Rank {
+        charge(mut work, count)?
+        let better: f64 = 0.0
+        let equal: f64 = 0.0
+        for v in xs {
+            if v == x { equal += 1.0 }
+            else if (v > x) == (y == 0.0) { better += 1.0 }
+        }
+        if equal == 0.0 { return .Error("#N/A") }
+        return .Number(better + (if name == "RANK.AVG" { (equal + 1.0) / 2.0 } else { 1.0 }))
+    }
+    if name == "SMALL" || name == "LARGE" {
+        if x < 1.0 || x > n { return .Error("#NUM!") }
+        let index = if name == "SMALL" { x.trunc().to_u64() - 1 } else { count - x.ceil().to_u64() }
+        return .Number(xs[index])
+    }
+    if name == "TRIMMEAN" {
+        if x < 0.0 || x >= 1.0 { return .Error("#NUM!") }
+        let trim = (n * x / 2.0).floor().to_u64()
+        if 2 * trim >= count { return .Error("#NUM!") }
+        charge(mut work, count - 2 * trim)?
+        let sum = 0.0
+        for i in trim..(count - trim) { sum += xs[i] }
+        return finite_number(sum / (count - 2 * trim).to_f64())
+    }
+    let exclusive = name.ends_with(".EXC")
+    if kind is .PercentRank {
+        if y < 1.0 { return .Error("#NUM!") }
+        if x < xs[0] || x > xs[count - 1] { return .Error("#N/A") }
+        let lo: u64 = 0
+        let hi = count
+        while lo < hi {
+            charge(mut work, 1)?
+            let mid = (lo + hi) / 2
+            if xs[mid] < x { lo = mid + 1 } else { hi = mid }
+        }
+        let pos = lo.to_f64()
+        if lo > 0 && lo < count && xs[lo] != x {
+            pos = pos - 1.0 + (x - xs[lo - 1]) / (xs[lo] - xs[lo - 1])
+        }
+        let rank = if exclusive { (pos + 1.0) / (n + 1.0) } else { pos / (n - 1.0) }
+        if y >= 309.0 { return .Error("#NUM!") }
+        let factor = period_power(10.0, y.floor().to_u64())
+        return finite_number((rank * factor).floor() / factor)
+    }
+    let k = if name.starts_with("QUARTILE") { x.floor() / 4.0 } else { x }
+    if k < 0.0 || k > 1.0 { return .Error("#NUM!") }
+    if exclusive && (k < 1.0 / (n + 1.0) || k > n / (n + 1.0)) { return .Error("#NUM!") }
+    let rank = if exclusive { (k * (n + 1.0) - 1.0).max(0.0) } else { k * (n - 1.0) }
+    let low = rank.floor().to_u64()
+    let high = std.num.min(low + 1, count - 1)
+    finite_number(xs[low] + (rank - rank.floor()) * (xs[high] - xs[low]))
+}

@@ -1,0 +1,109 @@
+namespace mayotray.slides
+
+priv fn preview_slot(key: str, move value: mayotray.link.Scalar) -> Slot {
+    Slot { slot_key: key.clone(), value, source_doc: "sales", source_rev: Revision {
+        tx: "1", engine: "mayotray.sheet/1",
+        digest: "abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd"
+    } }
+}
+
+priv fn preview_element(id: str, move content: Content) -> Element {
+    Element { id: id.clone(), content, bounds: Bounds { x: 0, y: 0, width: 3000000, height: 1000000 } }
+}
+
+test "SVG applies master and placeholder geometry, styles multiline runs and escapes XML" {
+    let state = init()
+    state.deck.title = "A&B"
+    state.deck.theme = [
+        Token { key: "paper", kind: .Color, value: "#123456" },
+        Token { key: "heading", kind: .Size, value: "200000" },
+        Token { key: "face", kind: .Font, value: "A\"&<B" }
+    ]
+    state.deck.masters = [Master { id: "m", name: "Dark", background: "@paper" }]
+    state.deck.layouts = [Layout { id: "l", master_id: "m", name: "Title", placeholders: [
+        Placeholder { id: "title", bounds: Bounds { x: 123, y: 456, width: 4000000, height: 1000000 } }
+    ] }]
+    let title = preview_element("headline", .TextBox { text_align: .Center, runs: [
+        Run { text: "Sales ", size: "@heading", bold: true, color: "#ffffff" },
+        Run { text: "<&>\nπ", font: "@face", italic: true, size: "100000" }
+    ] })
+    title.placeholder = "title"
+    state.slides = [Slide { id: "front", layout_id: "l", elements: [title] },
+        Slide { id: "next", layout_id: "l", hidden: true, background: "#abcdef" }]
+    let before = state.clone()
+    let svg = render_slide_svg(state, "front")?
+    assert svg.contains("viewBox=\"0 0 12192000 6858000\"") && svg.contains("A&amp;B")
+    assert svg.contains("fill=\"#123456\"") && svg.contains("translate(123 456)")
+    assert svg.contains("translate(2000000 200000) scale(10000)\" text-anchor=\"middle\"")
+    assert svg.contains("translate(2000000 340000)") && svg.contains("font-size=\"20.0000\"")
+    assert svg.contains("font-weight=\"bold\"") && svg.contains("font-style=\"italic\"")
+    assert svg.contains("A&quot;&amp;&lt;B") && svg.contains("&lt;&amp;&gt;") && svg.contains("π")
+    let deck = render_deck_svg(state)?
+    assert deck.len() == 2 && deck[0] == svg && deck[1].contains("fill=\"#abcdef\"")
+    assert (try render_slide_svg(state, "absent")) is .Err(.InvalidRequest)
+    assert audit(state)?.is_empty() && state == before
+}
+
+test "SVG keeps shape z order, exact table and link values, and inert asset placeholders" {
+    let state = init()
+    let elements: Vec<Element> = []
+    for shape in [Shape.Rect, Shape.RoundRect, Shape.Ellipse, Shape.Line, Shape.Arrow] {
+        let id = "s${elements.len()}"
+        elements.push(preview_element(id, .Shape { shape, paint: Paint { fill: "#ff00aa" } }))
+    }
+    elements.push(preview_element("cells", .Table { rows: [
+        [.Text { value: "A&B" }, .Bool { value: true }],
+        [.I64Decimal { value: "-9223372036854775808" }, .Blank]
+    ] }))
+    elements.push(preview_element("metric", .LinkSlot { slot_key: "sales" }))
+    elements.push(preview_element("logo", .AssetSlot { slot_key: "brand" }))
+    state.slides = [Slide { id: "shapes", elements }]
+    state.slots = [preview_slot("brand", .Text { value: "https://example.org/image.png" }),
+        preview_slot("sales", .Text { value: "</text><script>" })]
+    let svg = render_slide_svg(state, "shapes")?
+    assert svg.find("rx=\"125000\"")? < svg.find("<ellipse")?
+    assert svg.find("<line")? < svg.find("<path")? && svg.contains("#ff00aa")
+    assert svg.contains("A&amp;B") && svg.contains("-9223372036854775808")
+    assert svg.contains("&lt;/text&gt;&lt;script&gt;") && !svg.contains("<script")
+    assert svg.contains("Asset: brand") && !svg.contains("example.org") && !svg.contains("href")
+}
+
+test "chart scaling spans signed boundaries and billionths without float conversion" {
+    let state = init()
+    state.slides = [Slide { id: "plots", elements: [
+        preview_element("bars", .ChartSpec { plot: .Bar, series: [
+            Series { name: "A&B", values: ["-9223372036854775808.123", "9223372036854775807.987"] }
+        ] }),
+        preview_element("trend", .ChartSpec { plot: .Line, series: [
+            Series { name: "Trend", values: ["-0.000000001", "0", "0.000000001"] },
+            Series { name: "Flat", values: ["0", "0", "0"] }
+        ] }),
+        preview_element("mix", .ChartSpec { plot: .Pie, series: [
+            Series { name: "Mix", values: ["0.1", "0.3"] }, Series { name: "Zero", values: ["0", "0"] }
+        ] })
+    ] }]
+    let svg = render_slide_svg(state, "plots")?
+    assert svg.contains("A&amp;B") && svg.contains("-9223372036854775808.123")
+    assert svg.contains("<polyline points=\"483333,800000 1449999,400000 2416666,0 ")
+    assert svg.contains("stroke-dasharray=\"250000 1000000\"") && svg.contains("stroke-dashoffset=\"-250000\"")
+    assert svg == render_slide_svg(state, "plots")?
+}
+
+test "publication refuses unbound slots and errors while audit locates them" {
+    let state = init()
+    state.slides = [Slide { id: "draft", elements: [
+        preview_element("photo", .AssetSlot { slot_key: "asset" }),
+        preview_element("value", .LinkSlot { slot_key: "metric" })
+    ] }]
+    assert (try render_deck_svg(state)) is .Err(.UnboundSlot { .. })
+    let missing = audit(state)?
+    assert missing[0].code == "missing_asset" && missing[1].code == "unresolved_slot"
+    state.slots = [preview_slot("asset", .Text { value: "  " }), preview_slot("metric", .ErrorCode { value: "#N/A" })]
+    let errors = audit(state)?
+    assert errors[0].code == "missing_asset" && errors[1].code == "slot_error"
+    assert (try render_slide_svg(state, "draft")) is .Err(.ErrorValueBlocked { .. })
+    state.slides[0].elements = [preview_element("grid", .Table { rows: [[.ErrorCode { value: "#REF!" }]] })]
+    state.slots = []
+    assert audit(state)? == [Finding { code: "table_error", detail: "#REF!", location: "slides/draft/elements/grid/rows/0/0" }]
+    assert (try render_deck_svg(state)) is .Err(.ErrorValueBlocked { .. })
+}

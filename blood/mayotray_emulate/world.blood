@@ -1,0 +1,273 @@
+namespace mayotray.emulate
+
+priv fn unsigned(s: str) -> u64 fails { Refusal } {
+    let n = std.num.parse_u64(s) catch { _ => fail .InvalidRequest }
+    if "$n" != s { fail .InvalidRequest }
+    n
+}
+
+priv fn integer(s: str) -> i64 fails { Refusal } {
+    let n = std.num.parse_i64(s) catch { _ => fail .InvalidRequest }
+    if "$n" != s { fail .InvalidRequest }
+    n
+}
+
+priv fn expired(expiry: str, now: str) -> bool {
+    !expiry.is_empty() && (integer(expiry) ?? std.i64.MIN) <= (integer(now) ?? std.i64.MAX)
+}
+
+priv fn active(w: World, t: Token, now: str) -> bool {
+    if expired(t.expires_at_utc, now) { return false }
+    if t.grant_id.is_empty() { return true }
+    for g in w.grants {
+        if g.service == t.service && g.id == t.grant_id { return !expired(g.expires_at_utc, now) }
+    }
+    false
+}
+
+priv fn string_value(v: mayotray.link.Scalar) -> str {
+    match v {
+        .I64Decimal { value } | .Text { value } => value.clone()
+        .Bool { value } => if value { "true" } else { "false" }
+        _ => ""
+    }
+}
+
+priv fn value_of(fields: Vec<Field>, key: str) -> mayotray.link.Scalar {
+    for field in fields { if field.key == key { return field.value.clone() } }
+    .Blank
+}
+
+priv fn typed(rule: Rule, v: mayotray.link.Scalar) -> bool {
+    match rule.r#type {
+        "text" => v is .Text { .. }
+        "id" => v is .Text { value } && valid_id(value)
+        "boolean" => v is .Bool { .. }
+        "i64" => v is .I64Decimal { .. }
+        "positive" => v is .I64Decimal { value } && (integer(value) ?? 0) > 0
+        _ => rule.r#type == "scalar"
+    }
+}
+
+priv fn fields_ok(fields: Vec<Field>, rules: Vec<Rule>, strict: bool = true) -> bool {
+    if fields.len() > 64 || std.json.encode(fields).len() > 16384 { return false }
+    let seen: Set<str> = []
+    for field in fields {
+        if !valid_id(field.key) || !seen.insert(field.key.clone()) || field.value is .ErrorCode { .. } { return false }
+        if (try mayotray.link.validate_scalar(field.value)).is_err() { return false }
+        if strict && !has_rule(rules, field.key) { return false }
+        for rule in rules { if rule.key == field.key && !typed(rule, field.value) { return false } }
+    }
+    for rule in rules { if !rule.optional && !seen.contains(rule.key) { return false } }
+    true
+}
+
+priv fn sort_fields(mut fields: Vec<Field>) {
+    fields.sort_by { a, b => std.text.cmp(a.key, b.key) }
+}
+
+priv fn pair_order(first: Ordering, a: str, b: str) -> Ordering {
+    if first == .Equal { std.text.cmp(a, b) } else { first }
+}
+
+priv fn normalize(mut w: World) {
+    for row in mut w.collections { sort_fields(mut row.fields) }
+    w.collections.sort_by { a, b =>
+        if a.service == b.service { pair_order(std.text.cmp(a.collection, b.collection), a.key, b.key) }
+        else { std.text.cmp(a.service, b.service) }
+    }
+    w.inputs.sort_by { a, b => pair_order(std.text.cmp(a.service, b.service), a.name, b.name) }
+    w.singletons.sort_by { a, b => pair_order(std.text.cmp(a.service, b.service), a.name, b.name) }
+    w.sequences.sort_by { a, b => pair_order(std.text.cmp(a.service, b.service), a.name, b.name) }
+    for t in mut w.tokens { t.scopes.sort() }
+    for g in mut w.grants { g.scopes.sort() }
+    w.tokens.sort_by { a, b => pair_order(std.text.cmp(a.service, b.service), a.id, b.id) }
+    w.grants.sort_by { a, b => pair_order(std.text.cmp(a.service, b.service), a.id, b.id) }
+    w.outbox.sort_by { a, b => pair_order(std.text.cmp(a.service, b.service), a.id, b.id) }
+    w.deliveries.sort_by { a, b => pair_order(std.text.cmp(a.service, b.service), a.id, b.id) }
+    w.state_machines.sort_by { a, b =>
+        if a.service == b.service { pair_order(std.text.cmp(a.machine, b.machine), a.id, b.id) }
+        else { std.text.cmp(a.service, b.service) }
+    }
+    w.idempotency.sort_by { a, b => pair_order(std.text.cmp(a.service, b.service), a.key, b.key) }
+}
+
+priv fn validate_seed(bp: Blueprint, w: World) fails { Refusal } {
+    let keys: Set<str> = []
+    for row in w.collections {
+        let s = bp.services[service_index(bp, row.service)?]
+        let c = s.collections[collection_index(s, row.collection)?]
+        if !valid_id(row.key) || !keys.insert("row/${row.service}/${row.collection}/${row.key}") ||
+            !fields_ok(row.fields, c.fields) || row.key != string_value(value_of(row.fields, c.primary_key)) {
+            fail .InvalidSeed
+        }
+    }
+    for b in w.inputs {
+        if !bp.services[service_index(bp, b.service)?].inputs.contains(b.name) ||
+            !keys.insert("input/${b.service}/${b.name}") { fail .InvalidSeed }
+        mayotray.link.validate_scalar(b.value) catch { _ => fail .InvalidSeed }
+    }
+    for b in w.singletons {
+        if !bp.services[service_index(bp, b.service)?].singletons.contains(b.name) ||
+            !keys.insert("singleton/${b.service}/${b.name}") { fail .InvalidSeed }
+        mayotray.link.validate_scalar(b.value) catch { _ => fail .InvalidSeed }
+    }
+    for n in w.sequences {
+        if !bp.services[service_index(bp, n.service)?].sequences.contains(n.name) ||
+            !keys.insert("sequence/${n.service}/${n.name}") { fail .InvalidSeed }
+        let _ = integer(n.value)?
+    }
+    for g in w.grants {
+        let _ = service_index(bp, g.service)?
+        if !valid_id(g.id) || !distinct(g.scopes) || !keys.insert("grant/${g.service}/${g.id}") { fail .InvalidSeed }
+        if !g.expires_at_utc.is_empty() { let _ = integer(g.expires_at_utc)? }
+    }
+    for t in w.tokens {
+        let _ = service_index(bp, t.service)?
+        if !valid_id(t.id) || !valid_id(t.opaque_value) || !distinct(t.scopes) || !keys.insert("token/${t.service}/${t.id}") ||
+            !keys.insert("opaque/${t.service}/${t.opaque_value}") { fail .InvalidSeed }
+        if !t.expires_at_utc.is_empty() { let _ = integer(t.expires_at_utc)? }
+        if !t.grant_id.is_empty() {
+            let found = false
+            for g in w.grants {
+                if g.service == t.service && g.id == t.grant_id {
+                    found = true
+                    for scope in t.scopes { if !g.scopes.contains(scope) { fail .InvalidSeed } }
+                }
+            }
+            if !found { fail .InvalidSeed }
+        }
+    }
+}
+
+priv fn check_log(bp: Blueprint, w: World) fails { Refusal } {
+    let keys: Set<str> = []
+    let intents: Map<str, str> = []
+    let numbers: Map<str, u64> = []
+    for e in w.outbox {
+        let s = bp.services[service_index(bp, e.service)?]
+        let _ = integer(e.created_at_utc)?
+        let count = numbers.lookup(s.id) ?? 0
+        numbers.insert(s.id.clone(), count + 1)
+        if !keys.insert("event/${e.service}/${e.id}") ||
+            !fields_ok(e.payload, [], false) { fail .InvalidSnapshot }
+        let expected: Vec<str> = []
+        for sub in s.subscriptions {
+            if !sub.events.contains(e.r#type) { continue }
+            let id = "${e.id}_${sub.id}"
+            intents.insert("${s.id}/$id", sub.id.clone())
+            expected.push(move id)
+        }
+        if expected.is_empty() || expected != e.deliveries { fail .InvalidSnapshot }
+    }
+    for s in bp.services {
+        let count = numbers.lookup(s.id) ?? 0
+        for i in 0..count {
+            if !keys.contains("event/${s.id}/evt_${i + 1}") { fail .InvalidSnapshot }
+        }
+    }
+    for d in w.deliveries {
+        let s = bp.services[service_index(bp, d.service)?]
+        let .Some(sub_id) = intents.remove("${d.service}/${d.id}") else { fail .InvalidSnapshot }
+        if d.subscription_id != sub_id || d.id != "${d.event_id}_$sub_id" { fail .InvalidSnapshot }
+        for sub in s.subscriptions {
+            if sub.id == sub_id && (d.signing != sub.signing || d.target != sub.target) { fail .InvalidSnapshot }
+        }
+        if d.attempts == 0 {
+            if d.state != "pending" || d.last_status != 0 || !d.last_attempt_at_utc.is_empty() { fail .InvalidSnapshot }
+        } else {
+            let _ = integer(d.last_attempt_at_utc)?
+            if !(d.state is "failed" | "delivered") || d.last_status > 599 || d.last_status < 100 ||
+                (d.state == "delivered") != (d.last_status >= 200 && d.last_status < 300) { fail .InvalidSnapshot }
+        }
+    }
+    if intents.len() != 0 { fail .InvalidSnapshot }
+    for instance in w.state_machines {
+        let s = bp.services[service_index(bp, instance.service)?]
+        let found = false
+        for m in s.state_machines {
+            if m.id == instance.machine {
+                for edge in m.edges { if edge.to == instance.state { found = true } }
+            }
+        }
+        if !found || !valid_id(instance.id) ||
+            !keys.insert("machine/${instance.service}/${instance.machine}/${instance.id}") { fail .InvalidSnapshot }
+    }
+    let counts: Map<str, u64> = []
+    for item in w.idempotency {
+        let s = bp.services[service_index(bp, item.service)?]
+        let count = counts.lookup(s.id) ?? 0
+        if count >= 32 { fail .InvalidSnapshot }
+        counts.insert(s.id.clone(), count + 1)
+        let expiry = std.i64.checked_add(integer(item.created_at_utc)?, s.ttl_ms.to_i64()) catch { _ => fail .InvalidSnapshot }
+        if !valid_id(item.key) || !keys.insert("cache/${s.id}/${item.key}") || integer(item.expires_at_utc)? != expiry ||
+            item.response.status < 200 || item.response.status >= 400 || !item.response.error.is_empty() ||
+            !fields_ok(item.response.body, [], false) { fail .InvalidSnapshot }
+        check_frame(item.fingerprint, false) catch { _ => fail .InvalidSnapshot }
+        let req = std.json.decode<HttpRequest>(item.fingerprint) catch { _ => fail .InvalidSnapshot }
+        if req.service != item.service || std.json.encode(req) != item.fingerprint ||
+            pair_value(req.headers, "idempotency-key") != item.key { fail .InvalidSnapshot }
+        validate_cache(s, req, item.response) catch { _ => fail .InvalidSnapshot }
+        for row in item.response.rows { if !fields_ok(row, [], false) { fail .InvalidSnapshot } }
+    }
+}
+
+priv fn limits(state: Snapshot) fails { Refusal } {
+    let w = state.world
+    if std.json.encode(state).len() > MAX_SNAPSHOT || w.collections.len() > 1024 || w.outbox.len() > 1024 ||
+        w.state_machines.len() > 1024 || w.deliveries.len() > 1024 || w.idempotency.len() > 256 ||
+        w.inputs.len() > 256 || w.sequences.len() > 256 { fail .LimitExceeded }
+    let fields = w.collections.len()
+    for row in w.collections { fields += row.fields.len() }
+    if fields + w.state_machines.len() + w.deliveries.len() + w.outbox.len() + w.idempotency.len() +
+        w.inputs.len() + w.sequences.len() + w.tokens.len() + w.grants.len() + w.singletons.len() > 8192 {
+        fail .LimitExceeded
+    }
+    for s in state.blueprint.services {
+        let rows: u64 = 0
+        let events: u64 = 0
+        for row in w.collections { if row.service == s.id { rows += 1 } }
+        for event in w.outbox { if event.service == s.id { events += 1 } }
+        if rows > s.max_rows.to_u64() || events > s.max_events.to_u64() { fail .LimitExceeded }
+    }
+}
+
+priv fn seeded(bp: Blueprint, seed: Seed) -> World fails { Refusal } {
+    let world = World {
+        collections: seed.collections.clone(), inputs: seed.inputs.clone(), singletons: seed.singletons.clone(),
+        sequences: seed.sequences.clone(), tokens: seed.tokens.clone(), grants: seed.grants.clone()
+    }
+    normalize(mut world)
+    validate_seed(bp, world) catch { _ => fail .InvalidSeed }
+    world
+}
+
+pub fn init(ctx: Context, blueprint: Blueprint, seed: Seed) -> Snapshot fails { Refusal } {
+    check_context(ctx)?
+    if !definitions(blueprint)?.is_empty() { fail .InvalidBlueprint }
+    let state = Snapshot {
+        engine: ENGINE, schema: SCHEMA, tx: "0", ctx: ctx.clone(), blueprint: blueprint.clone(), world: seeded(blueprint, seed)?
+    }
+    limits(state)?
+    state
+}
+
+pub fn validate(state: Snapshot) -> u64 fails { Refusal } {
+    if state.engine != ENGINE || state.schema != SCHEMA { fail .EngineMismatch }
+    check_context(state.ctx)?
+    limits(state)?
+    if !definitions(state.blueprint)?.is_empty() { fail .InvalidBlueprint }
+    validate_seed(state.blueprint, state.world) catch { _ => fail .InvalidSnapshot }
+    check_log(state.blueprint, state.world) catch { _ => fail .InvalidSnapshot }
+    let sorted = state.world.clone()
+    normalize(mut sorted)
+    if sorted != state.world { fail .InvalidSnapshot }
+    unsigned(state.tx)?
+}
+
+pub fn fork(state: Snapshot) -> Snapshot fails { Refusal } {
+    let _ = validate(state)?
+    let next = state.clone()
+    next.tx = "0"
+    next
+}

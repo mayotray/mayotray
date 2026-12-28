@@ -1,0 +1,32 @@
+namespace mayotray.sheet.xlsx_wasm
+
+test "XLSX ABI v1 reports its version and never writes to a short destination" {
+    let request = r#"{"op":"info","v":1}"#
+    let reply = r#"{"ok":true,"v":1,"value":{"abi":1,"engine":"mayotray.sheet.xlsx/1"}}"#
+    let short: [u8; 1] = [255]
+    assert run(request, mut short).to_u64() == reply.len()
+    assert short[0] == 255
+    let output: [u8; 128] = [255; 128]
+    let n = run(request, mut output).to_u64()
+    assert std.bytes.eq(output[0..n], reply)
+    assert output[n] == 255
+}
+
+test "XLSX ABI v1 rejects malformed JSON, duplicate fields, and unsupported versions" {
+    let invalid = r#"{"code":"InvalidRequest","details":{},"ok":false,"v":1}"#
+    assert dispatch(r#"{"op":"info","v":2}"#) == r#"{"code":"UnsupportedVersion","details":{},"ok":false,"v":1}"#
+    assert dispatch(r#"{"op":"info","v":1,"\u0076":1}"#) == invalid
+    assert dispatch(r#"{"op":"info","v":1,"extra":"\uD800"}"#) == invalid
+    assert dispatch(r#"{"op":"info","v":1,"extra":1}"#) == invalid
+    assert dispatch(r#"{"op":"info","v":1}{}"#) == invalid
+    assert dispatch([123, 255, 125]) == invalid
+}
+
+test "XLSX ABI v1 distinguishes invalid base64 from invalid ZIP" {
+    let ctx = r#"{"clockMs":"0","seed":"0","timeZone":"UTC","tzVersion":"2026e"}"#
+    let partial = "{\"v\":1,\"op\":\"import\",\"ctx\":$ctx,\"xlsxBase64\":"
+    let invalid = r#"{"code":"InvalidRequest","details":{},"ok":false,"v":1}"#
+    assert dispatch("${partial}\"AB==\"}") == invalid
+    assert dispatch("${partial}\"AA\"}") == invalid
+    assert dispatch("${partial}\"AA==\"}") == r#"{"code":"InvalidZip","details":{},"ok":false,"v":1}"#
+}

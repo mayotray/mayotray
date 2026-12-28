@@ -1,0 +1,338 @@
+namespace mayotray.sheet
+
+impl Ord for Addr {
+    fn cmp(a: Addr, b: Addr) -> Ordering {
+        Ord.cmp(a.sheet_id, b.sheet_id).then(Ord.cmp(a.row, b.row)).then(Ord.cmp(a.col, b.col))
+    }
+    fn unordered(_a: Addr) -> bool { false }
+}
+
+priv fn cell_key(cell: Cell) -> Addr {
+    Addr { sheet_id: cell.sheet_id, row: cell.row, col: cell.col }
+}
+
+priv fn in_grid(addr: Addr, height: u32, width: u32) -> bool {
+    addr.sheet_id > 0 && addr.row > 0 && addr.col > 0 && height > 0 && width > 0 &&
+        addr.row.to_u64() + height.to_u64() <= 1048577 &&
+        addr.col.to_u64() + width.to_u64() <= 16385
+}
+
+priv fn check_book_context(ctx: Ctx) fails { Refusal } {
+    if !installed_zone(ctx.time_zone) || ctx.tz_version != TZ_VERSION || ctx.seed > std.i64.MAX.to_u64() {
+        fail .InvalidContext
+    }
+}
+
+priv struct TabIndex { ids: Set<u32>, titles: Set<str> }
+
+priv fn register_tab(mut index: TabIndex, id: u32, title: str) -> bool {
+    if id == 0 || title.is_empty() || title.char_count() > 31 { return false }
+    let identity = ""
+    for c in title.chars() {
+        if c is '\\' | '/' | '*' | '?' | ':' | '[' | ']' { return false }
+        std.text.push_char(mut identity, std.text.fold_char(c))
+    }
+    index.ids.insert(id) && index.titles.insert(move identity)
+}
+
+priv fn tab_index(sheets: Vec<Sheet>) -> TabIndex fails { Refusal } {
+    if sheets.is_empty() { fail .InvalidRequest }
+    let index = TabIndex { ids: Set.new(), titles: Set.new() }
+    for tab in sheets {
+        if !register_tab(mut index, tab.sheet_id, tab.name) { fail .InvalidRequest }
+    }
+    index
+}
+
+priv fn valid_defined_name(name: str) -> bool {
+    if name.is_empty() || name.char_count() > 255 { return false }
+    let first = true
+    for c in name.chars() {
+        if first {
+            if !std.text.is_alphabetic(c) && c != '_' && c != '\\' { return false }
+        } else if !std.text.is_alphanumeric(c) && c != '_' && c != '.' {
+            return false
+        }
+        first = false
+    }
+    let key = std.text.ascii_lower_str(name)
+    if key == "r" || key == "c" { return false }
+    let col: u64 = 0
+    let i: u64 = 0
+    while i < key.len() && key.byte(i) >= 'a' && key.byte(i) <= 'z' {
+        col = col * 26 + key.byte(i).to_u64() - 96
+        if col > 16384 { return true }
+        i += 1
+    }
+    if col == 0 || i == key.len() { return true }
+    let row = std.num.parse_u64(key[i..]) ?? 0
+    row == 0 || row > 1048576
+}
+
+priv fn check_definitions<E: CellEvaluator<P, S>, P, S>(e: E, sheets: Vec<Sheet>, names: Vec<Name>) fails { Refusal } {
+    let seen: Set<str> = Set.new()
+    for i in 0..names.len() {
+        let item = names[i]
+        if !valid_defined_name(item.name) || item.formula.trim().is_empty() ||
+            (i > 0 && std.text.cmp(names[i - 1].name, item.name) != .Less) ||
+            !seen.insert(std.text.upper(item.name)) { fail .InvalidRequest }
+        let addr = Addr { sheet_id: sheets[0].sheet_id, row: 1, col: 1 }
+        let expression = if item.formula.starts_with("=") { item.formula.clone() } else { "=${item.formula}" }
+        let _ = e.compile_cell(expression, addr, sheets, names)?
+    }
+}
+
+pub fn store_init<E: CellEvaluator<P, S>, P, S>(e: E, names: Vec<Name>, ctx: Ctx) -> Snapshot fails { Refusal } {
+    check_book_context(ctx)?
+    let tabs: Vec<Sheet> = [Sheet { sheet_id: 1, name: "Sheet1" }]
+    let definitions = names.clone()
+    definitions.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    check_definitions(e, tabs, definitions)?
+    let state = Snapshot {
+        schema: SCHEMA, engine: ENGINE, tx: 0, calc_tx: 0, ctx: ctx.clone(), locale: "en",
+        date_system: "1900", sheets: tabs, names: definitions, cells: [], spills: []
+    }
+    let _ = snapshot_size(state)?
+    state
+}
+
+priv fn stored_value_size(v: Value) -> u64 {
+    match v {
+        .Blank => r#"["blank"]"#.len()
+        .Bool(true) => r#"["boolean",true]"#.len()
+        .Bool(false) => r#"["boolean",false]"#.len()
+        .Number(_) => r#"["number","0000000000000000"]"#.len()
+        .Text(s) => r#"["text",]"#.len() + std.json.str_encoded_len(s)
+        .Error(s) => r#"["error",]"#.len() + std.json.str_encoded_len(s)
+    }
+}
+
+priv fn snapshot_size(state: Snapshot) -> u64 fails { Refusal } {
+    let bytes = r#"{"schema":1,"engine":"","tx":"","calcTx":"","locale":"","dateSystem":"","ctx":{"clockMs":"","seed":"","timeZone":"","tzVersion":""},"sheets":[],"names":[],"cells":[],"spills":[]}"#.len()
+    bytes += state.engine.len() + state.locale.len() + state.date_system.len() +
+        state.ctx.time_zone.len() + state.ctx.tz_version.len() +
+        "${state.tx}${state.calc_tx}${state.ctx.clock_ms}${state.ctx.seed}".len()
+    for i in 0..state.sheets.len() {
+        if i > 0 { bytes += 1 }
+        bytes += std.json.encode(state.sheets[i]).len()
+    }
+    for i in 0..state.names.len() {
+        if i > 0 { bytes += 1 }
+        bytes += r#"{"name":,"formula":}"#.len() + std.json.str_encoded_len(state.names[i].name) +
+            std.json.str_encoded_len(state.names[i].formula)
+    }
+    for i in 0..state.spills.len() {
+        if i > 0 { bytes += 1 }
+        bytes += std.json.encode(state.spills[i]).len()
+    }
+    for i in 0..state.cells.len() {
+        if i > 0 { bytes += 1 }
+        let cell = state.cells[i]
+        bytes += std.json.encode(cell_key(cell)).len() + r#","kind":,"input":,"anchor":,"value":"#.len()
+        bytes += std.json.encode(cell.kind).len() + stored_value_size(cell.value)
+        bytes += if cell.input is .Some(input) { std.json.str_encoded_len(input) } else { 4 }
+        bytes += if cell.anchor is .Some(anchor) { std.json.encode(anchor).len() } else { 4 }
+        if bytes > SNAPSHOT_LIMIT { fail .LimitExceeded { edit_index: .None } }
+    }
+    if bytes > SNAPSHOT_LIMIT { fail .LimitExceeded { edit_index: .None } }
+    bytes
+}
+
+priv fn check_stored_value(value: Value) fails { Refusal } {
+    match value {
+        .Error(code) => match code {
+            "#REF!" | "#NAME?" | "#VALUE!" | "#DIV/0!" | "#N/A" | "#NUM!" | "#ERROR!" |
+            "#N/IMPL!" | "#SPILL!" | "#CALC!" | "#CIRC!" | "#NULL!" => {}
+            _ => fail .InvalidRequest
+        }
+        .Number(n) => if !std.f64.is_finite(n) { fail .InvalidRequest }
+        .Text(s) => if s.char_count() > 32767 { fail .LimitExceeded { edit_index: .None } }
+        _ => {}
+    }
+}
+
+priv fn open_sources<E: CellEvaluator<P, S>, P, S>(e: E, state: Snapshot) -> Map<Addr, Source<P>> fails { Refusal } {
+    if state.schema != SCHEMA { fail .UnsupportedVersion }
+    if state.engine != ENGINE { fail .EngineMismatch }
+    if state.locale != "en" || state.date_system != "1900" ||
+        (state.tx != 0 && state.tx != state.calc_tx) { fail .InvalidRequest }
+    check_book_context(state.ctx)?
+    let _ = snapshot_size(state)?
+    let tabs = tab_index(state.sheets)?
+    check_definitions(e, state.sheets, state.names)?
+    let sources: Map<Addr, Source<P>> = Map.new()
+    for i in 0..state.cells.len() {
+        let cell = state.cells[i]
+        let addr = cell_key(cell)
+        if !in_grid(addr, 1, 1) || !tabs.ids.contains(addr.sheet_id) ||
+            (i > 0 && cell_key(state.cells[i - 1]) >= addr) { fail .InvalidRequest }
+        check_stored_value(cell.value)?
+        if cell.input is .Some(input) {
+            if input.is_empty() || cell.kind is .Spill || cell.anchor.is_some() { fail .InvalidRequest }
+            let program = e.compile_cell(input, addr, state.sheets, state.names)?
+            if program.kind != cell.kind { fail .InvalidRequest }
+            sources.insert(addr, Source { input: input.clone(), program })
+        } else if cell.kind != .Spill || cell.anchor.is_none() {
+            fail .InvalidRequest
+        }
+    }
+    validate_spills(state)?
+    sources
+}
+
+pub fn store_validate<E: CellEvaluator<P, S>, P, S>(e: E, state: Snapshot) -> u64 fails { Refusal } {
+    let _ = open_sources(e, state)?
+    state.tx
+}
+
+pub fn store_read<E: CellEvaluator<P, S>, P, S>(
+    e: E, state: Snapshot, addr: Addr, height: u32, width: u32
+) -> Vec<Vec<Value>> fails { Refusal } {
+    let _ = store_validate(e, state)?
+    if !in_grid(addr, height, width) || !state.sheets.any({ tab => tab.sheet_id == addr.sheet_id }) {
+        fail .InvalidRequest
+    }
+    if height.to_u64() * width.to_u64() > READ_LIMIT { fail .LimitExceeded { edit_index: .None } }
+    let rows: Vec<Vec<Value>> = []
+    for r in 0..height {
+        let row: Vec<Value> = []
+        for c in 0..width {
+            let key = Addr { sheet_id: addr.sheet_id, row: addr.row + r, col: addr.col + c }
+            row.push(stored_value(state, key))
+        }
+        rows.push(move row)
+    }
+    rows
+}
+
+pub fn store_fork<E: CellEvaluator<P, S>, P, S>(e: E, state: Snapshot) -> Snapshot fails { Refusal } {
+    let _ = store_validate(e, state)?
+    let genesis = state.clone()
+    genesis.tx = 0
+    genesis
+}
+
+priv fn edit_failure(reason: Refusal, index: u64) -> Refusal {
+    match reason {
+        .CapabilityNotInstalled { required_tier, .. } =>
+            .CapabilityNotInstalled { required_tier: required_tier.clone(), edit_index: .Some(index) }
+        .FormulaNestingExceeded { .. } => .FormulaNestingExceeded { edit_index: .Some(index) }
+        .LimitExceeded { .. } => .LimitExceeded { edit_index: .Some(index) }
+        .InvalidRequest | .InvalidEdit { .. } => .InvalidEdit { edit_index: index }
+        _ => reason.clone()
+    }
+}
+
+priv fn rebind_catalog<E: CellEvaluator<P, S>, P, S>(
+    e: E, state: Snapshot, mut sources: Map<Addr, Source<P>>
+) fails { Refusal } {
+    check_definitions(e, state.sheets, state.names)?
+    let keys = sources.keys()
+    for key in keys {
+        let .Some(source) = sources.remove(key) else { fail .InvalidRequest }
+        let input = source.input.clone()
+        let program = e.compile_cell(input, key, state.sheets, state.names)?
+        sources.insert(key, Source { input, program })
+    }
+}
+
+priv fn array_sources<P>(sources: Map<Addr, Source<P>>) -> Set<Addr> {
+    let arrays: Set<Addr> = Set.new()
+    for key in sources.keys_view() {
+        if sources.get_view(key) is .Some(source) && source.program.may_spill {
+            let _ = arrays.insert(key)
+        }
+    }
+    arrays
+}
+
+priv struct Batch<P> {
+    state: Snapshot
+    sources: Map<Addr, Source<P>>
+    tabs: TabIndex
+    arrays: Set<Addr>
+    touched: Set<Addr>
+    work: u64
+}
+
+priv fn stage_edit<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S>(
+    e: E, mut batch: Batch<P>, edit: Edit, checkpoint: bool
+) fails { Refusal } {
+    match edit {
+        .AddSheet { sheet_id, name } => {
+            if !register_tab(mut batch.tabs, sheet_id, name) { fail .InvalidRequest }
+            if checkpoint { recalculate(e, batch.sources, mut batch.state, .None, mut batch.work)? }
+            batch.state.sheets.push(Sheet { sheet_id, name: name.clone() })
+            rebind_catalog(e, batch.state, mut batch.sources)?
+            batch.arrays = array_sources(batch.sources)
+        }
+        .Set { sheet_id, row, col, input } => {
+            let key = Addr { sheet_id, row, col }
+            if !batch.tabs.ids.contains(sheet_id) || !in_grid(key, 1, 1) { fail .InvalidRequest }
+            let _ = batch.touched.insert(key)
+            if input.is_empty() {
+                let _ = batch.arrays.remove(key)
+                let _ = batch.sources.remove(key)
+            } else {
+                let program = e.compile_cell(input, key, batch.state.sheets, batch.state.names)?
+                if program.kind == .Spill { fail .InvalidRequest }
+                if program.may_spill {
+                    if checkpoint && batch.arrays.len() == 1 && !batch.arrays.contains(key) {
+                        recalculate(e, batch.sources, mut batch.state, .None, mut batch.work)?
+                    }
+                    let _ = batch.arrays.insert(key)
+                } else { let _ = batch.arrays.remove(key) }
+                batch.sources.insert(key, Source { input: input.clone(), program })
+            }
+        }
+    }
+}
+
+priv fn apply_batch<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S>(
+    e: E, state: Snapshot, base_tx: u64, ctx: Ctx, edits: Vec<Edit>, full: bool
+) -> Mutation fails { Refusal } {
+    let tx = successor(state, base_tx, ctx)?
+    if edits.len() > EDIT_LIMIT { fail .LimitExceeded { edit_index: .None } }
+    let sources = open_sources(e, state)?
+    let old: Option<Dependencies> = if full { .None } else { (try dependencies(sources)).ok() }
+    let staged = state.clone()
+    staged.ctx = ctx.clone()
+    staged.tx = tx
+    staged.calc_tx = tx
+    let arrays = array_sources(sources)
+    let batch = Batch {
+        state: staged, sources, arrays, tabs: tab_index(state.sheets)?, touched: Set.new(), work: SHEET_WORK_LIMIT
+    }
+    for i in 0..edits.len() {
+        let settle = i > 0 && (batch.arrays.len() > 1 || edits[i - 1] is .AddSheet { .. })
+        if settle {
+            recalculate(e, batch.sources, mut batch.state, .None, mut batch.work) catch {
+                err => fail edit_failure(err, i - 1)
+            }
+        }
+        stage_edit(e, mut batch, edits[i], i > 0 && !settle) catch {
+            err => fail edit_failure(err, i)
+        }
+    }
+    let dirty: Option<Set<Addr>> = .None
+    if old is .Some(index) && state.sheets == batch.state.sheets && batch.arrays.is_empty() &&
+        (try dependencies(batch.sources)) is .Ok(current) {
+        dirty = dirty_closure(index, current, batch.touched)
+    }
+    recalculate(e, batch.sources, mut batch.state, dirty, mut batch.work)?
+    let _ = snapshot_size(batch.state)?
+    let diff = workbook_diff(state, batch.state, batch.touched, false)
+    Mutation { state: move batch.state, diff }
+}
+
+pub fn store_apply<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S>(
+    e: E, state: Snapshot, base_tx: u64, ctx: Ctx, edits: Vec<Edit>
+) -> Mutation fails { Refusal } {
+    apply_batch(e, state, base_tx, ctx, edits, false)?
+}
+
+pub fn store_apply_full<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S>(
+    e: E, state: Snapshot, base_tx: u64, ctx: Ctx, edits: Vec<Edit>
+) -> Mutation fails { Refusal } {
+    apply_batch(e, state, base_tx, ctx, edits, true)?
+}

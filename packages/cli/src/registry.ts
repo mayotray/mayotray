@@ -1,0 +1,126 @@
+import { MemoryStorage, restoreSlice,
+  type ExecutableSlice, type Revision, type Row as JournalRow, type SliceBounds } from "@mayotray/host";
+import { createBrain } from "@mayotray/brain";
+import type { Snapshot as Sheet } from "@mayotray/sheet";
+import { calendarWasmUrl, createDurableCalendar } from "@mayotray/calendar";
+import { configWasmUrl, createDurableConfig } from "@mayotray/config";
+import { createDurableDoc, docWasmUrl } from "@mayotray/doc";
+import { createDurableEmulate, emulateWasmUrl } from "@mayotray/emulate";
+import { createDurableFacts, factsWasmUrl } from "@mayotray/facts";
+import { createDurableGraph, graphWasmUrl } from "@mayotray/graph";
+import { createDurableInventory, inventoryWasmUrl } from "@mayotray/inventory";
+import { createDurableLedger, ledgerWasmUrl } from "@mayotray/ledger";
+import { createDurablePipeline, pipelineWasmUrl } from "@mayotray/pipeline";
+import { createDurablePlan, planWasmUrl } from "@mayotray/plan";
+import { createDurablePolicy, policyWasmUrl } from "@mayotray/policy";
+import { createDurableSearch, searchWasmUrl } from "@mayotray/search";
+import { createDurableSlides, slidesWasmUrl } from "@mayotray/slides";
+import { createDurableTable, tableWasmUrl } from "@mayotray/table";
+import { createDurableWorkflow, workflowWasmUrl } from "@mayotray/workflow";
+import { calendar } from "./calendar.js";
+import { config } from "./config.js";
+import { context, requireDomain, requireInput, wasm, type Options, type Report, type Row } from "./contract.js";
+import { doc, graph, ledger, workflow } from "./domains.js";
+import { emulate } from "./emulate.js";
+import { pipeline } from "./pipeline.js";
+import { inventory, plan } from "./planning.js";
+import { policy } from "./policy.js";
+import { facts, search, table } from "./records.js";
+import { slides } from "./slides.js";
+
+export function historyPort() {
+  return createBrain({ wasm: wasm(new URL(import.meta.resolve("@mayotray/brain/wasm/mayotray_brain.wasm"))) });
+}
+
+function store(doc: string) {
+  return { storage: new MemoryStorage(), brain: historyPort(),
+    requireBuild: true, doc, actor: "mayotray", authorize: () => false, sampleContext: () => context };
+}
+
+type Result<S> = { grade: "re-execute"; revision: Revision; state: S };
+type Codec<S> = { toRows(state: S): JournalRow[]; fromRows(rows: JournalRow[]): S };
+type Runtime<S> = {
+  kit: Codec<S>;
+  reexecute(slice: ExecutableSlice<S>, pins: SliceBounds): Promise<Result<S>>;
+};
+
+function adapter<S extends { engine: string }>(diagnose: (state: S, args: Options) => Report | Promise<Report>,
+  open: (options: ReturnType<typeof store>, state: S) => Runtime<S> | Promise<Runtime<S>>) {
+  const runtime = (slice: ExecutableSlice<Row>, pins: SliceBounds) => open(store(pins.start.doc), slice.anchor.state as S);
+  return {
+    run: (state: Row, args: Options) => diagnose(state as S, args),
+    async replay(slice: ExecutableSlice<Row>, pins: SliceBounds) {
+      return (await runtime(slice, pins)).reexecute(slice as ExecutableSlice<S>, pins);
+    },
+    async replayRows(slice: ExecutableSlice<Row>, pins: SliceBounds) {
+      const { reexecute, kit } = await runtime(slice, pins);
+      const { state } = await reexecute(slice as ExecutableSlice<S>, pins);
+      return kit.toRows(state);
+    },
+    async restore(slice: ExecutableSlice<Row>, pins: SliceBounds) {
+      const { kit } = await runtime(slice, pins);
+      return restoreSlice(slice as ExecutableSlice<S>, pins, kit);
+    },
+  };
+}
+
+const engines = {
+  sheet: adapter<Sheet>(async (state, args) => (await import("./sheet.js")).sheet(state, args),
+    async () => (await import("./sheet.js")).workbook()),
+  calendar: adapter(calendar, store => createDurableCalendar({ store, wasm: wasm(calendarWasmUrl) })),
+  config: adapter(config, store => createDurableConfig({ store, wasm: wasm(configWasmUrl) })),
+  doc: adapter(doc, store => createDurableDoc({ store, wasm: wasm(docWasmUrl) })),
+  emulate: adapter(emulate, store => createDurableEmulate({ store, wasm: wasm(emulateWasmUrl) })),
+  facts: adapter(facts, store => createDurableFacts({ store, wasm: wasm(factsWasmUrl) })),
+  graph: adapter(graph, store => createDurableGraph({ store, wasm: wasm(graphWasmUrl) })),
+  inventory: adapter(inventory, store => createDurableInventory({ store, wasm: wasm(inventoryWasmUrl) })),
+  ledger: adapter(ledger, store => createDurableLedger({ store, wasm: wasm(ledgerWasmUrl) })),
+  pipeline: adapter(pipeline, store => createDurablePipeline({ store, wasm: wasm(pipelineWasmUrl) })),
+  plan: adapter(plan, (store, { calendar }) => createDurablePlan({ store, calendar, wasm: wasm(planWasmUrl) })),
+  policy: adapter(policy, store => createDurablePolicy({ store, wasm: wasm(policyWasmUrl) })),
+  search: adapter(search, store => createDurableSearch({ store, wasm: wasm(searchWasmUrl) })),
+  slides: adapter(slides, store => createDurableSlides({ store, wasm: wasm(slidesWasmUrl) })),
+  table: adapter(table, store => createDurableTable({ store, wasm: wasm(tableWasmUrl) })),
+  workflow: adapter(workflow, (store, { blueprint }) => createDurableWorkflow({ store, blueprint, wasm: wasm(workflowWasmUrl) })),
+};
+
+export function kindOf(state: Row) {
+  const kind = typeof state.engine === "string" && /^mayotray\.([a-z]+)\/1$/.exec(state.engine)?.[1];
+  return kind && Object.hasOwn(engines, kind) ? kind as keyof typeof engines : undefined;
+}
+
+export function primitive(state: Row, args: Options) {
+  const kind = kindOf(state);
+  requireInput(kind && (!args.kind || args.kind === kind), "Unrecognized input or --kind mismatch");
+  requireInput(args.time === undefined || ["calendar", "workflow"].includes(kind) &&
+    ["audit", "preview", "impact"].includes(args.verb), "Use --time with calendar or workflow audit/impact/preview");
+  requireInput(!args.cell || kind === "sheet", "Use --cell only for Sheet trace");
+  requireInput(!args.explicitDepth || kind === "sheet" || kind === "graph", "Use --depth with Sheet or Graph");
+  requireInput(!args.query || ["table", "inventory", "search"].includes(kind) ||
+    kind === "policy" && args.verb === "preview" ||
+    kind === "graph" && ["trace", "impact"].includes(args.verb), `Unsupported --query for ${kind} ${args.verb}`);
+  requireInput(args.verb !== "impact" || !args.set ||
+    ["table", "facts", "plan", "policy", "inventory", "search", "calendar"].includes(kind),
+    `Use preview for ${kind} edits`);
+  return engines[kind].run(state, args);
+}
+
+function engine(slice: ExecutableSlice<Row>, pins: SliceBounds) {
+  const { state } = slice.anchor;
+  const kind = kindOf(state);
+  requireDomain(kind && pins.start.engine === state.engine && pins.end.engine === state.engine,
+    "Expected matching engine and pins");
+  return engines[kind];
+}
+
+export function replay(slice: ExecutableSlice<Row>, pins: SliceBounds) {
+  return engine(slice, pins).replay(slice, pins);
+}
+
+export function replayRows(slice: ExecutableSlice<Row>, pins: SliceBounds) {
+  return engine(slice, pins).replayRows(slice, pins);
+}
+
+export function restore(slice: ExecutableSlice<Row>, pins: SliceBounds) {
+  return engine(slice, pins).restore(slice, pins);
+}

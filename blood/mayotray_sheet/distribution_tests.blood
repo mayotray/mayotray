@@ -1,0 +1,171 @@
+namespace mayotray.sheet
+
+priv fn dist_eval(name: str, args: Vec<Arg>) -> Value fails { Refusal } {
+    let work: u64 = 0
+    let elements: u64 = 0
+    let output = full_distribution(name, args, mut work, mut elements)?
+    output.values[0].clone()
+}
+
+priv fn dist_numbers(name: str, inputs: Vec<f64>) -> Value fails { Refusal } {
+    let args: Vec<Arg> = []
+    for x in inputs { args.push(scalar_arg(.Number(x))) }
+    dist_eval(name, args)?
+}
+
+priv fn dist_expect(name: str, actual: Value, expected: f64) needs { std.r#test.Asserts } {
+    let .Number(y) = actual else { return check_scalar(name, actual, .Number(expected)) }
+    std.r#test.assert_eq("$name: $y vs $expected", (y - expected).abs() <= 1e-11 * expected.abs().max(1.0), true)
+}
+
+priv fn dist_close(name: str, inputs: Vec<f64>, expected: f64) needs { std.r#test.Asserts } fails { Refusal } {
+    dist_expect(name, dist_numbers(name, inputs)?, expected)
+}
+
+test "distribution M5 registration unary witnesses and wrong arity" {
+    let probes: Vec<f64> = [-90.0, -100.0]
+    for x in probes {
+        for name in ["GAMMA", "GAMMALN", "GAMMALN.PRECISE", "NORM.S.INV", "NORMSINV"] {
+            check_scalar(name, dist_numbers(name, [x])?, .Error("#NUM!"))
+        }
+        check_scalar("GAUSS", dist_numbers("GAUSS", [x])?, .Number(-0.5))
+        check_scalar("PHI", dist_numbers("PHI", [x])?, .Number(0.0))
+        check_scalar("NORMSDIST", dist_numbers("NORMSDIST", [x])?, .Number(0.0))
+    }
+    for name in ["BETA.DIST", "BINOM.INV", "T.DIST", "FTEST", "CHISQ.TEST", "Z.TEST", "NORM.S.DIST"] {
+        check_scalar(name, dist_numbers(name, [-90.0])?, .Error("#ERROR!"))
+    }
+    std.r#test.assert_eq("other functions", is_distribution("FISHER"), false)
+    std.r#test.assert_eq("T.TEST", map_distribution("T.TEST"), false)
+    std.r#test.assert_eq("T.DIST", map_distribution("T.DIST"), true)
+}
+
+test "distribution Student inverse respects native and Wasm reference rounding" {
+    let work: u64 = 0
+    let t = dist_beta_newton(2.0 * (1.0 - 0.95), 5.0, 0.5, true, mut work)?
+    std.r#test.assert_eq("wasm inverse", (10.0 * (1.0 - t) / t).sqrt().to_bits(), 0x3ffcffd73bfbf615)
+    check_scalar("native inverse", dist_numbers("T.INV", [0.95, 10.0])?, .Number(std.f64.from_bits(0x3ffcffd73bfbf619)))
+}
+
+test "distribution normal CDF and log gamma match M5 corpus rounding" {
+    check_scalar("NORM.DIST", dist_numbers("NORM.DIST", [1.2, 0.0, 1.0, 1.0])?, .Number(std.f64.from_bits(0x3fec515969339c34)))
+    check_scalar("GAMMALN", dist_numbers("GAMMALN", [4.5])?, .Number(std.f64.from_bits(0x4003a140a3a623d8)))
+    std.r#test.assert_eq("wasm log gamma", dist_lanczos(4.5, true).to_bits(), 0x4003a140a3a623d8)
+}
+
+test "distribution normal and lognormal densities, tails and inverses" {
+    dist_close("PHI", [0.0], 0.3989422804014327)?
+    dist_close("GAUSS", [-1.0], -0.34134474605494275)?
+    dist_close("NORM.S.DIST", [1.0, 1.0], 0.8413447460549428)?
+    dist_close("NORMSDIST", [1.0], 0.8413447460549428)?
+    dist_close("NORMSDIST", [0.5], 0.6914624612740131)?
+    dist_close("NORMSDIST", [-3.0], 0.0013498980315744642)?
+    for name in ["NORM.S.INV", "NORMSINV"] { dist_close(name, [0.025], -1.959963984540054)? }
+    for name in ["NORM.DIST", "NORMDIST"] { dist_close(name, [3.0, 3.0, 2.0, 0.0], 0.19947114020071635)? }
+    for name in ["NORM.INV", "NORMINV"] { dist_close(name, [0.975, 1.0, 2.0], 4.919927969080108)? }
+    for name in ["LOGNORM.INV", "LOGINV"] { dist_close(name, [0.5, 1.0, 2.0], std.f64.E)? }
+    dist_close("LOGNORM.DIST", [1.0, 0.0, 2.0, 0.0], 0.19947114020071635)?
+    dist_close("LOGNORMDIST", [1.0, 0.0, 2.0], 0.5)?
+    for name in ["CONFIDENCE", "CONFIDENCE.NORM"] { dist_close(name, [0.05, 2.0, 4.9], 1.959963984540054)? }
+    dist_close("CONFIDENCE.T", [0.05, 1.0, 10.0], 0.7153569059706634)?
+    check_scalar("size", dist_numbers("CONFIDENCE.T", [0.05, 1.0, 1.0])?, .Error("#DIV/0!"))
+    check_scalar("zero sigma", dist_numbers("NORM.DIST", [1.0, 2.0, 0.0, 1.0])?, .Error("#NUM!"))
+    check_scalar("log domain", dist_numbers("LOGNORMDIST", [0.0, 1.0, 1.0])?, .Error("#NUM!"))
+}
+
+test "distribution bounded beta, gamma and chi squared families" {
+    dist_close("BETA.DIST", [3.0, 2.0, 3.0, 0.0, 1.0, 5.0], 0.375)?
+    dist_close("BETADIST", [3.0, 2.0, 3.0, 1.0, 5.0], 0.6875)?
+    for name in ["BETA.INV", "BETAINV"] { dist_close(name, [0.6875, 2.0, 3.0, 1.0, 5.0], 3.0)? }
+    dist_close("GAMMA", [5.0], 24.0)?
+    dist_close("GAMMA", [-0.5], -3.544907701811032)?
+    for name in ["GAMMALN", "GAMMALN.PRECISE"] { dist_close(name, [0.5], 0.5723649429247)? }
+    dist_close("GAMMA.DIST", [10.0, 9.0, 2.0, 1.0], 0.0680936347218484)?
+    dist_close("GAMMADIST", [2.0, 2.0, 2.0, 0.0], 0.18393972058572117)?
+    for name in ["GAMMA.INV", "GAMMAINV"] { dist_close(name, [0.5, 9.0, 2.0], 17.33790236874074)? }
+    dist_close("CHISQ.DIST", [1.0, 1.0, 1.0], 0.6826894921370859)?
+    dist_close("CHISQ.INV", [0.95, 4.0], 9.487729036781154)?
+    for name in ["CHIDIST", "CHISQ.DIST.RT"] { dist_close(name, [1.0, 1.9], 0.31731050786291404)? }
+    for name in ["CHIINV", "CHISQ.INV.RT"] { dist_close(name, [0.05, 4.0], 9.487729036781154)? }
+    check_scalar("empty interval", dist_numbers("BETA.INV", [0.5, 1.0, 2.0, 3.0, 3.0])?, .Error("#NUM!"))
+    check_scalar("degree cap", dist_numbers("CHIDIST", [0.0, 1.1e10])?, .Error("#NUM!"))
+    check_scalar("zero quantile", dist_numbers("CHISQ.INV.RT", [1.0, 1e10])?, .Number(0.0))
+}
+
+test "distribution Student and Fisher families with compatibility tails" {
+    dist_close("T.DIST", [0.0, 1.0, 0.0], std.f64.INV_PI)?
+    dist_close("T.DIST.2T", [1.0, 1.0], 0.5)?
+    dist_close("T.DIST.RT", [-1.0, 1.0], 0.75)?
+    dist_close("TDIST", [1.0, 1.0, 1.0], 0.25)?
+    for name in ["T.INV.2T", "TINV"] { dist_close(name, [0.05, 10.0], 2.228138851986275)? }
+    dist_close("T.INV", [0.25, 1.0], -1.0)?
+    check_scalar("Cauchy", dist_numbers("T.INV", [0.0, 1.9])?, .Error("#DIV/0!"))
+    check_scalar("Student", dist_numbers("T.INV", [0.0, 2.0])?, .Error("#NUM!"))
+    check_scalar("bad tails", dist_numbers("TDIST", [1.0, 1.0, 3.0])?, .Error("#NUM!"))
+    dist_close("F.DIST", [3.0, 2.0, 2.0, 1.0], 0.75)?
+    dist_close("F.DIST", [3.0, 2.0, 2.0, 0.0], 0.0625)?
+    dist_close("F.INV", [0.75, 2.0, 2.0], 3.0)?
+    for name in ["F.DIST.RT", "FDIST"] { dist_close(name, [3.0, 2.0, 2.0], 0.25)? }
+    for name in ["F.INV.RT", "FINV"] { dist_close(name, [0.25, 2.0, 2.0], 3.0)? }
+}
+
+test "distribution discrete probability masses, sums and inverse search" {
+    dist_close("BINOM.DIST", [6.0, 10.0, 0.5, 1.0], 0.828125)?
+    dist_close("BINOMDIST", [6.8, 10.9, 0.5, 0.0], 0.205078125)?
+    dist_close("BINOM.DIST.RANGE", [60.0, 0.75, 48.0], 0.0839749674290475)?
+    dist_close("BINOM.DIST.RANGE", [60.0, 0.75, 45.0, 50.0], 0.5236297934718872)?
+    dist_close("BINOM.INV", [1000000.0, 0.3, 0.9], 300587.0)?
+    dist_close("CRITBINOM", [6.0, 0.5, 0.75], 4.0)?
+    dist_close("NEGBINOM.DIST", [10.0, 5.0, 0.25, 1.0], 0.3135140584781766)?
+    dist_close("NEGBINOMDIST", [10.0, 5.0, 0.25], 0.05504866037517786)?
+    dist_close("HYPGEOM.DIST", [2.0, 4.0, 8.0, 20.0, 1.0], 0.8468524251805986)?
+    dist_close("HYPGEOMDIST", [2.0, 4.0, 8.0, 20.0], 0.3814241486068111)?
+    dist_close("POISSON.DIST", [2.0, 2.0, 0.0], 0.2706705664732254)?
+    dist_close("POISSON", [2.0, 2.0, 1.0], 0.6766764161830635)?
+    dist_close("POISSON", [1.0, 0.0, 0.0], 0.0)?
+    check_scalar("odds", dist_numbers("BINOM.INV", [10.0, 0.0, 0.5])?, .Error("#NUM!"))
+    check_scalar("impossible draw", dist_numbers("HYPGEOMDIST", [0.0, 3.0, 3.0, 4.0])?, .Error("#NUM!"))
+}
+
+test "distribution coercion, exponential and Weibull" {
+    for name in ["EXPON.DIST", "EXPONDIST"] { dist_close(name, [1.0, 2.0, 0.0], 0.2706705664732254)? }
+    dist_close("WEIBULL.DIST", [3.0, 2.0, 3.0, 1.0], 0.6321205588285577)?
+    dist_close("WEIBULL", [3.0, 2.0, 3.0, 0.0], 0.24525296078096154)?
+    let boolean = scalar_arg(.Bool(true))
+    check_scalar("no bool", dist_eval("PHI", [boolean.clone()])?, .Error("#VALUE!"))
+    check_scalar("bool allowed", dist_eval("GAMMA", [boolean.clone()])?, .Number(1.0))
+    let args: Vec<Arg> = [scalar_arg(.Text("0")), scalar_arg(.Text("TRUE"))]
+    check_scalar("parsed", dist_eval("NORM.S.DIST", args)?, .Number(0.5))
+    check_scalar("bad flag", dist_eval("NORM.S.DIST", [boolean, scalar_arg(.Text("1"))])?, .Error("#VALUE!"))
+    check_scalar("error", dist_eval("PHI", [scalar_arg(.Error("#REF!"))])?, .Error("#REF!"))
+    let work = SCALAR_OP_LIMIT - 1
+    let elements: u64 = 0
+    let inverse: Vec<Arg> = [scalar_arg(.Number(0.25))]
+    assert (try full_distribution("NORMSINV", inverse, mut work, mut elements)) is .Err(.LimitExceeded(_))
+}
+
+test "distribution paired, pooled, Welch, F, chi and Z tests" {
+    let a = Arg { width: 2, ranged: true, values: [.Number(0.0), .Number(2.0)] }
+    let b = Arg { width: 2, ranged: true, values: [.Number(1.0), .Number(3.0)] }
+    let c = Arg { height: 2, ranged: true, values: [.Number(0.0), .Number(4.0)] }
+    let one = scalar_arg(.Number(1.0))
+    let two = scalar_arg(.Number(2.0))
+    dist_expect("paired", dist_eval("TTEST", [a.clone(), c, one.clone(), one.clone()])?, 0.25)
+    let kinds: Vec<f64> = [2.0, 3.0]
+    for kind in kinds {
+        let t = dist_eval("T.TEST", [a.clone(), b.clone(), two.clone(), scalar_arg(.Number(kind))])?
+        dist_expect("two samples", t, 0.5527864045000421)
+    }
+    let d = Arg { height: 3, ranged: true, values: [.Number(1.0), .Number(2.0), .Number(3.0)] }
+    let e = Arg { width: 3, ranged: true, values: [.Number(2.0), .Number(4.0), .Number(6.0)] }
+    for name in ["FTEST", "F.TEST"] { dist_expect(name, dist_eval(name, [d.clone(), e.clone()])?, 0.4) }
+    for name in ["CHITEST", "CHISQ.TEST"] {
+        dist_expect(name, dist_eval(name, [d.clone(), e.clone()])?, 0.22313016014842982)
+    }
+    dist_expect("Z.TEST", dist_eval("Z.TEST", [d.clone(), two.clone()])?, 0.5)
+    dist_expect("ZTEST", dist_eval("ZTEST", [two.clone(), one.clone(), one.clone()])?, 0.1586552539450572)
+    check_scalar("zero expected", dist_eval("CHITEST", [b.clone(), a])?, .Error("#DIV/0!"))
+    check_scalar("bad shape", dist_eval("CHITEST", [b, d.clone()])?, .Error("#VALUE!"))
+    check_scalar("no sample", dist_eval("ZTEST", [one.clone(), two])?, .Error("#DIV/0!"))
+    check_scalar("bad sigma", dist_eval("ZTEST", [d, one, scalar_arg(.Number(0.0))])?, .Error("#NUM!"))
+}

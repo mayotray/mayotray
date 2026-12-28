@@ -1,0 +1,212 @@
+namespace mayotray.slides
+
+priv const MAX_EMU: i64 = 1000000000
+priv const MAX_CATALOG: u64 = 256
+priv const MAX_SLOTS: u64 = 512
+priv const MAX_EDITS: u64 = 513
+
+priv fn unsigned(text: str) -> u64 fails { Refusal } {
+    let n = std.num.parse_u64(text) catch { _ => fail .InvalidRequest }
+    if "$n" != text { fail .InvalidRequest }
+    n
+}
+
+priv fn check_text(text: str, limit: u64 = MAX_TEXT) fails { Refusal } {
+    if text.len() > limit { fail .LimitExceeded }
+    for c in text.chars() {
+        if c < 32 && c != 9 && c != 10 && c != 13 || c == 65534 || c == 65535 { fail .InvalidRequest }
+    }
+}
+
+priv fn check_id(id: str) fails { Refusal } {
+    if id.is_empty() || id.len() > 96 { fail .InvalidRequest }
+    for c in id.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+            c is '.' | '_' | '-' | ':') { fail .InvalidRequest }
+    }
+}
+
+priv fn check_bounds(box: Bounds) fails { Refusal } {
+    for n in [box.x, box.y, box.width, box.height] {
+        if n < -MAX_EMU || n > MAX_EMU { fail .LimitExceeded }
+    }
+}
+
+priv fn check_style(text: str, kind: TokenKind, reference: bool = true) fails { Refusal } {
+    if reference && text.starts_with("@") {
+        check_id(text[1..text.len()])?
+        return
+    }
+    match kind {
+        .Color => {
+            if text.len() != 7 || !text.starts_with("#") { fail .InvalidRequest }
+            for i in 1..7 {
+                if std.enc.hex_nibble(text.byte(i)).is_none() { fail .InvalidRequest }
+            }
+        }
+        .Font => {
+            check_text(text, 128)?
+            if text.trim().is_empty() { fail .InvalidRequest }
+        }
+        .Size => {
+            let size = unsigned(text)?
+            if size == 0 || size > 10000000 { fail .InvalidRequest }
+        }
+    }
+}
+
+priv fn check_scalar(item: mayotray.link.Scalar) fails { Refusal } {
+    mayotray.link.validate_scalar(item) catch { _ => fail .InvalidRequest }
+    match item {
+        .Text { value } | .ErrorCode { value } => check_text(value)?
+        _ => {}
+    }
+}
+
+priv fn check_slot(slot: Slot) fails { Refusal } {
+    check_id(slot.slot_key)?
+    check_text(slot.source_doc, 512)?
+    check_text(slot.source_rev.engine, 128)?
+    if slot.source_doc.trim().is_empty() || slot.source_rev.engine.trim().is_empty() ||
+        slot.source_rev.digest.len() != 64 || !std.enc.is_lower_hex(slot.source_rev.digest) { fail .InvalidRequest }
+    let _ = unsigned(slot.source_rev.tx)?
+    check_scalar(slot.value)?
+}
+
+priv fn check_decimal(text: str) fails { Refusal } {
+    if text.is_empty() || text.len() > 30 { fail .InvalidRequest }
+    let parts = text.split(".")
+    if parts.len() > 2 { fail .InvalidRequest }
+    let n = std.num.parse_i64(parts[0]) catch { _ => fail .InvalidRequest }
+    if "$n" != parts[0] && !(parts.len() == 2 && parts[0] == "-0") { fail .InvalidRequest }
+    if parts.len() == 2 {
+        if parts[1].is_empty() || parts[1].len() > 9 { fail .InvalidRequest }
+        for c in parts[1].chars() {
+            if c < '0' || c > '9' { fail .InvalidRequest }
+        }
+    }
+}
+
+priv fn check_content(content: Content) fails { Refusal } {
+    match content {
+        .TextBox { runs, .. } => {
+            if runs.len() > 256 { fail .LimitExceeded }
+            for run in runs {
+                check_text(run.text)?
+                check_style(run.color, .Color)?
+                check_style(run.font, .Font)?
+                check_style(run.size, .Size)?
+            }
+        }
+        .Shape { paint, .. } => {
+            check_style(paint.stroke, .Color)?
+            check_style(paint.fill, .Color)?
+            if paint.stroke_width < 0 || paint.stroke_width > MAX_EMU { fail .InvalidRequest }
+        }
+        .Table { rows } => {
+            if rows.is_empty() || rows[0].is_empty() { fail .InvalidRequest }
+            if rows.len() > 256 || rows[0].len() > 64 { fail .LimitExceeded }
+            for row in rows {
+                if row.len() != rows[0].len() { fail .InvalidRequest }
+                for value in row { check_scalar(value)? }
+            }
+        }
+        .ChartSpec { series, .. } => {
+            if series.is_empty() || series[0].values.is_empty() { fail .InvalidRequest }
+            if series.len() > 64 || series[0].values.len() > 256 { fail .LimitExceeded }
+            for item in series {
+                check_text(item.name, 256)?
+                if item.values.len() != series[0].values.len() { fail .InvalidRequest }
+                for value in item.values { check_decimal(value)? }
+            }
+        }
+        .LinkSlot { slot_key } | .AssetSlot { slot_key } => check_id(slot_key)?
+    }
+}
+
+priv fn check_deck(deck: Deck) fails { Refusal } {
+    if deck.width <= 0 || deck.height <= 0 || deck.width > MAX_EMU || deck.height > MAX_EMU {
+        fail .InvalidRequest
+    }
+    check_text(deck.title)?
+    if deck.theme.len() > MAX_CATALOG || deck.layouts.len() > MAX_CATALOG ||
+        deck.masters.len() > MAX_CATALOG { fail .LimitExceeded }
+    for token in deck.theme {
+        check_id(token.key)?
+        check_style(token.value, token.kind, false)?
+    }
+    for master in deck.masters {
+        check_id(master.id)?
+        check_style(master.background, .Color)?
+        check_text(master.name, 256)?
+    }
+    let count: u64 = 0
+    for layout in deck.layouts {
+        check_id(layout.id)?
+        check_id(layout.master_id)?
+        check_text(layout.name, 256)?
+        count += layout.placeholders.len()
+        if count > MAX_ELEMENTS { fail .LimitExceeded }
+        for placeholder in layout.placeholders {
+            check_id(placeholder.id)?
+            check_bounds(placeholder.bounds)?
+        }
+    }
+}
+
+priv fn validate_draft(state: Snapshot) -> u64 fails { Refusal } {
+    if state.schema != SCHEMA { fail .UnsupportedVersion }
+    if state.engine != ENGINE { fail .EngineMismatch }
+    if state.slides.len() > MAX_SLIDES || state.slots.len() > MAX_SLOTS { fail .LimitExceeded }
+    check_deck(state.deck)?
+    let count: u64 = 0
+    for slide in state.slides {
+        check_id(slide.id)?
+        if !slide.layout_id.is_empty() { check_id(slide.layout_id)? }
+        if !slide.background.is_empty() { check_style(slide.background, .Color)? }
+        check_text(slide.notes)?
+        count += slide.elements.len()
+        if count > MAX_ELEMENTS { fail .LimitExceeded }
+        for e in slide.elements {
+            check_id(e.id)?
+            if !e.placeholder.is_empty() { check_id(e.placeholder)? }
+            check_bounds(e.bounds)?
+            check_content(e.content)?
+        }
+    }
+    for slot in state.slots { check_slot(slot)? }
+    let empty: [u8; 0] = []
+    let size: u64 = 0
+    std.Json.to_json(state, mut empty, mut size)
+    if size > 2097152 { fail .LimitExceeded }
+    unsigned(state.tx)?
+}
+
+pub fn validate(state: Snapshot) -> u64 fails { Refusal } {
+    let tx = validate_draft(state)?
+    let ids: Set<str> = Set.new()
+    for token in state.deck.theme {
+        if !ids.insert("theme/${token.key}") { fail .InvalidRequest }
+    }
+    for master in state.deck.masters {
+        if !ids.insert("master/${master.id}") { fail .InvalidRequest }
+    }
+    for layout in state.deck.layouts {
+        if !ids.insert("layout/${layout.id}") { fail .InvalidRequest }
+        for placeholder in layout.placeholders {
+            if !ids.insert("layout/${layout.id}/${placeholder.id}") { fail .InvalidRequest }
+        }
+    }
+    for slide in state.slides {
+        if !ids.insert("slide/${slide.id}") { fail .InvalidRequest }
+        for e in slide.elements {
+            if !ids.insert("element/${e.id}") { fail .InvalidRequest }
+        }
+    }
+    let previous = ""
+    for slot in state.slots {
+        if !(std.text.cmp(previous, slot.slot_key) is .Less) { fail .InvalidRequest }
+        previous = slot.slot_key.clone()
+    }
+    tx
+}

@@ -1,0 +1,172 @@
+# @mayotray/table
+
+Use Table when you need to ask what a typed data change would do **before** granting permission to make it. The same deterministic Wasm validates a dry run and a durable commit. For analytical SQL, a dataset larger than the snapshot limit, or a write that belongs in an existing system of record, use that system instead.
+
+**Role:** Table is a primitive (`kind: "primitive"` in the MIT npm package manifest). The browser-clean root accepts Wasm bytes or a compiled module; `/node` reads the installed `@mayotray/table/wasm/table.wasm`.
+
+After npm publication, install the SDK with `npm install @mayotray/table`.
+The worked examples also import `@mayotray/host`, and the durable example imports
+`@mayotray/brain`. Install those packages directly when using those examples.
+
+## First check: a value JavaScript numbers cannot represent
+
+```ts
+import { createTable, int64 } from "@mayotray/table";
+import { loadTableWasm } from "@mayotray/table/node";
+
+const table = createTable(loadTableWasm());
+const ctx = { clockMs: "0", seed: "1", timeZone: "UTC", tzVersion: "2026e" };
+const initial = table.init({ ctx }).state;
+const { state } = table.apply({
+  state: initial, baseTx: initial.tx, ctx,
+  edits: [
+    { op: "createTable", name: "orders", columns: [{ name: "cents", kind: ["int64"], required: true }] },
+    { op: "insertRow", table: "orders", id: "o1", values: { cents: int64(9007199254740993n) } },
+  ],
+});
+console.log(JSON.stringify(table.query({ state, table: "orders" })));
+// {"rows":[{"cells":[{"column":"cents","value":["int64","9007199254740993"]}],"id":"o1"}],"tx":"1"}
+```
+
+Both factories accept caller-loaded Wasm bytes or a reusable `WebAssembly.Module`. The bundled asset is exported at `@mayotray/table/wasm/table.wasm`; `tableWasmUrl` resolves to the same file. In browsers, serve the asset and pass bytes from a fetch you control. On platforms with precompiled Wasm imports, pass that module. No particular filesystem, network, or bundler is part of the execution contract.
+
+The pure client passes snapshots explicitly: `validate({ state })`, `apply({ state, baseTx, ctx, edits })`, `query({ state, table, spec? })`, `queryView({ state, table, name })`, `transition({ state, baseTx, ctx, target })`, and `fork({ state })`. Domain refusals throw `HostError` with a `code` and structured `details`; ABI failures or traps throw `EngineError`.
+
+## Worked Edge-Case Examples
+
+**A restricted reference must not delete the parent—or keep earlier writes from the rejected batch.** Starting from `initial` and using the `table` and `ctx` above:
+
+```ts
+import { HostError } from "@mayotray/host";
+
+const seeded = table.apply({ state: initial, baseTx: "0", ctx, edits: [
+  { op: "createTable", name: "projects", columns: [] },
+  { op: "createTable", name: "tasks", columns: [{ name: "project", kind: ["ref", "projects"] }] },
+  { op: "insertRow", table: "projects", id: "p1", values: {} },
+  { op: "insertRow", table: "tasks", id: "t1", values: { project: ["ref", "p1"] } },
+] }).state;
+
+try {
+  table.apply({ state: seeded, baseTx: "1", ctx, edits: [
+    { op: "insertRow", table: "projects", id: "p2", values: {} },
+    { op: "deleteRow", table: "projects", id: "p1" },
+  ] });
+} catch (error) {
+  if (!(error instanceof HostError)) throw error;
+  console.log(error.code, error.details); // ReferentialIntegrityViolation { editIndex: 1 }
+}
+console.log(table.query({ state: seeded, table: "projects" }));
+// { rows: [{ cells: [], id: "p1" }], tx: "1" }
+```
+
+Clear the reference first, then delete the project, if that is the business rule. For an optional ref declared with `onDelete: "setNull"`, the engine instead removes its cell on parent-row deletion; it does not delete the task. A required ref cannot use `setNull`. Edits run in order and constraints are checked after each edit, so putting the clear after the deletion still fails.
+
+**Omitted and explicitly null are different.** On insert, an omitted field uses its column default if one exists. A supplied `null` suppresses the default and stores no cell; it fails for a required column. On update, omission leaves the cell alone and `null` clears it. Use `filter: ["isNull", "project"]` to find absent cells; comparison predicates do not match absent cells.
+
+**Check aggregates instead of coercing them.** With the single order above, this returns `{ groups: [{ keys: [], values: [["int64", "1"], ["int64", "9007199254740993"]] }], tx: "1" }`:
+
+```ts
+table.query({ state, table: "orders", spec: { aggregates: [
+  { name: "n", op: "count" },
+  { name: "total", op: "sum", column: "cents" },
+] } });
+```
+
+If a signed integer sum overflows, the engine refuses with `AggregateOverflow`; it does not wrap. `float64(-0)` encodes `["float64", "8000000000000000"]`; use the hex tag directly when the exact IEEE-754 payload is part of your data. Sort direction defaults to ascending, nulls default to last, and tied rows sort by ID.
+
+## Durable revisions
+
+The Table guest has no storage or Brain entrypoints. Pass a real `BrainPort` and `StorageAdapter` to `createDurableTable`. This Node/Bun example obtains the port from `@mayotray/brain`. Use a persistent adapter rather than `MemoryStorage` when data must survive a process restart.
+
+```ts
+import { MemoryStorage } from "@mayotray/host";
+import { createDurableTable } from "@mayotray/table";
+import { createBrain } from "@mayotray/brain";
+import { loadBrainWasm } from "@mayotray/brain/node";
+
+const brain = createBrain({ wasm: loadBrainWasm() });
+const book = createDurableTable(loadTableWasm(), {
+  doc: "tenant-a/orders", actor: "operator-1", brain,
+  storage: new MemoryStorage(), sampleContext: () => ctx,
+  authorize: ({ doc, actor }) => doc === "tenant-a/orders" && actor === "operator-1",
+});
+await book.create({ requestId: "create-orders" });
+const receipt = await book.apply({ requestId: "schema-v1", baseTx: "0", edits: [
+  { op: "createTable", name: "orders", columns: [{ name: "cents", kind: ["int64"] }] },
+] });
+console.log(JSON.parse(receipt).value.tx); // "1"
+console.log(await book.snapshot({ at: "0" })); // revision and pre-schema snapshot
+```
+
+`create`, `apply`, `revertTo`, `undo`, and `fork` return the host's canonical receipt text. Retry the same request ID **and payload**, including the original base transaction, after an ambiguous outcome; a different payload under the same request ID is refused. `changesSince` and non-truncated receipts report journal deltas as tagged `schema`, `row`, and `view` entries in `changedInputs`. To undo a bad revision without rolling back a downstream cursor, call `revertTo({ requestId, baseTx, tx: historicalTx })`; it commits a new revision. Read historical state with `snapshot({ at })`, `query({ table, spec, at })`, or `queryView({ table, name, at })`.
+
+For strict history, pass `compileBuild(loadTableWasm())` from `@mayotray/host` as the Wasm input to `createDurableTable`. Its options forward `requireBuild`, `archive`, and `resolveKit`. Use `book.reexecute(slice, { start, end })` with trusted commit pins for replay without live writes.
+
+## Install the Blood library
+
+Run from a Blood 0.0.25 consumer once `v0.1.0` is published. With repository access, you can substitute an accessible tag or full commit.
+
+```sh
+blood pkg add --path blood/mayotray_table --name mayotray.table github:mayotray/mayotray@v0.1.0
+blood pkg fetch && blood check
+```
+
+## Trust Boundary
+
+The engine checks types, constraints and exact tagged values against the supplied snapshot. A successful query or dry run does not authorize a write or validate the business meaning of the data. The host owns trusted build and commit pins, authenticated authorization, durable storage and transport.
+
+## Verified to Do What?
+
+| Checked for this build | Not claimed |
+| --- | --- |
+| The packaged Blood 0.0.25 release guest has zero imports. Tests execute the bundled Wasm through `@mayotray/host`. | An audit or signature of every Wasm file supplied by a caller; authorization to install, execute, or send data. |
+| The fixtures exercise exact tagged values, sparse null/default behavior, atomic constraint refusals, sorting, and aggregate overflow. | SQL equivalence, numeric rounding policy for your business, or correctness of your source data. Check the outcomes you care about on your own fixtures. |
+| The host adapter and real Brain port exercise revision stamps, cold receipt replay, historical queries, and forward reversals. | A signed audit log, cross-document atomicity, unbounded history, or durable disks when using `MemoryStorage`. Validate your storage and authorization choices. |
+| v1 bounds snapshots to 2 MiB, edit batches to 4,096 entries, and read results to 10,000 rows or groups; a work or frame limit can refuse a smaller input. Context accepts `UTC` with `tzVersion: "2026e"`. | Timezone conversion, unlimited table sizes, or production latency guarantees. |
+
+To reproduce the package checks in the mayotray workspace: build the workspace packages with `pnpm build`, then run `pnpm --filter @mayotray/table test`. The Table build injects the linker flag only into an isolated Blood workspace; no Wasm or generated files are checked in.
+
+## CSV import and export (opt-in)
+
+Use the separate `mayotray.csv` codec to exchange **one table** as UTF-8 records. The browser-clean `@mayotray/table/csv` entry accepts caller-supplied Wasm; the `/csv/node` loader below reads the packaged codec. The Table engine itself does not parse CSV.
+
+```ts
+import { createTable } from "@mayotray/table";
+import { loadTableWasm } from "@mayotray/table/node";
+import { createTableCsvCodec } from "@mayotray/table/csv";
+import { loadTableCsvWasm } from "@mayotray/table/csv/node";
+
+const csv = createTableCsvCodec({ wasm: loadTableCsvWasm() });
+const options = {
+  tableName: "sales",
+  columns: [
+    { name: "sku", kind: "text" },
+    { name: "amount", kind: "decimal", scale: 2 },
+    { name: "posted", kind: "date" },
+  ],
+} as const;
+const { snapshot } = csv.import("sku,amount,posted\r\n007,90071992547409.93,2024-02-29\r\n", options);
+const table = createTable(loadTableWasm());
+console.log(table.query({ state: snapshot, table: "sales" })); // amount: ["int64","9007199254740993"]
+const { bytes } = csv.export(snapshot, options);
+console.log(new TextDecoder().decode(bytes)); // original field order and decimal scale
+```
+
+Import accepts a string, `Uint8Array` or `ArrayBuffer`. The default is comma-delimited with a header and a new `Table1` at transaction `"0"`. Set `delimiter` to `";"` or `"\t"` for other dialects. Table and column names must be unique within their scope and match `[A-Za-z0-9_-]{1,64}`. With `header: false`, the first record is data and names default to `C1`, `C2`, … . An explicit `columns` list must cover every field and match the header in order. Without it, import keeps nonempty fields as text, including leading zeros. Empty fields mean absent cells, even when quoted.
+
+Use `int64` for signed integers, `decimal` for exact signed 64-bit minor units (scale 0–28, default 0), `bool` for `true`/`false`, `date` for `YYYY-MM-DD`, and `timestamp` for RFC 3339 text with an explicit offset in Blood's timestamp range. No floating-point conversion, rounding or timezone normalization occurs. Keep the column definitions with your data: native Table stores decimals as integers and timestamps as text. Export defaults to native name order and native values; supply `columns` again for the intended order and scale. Generated headerless `C1`…`Cn` columns export in numeric order with `header: false`.
+
+### CSV Trust Boundary
+
+CSV carries field values, not a native backup. Keep the canonical snapshot for history, identity and replay. Import assigns ordered row IDs (`r00001`, `r00002`, …). Export selects `tableName` or the first table. By default a `CsvRefusal` stops unrepresentable exports, including extra tables, saved views, constraints, custom row IDs, explicit empty text and formula-injection risks. With `partial: true`, inspect **every** `{ code, location, detail }` in `losses` before using the result. Select labels and reference IDs can be projected as text and float64 values as unsigned bit patterns only with disclosure. Invalid types, inexact amounts, malformed native state and resource limits remain hard refusals. The host owns schema choice, authorization and publication policy.
+
+CSV is bounded to 1 MiB, 10,000 records (including the header), 256 fields per record and 32,767 decoded UTF-8 bytes per field. Import and export are additionally limited to 32,768 fields and Table's 2 MiB canonical snapshot. A compact CSV can exceed these limits after expansion.
+
+`csv.scan(bytes, { offset: 100, limit: 10 })` validates every record, but returns only the requested data rows, `header`, `width`, `total` and `losses`. Offset is zero-based and excludes the header; limit is 0–256 (default 50). Scan checks structure, not native column types. Partial mode reports UTF-8 BOM removal and each ragged row padded with empty fields or truncated to the first record's width. Corrections include records outside the window. Malformed quotes, NULs, invalid UTF-8 and empty or duplicate headers always refuse. Export writes CRLF and partial mode prefixes risky fields with an apostrophe. The data-only tool catalog is `@mayotray/table/csv/tools.json`.
+
+For a Blood 0.0.25 consumer, once `v0.1.0` is published:
+
+```sh
+blood pkg add --path blood/mayotray_csv --name mayotray.csv github:mayotray/mayotray@v0.1.0
+blood pkg fetch && blood check
+```

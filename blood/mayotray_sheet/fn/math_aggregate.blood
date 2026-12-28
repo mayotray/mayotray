@@ -1,0 +1,218 @@
+namespace mayotray.sheet
+
+priv fn math_fold(name: str, args: Vec<Arg>, mut work: u64) -> Value fails { Refusal } {
+    if name == "PERCENTOF" {
+        let part = 0.0
+        for i in 0..2 {
+            let sum = Accumulator { name: "SUM" }
+            charge(mut work, args[i].values.len())?
+            for v in args[i].values {
+                accumulate(mut sum, v, args[i].ranged || args[i].reference.is_some())
+            }
+            let result = aggregate_result(sum)
+            let .Number(n) = result else { return result }
+            if i == 1 {
+                if n == 0.0 { return .Error("#DIV/0!") }
+                return finite_number(part / n)
+            }
+            part = n
+        }
+    }
+    let multiply = name == "PRODUCT"
+    let total = if multiply { 1.0 } else { 0.0 }
+    let seen = false
+    for arg in args {
+        charge(mut work, arg.values.len())?
+        if multiply && arg.reference.is_none() {
+            let value = finance_number(arg, false, false)
+            let .Number(n) = value else { return value }
+            seen = true
+            total *= n
+        } else {
+            for v in arg.values {
+                if v is .Error(_) { return v.clone() }
+                if v is .Number(n) {
+                    seen = true
+                    if multiply { total *= n } else { total += n * n }
+                }
+            }
+        }
+    }
+    finite_number(if seen { total } else { 0.0 })
+}
+
+priv fn math_pairs(name: str, args: Vec<Arg>, mut work: u64) -> Value fails { Refusal } {
+    let product = name == "SUMPRODUCT"
+    let size = args[0].values.len()
+    for arg in args {
+        if !product && !arg.ranged { return .Error("#VALUE!") }
+        if arg.width != args[0].width || arg.height != args[0].height {
+            if product || arg.values.len() != size || arg.width != 1 && arg.height != 1 ||
+                args[0].width != 1 && args[0].height != 1 { return .Error("#VALUE!") }
+        }
+        if !product && args[0].reference is .Some(a) && arg.reference is .Some(b) &&
+            a.first.sheet_id != b.first.sheet_id { return .Error("#VALUE!") }
+        charge(mut work, size)?
+        for v in arg.values {
+            if v is .Error(_) {
+                if !product && arg.reference.is_none() { return .Error("#VALUE!") }
+                return v.clone()
+            }
+        }
+    }
+    let total = 0.0
+    for i in 0..size {
+        if product {
+            let term = 1.0
+            for arg in args {
+                if arg.values[i] is .Number(n) { term *= n } else { term = 0.0 }
+            }
+            total += term
+        } else {
+            let x = if args[0].values[i] is .Number(n) { n } else { 0.0 }
+            let y = if args[1].values[i] is .Number(n) { n } else { 0.0 }
+            total += match name {
+                "SUMX2MY2" => x * x - y * y
+                "SUMX2PY2" => x * x + y * y
+                _ => (x - y) * (x - y)
+            }
+        }
+    }
+    finite_number(total)
+}
+
+priv fn math_divisors(name: str, args: Vec<Arg>, mut work: u64) -> Value fails { Refusal } {
+    let lcm = name == "LCM"
+    let result: u64 = if lcm { 1 } else { 0 }
+    let seen = false
+    for arg in args {
+        charge(mut work, arg.values.len())?
+        for v in arg.values {
+            if v is .Bool(_) { return .Error("#VALUE!") }
+            if v is .Blank && !arg.ranged {
+                if arg.reference.is_none() { return .Error("#N/A") }
+                continue
+            }
+            let value = to_number(v)
+            let .Number(n) = value else { return value }
+            if n < 0.0 || n >= 9007199254740992.0 { return .Error("#NUM!") }
+            let input = n.to_u64()
+            seen = true
+            let a = result
+            let b = input
+            while b != 0 {
+                charge(mut work, 1)?
+                let next = a % b
+                a = b
+                b = next
+            }
+            if !lcm { result = a }
+            else if input == 0 { result = 0 }
+            else {
+                if result / a > 9007199254740992 / input { return .Error("#NUM!") }
+                result = result / a * input
+            }
+        }
+    }
+    if seen { .Number(result.to_f64()) } else { .Error("#VALUE!") }
+}
+
+priv fn math_multinomial(args: Vec<Arg>, mut work: u64) -> Value fails { Refusal } {
+    let sum: f64 = 0.0
+    let result = 1.0
+    for arg in args {
+        charge(mut work, arg.values.len())?
+        for v in arg.values {
+            if v is .Blank { continue }
+            if v is .Error(_) { return v.clone() }
+            let .Number(x) = v else { return .Error("#VALUE!") }
+            if x < 0.0 { return .Error("#NUM!") }
+            let n = x.trunc()
+            let k = sum.min(n)
+            sum += n
+            if k == 0.0 { continue }
+            if k > 1024.0 { return .Error("#NUM!") }
+            let ways = math_choose(sum, k, false, mut work)?
+            let .Number(count) = ways else { return ways }
+            result *= count
+        }
+    }
+    finite_number(result.round())
+}
+
+priv fn math_series(args: Vec<Arg>, mut work: u64) -> Value fails { Refusal } {
+    let base = finance_number(args[0], true, false)
+    let .Number(x) = base else { return base }
+    if x == 0.0 { return .Error("#NUM!") }
+    let start = finance_number(args[1], true, false)
+    let .Number(n) = start else { return start }
+    let step = finance_number(args[2], true, false)
+    let .Number(m) = step else { return step }
+    let sum = 0.0
+    charge(mut work, args[3].values.len())?
+    for i in 0..args[3].values.len() {
+        if args[3].values[i] is .Text(_) { return .Error("#VALUE!") }
+        let coefficient = to_number(args[3].values[i])
+        let .Number(c) = coefficient else { return coefficient }
+        sum += c * finance_pow(x, n + i.to_f64() * m)
+    }
+    finite_number(sum)
+}
+
+priv fn math_subtotal(args: Vec<Arg>, mut work: u64) -> Value fails { Refusal } {
+    let selector = finance_number(args[0], false, false)
+    let .Number(code) = selector else { return selector }
+    let mode = code.trunc()
+    if mode > 100.0 { mode -= 100.0 }
+    if mode < 1.0 || mode > 11.0 { return .Error("#VALUE!") }
+    let op = mode.to_u64()
+    let total = 0.0
+    let count: u64 = 0
+    let stats = op == 7 || op == 8 || op == 10 || op == 11
+    for i in 1..args.len() {
+        if args[i].ranged && args[i].reference.is_none() {
+            if op == 2 { continue }
+            return .Error("#N/IMPL!")
+        }
+        charge(mut work, args[i].values.len())?
+        for v in args[i].values {
+            if op == 3 {
+                if !(v is .Blank) { count += 1 }
+                continue
+            }
+            if op == 2 {
+                if v is .Number(_) { count += 1 }
+                continue
+            }
+            if v is .Error(_) { return v.clone() }
+            let x = if v is .Number(n) { n }
+                else if v is .Blank && args[i].reference.is_none() { 0.0 }
+                else { continue }
+            total = match op {
+                4 => if count == 0 { x } else { total.max(x) }
+                5 => if count == 0 { x } else { total.min(x) }
+                6 => if count == 0 { x } else { total * x }
+                _ => total + x
+            }
+            count += 1
+        }
+    }
+    if op == 2 || op == 3 { return .Number(count.to_f64()) }
+    if op != 1 && !stats { return finite_number(total) }
+    let sample = op == 7 || op == 10
+    if count == 0 || sample && count == 1 { return .Error("#DIV/0!") }
+    let mean = total / count.to_f64()
+    if op == 1 { return finite_number(mean) }
+    let divisor = if sample { (count - 1).to_f64() } else { count.to_f64() }
+    let variance = 0.0
+    for i in 1..args.len() {
+        charge(mut work, args[i].values.len())?
+        for v in args[i].values {
+            let x = if v is .Number(n) { n }
+                else if v is .Blank && args[i].reference.is_none() { 0.0 }
+                else { continue }
+            variance += (x - mean) * (x - mean) / divisor
+        }
+    }
+    finite_number(if op == 7 || op == 8 { variance.sqrt() } else { variance })
+}

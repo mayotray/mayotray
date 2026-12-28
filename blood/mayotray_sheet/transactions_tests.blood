@@ -1,0 +1,443 @@
+namespace mayotray.sheet
+
+@derive(Copy)
+priv struct Probe { deny: Option<Addr> = .None }
+
+priv struct ProbeFrame {
+    plan: Plan
+    args: Vec<Value>
+    total: f64
+    count: u64
+    clock: i64
+    denied: bool
+}
+
+priv fn probe_ctx() -> Ctx {
+    Ctx { clock_ms: 1700000000000, seed: 0, time_zone: "UTC", tz_version: TZ_VERSION }
+}
+
+priv fn probe_addr(row: u32, col: u32) -> Addr {
+    Addr { sheet_id: 1, row, col }
+}
+
+priv fn probe_set(row: u32, col: u32, input: str) -> Edit {
+    .Set { sheet_id: 1, row, col, input: input.clone() }
+}
+
+priv fn probe_literal(raw: str) -> Value from {} {
+    if raw == "FALSE" { return .Bool(false) }
+    if raw == "TRUE" { return .Bool(true) }
+    if raw == "BLANK" { return .Blank }
+    if raw.starts_with("#") { return .Error(raw.clone()) }
+    if raw.starts_with("'") { return .Text(raw[1..].clone()) }
+    if (try std.num.parse_f64(raw)) is .Ok(n) { return .Number(n) }
+    .Text(raw.clone())
+}
+
+priv fn probe_ref(raw: str, tab: u32) -> Option<Addr> {
+    if raw.len() < 2 || raw.byte(0) < 'A' || raw.byte(0) > 'Z' { return .None }
+    let n = std.num.parse_u64(raw[1..]) ?? 0
+    if n == 0 || n > 1048576 { return .None }
+    .Some(Addr { sheet_id: tab, row: n.to_u32(), col: raw.byte(0).to_u32() - 64 })
+}
+
+priv fn probe_node(raw: str, addr: Addr, sheets: Vec<Sheet>, names: Vec<Name>) -> Node {
+    for def in names {
+        if raw == def.name && def.formula.starts_with("=") { return .Literal(probe_literal(def.formula[1..].clone())) }
+    }
+    let parts = raw.split("!")
+    let tab = addr.sheet_id
+    if parts.len() == 2 && !raw.starts_with("#") {
+        tab = 0
+        for sheet in sheets {
+            if sheet.name == parts[0] { tab = sheet.sheet_id }
+        }
+        if tab == 0 { return .Literal(.Error("#REF!")) }
+    }
+    let bounds = parts[parts.len() - 1].split(":")
+    if probe_ref(bounds[0], tab) is .Some(first) {
+        let last = probe_ref(bounds[bounds.len() - 1], tab) ?? first
+        return .Reference(Mention { first, last })
+    }
+    .Literal(probe_literal(raw))
+}
+
+priv fn probe_compile(input: str, addr: Addr, sheets: Vec<Sheet>, names: Vec<Name>) -> CellProgram<Plan> fails { Refusal } {
+    if input.contains("NOW(") {
+        fail .CapabilityNotInstalled { required_tier: "tier3_full", edit_index: .None }
+    }
+    if input == "=DEEP" { fail .FormulaNestingExceeded { edit_index: .None } }
+    let nodes: Vec<Node> = []
+    let mentions: Vec<Mention> = []
+    let kind: Kind = .Literal
+    let op = ""
+    if input.starts_with("=") || input.starts_with("+A") {
+        kind = .Formula
+        let expression: view str = input[1..]
+        let args: Vec<str> = []
+        if expression.ends_with(")") && (try expression.find("(")) is .Ok(pos) {
+            op = expression[..pos].clone()
+            args = expression[pos + 1..expression.len() - 1].clone().split(",")
+        } else { args.push(expression.to_owned()) }
+        let ids: Vec<u32> = []
+        for arg in args {
+            let node = probe_node(arg, addr, sheets, names)
+            if node is .Reference(area) { mentions.push(area) }
+            ids.push(nodes.len().to_u32())
+            nodes.push(move node)
+        }
+        if !op.is_empty() { nodes.push(.Call { name: op.clone(), args: ids }) }
+    } else {
+        nodes.push(.Literal(probe_literal(input)))
+    }
+    let root = (nodes.len() - 1).to_u32()
+    let plan = Plan { nodes, root, mentions: mentions.clone() }
+    CellProgram { plan, kind, mentions, may_spill: op == "GRID", dynamic: op == "CLOCK" || op == "HEIGHT" }
+}
+
+priv fn probe_argument(node: Node) -> Step {
+    match node {
+        .Literal(v) => .Done(.Scalar(v.clone()))
+        .Reference(area) => .NeedValue(area.first)
+        _ => .Done(.Scalar(.Error("#ERROR!")))
+    }
+}
+
+priv fn probe_sum(mut frame: ProbeFrame, answer: Option<Value>) -> Step {
+    if answer is .Some(v) {
+        if v is .Error(_) { return .Done(.Scalar(v.clone())) }
+        if v is .Number(n) { frame.total += n }
+        frame.count += 1
+    }
+    let area = frame.plan.mentions[0]
+    let width = (area.last.col - area.first.col + 1).to_u64()
+    if frame.count / width > (area.last.row - area.first.row).to_u64() {
+        return .Done(.Scalar(.Number(frame.total)))
+    }
+    .NeedValue(Addr {
+        sheet_id: area.first.sheet_id, row: area.first.row + (frame.count / width).to_u32(),
+        col: area.first.col + (frame.count % width).to_u32()
+    })
+}
+
+priv fn probe_grid(args: Vec<Value>) -> Step {
+    let .Number(h) = args[0] else { return .Done(.Scalar(.Error("#VALUE!"))) }
+    let .Number(w) = args[1] else { return .Done(.Scalar(.Error("#VALUE!"))) }
+    if h < 1.0 || h > 100.0 || w < 1.0 || w > 100.0 { return .Done(.Scalar(.Error("#NUM!"))) }
+    let height = h.to_u32()
+    let width = w.to_u32()
+    let values: Vec<Value> = []
+    for i in 0..height * width {
+        if args[2] is .Number(base) { values.push(.Number(base + i.to_f64())) }
+        else { values.push(args[2].clone()) }
+    }
+    .Done(.Array { height, width, values })
+}
+
+impl CellEvaluator<Plan, ProbeFrame> for Probe {
+    fn compile_cell(_e: Probe, input: str, addr: Addr, sheets: Vec<Sheet>, names: Vec<Name>) -> CellProgram<Plan> fails { Refusal } {
+        probe_compile(input, addr, sheets, names)?
+    }
+
+    fn start_cell(e: Probe, move plan: Plan, addr: Addr, ctx: Ctx, _calc_tx: u64) -> ProbeFrame {
+        ProbeFrame { plan, args: [], count: 0, total: 0.0, clock: ctx.clock_ms, denied: e.deny == .Some(addr) }
+    }
+
+    fn step_cell(_e: Probe, mut frame: ProbeFrame, answer: Option<Value>, spills: Vec<Spill>, occupied: Vec<Addr>) -> Step fails { Refusal } {
+        if frame.denied { fail .InvalidRequest }
+        let root = frame.plan.root.to_u64()
+        let .Call { name, .. } = frame.plan.nodes[root] else {
+            if answer is .Some(v) { return .Done(.Scalar(v.clone())) }
+            return probe_argument(frame.plan.nodes[root])
+        }
+        if name == "SUM" { return probe_sum(mut frame, answer) }
+        if name == "CLOCK" { return .Done(.Scalar(.Number(frame.clock.to_f64()))) }
+        if name == "META" { return .Done(.Scalar(.Number(frame.plan.mentions[0].first.row.to_f64()))) }
+        if name == "HEIGHT" {
+            let key = frame.plan.mentions[0].first
+            for spill in spills {
+                if spill_key(spill) == key { return .Done(.Scalar(.Number(spill.height.to_f64()))) }
+            }
+            return .Done(.Scalar(.Error("#REF!")))
+        }
+        if name == "OCCUPIED" {
+            let key = frame.plan.mentions[0].first
+            return .Done(.Scalar(.Bool((try occupied.binary_search(key)).is_ok())))
+        }
+        if answer is .Some(v) { frame.args.push(v.clone()) }
+        loop {
+            let index = frame.args.len()
+            if name == "GRID" && index == 3 { return probe_grid(frame.args) }
+            if (name == "IF" || name == "IFERROR") && index == 2 { return .Done(.Scalar(frame.args[1].clone())) }
+            if index == 1 && name == "IFERROR" && !(frame.args[0] is .Error(_)) { return .Done(.Scalar(frame.args[0].clone())) }
+            if index == 1 && name == "IF" {
+                if frame.args[0] is .Error(_) { return .Done(.Scalar(frame.args[0].clone())) }
+                if frame.args[0] is .Bool(false) { index = 2 }
+            }
+            if index >= root { return .Done(.Scalar(.Error("#ERROR!"))) }
+            match probe_argument(frame.plan.nodes[index]) {
+                .NeedValue(key) => return .NeedValue(key)
+                .Done(.Scalar(v)) => frame.args.push(v.clone())
+                _ => fail .InvalidRequest
+            }
+        }
+    }
+}
+
+priv fn probe_init() -> Snapshot fails { Refusal } {
+    store_init(Probe {}, [], probe_ctx())?
+}
+
+priv fn probe_apply(state: Snapshot, edits: Vec<Edit>) -> Mutation fails { Refusal } {
+    store_apply(Probe {}, state, state.tx, probe_ctx(), edits)?
+}
+
+test "batch diff includes clears and unchanged sets, not merely visited readers" {
+    let genesis = probe_init()?
+    let one = probe_apply(genesis, [probe_set(1, 2, "=A1"), probe_set(1, 1, "2")])?
+    let two = probe_apply(one.state, [
+        probe_set(19, 1, ""), probe_set(1, 1, "3"), probe_set(1, 1, "2")
+    ])?
+    assert two.state.tx == 2 && two.state.calc_tx == 2
+    assert two.diff.changed_inputs.len() == 2
+    assert two.diff.changed_inputs[0].row == 1
+    assert two.diff.changed_inputs[1].row == 19
+    assert two.diff.recomputed_dependents.is_empty()
+    let three = probe_apply(two.state, [probe_set(1, 1, "3")])?
+    assert three.diff.recomputed_dependents.len() == 1
+    assert same_value(three.diff.recomputed_dependents[0].after, .Number(3.0))
+    assert formula_hash("=A1+1") == .Some(0x78963ea477c45e2a)
+}
+
+test "defined names sort by bytes, reject duplicates and admit even unused definitions" {
+    let state = store_init(Probe {}, [
+        Name { name: "α", formula: "=2" }, Name { name: "rate", formula: "=3" },
+        Name { name: "Zed", formula: "=4" }
+    ], probe_ctx())?
+    assert state.names[0].name == "Zed" && state.names[1].name == "rate" && state.names[2].name == "α"
+    assert state.schema == 1 && state.engine == "mayotray.sheet/1" && state.locale == "en" && state.date_system == "1900"
+    assert state.sheets.len() == 1 && state.sheets[0].sheet_id == 1 && state.sheets[0].name == "Sheet1"
+    assert state.tx == 0 && state.calc_tx == 0
+    assert (try store_init(Probe {}, [
+        Name { name: "Price", formula: "=1" }, Name { name: "PRICE", formula: "=2" }
+    ], probe_ctx())) is .Err(.InvalidRequest)
+    for name in ["", "A1", "XFD1048576", "1bad", "bad name", "x!"] {
+        assert (try store_init(Probe {}, [Name { name: name.clone(), formula: "=1" }], probe_ctx())) is .Err(.InvalidRequest)
+    }
+    assert (try store_init(Probe {}, [Name { name: "unused", formula: "NOW()" }], probe_ctx())) is
+        .Err(.CapabilityNotInstalled { edit_index: .None, .. })
+    let corrupt = state.clone()
+    corrupt.names.reverse()
+    assert (try store_validate(Probe {}, corrupt)) is .Err(.InvalidRequest)
+}
+
+test "catalog is staged in order, rebinds prior references and refuses invalid tabs" {
+    let state = probe_init()?
+    let add: Edit = .AddSheet { sheet_id: 37, name: "Side" }
+    let set: Edit = .Set { sheet_id: 37, row: 1, col: 1, input: "8" }
+    assert (try probe_apply(state, [set.clone(), add.clone()])) is .Err(.InvalidEdit { edit_index: 0 })
+    let first = probe_apply(state, [
+        probe_set(1, 1, "=Side!A1"), add.clone(), set.clone(), .AddSheet { sheet_id: 7, name: "Résumé" }
+    ])?
+    assert probe_value(first.state, 1, 1, .Number(8.0))
+    assert first.state.sheets[1].sheet_id == 37 && first.state.sheets[2].sheet_id == 7
+    assert first.diff.changed_inputs.len() == 2 && first.diff.sheets_before.len() == 1
+    assert first.diff.sheets_after == first.state.sheets
+    assert (try probe_apply(first.state, [.AddSheet { sheet_id: 37, name: "Other" }])) is .Err(.InvalidEdit { .. })
+    assert (try probe_apply(first.state, [.AddSheet { sheet_id: 0, name: "Other" }])) is .Err(.InvalidEdit { .. })
+    for name in ["", "side", "RÉSUMÉ", "\\", "A/B", "?", "*", ":", "[", "]", "12345678901234567890123456789012"] {
+        assert (try probe_apply(first.state, [.AddSheet { sheet_id: 9, name: name.clone() }])) is .Err(.InvalidEdit { .. })
+    }
+    let added = probe_apply(first.state, [.AddSheet { sheet_id: 9, name: "😀123456789012345678901234567890" }])?
+    assert added.diff.changed_inputs.is_empty() && added.diff.recomputed_dependents.is_empty()
+    assert store_validate(Probe {}, added.state)? == 2
+    assert (try probe_apply(added.state, [
+        .AddSheet { sheet_id: 10, name: "Σ" }, .AddSheet { sheet_id: 11, name: "ς" }
+    ])) is .Err(.InvalidEdit { edit_index: 1 })
+}
+
+test "admission refuses even overwritten writes and leaves every staged change uncommitted" {
+    let one = probe_apply(probe_init()?, [probe_set(1, 1, "2"), probe_set(1, 2, "=A1")])?
+    assert (try probe_apply(one.state, [
+        probe_set(1, 1, "3"), probe_set(1, 2, "=IF(FALSE,NOW(),0)"), probe_set(1, 2, "0")
+    ])) is .Err(.CapabilityNotInstalled { required_tier: "tier3_full", edit_index: .Some(1) })
+    assert (try probe_apply(one.state, [
+        .AddSheet { sheet_id: 9, name: "Trial" }, probe_set(1, 2, ""), probe_set(1, 1, "=DEEP")
+    ])) is .Err(.FormulaNestingExceeded { edit_index: .Some(2) })
+    assert (try probe_apply(one.state, [probe_set(1, 1, "3"), probe_set(0, 1, "1")])) is .Err(.InvalidEdit { edit_index: 1 })
+    assert (try probe_apply(one.state, [probe_set(1048577, 1, "")])) is .Err(.InvalidEdit { .. })
+    assert (try probe_apply(one.state, [probe_set(1, 16385, "")])) is .Err(.InvalidEdit { .. })
+    assert (try probe_apply(one.state, Vec.filled(4097, probe_set(1, 1, "")))) is .Err(.LimitExceeded { .. })
+    assert (try store_apply(Probe {}, one.state, 0, probe_ctx(), [])) is .Err(.Conflict { head_tx: 1 })
+    assert one.state.tx == 1 && one.state.sheets.len() == 1 && probe_value(one.state, 1, 2, .Number(2.0))
+    let accepted = probe_apply(one.state, [probe_set(1, 1, "4")])?
+    assert accepted.state.tx == 2 && probe_value(accepted.state, 1, 2, .Number(4.0))
+    let empty = probe_apply(accepted.state, [])?
+    assert empty.state.tx == 3 && empty.diff.base_tx == 2 && empty.diff.tx == 3
+    assert empty.diff.changed_inputs.is_empty() && empty.diff.recomputed_dependents.is_empty()
+    let max = one.state.clone()
+    max.tx = std.u64.MAX
+    max.calc_tx = max.tx
+    assert (try probe_apply(max, [])) is .Err(.LimitExceeded { .. })
+}
+
+test "dense reads are bounded and preserve verbatim authored inputs and typed blanks" {
+    let one = probe_apply(probe_init()?, [
+        probe_set(1, 1, "'=A1"), probe_set(2, 2, "TRUE"), probe_set(1048576, 16384, "=BLANK")
+    ])?
+    let rows = store_read(Probe {}, one.state, probe_addr(1, 1), 2, 2)?
+    assert rows.len() == 2 && rows[0].len() == 2
+    assert rows[0][0] is .Text("=A1") && rows[0][1] is .Blank && rows[1][0] is .Blank && rows[1][1] is .Bool(true)
+    assert one.state.cells[0].input == .Some("'=A1")
+    assert one.state.cells[2].kind == .Formula && one.state.cells[2].value is .Blank
+    assert store_read(Probe {}, one.state, probe_addr(1048576, 16384), 1, 1)?[0][0] is .Blank
+    assert store_read(Probe {}, one.state, probe_addr(1, 1), 100, 100)?.len() == 100
+    assert (try store_read(Probe {}, one.state, probe_addr(1, 1), 101, 100)) is .Err(.LimitExceeded { .. })
+    assert (try store_read(Probe {}, one.state, probe_addr(1, 1), 0, 100)) is .Err(.InvalidRequest)
+    assert (try store_read(Probe {}, one.state, probe_addr(1048576, 1), std.u32.MAX, 1)) is .Err(.InvalidRequest)
+    assert (try store_read(Probe {}, one.state, Addr { sheet_id: 2, row: 1, col: 1 }, 1, 1)) is .Err(.InvalidRequest)
+    assert one.state.tx == 1
+}
+
+test "hash raw UTF-8 only for equals inputs and compare typed IEEE bits, not numeric equality" {
+    let one = probe_apply(probe_init()?, [
+        probe_set(1, 1, "-0"), probe_set(1, 2, "=A1"), probe_set(1, 3, "+A1"), probe_set(1, 4, "=\"😀é\"")
+    ])?
+    assert one.diff.changed_inputs[0].formula_hash.is_none()
+    assert one.diff.changed_inputs[1].formula_hash == .Some(0x67dbe8182b91a9ce)
+    assert one.diff.changed_inputs[2].formula_hash.is_none()
+    assert one.diff.changed_inputs[3].formula_hash == .Some(0xda09a9624a59a62f)
+    let two = probe_apply(one.state, [probe_set(1, 1, "0")])?
+    assert two.diff.recomputed_dependents.len() == 2
+    assert two.diff.recomputed_dependents[0].before is .Number(n) && std.f64.to_bits(n) == 0x8000000000000000
+    assert two.diff.recomputed_dependents[0].after is .Number(z) && std.f64.to_bits(z) == 0
+    assert two.diff.recomputed_dependents[0].formula_hash == .Some(0x67dbe8182b91a9ce)
+    assert two.diff.recomputed_dependents[1].formula_hash.is_none()
+    assert !same_value(.Number(0.0), .Bool(false)) && !same_value(.Blank, .Text(""))
+    assert !same_value(.Error("#REF!"), .Text("#REF!"))
+}
+
+test "spills rebind early child readers, change values without resizing, shrink to one and retract" {
+    let one = probe_apply(probe_init()?, [
+        probe_set(1, 1, "=C3"), probe_set(1, 2, "=HEIGHT(B2)"),
+        probe_set(2, 2, "=GRID(D1,E1,F1)"), probe_set(1, 4, "3"), probe_set(1, 5, "2"), probe_set(1, 6, "8")
+    ])?
+    assert store_validate(Probe {}, one.state)? == 1
+    assert one.state.spills.len() == 1 && one.state.spills[0].width == 2
+    assert one.diff.recomputed_dependents.len() == 5
+    assert probe_value(one.state, 1, 1, .Number(11.0)) && probe_value(one.state, 1, 2, .Number(3.0))
+    let .Some(child) = stored_cell(one.state, probe_addr(3, 3)) else { fail Refusal.InvalidRequest }
+    assert child.kind == .Spill && child.input.is_none() && child.anchor == .Some(probe_addr(2, 2))
+    let two = probe_apply(one.state, [probe_set(1, 6, "9")])?
+    assert probe_value(two.state, 1, 1, .Number(12.0))
+    assert two.diff.recomputed_dependents.len() == 7 && two.state.spills == one.state.spills
+    let three = probe_apply(two.state, [probe_set(1, 4, "1"), probe_set(1, 5, "1")])?
+    assert three.state.spills.len() == 1 && three.state.spills[0].height == 1 && three.state.spills[0].width == 1
+    assert probe_value(three.state, 1, 1, .Blank) && probe_value(three.state, 1, 2, .Number(1.0))
+    assert stored_cell(three.state, probe_addr(3, 3)).is_none()
+    let four = probe_apply(three.state, [probe_set(2, 2, "")])?
+    assert four.state.spills.is_empty() && probe_value(four.state, 1, 2, .Error("#REF!"))
+}
+
+test "sparse evaluator occupancy includes even blank children and loses them on retraction" {
+    let one = probe_apply(probe_init()?, [probe_set(1, 1, "=OCCUPIED(C3)"), probe_set(2, 2, "=GRID(2,2,BLANK)")])?
+    assert probe_value(one.state, 1, 1, .Bool(true))
+    let two = probe_apply(one.state, [probe_set(2, 2, "")])?
+    assert probe_value(two.state, 1, 1, .Bool(false))
+    assert two.diff.recomputed_dependents.len() == 1
+}
+
+test "block, clear, rewrite a child, retract and republish without partial footprints" {
+    let one = probe_apply(probe_init()?, [
+        probe_set(1, 2, "=GRID(3,1,1)"), probe_set(2, 2, "blocker"), probe_set(1, 3, "=B2")
+    ])?
+    assert one.state.spills.is_empty() && probe_value(one.state, 1, 2, .Error("#SPILL!"))
+    assert probe_value(one.state, 1, 3, .Text("blocker")) && stored_cell(one.state, probe_addr(3, 2)).is_none()
+    let two = probe_apply(one.state, [probe_set(2, 2, "")])?
+    assert probe_value(two.state, 1, 2, .Number(1.0)) && probe_value(two.state, 1, 3, .Number(2.0))
+    assert two.diff.changed_inputs.len() == 1 && two.diff.recomputed_dependents.len() == 3
+    assert same_value(two.diff.changed_inputs[0].after, .Number(2.0))
+    let three = probe_apply(two.state, [probe_set(3, 2, "lock")])?
+    assert three.state.spills.is_empty() && probe_value(three.state, 1, 2, .Error("#SPILL!"))
+    assert probe_value(three.state, 1, 3, .Blank) && stored_cell(three.state, probe_addr(2, 2)).is_none()
+    let four = probe_apply(three.state, [probe_set(3, 2, ""), probe_set(1, 2, "=GRID(4,1,BLANK)")])?
+    assert store_validate(Probe {}, four.state)? == 4
+    assert four.state.cells.len() == 5 && four.state.spills.len() == 1
+    assert four.state.cells[4].kind == .Spill && four.state.cells[4].value is .Blank
+    let five = probe_apply(four.state, [probe_set(1, 2, "")])?
+    assert five.state.spills.is_empty() && five.state.cells.len() == 1
+    assert five.diff.recomputed_dependents.is_empty()
+}
+
+test "competing footprints preserve an earlier publication until it retracts including across a catalog checkpoint" {
+    let one = probe_apply(probe_init()?, [
+        probe_set(2, 1, "=GRID(1,3,3)"), probe_set(1, 2, "=GRID(3,1,7)"),
+        .AddSheet { sheet_id: 9, name: "Side" }
+    ])?
+    assert one.state.spills.len() == 1 && probe_value(one.state, 1, 2, .Error("#SPILL!"))
+    assert probe_value(one.state, 2, 2, .Number(4.0)) && stored_cell(one.state, probe_addr(3, 2)).is_none()
+    let two = probe_apply(one.state, [])?
+    assert two.state.spills == one.state.spills && two.diff.recomputed_dependents.is_empty()
+    let three = probe_apply(two.state, [probe_set(2, 1, "")])?
+    assert three.state.spills.len() == 1 && probe_value(three.state, 1, 2, .Number(7.0))
+    assert probe_value(three.state, 2, 2, .Number(8.0)) && probe_value(three.state, 3, 2, .Number(9.0))
+    let four = probe_apply(three.state, [probe_set(1048576, 16384, "=GRID(2,1,5)")])?
+    assert probe_value(four.state, 1048576, 16384, .Error("#SPILL!")) && four.state.spills.len() == 1
+}
+
+test "reject malformed snapshots before read, apply, transition, integrity or fork" {
+    let valid = probe_apply(probe_init()?, [
+        probe_set(1, 1, "=GRID(2,2,BLANK)"), probe_set(1, 3, "=GRID(2,1,5)")
+    ])?
+    let broken = valid.state.clone()
+    broken.schema = 2
+    assert (try store_validate(Probe {}, broken)) is .Err(.UnsupportedVersion)
+    broken = valid.state.clone()
+    broken.engine = "mayotray.sheet/2"
+    assert (try store_fork(Probe {}, broken)) is .Err(.EngineMismatch)
+    broken = valid.state.clone()
+    broken.ctx.seed = std.u64.MAX
+    assert (try store_validate(Probe {}, broken)) is .Err(.InvalidContext)
+    let bad_ctx = probe_ctx()
+    bad_ctx.time_zone = "local"
+    assert (try store_apply(Probe {}, valid.state, 1, bad_ctx, [])) is .Err(.InvalidContext)
+    bad_ctx = probe_ctx()
+    bad_ctx.tz_version = "latest"
+    assert (try store_init(Probe {}, [], bad_ctx)) is .Err(.InvalidContext)
+    broken = valid.state.clone()
+    broken.cells[1] = valid.state.cells[0].clone()
+    assert (try store_integrity(Probe {}, broken)) is .Err(.InvalidRequest)
+    broken = valid.state.clone()
+    broken.cells.reverse()
+    assert (try store_read(Probe {}, broken, probe_addr(1, 1), 1, 1)) is .Err(.InvalidRequest)
+    broken = valid.state.clone()
+    broken.cells[1].input = .Some("authored")
+    assert (try probe_apply(broken, [])) is .Err(.InvalidRequest)
+    broken = valid.state.clone()
+    broken.cells[1].anchor = .Some(probe_addr(1, 3))
+    assert (try store_transition(Probe {}, valid.state, 1, probe_ctx(), broken)) is .Err(.InvalidRequest)
+    broken = valid.state.clone()
+    broken.cells[0].kind = .Literal
+    assert (try store_validate(Probe {}, broken)) is .Err(.InvalidRequest)
+    broken = valid.state.clone()
+    broken.cells[0].input = .Some("=NOW()")
+    assert (try store_validate(Probe {}, broken)) is .Err(.CapabilityNotInstalled { .. })
+    broken = valid.state.clone()
+    broken.cells.truncate(5)
+    assert (try store_validate(Probe {}, broken)) is .Err(.InvalidRequest)
+    broken = valid.state.clone()
+    broken.spills.truncate(1)
+    assert (try store_validate(Probe {}, broken)) is .Err(.InvalidRequest)
+    broken = valid.state.clone()
+    broken.spills[0].width = 3
+    assert (try store_validate(Probe {}, broken)) is .Err(.InvalidRequest)
+    broken = valid.state.clone()
+    broken.spills[1].height = std.u32.MAX
+    assert (try store_validate(Probe {}, broken)) is .Err(.InvalidRequest)
+    broken = valid.state.clone()
+    broken.spills.reverse()
+    assert (try store_validate(Probe {}, broken)) is .Err(.InvalidRequest)
+    broken = valid.state.clone()
+    broken.sheets.push(Sheet { sheet_id: 1, name: "Other" })
+    assert (try store_validate(Probe {}, broken)) is .Err(.InvalidRequest)
+}

@@ -1,0 +1,284 @@
+namespace mayotray.ledger
+
+pub fn init() -> Snapshot {
+    Snapshot { accounts: [], closes: [], engine: ENGINE, entries: [], schema: SCHEMA, tx: "0" }
+}
+
+priv struct Index {
+    accounts: Map<str, u64> = []
+    entries: Map<str, u64> = []
+    reversed_by: Map<str, str> = []
+    turnover: Map<str, i64> = []
+}
+
+priv fn unsigned(text: str) -> u64 fails { Refusal } {
+    let n = std.num.parse_u64(text) catch { _ => fail .InvalidRequest }
+    if "$n" != text { fail .InvalidRequest }
+    n
+}
+
+priv fn check_date(date: str) fails { Refusal } {
+    if (try std.time.parse_date(date)).is_err() { fail .InvalidDate }
+}
+
+priv fn check_size(state: Snapshot) fails { Refusal } {
+    let empty: [u8; 0] = []
+    let size: u64 = 0
+    std.Json.to_json(state, mut empty, mut size)
+    if size > SNAPSHOT_LIMIT { fail .LimitExceeded }
+}
+
+priv fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 || id.starts_with(".") || id.ends_with(".") || id.contains("..") {
+        return false
+    }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c is '.' | '-' | '_') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn account_index(index: Index, id: str) -> u64 fails { Refusal } {
+    index.accounts.get(id) catch { _ => fail .UnknownAccount }
+}
+
+priv fn register(mut index: Index, state: Snapshot, account: Account, position: u64) fails { Refusal } {
+    if !valid_id(account.id) || account.currency.len() != 3 { fail .InvalidAccount }
+    for i in 0..3 {
+        let c = account.currency.byte(i)
+        if c < 'A' || c > 'Z' { fail .InvalidAccount }
+    }
+    if index.accounts.contains(account.id) { fail .DuplicateAccount }
+    if account.archived_at is .Some(n) && n > state.entries.len() { fail .InvalidAccount }
+    let end: u64 = 0
+    for i in 0..account.id.len() {
+        if account.id.byte(i) == '.' { end = i }
+    }
+    if end > 0 {
+        let parent = state.accounts[account_index(index, account.id[0..end])?]
+        if parent.kind != account.kind { fail .InvalidAccount }
+        if parent.currency != account.currency { fail .CurrencyMismatch }
+    }
+    index.accounts.insert(account.id.clone(), position)
+}
+
+priv fn reversal(original: Entry, id: str, date: str) -> Entry fails { Refusal } {
+    if date < original.date { fail .InvalidReversal }
+    let lines = original.lines.clone()
+    for line in mut lines {
+        line.side = if line.side == .Debit { .Credit } else { .Debit }
+    }
+    Entry {
+        id: id.clone(), date: date.clone(), reverses: .Some(original.id.clone()),
+        lines, rate: original.rate.clone()
+    }
+}
+
+priv fn original_index(index: Index, id: str) -> u64 fails { Refusal } {
+    if index.reversed_by.contains(id) { fail .AlreadyReversed }
+    index.entries.get(id) catch { _ => fail .UnknownEntry }
+}
+
+priv fn add_positive(a: i64, b: i64) -> i64 fails { Refusal } {
+    if a > std.i64.MAX - b { fail .LimitExceeded }
+    a + b
+}
+
+@derive(Copy)
+priv struct Sides { debit: i64 = 0, credit: i64 = 0 }
+
+priv fn admit(
+    mut index: Index, state: Snapshot, entry: Entry, position: u64, closes: u64
+) fails { Refusal } {
+    if !valid_id(entry.id) { fail .InvalidRequest }
+    if index.entries.contains(entry.id) { fail .DuplicateEntry }
+    check_date(entry.date)?
+    if closes > 0 && entry.date <= state.closes[closes - 1].through { fail .PeriodClosed }
+    if entry.lines.len() > MAX_LINES { fail .LimitExceeded }
+    if entry.lines.len() < 2 { fail .UnbalancedEntry }
+    if entry.reverses is .Some(id) {
+        let original = state.entries[original_index(index, id)?]
+        if entry != reversal(original, entry.id, entry.date)? { fail .InvalidReversal }
+        index.reversed_by.insert(id.clone(), entry.id.clone())
+    }
+    let totals: Map<str, Sides> = []
+    for line in entry.lines {
+        let account = state.accounts[account_index(index, line.account_id)?]
+        if entry.reverses.is_none() && account.archived_at is .Some(n) && position >= n { fail .ArchivedAccount }
+        if account.currency != line.currency { fail .CurrencyMismatch }
+        let amount = line.amount.value
+        if amount <= 0 { fail .InvalidAmount }
+        let sides = totals.lookup(line.currency) ?? Sides {}
+        match line.side {
+            .Debit => sides.debit = add_positive(sides.debit, amount)?
+            .Credit => sides.credit = add_positive(sides.credit, amount)?
+        }
+        totals.insert(line.currency.clone(), sides)
+    }
+    for currency in totals.keys_view() {
+        let sides = totals.get(currency) catch { _ => fail .InvalidRequest }
+        if sides.debit != sides.credit { fail .UnbalancedEntry }
+        let prior = index.turnover.lookup(currency) ?? 0
+        index.turnover.insert(currency.clone(), add_positive(prior, sides.debit)?)
+    }
+    if entry.rate is .Some(rate) {
+        if rate.base == rate.quote || rate.denominator.value <= 0 || rate.numerator.value <= 0 || totals.len() != 2 {
+            fail .InvalidRate
+        }
+        let base = totals.get(rate.base) catch { _ => fail .InvalidRate }
+        let quote = totals.get(rate.quote) catch { _ => fail .InvalidRate }
+        let left = base.debit.to_u64().mul_wide(rate.numerator.value.to_u64())
+        let right = quote.debit.to_u64().mul_wide(rate.denominator.value.to_u64())
+        if left.hi != right.hi || left.lo != right.lo { fail .InvalidRate }
+    } else if totals.len() != 1 { fail .InvalidRate }
+    index.entries.insert(entry.id.clone(), position)
+}
+
+priv fn check_close(state: Snapshot, close: Close, i: u64) fails { Refusal } {
+    check_date(close.through)?
+    if close.position > state.entries.len() { fail .InvalidRequest }
+    if i > 0 {
+        let previous = state.closes[i - 1]
+        if close.position < previous.position { fail .InvalidRequest }
+        if close.through <= previous.through { fail .PeriodClosed }
+    }
+}
+
+priv fn open_state(state: Snapshot) -> Index fails { Refusal } {
+    if state.schema != SCHEMA { fail .UnsupportedVersion }
+    if state.engine != ENGINE { fail .EngineMismatch }
+    let _ = unsigned(state.tx)?
+    if state.accounts.len() > MAX_ACCOUNTS || state.entries.len() > MAX_ENTRIES || state.closes.len() > MAX_CLOSES {
+        fail .LimitExceeded
+    }
+    check_size(state)?
+    let index = Index {}
+    for i in 0..state.accounts.len() {
+        if i > 0 && state.accounts[i - 1].id >= state.accounts[i].id { fail .InvalidAccount }
+        register(mut index, state, state.accounts[i], i)?
+    }
+    for i in 0..state.closes.len() { check_close(state, state.closes[i], i)? }
+    let closes: u64 = 0
+    for i in 0..state.entries.len() {
+        while closes < state.closes.len() && state.closes[closes].position <= i { closes += 1 }
+        admit(mut index, state, state.entries[i], i, closes)?
+    }
+    index
+}
+
+pub fn validate(state: Snapshot) -> u64 fails { Refusal } {
+    let _ = open_state(state)?
+    unsigned(state.tx)?
+}
+
+pub fn fork(state: Snapshot) -> Snapshot fails { Refusal } {
+    let _ = validate(state)?
+    let branch = state.clone()
+    branch.tx = "0"
+    branch
+}
+
+priv struct Stage {
+    state: Snapshot
+    index: Index
+    inputs: Set<str> = []
+    dependents: Set<str> = []
+}
+
+priv fn invalidate(mut stage: Stage, account: Account) {
+    let _ = stage.dependents.insert("balance/${account.id}")
+    let _ = stage.dependents.insert("trialBalance")
+    let _ = stage.dependents.insert("balanceSheet")
+    if account.kind is .Income | .Expense { let _ = stage.dependents.insert("incomeStatement") }
+}
+
+priv fn append(mut stage: Stage, move entry: Entry) fails { Refusal } {
+    let count = stage.state.entries.len()
+    if count >= MAX_ENTRIES { fail .LimitExceeded }
+    admit(mut stage.index, stage.state, entry, count, stage.state.closes.len())?
+    let _ = stage.inputs.insert("entry/${entry.id}")
+    if entry.reverses is .Some(id) { let _ = stage.dependents.insert("reversedBy/$id") }
+    for line in entry.lines {
+        let i = account_index(stage.index, line.account_id)?
+        let account = stage.state.accounts[i].clone()
+        invalidate(mut stage, account)
+    }
+    stage.state.entries.push(move entry)
+}
+
+priv fn stage_edit(mut stage: Stage, edit: Edit) fails { Refusal } {
+    match edit {
+        .CreateAccount { id, kind, currency } => {
+            let count = stage.state.accounts.len()
+            if count >= MAX_ACCOUNTS { fail .LimitExceeded }
+            let account = Account { id: id.clone(), kind, currency: currency.clone() }
+            register(mut stage.index, stage.state, account, count)?
+            let _ = stage.inputs.insert("account/$id")
+            invalidate(mut stage, account)
+            stage.state.accounts.push(move account)
+        }
+        .ArchiveAccount { account_id } => {
+            let i = account_index(stage.index, account_id)?
+            if stage.state.accounts[i].archived_at.is_some() { fail .ArchivedAccount }
+            stage.state.accounts[i].archived_at = .Some(stage.state.entries.len())
+            let _ = stage.inputs.insert("account/$account_id")
+            let _ = stage.dependents.insert("balance/$account_id")
+        }
+        .Post { id, date, lines, rate } => {
+            if lines.len() > MAX_LINES { fail .LimitExceeded }
+            append(mut stage, Entry { id: id.clone(), date: date.clone(), lines: lines.clone(), rate: rate.clone() })?
+        }
+        .Reverse { id, date, entry_id } => {
+            check_date(date)?
+            let i = original_index(stage.index, entry_id)?
+            let entry = reversal(stage.state.entries[i], id, date)?
+            append(mut stage, move entry)?
+        }
+        .ClosePeriod { through } => {
+            let count = stage.state.closes.len()
+            if count >= MAX_CLOSES { fail .LimitExceeded }
+            let close = Close { position: stage.state.entries.len(), through: through.clone() }
+            check_close(stage.state, close, count)?
+            stage.state.closes.push(move close)
+            let _ = stage.inputs.insert("closedThrough")
+        }
+    }
+}
+
+priv fn changes(keys: Set<str>) -> Vec<Change> {
+    let ordered = keys.items()
+    ordered.sort()
+    let list: Vec<Change> = []
+    for key in move ordered {
+        list.push(Change { element: Element { named: Named { key, r#namespace: "mayotray.ledger" } } })
+    }
+    list
+}
+
+priv fn batch(state: Snapshot, base_tx: u64, edits: Vec<Edit>, mut at: Option<u64>) -> Mutation fails { Refusal } {
+    if edits.len() > MAX_EDITS { fail .LimitExceeded }
+    let index = open_state(state)?
+    if state.tx != "$base_tx" { fail .Conflict }
+    if base_tx == std.u64.MAX { fail .LimitExceeded }
+    let stage = Stage { state: state.clone(), index }
+    for i in 0..edits.len() {
+        at = .Some(i)
+        stage_edit(mut stage, edits[i])?
+    }
+    stage.state.accounts.sort_by { a, b => std.text.cmp(a.id, b.id) }
+    stage.state.tx = "${base_tx + 1}"
+    check_size(stage.state)?
+    let diff = MutationDiff {
+        base_tx: state.tx.clone(), changed_inputs: changes(stage.inputs),
+        recomputed_dependents: changes(stage.dependents), tx: stage.state.tx.clone(), v: mayotray.abi.VERSION
+    }
+    Mutation { state: stage.state, diff }
+}
+
+pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Mutation fails { Refusal } {
+    let at: Option<u64> = .None
+    batch(state, base_tx, edits, mut at)?
+}

@@ -1,0 +1,362 @@
+namespace mayotray.sheet.xlsx
+
+priv fn fixture(data: str, settings: str) -> zip.Archive fails { zip.Error } {
+    let archive = zip.Archive.new()
+    archive.put("[Content_Types].xml", "<Types xmlns=\"$TYPES\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"$MIME.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/custom.xml\" ContentType=\"$MIME.worksheet+xml\"/></Types>", .Stored)?
+    archive.put("_rels/.rels", "<Relationships xmlns=\"$PKG_REL\"><Relationship Type=\"$REL/officeDocument\" Id=\"book\" Target=\"/xl/workbook.xml\"/></Relationships>", .Stored)?
+    archive.put("xl/_rels/workbook.xml.rels", "<Relationships xmlns=\"$PKG_REL\"><Relationship Type=\"$REL/worksheet\" Id=\"tab7\" Target=\"/xl/worksheets/custom.xml\"/></Relationships>", .Stored)?
+    archive.put("xl/workbook.xml", "<x:workbook xmlns:x=\"$MAIN\"><x:sheets><x:sheet xmlns:p=\"$REL\" p:id=\"tab7\" sheetId=\"4294967295\" name=\"S&amp;T\"/></x:sheets>$settings</x:workbook>", .Stored)?
+    archive.put("xl/worksheets/custom.xml", "<worksheet xmlns=\"$MAIN\"><sheetData><row r=\"1\">$data</row></sheetData></worksheet>", .Stored)?
+    archive
+}
+
+priv fn decode_fixture(data: str) -> mayotray.sheet.Snapshot fails { XlsxError, zip.Error } {
+    import_xlsx(fixture(data, "")?.to_bytes(), context())?
+}
+
+test "external workbook resolves arbitrary IDs, absolute targets, rich strings, CDATA and inline whitespace" {
+    let book = decode_fixture("""
+        <c r="B1" t="inlineStr"><is><t xml:space="preserve">  αβγ &amp; &#x1F600;&#10; </t></is></c>
+        <c r="A1" t="str"><v>O&apos;Brien &lt;&gt; &quot;</v></c>
+        <c r="C1" t="inlineStr"><is><r><t>one</t></r><r><t><![CDATA[ <&> ]]></t></r><rPh><t>skip</t></rPh><r><t>two</t></r></is></c>
+        <c t="b"><v>1</v></c><c><v>0</v></c><c/><c r="G1" t="str"><v/></c>
+    """)?
+    assert book.sheets[0].name == "S&T" && book.sheets[0].sheet_id == std.u32.MAX
+    assert book.ctx == context() && book.tx == 0 && book.calc_tx == 0
+    assert book.cells.len() == 6
+    assert book.cells[0].input == .Some("O'Brien <> \"")
+    assert book.cells[1].input == .Some("  αβγ & 😀\n ")
+    assert book.cells[2].input == .Some("one <&> two")
+    assert book.cells[3].col == 4 && book.cells[3].value is .Bool(true)
+    assert same_value(book.cells[4].value, .Number(0.0))
+    assert book.cells[5].col == 7 && book.cells[5].value is .Text("")
+    round_trip(book)?
+}
+
+test "external string cells cannot become formulas, numbers, errors or booleans on replay" {
+    let book = decode_fixture("""
+        <c t="str"><v>=1+2</v></c><c t="inlineStr"><is><t>+A2</t></is></c>
+        <c t="str"><v>001</v></c><c t="str"><v>#REF!</v></c><c t="str"><v>TRUE</v></c>
+        <c t="str"><v>'single</v></c><c t="str"><v>ordinary</v></c>
+    """)?
+    let inputs: Vec<str> = ["'=1+2", "'+A2", "'001", "'#REF!", "'TRUE", "''single", "ordinary"]
+    for i in 0..inputs.len() {
+        let c = book.cells[i]
+        assert c.kind is .Literal && c.input == .Some(inputs[i].clone())
+        assert c.value is .Text(_)
+    }
+    round_trip(book)?
+}
+
+test "an omitted row index follows an explicit first cell in a sparse sheet" {
+    let archive = fixture("", "")?
+    archive.put("xl/worksheets/custom.xml", "<worksheet xmlns=\"$MAIN\"><sheetData><row><c r=\"XFD1048576\"><v>-0</v></c></row></sheetData></worksheet>", .Deflated)?
+    let book = import_xlsx(archive.to_bytes(), context())?
+    assert book.cells.len() == 1
+    assert book.cells[0].row == 1048576 && book.cells[0].col == 16384
+    assert book.cells[0].input == .Some("-0")
+    round_trip(book)?
+}
+
+test "missing and stale caches are flagged by address, not mistaken for zero or empty strings" {
+    let archive = fixture("""
+        <c r="A1"><f>SUM(B1:C1)</f></c>
+        <c r="B1"><f ca="1">2+2</f><v>99</v></c>
+        <c r="C1"><f>3-3</f><v>0</v></c>
+        <c r="D1" t="str"><f>""</f><v></v></c>
+        <c r="E1"><f>42</f><v/></c>
+    """, "")?
+    let imported = import_xlsx_with_status(archive.to_bytes(), context())?
+    assert imported.missing_caches.len() == 2
+    assert imported.missing_caches[0].col == 1 && imported.missing_caches[1].col == 5
+    assert imported.stale_caches.len() == 1 && imported.stale_caches[0].col == 2
+    let cells = imported.snapshot.cells
+    assert cells[0].input == .Some("=SUM(B1:C1)") && cells[0].value is .Blank
+    assert cells[1].input == .Some("=2+2") && cells[1].value is .Blank
+    assert same_value(cells[2].value, .Number(0.0))
+    assert cells[3].value is .Text("")
+    let stale = fixture("<c><f>1+1</f><v>7</v></c>", "<x:calcPr fullCalcOnLoad=\"true\"/>")?
+    let pending = import_xlsx_with_status(stale.to_bytes(), context())?
+    assert pending.stale_caches.len() == 1 && pending.snapshot.cells[0].value is .Blank
+}
+
+test "sparse array children are restored after parsing, never authored" {
+    let book = decode_fixture("<c r=\"B1\"><v>2</v></c><c r=\"A1\"><f t=\"array\" ref=\"A1:B2\">{1,2;3,4}</f><v>1</v></c>")?
+    assert book.spills.len() == 1 && book.cells.len() == 4
+    assert book.cells[0].kind is .Formula && book.cells[0].input == .Some("={1,2;3,4}")
+    assert same_value(book.cells[1].value, .Number(2.0))
+    assert book.cells[2].value is .Blank && book.cells[3].value is .Blank
+    for i in 1..4 {
+        assert book.cells[i].kind is .Spill && book.cells[i].input.is_none()
+        assert book.cells[i].anchor == .Some(cell_addr(book.cells[0]))
+    }
+    round_trip(book)?
+}
+
+test "import refuses duplicate and ASCII case-colliding paths before decoding parts" {
+    let archive = fixture("", "")?
+    archive.put("XL/workbook.xml", "ignored", .Stored)?
+    let bytes = archive.to_bytes()
+    assert (try import_xlsx(bytes, context())) is .Err(.InvalidPath)
+    for i in 0..bytes.len() - 15 {
+        if std.bytes.starts_with(bytes[i..bytes.len()], "XL/workbook.xml") {
+            bytes[i] = 'x'
+            bytes[i + 1] = 'l'
+        }
+    }
+    assert (try import_xlsx(bytes, context())) is .Err(.InvalidPath)
+}
+
+test "import refuses non-XML processing instructions" {
+    let archive = fixture("<?xml-stylesheet href=\"external\"?>", "")?
+    assert (try import_xlsx(archive.to_bytes(), context())) is .Err(.Unsupported)
+}
+
+test "import rejects noncanonical sheet snapshots including mismatched transaction pins" {
+    let book = sample()
+    book.tx = 9
+    let mismatched = export_xlsx(book)?
+    assert (try import_xlsx_with_status(mismatched, context())) is .Err(.InvalidWorkbook)
+    let names = r#"<x:definedNames><x:definedName name="A1">42</x:definedName></x:definedNames>"#
+    let archive = fixture("", names)?
+    assert (try import_xlsx_with_status(archive.to_bytes(), context())) is .Err(.InvalidWorkbook)
+    let error_cell = fixture(r#"<c t="e"><v>#FOO</v></c>"#, "")?
+    assert (try import_xlsx(error_cell.to_bytes(), context())) is .Err(.InvalidWorkbook)
+}
+
+test "XLSX admission accepts full-tier formulas without evaluating the cache" {
+    let book = decode_fixture("<c><f>OFFSET(B1,0,0)</f><v>7</v></c>")?
+    assert mayotray.sheet.validate(book, "tier3_full")? == 0
+    assert book.cells[0].input == .Some("=OFFSET(B1,0,0)")
+    assert same_value(book.cells[0].value, .Number(7.0))
+}
+
+test "import caps the canonical snapshot even when ZIP and XML sizes fit" {
+    let text = std.text.repeat("a", 32767)
+    let cells = std.text.repeat("<c t=\"str\"><v>$text</v></c>", 33)
+    let archive = fixture(cells, "")?
+    assert (try import_xlsx(archive.to_bytes(), context())) is .Err(.LimitExceeded)
+}
+
+test "ZIP magic, truncation, CRC even on ignored members, paths and missing parts fail closed" {
+    let archive = fixture("", "")?
+    let bytes = archive.to_bytes()
+    assert (try import_xlsx(b"", context())) is .Err(.InvalidZip)
+    assert (try import_xlsx(b"not a zip", context())) is .Err(.InvalidZip)
+    assert (try import_xlsx(bytes[0..bytes.len() - 1], context())) is .Err(.InvalidZip)
+    let paths: Vec<str> = ["../etc", "xl/../data", "/xl/file", "C:/file", "xl\\..\\a", "%2e%2e/data"]
+    for path in paths {
+        archive.put(path, b"payload", .Stored)?
+        assert (try import_xlsx(archive.to_bytes(), context())) is .Err(.InvalidPath)
+        assert archive.remove(path)
+    }
+    archive.put_entry(zip.Entry {
+        path: "unused.bin", method: .Stored, crc32: 0, uncompressed_size: 1, raw_compressed: [1]
+    })?
+    assert (try import_xlsx(archive.to_bytes(), context())) is .Err(.InvalidZip)
+    let parts: Vec<str> = ["xl/workbook.xml", "[Content_Types].xml", "_rels/.rels", "xl/_rels/workbook.xml.rels", "xl/worksheets/custom.xml"]
+    for part in parts {
+        let broken = fixture("", "")?
+        assert broken.remove(part)
+        assert (try import_xlsx(broken.to_bytes(), context())) is .Err(.MissingPart)
+    }
+}
+
+test "ZIP expansion and materialized cell limits apply before allocating a grid" {
+    let archive = fixture("", "")?
+    let zeros: Vec<u8> = Vec.filled(MAX_PART + 1, 0)
+    archive.put("bomb", zeros, .Deflated)?
+    let compressed = archive.to_bytes()
+    assert compressed.len() < 100000
+    assert (try import_xlsx(compressed, context())) is .Err(.LimitExceeded)
+    let huge = fixture("<c><f t=\"array\" ref=\"A1:XFD1048576\">1</f><v>1</v></c>", "")?
+    assert (try import_xlsx(huge.to_bytes(), context())) is .Err(.LimitExceeded)
+}
+
+test "ZIP budgets admit exact limits and count all decoded members" {
+    let archive = zip.Archive.new()
+    archive.put("xl/first.txt", "first", .Deflated)?
+    archive.put("xl/second.txt", "notes", .Stored)?
+    archive.put("xl/unused/", b"", .Deflated)?
+    let bytes = archive.to_bytes()
+    let opts = zip.Options {
+        max_archive_bytes: bytes.len(), max_entries: 3, max_entry_bytes: 5,
+        max_inflate_bytes: 5, max_inflated_bytes: 10
+    }
+    let files = read_archive(bytes, opts)?
+    assert files.len() == 2
+    let first = files.get("xl/first.txt")?
+    let second = files.get("xl/second.txt")?
+    assert std.bytes.eq(first, "first")
+    assert std.bytes.eq(second, "notes")
+
+    opts.max_archive_bytes -= 1
+    assert (try read_archive(bytes, opts)) is .Err(.LimitExceeded)
+    opts.max_archive_bytes += 1
+    opts.max_entries -= 1
+    assert (try read_archive(bytes, opts)) is .Err(.LimitExceeded)
+    opts.max_entries += 1
+    opts.max_entry_bytes -= 1
+    assert (try read_archive(bytes, opts)) is .Err(.LimitExceeded)
+    opts.max_entry_bytes += 1
+    opts.max_inflate_bytes -= 1
+    assert (try read_archive(bytes, opts)) is .Err(.LimitExceeded)
+    opts.max_inflate_bytes += 1
+    opts.max_inflated_bytes -= 1
+    assert (try read_archive(bytes, opts)) is .Err(.LimitExceeded)
+}
+
+test "ZIP directory markers are not parts and relationship paths are validated before resolution" {
+    let archive = fixture("", "")?
+    archive.put("xl/worksheets/", b"", .Stored)?
+    assert import_xlsx(archive.to_bytes(), context())?.sheets.len() == 1
+    archive.put("xl/worksheets/", "notes", .Stored)?
+    assert (try import_xlsx(archive.to_bytes(), context())) is .Err(.InvalidPath)
+    assert archive.remove("xl/worksheets/")
+
+    let path = "worksheets/custom.xml"
+    let rel_type = "$REL/worksheet"
+    let rel_part = "xl/_rels/workbook.xml.rels"
+    archive.put(rel_part, "<Relationships xmlns=\"$PKG_REL\"><Relationship Type=\"$rel_type\" Id=\"tab7\" Target=\"$path\"/></Relationships>", .Stored)?
+    assert import_xlsx(archive.to_bytes(), context())?.sheets.len() == 1
+    let targets: Vec<str> = ["", "worksheets/", "xl//other.xml", "/xl/./data.xml", "worksheets/data&#9;.xml"]
+    for value in targets {
+        archive.put(rel_part, "<Relationships xmlns=\"$PKG_REL\"><Relationship Type=\"$rel_type\" Id=\"tab7\" Target=\"$value\"/></Relationships>", .Stored)?
+        assert (try import_xlsx(archive.to_bytes(), context())) is .Err(.InvalidPath)
+    }
+    archive.put(rel_part, "<Relationships xmlns=\"$PKG_REL\"><Relationship Type=\"$rel_type\" Id=\"tab7\" Target=\"$path\" TargetMode=\"External\"/></Relationships>", .Stored)?
+    assert (try import_xlsx(archive.to_bytes(), context())) is .Err(.InvalidPath)
+    archive.put("[Content_Types].xml", "<Types xmlns=\"$TYPES\"><Override PartName=\"/xl/./workbook.xml\" ContentType=\"$MIME.sheet.main+xml\"/></Types>", .Stored)?
+    assert (try import_xlsx(archive.to_bytes(), context())) is .Err(.InvalidPath)
+}
+
+test "physical cell cap counts blank cells and does not trust sparse output size" {
+    let archive = fixture("", "")?
+    let row = "<row>"
+    for _ in 0..1000 { row.push("<c/>") }
+    row.push("</row>")
+    let sheet = "<worksheet xmlns=\"$MAIN\"><sheetData>"
+    for _ in 0..100 { sheet.push(row) }
+    sheet.push("<row><c/></row></sheetData></worksheet>")
+    archive.put("xl/worksheets/custom.xml", sheet, .Deflated)?
+    assert (try import_xlsx(archive.to_bytes(), context())) is .Err(.LimitExceeded)
+}
+
+test "malformed markup, invalid entities, doctypes, multiple roots and deep nesting fail" {
+    let archive = fixture("", "")?
+    let bad: Vec<str> = [
+        "<worksheet xmlns=\"$MAIN\"><sheetData></worksheet>",
+        "<worksheet xmlns=\"$MAIN\"><sheetData>",
+        "<worksheet xmlns=\"$MAIN\"><sheetData/></worksheet><a/>",
+        "<!DOCTYPE worksheet><worksheet xmlns=\"$MAIN\"><sheetData/></worksheet>",
+        "<worksheet xmlns=\"$MAIN\"><sheetData a=\"&undefined;\"/></worksheet>",
+        "<worksheet xmlns=\"$MAIN\"><sheetData>&#xD800;</sheetData></worksheet>",
+        "<worksheet xmlns=\"$MAIN\"><sheetData>&#0;</sheetData></worksheet>",
+        "<worksheet xmlns=\"$MAIN\"><sheetData attr=\"1\" attr=\"2\"/></worksheet>",
+        "<worksheet xmlns=\"$MAIN\"><sheetData unknown:attr=\"1\"/></worksheet>",
+        "<?xml bad?><worksheet xmlns=\"$MAIN\"><sheetData/></worksheet>",
+        "<worksheet xmlns=\"$MAIN\"><sheetData>\x01</sheetData></worksheet>",
+        "<worksheet xmlns=\"wrong\"><sheetData/></worksheet>"
+    ]
+    for xml_text in bad {
+        archive.put("xl/worksheets/custom.xml", xml_text, .Stored)?
+        assert (try import_xlsx(archive.to_bytes(), context())) is .Err(.InvalidXml)
+    }
+    let deep = "<worksheet xmlns=\"$MAIN\">"
+    for _ in 0..64 { deep.push("<tag>") }
+    archive.put("xl/worksheets/custom.xml", deep, .Stored)?
+    assert (try import_xlsx(archive.to_bytes(), context())) is .Err(.LimitExceeded)
+}
+
+test "XML accepts exact depth and attribute limits" {
+    let depth = "<root xmlns=\"$MAIN\">"
+    for _ in 1..MAX_XML_DEPTH { depth.push("<group>") }
+    let end = ""
+    for _ in 1..MAX_XML_DEPTH { end.push("</group>") }
+    let at_depth = "$depth$end</root>"
+    assert document(at_depth, "root", MAIN)?.nodes.len() == MAX_XML_DEPTH
+    let past_depth = "$depth<group/>$end</root>"
+    assert (try document(past_depth, "root", MAIN)) is .Err(.LimitExceeded)
+
+    let attrs = "<root xmlns=\"$MAIN\""
+    for i in 1..MAX_XML_ATTRIBUTES { attrs.push(" attr$i=\"x\"") }
+    let at_attrs = "$attrs/>"
+    assert document(at_attrs, "root", MAIN)?.nodes.len() == 1
+    let past_attrs = "$attrs more=\"x\"/>"
+    assert (try document(past_attrs, "root", MAIN)) is .Err(.LimitExceeded)
+}
+
+test "XML bounds coalesced text across separate tokens" {
+    let data: Vec<u8> = Vec.filled(MAX_XML_TOKEN / 2, 'x')
+    let half = std.text.from_utf8_slice(data)?
+    let exact = "<root xmlns=\"$MAIN\">$half<![CDATA[$half]]></root>"
+    assert only_text(document(exact, "root", MAIN)?, 0)?.len() == MAX_XML_TOKEN
+    let past = "<root xmlns=\"$MAIN\">$half<![CDATA[$half]]>x</root>"
+    assert (try document(past, "root", MAIN)) is .Err(.LimitExceeded)
+}
+
+test "XML validates bounded character references and decodes them once" {
+    let zeros = ""
+    for _ in 0..MAX_XML_REFERENCE - 5 { zeros.push("0") }
+    let text = "<root xmlns=\"$MAIN\" name=\"&amp;lt;\">&#${zeros}65;&lt;&#x1F600;</root>"
+    let doc = document(text, "root", MAIN)?
+    assert only_text(doc, 0)? == "A<😀"
+    assert required(doc, 0, "name")? == "&lt;"
+    let long = "<root xmlns=\"$MAIN\">&#0${zeros}65;</root>"
+    assert (try document(long, "root", MAIN)) is .Err(.LimitExceeded)
+}
+
+test "XML declarations and standard namespace bindings are validated" {
+    let valid = "<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"no\"?><p:root xmlns:p=\"$MAIN\"><metadata xml:space=\"preserve\"/></p:root>"
+    let doc = document(valid, "root", MAIN)?
+    assert doc.nodes.len() == 2 && !doc.nodes[1].relevant
+    let wrong = "<root xmlns=\"$MAIN\" xmlns:xml=\"$MAIN\"/>"
+    assert (try document(wrong, "root", MAIN)) is .Err(.InvalidXml)
+    let invalid = "<?xml version=\"1.0\" standalone=\"true\"?><root xmlns=\"$MAIN\"/>"
+    assert (try document(invalid, "root", MAIN)) is .Err(.InvalidXml)
+}
+
+test "bad references, indices, cached types, duplicated cells and invalid arrays fail" {
+    let refs: Vec<str> = ["XFE1", "A0", "A1048577", "XFD2", "not-a-ref"]
+    for reference in refs {
+        let zip_data = fixture("<c r=\"$reference\"><v>1</v></c>", "")?.to_bytes()
+        assert (try import_xlsx(zip_data, context())) is .Err(.InvalidReference)
+    }
+    let book = sample()
+    book.cells.push(authored(1, "ok", .Text("ok")))
+    let archive = zip.Archive.from_bytes(export_xlsx(book)?)?
+    let indices: Vec<str> = ["", "1", "-1", "18446744073709551616", "no"]
+    for index in indices {
+        archive.put("xl/worksheets/sheet1.xml", "<worksheet xmlns=\"$MAIN\"><sheetData><row><c t=\"s\"><v>$index</v></c></row></sheetData></worksheet>", .Stored)?
+        assert (try import_xlsx(archive.to_bytes(), context())) is .Err(.InvalidSharedString)
+    }
+    let bad: Vec<str> = [
+        "<c><v>NaN</v></c>", "<c><v>1e9999</v></c>", "<c t=\"b\"><v>2</v></c>",
+        "<c r=\"A1\"/><c r=\"A1\"/>", "<c><v>1</v><v>2</v></c>",
+        "<c><f t=\"array\" ref=\"B1:C2\">1</f></c>",
+        "<c><f t=\"array\" ref=\"A1:B1\">1</f></c><c><f>2</f></c>",
+        "<c><f t=\"array\" ref=\"A1:C2\">1</f></c><c><f t=\"array\" ref=\"B1:B2\">2</f></c>"
+    ]
+    for data in bad {
+        let bytes = fixture(data, "")?.to_bytes()
+        assert (try import_xlsx(bytes, context())).is_err()
+    }
+}
+
+test "duplicate or invalid sheet names, sheet IDs, and escaping relationship targets are refused" {
+    let archive = fixture("", "")?
+    let names: Vec<str> = ["", "Bad/Name", "12345678901234567890123456789012", "Bad[Name]", "'Bad"]
+    for name in names {
+        archive.put("xl/workbook.xml", "<workbook xmlns=\"$MAIN\" xmlns:r=\"$REL\"><sheets><sheet r:id=\"tab7\" name=\"$name\" sheetId=\"1\"/></sheets></workbook>", .Stored)?
+        assert (try import_xlsx(archive.to_bytes(), context())) is .Err(.InvalidSheet)
+    }
+    let book = sample()
+    book.sheets.push(mayotray.sheet.Sheet { sheet_id: 2, name: "other" })
+    let dupe = zip.Archive.from_bytes(export_xlsx(book)?)?
+    dupe.put("xl/workbook.xml", "<workbook xmlns=\"$MAIN\" xmlns:r=\"$REL\"><sheets><sheet r:id=\"rId1\" name=\"Data\" sheetId=\"1\"/><sheet r:id=\"rId2\" name=\"dATA\" sheetId=\"2\"/></sheets></workbook>", .Stored)?
+    assert (try import_xlsx(dupe.to_bytes(), context())) is .Err(.InvalidSheet)
+    book.sheets[1].sheet_id = 19
+    assert (try export_xlsx(book)) is .Err(.InvalidSheet)
+    archive.put("xl/_rels/workbook.xml.rels", "<Relationships xmlns=\"$PKG_REL\"><Relationship Type=\"$REL/worksheet\" Id=\"tab7\" Target=\"../data\"/></Relationships>", .Stored)?
+    assert (try import_xlsx(archive.to_bytes(), context())) is .Err(.InvalidPath)
+}

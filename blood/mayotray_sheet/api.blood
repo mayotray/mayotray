@@ -1,0 +1,334 @@
+namespace mayotray.sheet
+
+@derive(Copy, Eq, Show)
+pub struct Mention { pub first: Addr, pub last: Addr }
+
+pub enum Node {
+    Literal(Value)
+    Reference(Mention)
+    Name(str)
+    Local(str)
+    Unary { op: str, operand: u32 }
+    Binary { op: str, left: u32, right: u32 }
+    Call { name: str, args: Vec<u32> }
+    Invoke { callee: u32, args: Vec<u32> }
+    Array { height: u32, width: u32, items: Vec<u32> }
+}
+
+pub struct Plan {
+    pub nodes: Vec<Node>
+    pub root: u32
+    pub mentions: Vec<Mention>
+}
+
+pub enum Output { Scalar(Value), Array { height: u32, width: u32, values: Vec<Value> } }
+pub enum Step { NeedValue(Addr), Done(Output) }
+
+pub fn compile(input: str, catalog: Vec<Sheet>, names: Vec<Name>) -> CompiledPlan fails { Refusal } {
+    compile_formula(input, catalog, names, TIER)?
+}
+
+pub fn start(plan: CompiledPlan, addr: Addr) -> EvalFrame {
+    eval_start(plan, addr)
+}
+
+pub fn next(mut frame: EvalFrame, answer: Option<Value>) -> Step fails { Refusal } {
+    let empty: Vec<Addr> = []
+    advance_eval(installed_functions(), mut frame, answer, [], empty, false, BookInfo {})?
+}
+
+priv struct Linked { tier: str }
+
+impl CellEvaluator<CompiledPlan, EvalFrame> for Linked {
+    fn compile_cell(
+        e: Linked, input: str, _addr: Addr, sheets: Vec<Sheet>, names: Vec<Name>
+    ) -> CellProgram<CompiledPlan> fails { Refusal } {
+        let plan = compile_formula(input, sheets, names, e.tier)?
+        let may_spill = plan.plan.nodes.any({ node =>
+            node is .Array { .. } | .Unary { op: "#", .. } | .Name(_) | .Invoke { .. } |
+                .Call { name: "FILTER" | "UNIQUE" | "SORT" | "SEQUENCE" | "RANDARRAY" | "MUNIT" |
+                    "MAKEARRAY" | "TEXTSPLIT" | "EXPAND" | "HSTACK" | "VSTACK" | "INDIRECT" | "OFFSET" |
+                    "FREQUENCY" | "LINEST" | "LOGEST" | "TRANSPOSE" | "TOCOL" | "TOROW" | "TRIMRANGE", .. }
+        }) || plan.plan.mentions.any({ m => m.first != m.last })
+        let dynamic = plan.plan.nodes.any({ node =>
+            node is .Call { name: "RAND" | "RANDBETWEEN" | "RANDARRAY" | "NOW" | "TODAY" | "INFO" |
+                "INDIRECT" | "OFFSET", .. }
+        })
+        let reads_formulas = plan.plan.nodes.any({ node =>
+            node is .Call { name: "FORMULATEXT" | "ISFORMULA", .. }
+        }) || !plan.names.is_empty()
+        CellProgram { kind: plan.kind, mentions: plan.plan.mentions.clone(), dynamic, may_spill, reads_formulas, plan }
+    }
+
+    fn start_cell(_e: Linked, move plan: CompiledPlan, addr: Addr, ctx: Ctx, calc_tx: u64) -> EvalFrame {
+        let frame = start(plan, addr)
+        frame.ctx = ctx.clone()
+        frame.calc_tx = calc_tx
+        frame
+    }
+
+    fn step_cell(
+        _e: Linked, mut frame: EvalFrame, answer: Option<Value>, spills: Vec<Spill>, occupied: Vec<Addr>
+    ) -> Step fails { Refusal } {
+        advance_eval(installed_functions(), mut frame, answer, spills, occupied, true, BookInfo {})?
+    }
+
+    fn step_in_book(
+        _e: Linked, mut frame: EvalFrame, answer: Option<Value>, spills: Vec<Spill>, occupied: Vec<Addr>, book: BookInfo
+    ) -> Step fails { Refusal } {
+        advance_eval(installed_functions(), mut frame, answer, spills, occupied, true, book)?
+    }
+}
+
+pub fn init(names: Vec<Name>, ctx: Ctx) -> Snapshot fails { Refusal } {
+    store_init(Linked { tier: TIER }, names, ctx)?
+}
+
+pub fn validate(state: Snapshot, tier: str = TIER) -> u64 fails { Refusal } {
+    store_validate(Linked { tier: tier.clone() }, state)?
+}
+
+pub fn apply(state: Snapshot, base_tx: u64, ctx: Ctx, edits: Vec<Edit>) -> Mutation fails { Refusal } {
+    store_apply(Linked { tier: TIER }, state, base_tx, ctx, edits)?
+}
+
+pub fn read(state: Snapshot, addr: Addr, height: u32, width: u32) -> Vec<Vec<Value>> fails { Refusal } {
+    store_read(Linked { tier: TIER }, state, addr, height, width)?
+}
+
+pub fn integrity(state: Snapshot) -> Vec<Vec<Addr>> fails { Refusal } {
+    store_integrity(Linked { tier: TIER }, state)?
+}
+
+pub fn transition(state: Snapshot, base_tx: u64, ctx: Ctx, target: Snapshot) -> Mutation fails { Refusal } {
+    store_transition(Linked { tier: TIER }, state, base_tx, ctx, target)?
+}
+
+pub fn fork(state: Snapshot) -> Snapshot fails { Refusal } {
+    store_fork(Linked { tier: TIER }, state)?
+}
+
+test "the public continuation retains names and local references" {
+    let names: Vec<Name> = [Name { name: "Factor", formula: "=2" }]
+    let plan = compile("=A1*Factor", [Sheet { sheet_id: 1, name: "Sheet1" }], names)?
+    let frame = start(plan, Addr { sheet_id: 1, row: 1, col: 2 })
+    assert next(mut frame, .None)? is .NeedValue(Addr { sheet_id: 1, row: 1, col: 1 })
+    let .Done(.Scalar(.Number(n))) = next(mut frame, .Some(.Number(3.0)))? else { fail Refusal.InvalidRequest }
+    assert n == 6.0
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct JsonContext { clock_ms: str, seed: str, time_zone: str, tz_version: str }
+
+pub fn JsonContext.decode(wire: JsonContext) -> Ctx fails { Refusal } {
+    let clock_ms = std.num.parse_i64(wire.clock_ms) catch { _ => fail .InvalidContext }
+    let seed = std.num.parse_u64(wire.seed) catch { _ => fail .InvalidContext }
+    if "$clock_ms" != wire.clock_ms || "$seed" != wire.seed { fail .InvalidContext }
+    let ctx = Ctx { clock_ms, seed, time_zone: wire.time_zone.clone(), tz_version: wire.tz_version.clone() }
+    check_book_context(ctx)?
+    ctx
+}
+
+priv fn hex16(bits: u64) -> str {
+    let bytes: [u8; 8] = [0; 8]
+    std.bytes.store_u64_be_slice(mut bytes, 0, bits)
+    std.enc.hex_str(bytes)
+}
+
+@derive(std.Json)
+@std.Json(transparent)
+pub struct JsonValue { @std.Json(raw) raw: str }
+
+pub fn json_value(v: Value) -> JsonValue {
+    let raw = match v {
+        .Blank => r#"["blank"]"#
+        .Bool(true) => r#"["boolean",true]"#
+        .Bool(false) => r#"["boolean",false]"#
+        .Text(s) => "[\"text\",${std.json.encode(s)}]"
+        .Error(code) => "[\"error\",${std.json.encode(code)}]"
+        .Number(x) => "[\"number\",\"${hex16(std.f64.to_bits(x))}\"]"
+    }
+    JsonValue { raw }
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct JsonAddr { col: u32, row: u32, sheet_id: u32 }
+
+priv fn json_addr(a: Addr) -> JsonAddr {
+    JsonAddr { col: a.col, row: a.row, sheet_id: a.sheet_id }
+}
+
+@derive(std.Json)
+pub struct JsonIntegrity { cycles: Vec<Vec<JsonAddr>> }
+
+pub fn json_integrity(cycles: Vec<Vec<Addr>>) -> JsonIntegrity {
+    JsonIntegrity { cycles: cycles.map { group => group.map(json_addr) } }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct JsonSheet { name: str, sheet_id: u32 }
+
+priv fn json_sheet(s: Sheet) -> JsonSheet {
+    JsonSheet { name: s.name.clone(), sheet_id: s.sheet_id }
+}
+
+@derive(std.Json)
+priv struct JsonName { formula: str, name: str }
+
+priv fn json_name(n: Name) -> JsonName {
+    JsonName { formula: n.formula.clone(), name: n.name.clone() }
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct JsonSpill { col: u32, height: u32, row: u32, sheet_id: u32, width: u32 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct JsonCell {
+    anchor: Option<JsonAddr>
+    col: u32
+    input: Option<str>
+    kind: Kind
+    row: u32
+    sheet_id: u32
+    value: JsonValue
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct JsonSnapshot {
+    calc_tx: str
+    cells: Vec<JsonCell>
+    ctx: JsonContext
+    date_system: str
+    engine: str
+    locale: str
+    names: Vec<JsonName>
+    schema: u32
+    sheets: Vec<JsonSheet>
+    spills: Vec<JsonSpill>
+    tx: str
+}
+
+priv fn json_snapshot(s: Snapshot) -> JsonSnapshot {
+    let ctx = JsonContext {
+        clock_ms: "${s.ctx.clock_ms}", seed: "${s.ctx.seed}",
+        time_zone: s.ctx.time_zone.clone(), tz_version: s.ctx.tz_version.clone()
+    }
+    let cells = s.cells.map { c =>
+        JsonCell {
+            anchor: c.anchor.map { move a => json_addr(a) }, col: c.col, input: c.input.clone(),
+            kind: c.kind, row: c.row, sheet_id: c.sheet_id, value: json_value(c.value)
+        }
+    }
+    let spills = s.spills.map { p =>
+        JsonSpill { col: p.col, height: p.height, row: p.row, sheet_id: p.sheet_id, width: p.width }
+    }
+    JsonSnapshot {
+        calc_tx: "${s.calc_tx}", cells, ctx, date_system: s.date_system.clone(), engine: s.engine.clone(),
+        locale: s.locale.clone(), names: s.names.map(json_name), schema: s.schema,
+        sheets: s.sheets.map(json_sheet), spills, tx: "${s.tx}"
+    }
+}
+
+@derive(std.Json)
+pub struct JsonState { state: JsonSnapshot }
+
+pub fn json_state(s: Snapshot) -> JsonState {
+    JsonState { state: json_snapshot(s) }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct JsonChange {
+    after: JsonValue
+    before: JsonValue
+    col: u32
+    formula_hash: Option<str>
+    row: u32
+    sheet_id: u32
+}
+
+priv fn json_change(c: Change) -> JsonChange {
+    JsonChange {
+        after: json_value(c.after), before: json_value(c.before), col: c.col,
+        formula_hash: c.formula_hash.map { move bits => hex16(bits) }, row: c.row, sheet_id: c.sheet_id
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct JsonDiff {
+    base_tx: str
+    changed_inputs: Vec<JsonChange>
+    names_after: Vec<JsonName>
+    names_before: Vec<JsonName>
+    recomputed_dependents: Vec<JsonChange>
+    sheets_after: Vec<JsonSheet>
+    sheets_before: Vec<JsonSheet>
+    tx: str
+    v: u32
+}
+
+@derive(std.Json)
+pub struct JsonMutation { diff: JsonDiff, state: JsonSnapshot }
+
+pub fn json_mutation(m: Mutation) -> JsonMutation {
+    let d = m.diff
+    let diff = JsonDiff {
+        base_tx: "${d.base_tx}", changed_inputs: d.changed_inputs.map(json_change),
+        names_after: d.names_after.map(json_name), names_before: d.names_before.map(json_name),
+        recomputed_dependents: d.recomputed_dependents.map(json_change),
+        sheets_after: d.sheets_after.map(json_sheet), sheets_before: d.sheets_before.map(json_sheet),
+        tx: "${d.tx}", v: d.v
+    }
+    JsonMutation { diff, state: json_snapshot(m.state) }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct JsonDetails {
+    @std.Json(omit_empty) edit_index: Option<u64> = .None
+    @std.Json(omit_empty) head_tx: Option<str> = .None
+    @std.Json(omit_empty) required_tier: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct JsonFailure { code: str, details: JsonDetails, ok: bool, v: u32 }
+
+pub fn encode_refusal(reason: Refusal, v: u32) -> str {
+    let details = JsonDetails {}
+    let code = match reason {
+        .InvalidRequest => "InvalidRequest"
+        .UnsupportedVersion => "UnsupportedVersion"
+        .InvalidContext => "InvalidContext"
+        .EngineMismatch => "EngineMismatch"
+        .InvalidEdit { edit_index } => {
+            details.edit_index = .Some(edit_index)
+            "InvalidEdit"
+        }
+        .Conflict { head_tx } => {
+            details.head_tx = .Some("$head_tx")
+            "Conflict"
+        }
+        .FormulaNestingExceeded { edit_index } => {
+            details.edit_index = edit_index
+            "FormulaNestingExceeded"
+        }
+        .CapabilityNotInstalled { required_tier, edit_index } => {
+            details.required_tier = .Some(required_tier.clone())
+            details.edit_index = edit_index
+            "CapabilityNotInstalled"
+        }
+        .LimitExceeded { edit_index } => {
+            details.edit_index = edit_index
+            "LimitExceeded"
+        }
+        .NotImplemented => "NotImplemented"
+    }
+    std.json.encode(JsonFailure { code, details, ok: false, v })
+}

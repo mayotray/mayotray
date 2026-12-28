@@ -1,0 +1,209 @@
+namespace mayotray.table
+
+pub const SCHEMA: u32 = 1
+pub const ENGINE: str = "mayotray.table/1"
+pub const TZ_VERSION: str = "2026e"
+pub const SNAPSHOT_LIMIT: u64 = 2097152
+pub const EDIT_LIMIT: u64 = 4096
+pub const READ_LIMIT: u64 = 10000
+pub const PREDICATE_DEPTH: u64 = 16
+
+@derive(Eq, Show)
+pub struct Ctx {
+    pub clock_ms: i64
+    pub seed: u64
+    pub time_zone: str
+    pub tz_version: str
+}
+
+@derive(Eq, Show)
+pub enum ColumnType {
+    Text
+    Int64
+    Float64
+    Bool
+    Date
+    Select { options: Vec<str> }
+    Ref { target_table: str }
+}
+
+@derive(Eq, Show)
+pub enum CellValue {
+    Text(str)
+    Int64(i64)
+    Float64(u64)
+    Bool(bool)
+    Date(str)
+    Select(str)
+    Ref(str)
+}
+
+@derive(Copy, Eq, Show)
+pub enum OnDelete { Restrict, SetNull }
+
+@derive(Eq, Show)
+pub struct Column {
+    pub name: str
+    pub kind: ColumnType
+    pub required: bool = false
+    pub unique: bool = false
+    pub default: Option<CellValue> = .None
+    pub on_delete: OnDelete = .Restrict
+}
+
+@derive(Eq, Show)
+pub struct Cell { pub column: str, pub value: CellValue }
+
+@derive(Eq, Show)
+pub struct Field { pub column: str, pub value: Option<CellValue> }
+
+@derive(Eq, Show)
+pub struct Row { pub id: str, pub cells: Vec<Cell> }
+
+@derive(Eq, Show)
+pub enum Predicate {
+    Eq { column: str, value: CellValue }
+    Ne { column: str, value: CellValue }
+    Lt { column: str, value: CellValue }
+    Lte { column: str, value: CellValue }
+    Gt { column: str, value: CellValue }
+    Gte { column: str, value: CellValue }
+    Contains { column: str, value: str }
+    In { column: str, values: Vec<CellValue> }
+    IsNull { column: str }
+    IsNotNull { column: str }
+    And(Vec<Predicate>)
+    Or(Vec<Predicate>)
+    Not(Box<Predicate>)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Direction { Asc, Desc }
+
+@derive(Copy, Eq, Show)
+pub enum Nulls { First, Last }
+
+@derive(Eq, Show)
+pub struct SortKey {
+    pub column: str
+    pub direction: Direction = .Asc
+    pub nulls: Nulls = .Last
+}
+
+@derive(Copy, Eq, Show)
+pub enum AggregateOp { Count, Sum, Min, Max, Avg }
+
+@derive(Eq, Show)
+pub struct Aggregate {
+    pub name: str
+    pub op: AggregateOp
+    pub column: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct ViewSpec {
+    pub name: str
+    pub filter: Option<Predicate> = .None
+    pub sort: Vec<SortKey> = []
+    pub select: Vec<str> = []
+    pub limit: Option<u32> = .None
+    pub offset: u32 = 0
+    pub group_by: Vec<str> = []
+    pub aggregates: Vec<Aggregate> = []
+}
+
+@derive(Eq, Show)
+pub struct Group {
+    pub keys: Vec<Option<CellValue>>
+    pub values: Vec<Option<CellValue>>
+}
+
+@derive(Eq, Show)
+pub enum QueryData { Rows(Vec<Row>), Groups(Vec<Group>) }
+
+@derive(Eq, Show)
+pub struct QueryResult { pub tx: u64, pub data: QueryData }
+
+@derive(Eq, Show)
+pub struct Table {
+    pub name: str
+    pub columns: Vec<Column>
+    pub rows: Vec<Row>
+    pub views: Vec<ViewSpec>
+}
+
+@derive(Eq, Show)
+pub struct Snapshot {
+    pub schema: u32
+    pub engine: str
+    pub tx: u64
+    pub ctx: Ctx
+    pub tables: Vec<Table>
+}
+
+@derive(Eq, Show)
+pub enum Edit {
+    CreateTable { name: str, columns: Vec<Column> }
+    DropTable { name: str }
+    AddColumn { table: str, column: Column }
+    DropColumn { table: str, column: str }
+    InsertRow { table: str, id: str, values: Vec<Field> }
+    UpdateRow { table: str, id: str, patch: Vec<Field> }
+    UpsertRow { table: str, id: str, values: Vec<Field> }
+    DeleteRow { table: str, id: str }
+    DefineView { table: str, view: ViewSpec }
+    DropView { table: str, name: str }
+}
+
+@derive(Eq, Show)
+pub struct RowChange {
+    pub table: str
+    pub id: str
+    pub before: Option<Row>
+    pub after: Option<Row>
+}
+
+@derive(Eq, Show)
+pub struct SchemaChange {
+    pub table: str
+    pub before: Option<Vec<Column>>
+    pub after: Option<Vec<Column>>
+}
+
+@derive(Eq, Show)
+pub struct ViewChange {
+    pub table: str
+    pub name: str
+    pub before: Option<ViewSpec>
+    pub after: Option<ViewSpec>
+}
+
+@derive(Eq, Show)
+pub struct MutationDiff {
+    pub v: u32
+    pub base_tx: u64
+    pub tx: u64
+    pub rows: Vec<RowChange>
+    pub schemas: Vec<SchemaChange>
+    pub views: Vec<ViewChange>
+}
+
+@derive(Eq, Show)
+pub struct Mutation { pub state: Snapshot, pub diff: MutationDiff }
+
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    InvalidRequest
+    UnsupportedVersion
+    EngineMismatch
+    InvalidContext
+    Conflict { head_tx: u64 }
+    InvalidEdit { edit_index: u64 }
+    InvalidView { edit_index: Option<u64> }
+    RequiredViolation { edit_index: Option<u64> }
+    UniqueViolation { edit_index: Option<u64> }
+    TypeMismatch { edit_index: Option<u64> }
+    ReferentialIntegrityViolation { edit_index: Option<u64> }
+    LimitExceeded { edit_index: Option<u64> }
+    AggregateOverflow
+}

@@ -1,0 +1,181 @@
+namespace mayotray.calendar
+
+priv fn ics_line(mut out: str, line: str) fails { CalendarError } {
+    if out.len() + line.len() + 2 > mayotray.abi.FRAME_LIMIT { fail .LimitExceeded }
+    for i in 0..line.len() {
+        let byte = line.byte(i)
+        if (byte < 32 && byte != '\t') || byte == 127 { fail .InvalidEvent }
+    }
+    let start: u64 = 0
+    let width: u64 = 75
+    while line.len() - start > width {
+        let end = line.floor_char_boundary(start + width)
+        out.push(line[start..end])
+        out.push("\r\n ")
+        start = end
+        width = 74
+    }
+    out.push(line[start..line.len()])
+    out.push("\r\n")
+    if out.len() > mayotray.abi.FRAME_LIMIT { fail .LimitExceeded }
+}
+
+priv fn ics_text(value: str) -> str {
+    value.replace("\\", "\\\\").replace("\r\n", "\n").replace("\r", "\n")
+        .replace("\n", "\\n").replace(";", "\\;").replace(",", "\\,")
+}
+
+priv fn ics_json<T: std.Json>(mut out: str, property: str, value: T) fails { CalendarError } {
+    let json = std.json.encode(value).replace("\u{7f}", "\\u007f")
+    ics_line(mut out, "$property;VALUE=TEXT:${ics_text(json)}")?
+}
+
+priv fn ics_fixed_zone(mut out: str, name: str, offset: str) fails { CalendarError } {
+    let value = if offset == "UTC" || offset == "-00:00" { "+0000" } else { offset.replace(":", "") }
+    ics_line(mut out, "BEGIN:VTIMEZONE")?
+    ics_line(mut out, "TZID:${ics_text(name)}")?
+    ics_line(mut out, "BEGIN:STANDARD")?
+    ics_line(mut out, "DTSTART:00010101T000000")?
+    ics_line(mut out, "TZOFFSETFROM:$value")?
+    ics_line(mut out, "TZOFFSETTO:$value")?
+    ics_line(mut out, "END:STANDARD")?
+    ics_line(mut out, "END:VTIMEZONE")?
+}
+
+priv fn ics_zones(mut out: str, state: Snapshot) fails { CalendarError } {
+    let seen = Set.new<str>()
+    for event in state.events {
+        if event.zone == "UTC" || !seen.insert(event.zone.clone()) { continue }
+        if fixed_offset(event.zone).is_some() {
+            ics_fixed_zone(mut out, event.zone, event.zone)?
+        } else {
+            let i = catalog_zone(state.zones, event.zone)?
+            if state.zones[i].source is .Fixed { offset } { ics_fixed_zone(mut out, event.zone, offset)? }
+        }
+    }
+}
+
+priv fn ics_time(local: LocalDateTime) -> str fails { CalendarError } {
+    if local.date.year < 1 || local.date.year > 9999 || local.millisecond != 0 { fail .InvalidDate }
+    std.time.format_civil(std.time.DateTime {
+        date: std.time.Date {
+            year: local.date.year, month: std.time.Month(local.date.month), day: std.time.Day(local.date.day)
+        },
+        time: std.time.TimeOfDay {
+            hour: std.time.Hour(local.hour), minute: std.time.Minute(local.minute),
+            second: std.time.Second(local.second), nano: 0
+        }
+    }, "%Y%m%dT%H%M%S")
+}
+
+priv fn ics_date(mut out: str, property: str, zone: str, local: LocalDateTime) fails { CalendarError } {
+    let time = ics_time(local)?
+    if zone == "UTC" {
+        ics_line(mut out, "$property:${time}Z")?
+    } else if zone.contains(":") || zone.contains(";") || zone.contains(",") || zone.contains("\"") ||
+        zone.contains("^") {
+        let quoted = zone.replace("^", "^^").replace("\"", "^'")
+        ics_line(mut out, "$property;TZID=\"$quoted\":$time")?
+    } else {
+        ics_line(mut out, "$property;TZID=$zone:$time")?
+    }
+}
+
+priv fn ics_start(mut out: str, zone: str, local: LocalDateTime, duration_ms: i64) fails { CalendarError } {
+    if duration_ms % 1000 != 0 { fail .InvalidEvent }
+    ics_date(mut out, "DTSTART", zone, local)?
+    ics_line(mut out, "DURATION:PT${duration_ms / 1000}S")?
+}
+
+priv fn ics_begin(mut out: str, uid: str, stamp: str) fails { CalendarError } {
+    ics_line(mut out, "BEGIN:VEVENT")?
+    ics_line(mut out, "UID:${ics_text(uid)}")?
+    ics_line(mut out, "DTSTAMP:${stamp}Z")?
+}
+
+priv fn ics_finish(mut out: str, event: Event, assertion: Option<StateAssertion>) fails { CalendarError } {
+    ics_line(mut out, "SUMMARY:${ics_text(event.title)}")?
+    if !event.categories.is_empty() {
+        let categories = event.categories.map { value => ics_text(value) }
+        ics_line(mut out, "CATEGORIES:${std.text.join(categories, ",")}")?
+    }
+    ics_line(mut out, if event.tentative { "STATUS:TENTATIVE" } else { "STATUS:CONFIRMED" })?
+    ics_line(mut out, if event.busy { "TRANSP:OPAQUE" } else { "TRANSP:TRANSPARENT" })?
+    ics_line(mut out, "X-MAYOTRAY-CALENDAR;VALUE=TEXT:${ics_text(event.calendar_id)}")?
+    if assertion is .Some(value) { ics_json(mut out, "X-MAYOTRAY-STATE", value)? }
+    ics_line(mut out, "END:VEVENT")?
+}
+
+priv fn ics_rule(mut out: str, event: Event, zone: TimeZone, stamp: str, mut work: u64)
+    fails { CalendarError } {
+    ics_begin(mut out, event.id, stamp)?
+    ics_start(mut out, event.zone, event.start, event.duration_ms)?
+    let rule: Option<Rule> = .None
+    if event.rrule is .Some(text) {
+        let upper = std.text.ascii_upper_str(text)
+        if upper.starts_with("RRULE:") { ics_line(mut out, upper)? }
+        else { ics_line(mut out, "RRULE:$upper")? }
+        if !event.overrides.is_empty() { rule = .Some(parse_rrule(text)?) }
+    }
+    for date in event.rdates { ics_date(mut out, "RDATE", event.zone, date)? }
+    for date in event.exdates { ics_date(mut out, "EXDATE", event.zone, date)? }
+    for instance in event.overrides {
+        if instance.replacement.is_none() && !has_local_date(event.exdates, instance.recurrence_id) {
+            ics_date(mut out, "EXDATE", event.zone, instance.recurrence_id)?
+        }
+    }
+    ics_line(mut out, if event.gap == .Shift { "X-MAYOTRAY-GAP:SHIFT" } else { "X-MAYOTRAY-GAP:SKIP" })?
+    let policy = match event.policy { .First => "FIRST", .Second => "SECOND", .Reject => "REJECT" }
+    ics_line(mut out, "X-MAYOTRAY-POLICY:$policy")?
+    if event.solar is .Some(solar) { ics_json(mut out, "X-MAYOTRAY-SOLAR", solar)? }
+    ics_finish(mut out, event, event.state)?
+    for instance in event.overrides {
+        let .Some(moved) = instance.replacement else { continue }
+        if has_local_date(event.exdates, instance.recurrence_id) ||
+            !includes_recurrence(event, rule, zone, instance.recurrence_id, mut work)? { continue }
+        ics_begin(mut out, event.id, stamp)?
+        ics_date(mut out, "RECURRENCE-ID", event.zone, instance.recurrence_id)?
+        ics_start(mut out, event.zone, moved.start, moved.duration_ms)?
+        if instance.state.is_some() { ics_finish(mut out, event, instance.state)? }
+        else { ics_finish(mut out, event, event.state)? }
+    }
+}
+
+priv fn ics_instance(mut out: str, event: Event, item: Occurrence, stamp: str) fails { CalendarError } {
+    let id = ics_time(item.recurrence_id)?
+    ics_begin(mut out, "${event.id}#$id", stamp)?
+    ics_date(mut out, "DTSTART", "UTC", local_from_millis(item.start_ms)?)?
+    ics_date(mut out, "DTEND", "UTC", local_from_millis(item.end_ms)?)?
+    let at = std.slice.partition_point<Override>(event.overrides) { row => row.recurrence_id < item.recurrence_id }
+    if at < event.overrides.len() && event.overrides[at].recurrence_id == item.recurrence_id &&
+        event.overrides[at].state.is_some() {
+        ics_finish(mut out, event, event.overrides[at].state)?
+    } else {
+        ics_finish(mut out, event, event.state)?
+    }
+}
+
+pub fn export_ics(state: Snapshot, window: Option<Interval>) -> str fails { CalendarError } {
+    let out = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//mayotray//mayotray.calendar//EN\r\n"
+    let stamp = ics_time(local_from_seconds(millis_to_seconds(state.ctx.clock_ms))?)?
+    if window is .Some(range) {
+        if range.end_ms > std.i64.saturating_add(range.start_ms, 366 * DAY_MS) { fail .LimitExceeded }
+        for item in expand(state, range.start_ms, range.end_ms)? {
+            let i = existing_event(state.events, item.event_id)?
+            ics_instance(mut out, state.events[i], item, stamp)?
+        }
+    } else {
+        let catalog = open_calendar(state)?
+        ics_zones(mut out, state)?
+        let work = MAX_QUERY_WORK
+        for event in state.events {
+            if builtin_zone(event.zone) is .Some(zone) {
+                ics_rule(mut out, event, zone, stamp, mut work)?
+            } else {
+                ics_rule(mut out, event, parsed_zone(state, catalog.parsed, event.zone)?, stamp, mut work)?
+            }
+        }
+    }
+    ics_line(mut out, "END:VCALENDAR")?
+    out
+}

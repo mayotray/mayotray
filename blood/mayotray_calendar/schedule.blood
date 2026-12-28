@@ -1,0 +1,362 @@
+namespace mayotray.calendar
+
+priv fn query_window(start_ms: i64, end_ms: i64) -> Interval fails { CalendarError } {
+    if start_ms >= end_ms { fail .InvalidRequest }
+    if end_ms > std.i64.saturating_add(start_ms, MAX_WINDOW_MS) { fail .LimitExceeded }
+    Interval { start_ms, end_ms }
+}
+
+priv fn compare_occurrence(a: Occurrence, b: Occurrence) -> Ordering {
+    Ord.cmp(a.start_ms, b.start_ms).then(Ord.cmp(a.end_ms, b.end_ms))
+        .then(Ord.cmp(a.calendar_id, b.calendar_id)).then(Ord.cmp(a.event_id, b.event_id))
+        .then(Ord.cmp(a.recurrence_id, b.recurrence_id))
+}
+
+priv fn has_local_date(sorted: Vec<LocalDateTime>, target: LocalDateTime) -> bool {
+    let low: u64 = 0
+    let high = sorted.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if sorted[mid] == target { return true }
+        if sorted[mid] < target { low = mid + 1 } else { high = mid }
+    }
+    false
+}
+
+priv fn has_override(sorted: Vec<Override>, target: LocalDateTime) -> bool {
+    let low: u64 = 0
+    let high = sorted.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        let id = sorted[mid].recurrence_id
+        if id == target { return true }
+        if id < target { low = mid + 1 } else { high = mid }
+    }
+    false
+}
+
+priv fn overlaps(start_ms: i64, end_ms: i64, window: Interval) -> bool {
+    start_ms < window.end_ms && end_ms > window.start_ms
+}
+
+priv fn record_occurrence(mut out: Vec<Occurrence>, event: Event, recurrence_id: LocalDateTime,
+    start_ms: i64, end_ms: i64) fails { CalendarError } {
+    if out.len() >= MAX_OCCURRENCES { fail .LimitExceeded }
+    out.push(Occurrence {
+        busy: event.busy, calendar_id: event.calendar_id.clone(), end_ms, event_id: event.id.clone(),
+        recurrence_id, start_ms
+    })
+}
+
+priv fn overlaps_occurrence(start_ms: i64, duration_ms: i64, window: Interval)
+    -> Option<i64> fails { CalendarError } {
+    let end_ms = std.i64.checked_add(start_ms, duration_ms) catch { _ => fail .InvalidEvent }
+    if overlaps(start_ms, end_ms, window) { .Some(end_ms) } else { .None }
+}
+
+priv fn nominal_start(event: Event, zone: TimeZone, local: LocalDateTime, policy: LocalPolicy)
+    -> i64 fails { CalendarError } {
+    if event.solar.is_some() { return resolve_scheduled(zone, local, .First, .Shift)? }
+    resolve_scheduled(zone, local, policy, event.gap)?
+}
+
+priv fn base_duration(event: Event) -> i64 {
+    if event.solar is .Some(solar) {
+        if solar.duration_minutes is .Some(minutes) { return minutes.to_i64() * 60000 }
+    }
+    event.duration_ms
+}
+
+priv fn add_base_instance(mut out: Vec<Occurrence>, event: Event, zone: TimeZone,
+    local: LocalDateTime, start_ms: i64, window: Interval, mut work: u64) fails { CalendarError } {
+    if has_local_date(event.exdates, local) || has_override(event.overrides, local) { return }
+    if event.solar is .Some(solar) {
+        spend(mut work, 20)?
+        let .At { ms } = event_sun(zone, local.date, solar)? else { return }
+        let actual = ms + solar.offset_minutes.to_i64() * 60000
+        if overlaps_occurrence(actual, base_duration(event), window)? is .Some(end_ms) {
+            record_occurrence(mut out, event, local, actual, end_ms)?
+        }
+        return
+    }
+    if event.policy == .Reject {
+        spend(mut work, local_query_cost(zone) * 2)?
+        let latest = resolve_scheduled(zone, local, .Second, event.gap)?
+        if overlaps_occurrence(start_ms, event.duration_ms, window)?.is_some() ||
+            overlaps_occurrence(latest, event.duration_ms, window)?.is_some() {
+            let _ = resolve_scheduled(zone, local, .Reject, event.gap)?
+        }
+    }
+    if overlaps_occurrence(start_ms, event.duration_ms, window)? is .Some(end_ms) {
+        record_occurrence(mut out, event, local, start_ms, end_ms)?
+    }
+}
+
+priv fn includes_recurrence(event: Event, rule: Option<Rule>, zone: TimeZone, target: LocalDateTime,
+    mut work: u64) -> bool fails { CalendarError } {
+    if event.start == target { return true }
+    if has_local_date(event.rdates, target) {
+        spend(mut work, local_query_cost(zone))?
+        let _ = nominal_start(event, zone, target, .First) catch {
+            CalendarError.NonexistentLocalTime => return false
+            other => fail other
+        }
+        return true
+    }
+    let .Some(parsed) = rule else { return false }
+    if target < event.start || target.hour != event.start.hour || target.minute != event.start.minute ||
+        target.second != event.start.second || target.millisecond != event.start.millisecond { return false }
+    let day = days_from_civil(target.date)?
+    for match_date in rule_occurrences(parsed, event, zone, day, day, mut work)? {
+        if match_date.local == target { return true }
+    }
+    false
+}
+
+priv fn expand_event(mut out: Vec<Occurrence>, event: Event, zone: TimeZone, window: Interval,
+    mut work: u64) fails { CalendarError } {
+    let resolve_cost = local_query_cost(zone)
+    spend(mut work, resolve_cost)?
+    let rule: Option<Rule> = match event.rrule {
+        .None => .None
+        .Some(text) => .Some(parse_rrule(text)?)
+    }
+    let (min_offset, max_offset) = offset_bounds(zone)
+    let lower = std.i64.saturating_add(std.i64.saturating_sub(window.start_ms, base_duration(event)),
+        min_offset.to_i64() * 1000)
+    let upper = std.i64.saturating_add(window.end_ms - 1, max_offset.to_i64() * 1000)
+    let padding: i64 = if event.solar.is_some() { 2 } else { 0 }
+    let first_day = std.i64.div_floor(lower, DAY_MS) - padding
+    let last_day = std.i64.div_floor(upper, DAY_MS) + padding
+    let base_policy: LocalPolicy = if event.policy == .Second { .Second } else { .First }
+    let day = days_from_civil(event.start.date)?
+    if day >= first_day && day <= last_day {
+        let start = nominal_start(event, zone, event.start, base_policy)?
+        add_base_instance(mut out, event, zone, event.start, start, window, mut work)?
+    }
+    let generated: Vec<RuleOccurrence> = match rule {
+        .None => []
+        .Some(parsed) => rule_occurrences(parsed, event, zone, first_day, last_day, mut work)?
+    }
+    for occurrence in generated {
+        add_base_instance(mut out, event, zone, occurrence.local, occurrence.start_ms, window, mut work)?
+    }
+    let next: u64 = 0
+    for local in event.rdates {
+        spend(mut work)?
+        if local == event.start { continue }
+        let day = days_from_civil(local.date)?
+        if day < first_day || day > last_day { continue }
+        while next < generated.len() && generated[next].local < local { next += 1 }
+        if next < generated.len() && generated[next].local == local { continue }
+        spend(mut work, resolve_cost)?
+        let start_ms = nominal_start(event, zone, local, base_policy) catch {
+            CalendarError.NonexistentLocalTime => continue
+            other => fail other
+        }
+        add_base_instance(mut out, event, zone, local, start_ms, window, mut work)?
+    }
+    for instance in event.overrides {
+        spend(mut work)?
+        if has_local_date(event.exdates, instance.recurrence_id) { continue }
+        let .Some(replacement) = instance.replacement else { continue }
+        spend(mut work, resolve_cost)?
+        let start_ms = resolve_scheduled(zone, replacement.start, event.policy, event.gap)?
+        let .Some(end_ms) = overlaps_occurrence(start_ms, replacement.duration_ms, window)? else { continue }
+        if includes_recurrence(event, rule, zone, instance.recurrence_id, mut work)? {
+            record_occurrence(mut out, event, instance.recurrence_id, start_ms, end_ms)?
+        }
+    }
+}
+
+priv fn calendar_exists(state: Snapshot, id: str) -> bool {
+    for calendar in state.calendars {
+        if calendar.id == id { return true }
+    }
+    false
+}
+
+priv fn query_occurrences(state: Snapshot, catalog: StoreCatalog, window: Interval, filter: Option<Vec<str>>,
+    exclude: Option<str>, busy_only: bool, mut work: u64) -> Vec<Occurrence> fails { CalendarError } {
+    let instances: Vec<Occurrence> = []
+    for event in state.events {
+        if busy_only && !event.busy { continue }
+        if filter is .Some(ids) {
+            if !ids.contains(event.calendar_id) { continue }
+        }
+        if exclude is .Some(id) {
+            if event.id == id { continue }
+        }
+        if builtin_zone(event.zone) is .Some(zone) {
+            expand_event(mut instances, event, zone, window, mut work)?
+        } else {
+            expand_event(mut instances, event, parsed_zone(state, catalog.parsed, event.zone)?, window, mut work)?
+        }
+    }
+    instances.sort_by(compare_occurrence)
+    instances
+}
+
+pub fn expand(state: Snapshot, start_ms: i64, end_ms: i64) -> Vec<Occurrence> fails { CalendarError } {
+    let window = query_window(start_ms, end_ms)?
+    let catalog = open_calendar(state)?
+    let work = MAX_QUERY_WORK
+    query_occurrences(state, catalog, window, .None, .None, false, mut work)?
+}
+
+pub fn free_busy(state: Snapshot, calendar_ids: Vec<str>, start_ms: i64, end_ms: i64, min_duration_ms: i64)
+    -> Availability fails { CalendarError } {
+    let window = query_window(start_ms, end_ms)?
+    let catalog = open_calendar(state)?
+    if min_duration_ms < 0 || calendar_ids.len() > CALENDAR_LIMIT { fail .InvalidRequest }
+    let seen: Vec<str> = []
+    for id in calendar_ids {
+        if seen.contains(id) || !calendar_exists(state, id) { fail .InvalidRequest }
+        seen.push(id.clone())
+    }
+    let work = MAX_QUERY_WORK
+    let instances = query_occurrences(state, catalog, window, .Some(seen), .None, true, mut work)?
+    let busy: Vec<Interval> = []
+    let free: Vec<Interval> = []
+    let cursor = start_ms
+    let active: Option<Interval> = .None
+    for item in instances {
+        let start = std.num.max(start_ms, item.start_ms)
+        let end = std.num.min(end_ms, item.end_ms)
+        if active is .Some(previous) {
+            if start <= previous.end_ms {
+                active = .Some(Interval { start_ms: previous.start_ms, end_ms: std.num.max(previous.end_ms, end) })
+                continue
+            }
+            busy.push(previous)
+            cursor = previous.end_ms
+        }
+        if start > cursor && start - cursor >= min_duration_ms {
+            free.push(Interval { start_ms: cursor, end_ms: start })
+        }
+        active = .Some(Interval { start_ms: start, end_ms: end })
+    }
+    if active is .Some(last) {
+        busy.push(last)
+        cursor = last.end_ms
+    }
+    if end_ms > cursor && end_ms - cursor >= min_duration_ms {
+        free.push(Interval { start_ms: cursor, end_ms })
+    }
+    Availability { busy, free }
+}
+
+priv fn compare_conflict(a: EventConflict, b: EventConflict) -> Ordering {
+    Ord.cmp(a.start_ms, b.start_ms).then(Ord.cmp(a.end_ms, b.end_ms)).then(Ord.cmp(a.event_id, b.event_id))
+}
+
+pub fn find_conflicts(state: Snapshot, proposed_event: Event, window_end_ms: i64)
+    -> Vec<EventConflict> fails { CalendarError } {
+    let catalog = open_calendar(state)?
+    validate_event(state, proposed_event)?
+    let zone = resolve_zone(state, proposed_event.zone)?
+    let nominal = nominal_start(proposed_event, zone, proposed_event.start, proposed_event.policy)?
+    if window_end_ms == std.i64.MIN { fail .InvalidRequest }
+    if window_end_ms > nominal + MAX_WINDOW_MS { fail .LimitExceeded }
+    let work = MAX_QUERY_WORK
+    let proposed: Vec<Occurrence> = []
+    expand_event(mut proposed, proposed_event, zone,
+        Interval { start_ms: std.i64.MIN, end_ms: window_end_ms }, mut work)?
+    if proposed.is_empty() {
+        let _ = query_window(nominal, window_end_ms)?
+        return []
+    }
+    proposed.sort_by(compare_occurrence)
+    let window = query_window(proposed[0].start_ms, window_end_ms)?
+    if !proposed_event.busy { return [] }
+    let existing = query_occurrences(state, catalog, window, .None, .Some(proposed_event.id.clone()), true, mut work)?
+    let conflicts: Vec<EventConflict> = []
+    let first: u64 = 0
+    for candidate in proposed {
+        while first < existing.len() && existing[first].end_ms <= candidate.start_ms {
+            spend(mut work)?
+            first += 1
+        }
+        for i in first..existing.len() {
+            spend(mut work)?
+            let item = existing[i]
+            if item.start_ms >= candidate.end_ms { break }
+            let start = std.num.max(window.start_ms, std.num.max(item.start_ms, candidate.start_ms))
+            let end = std.num.min(window.end_ms, std.num.min(item.end_ms, candidate.end_ms))
+            if start < end {
+                if conflicts.len() >= MAX_OCCURRENCES { fail .LimitExceeded }
+                conflicts.push(EventConflict { end_ms: end, event_id: item.event_id.clone(), start_ms: start })
+            }
+        }
+    }
+    conflicts.sort_by(compare_conflict)
+    let unique: Vec<EventConflict> = []
+    for item in move conflicts {
+        if unique.is_empty() || unique[unique.len() - 1] != item { unique.push(move item) }
+    }
+    unique
+}
+
+priv fn business_holidays(state: Snapshot, schedule: BusinessSchedule) -> Set<i64> fails { CalendarError } {
+    if schedule.workweek.is_empty() || schedule.workweek.len() > 7 ||
+        schedule.holiday_sets.len() > HOLIDAY_SET_LIMIT { fail .InvalidSchedule }
+    let days: Vec<Weekday> = []
+    for weekday in schedule.workweek {
+        if days.contains(weekday) { fail .InvalidSchedule }
+        days.push(weekday)
+    }
+    let holidays = Set.new<i64>()
+    let names: Vec<str> = []
+    for name in schedule.holiday_sets {
+        if names.contains(name) { fail .InvalidSchedule }
+        names.push(name.clone())
+        let found = false
+        for set in state.holiday_sets {
+            if set.id == name {
+                found = true
+                for date in set.dates { let _ = holidays.insert(days_from_civil(date)?) }
+                break
+            }
+        }
+        if !found { fail .InvalidSchedule }
+    }
+    holidays
+}
+
+priv fn working_day(week: Vec<Weekday>, holidays: Set<i64>, day: i64) -> bool {
+    week.contains(weekday_from_days(day)) && !holidays.contains(day)
+}
+
+pub fn business_days(state: Snapshot, schedule: BusinessSchedule, start_date: CivilDate, end_date: CivilDate)
+    -> u32 fails { CalendarError } {
+    validate(state)?
+    let start = days_from_civil(start_date)?
+    let end = days_from_civil(end_date)?
+    if end < start { fail .InvalidRequest }
+    if end - start > MAX_QUERY_WORK.to_i64() { fail .LimitExceeded }
+    let holidays = business_holidays(state, schedule)?
+    let count: u32 = 0
+    for day in start..end {
+        if working_day(schedule.workweek, holidays, day) { count += 1 }
+    }
+    count
+}
+
+pub fn add_business_days(state: Snapshot, schedule: BusinessSchedule, start_date: CivilDate, delta: i32)
+    -> CivilDate fails { CalendarError } {
+    validate(state)?
+    let holidays = business_holidays(state, schedule)?
+    let day = days_from_civil(start_date)?
+    let direction: i64 = if delta < 0 { -1 } else { 1 }
+    let minimum = days_from_civil(CivilDate { year: std.i32.MIN, month: 1, day: 1 })?
+    let maximum = days_from_civil(CivilDate { year: std.i32.MAX, month: 12, day: 31 })?
+    let remaining = delta.to_i64() * direction
+    let work = MAX_QUERY_WORK
+    while remaining > 0 {
+        spend(mut work)?
+        day += direction
+        if day < minimum || day > maximum { fail .InvalidDate }
+        if working_day(schedule.workweek, holidays, day) { remaining -= 1 }
+    }
+    civil_from_days(day)?
+}

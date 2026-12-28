@@ -1,0 +1,126 @@
+namespace mayotray.policy
+
+pub fn fork(state: Snapshot) -> Snapshot fails { Refusal } {
+    let _ = validate(state)?
+    let next = state.clone()
+    next.tx = "0"
+    next
+}
+
+priv fn next_tx(state: Snapshot, base_tx: u64) -> str fails { Refusal } {
+    if validate(state)? != base_tx { fail .Conflict { head_tx: state.tx.clone() } }
+    if base_tx == std.u64.MAX { fail .LimitExceeded }
+    "${base_tx + 1}"
+}
+
+priv fn change(key: str) -> mayotray.link.ChangedElement {
+    mayotray.link.ChangedElement { element: .Named { key: key.clone(), r#namespace: "mayotray.policy" } }
+}
+
+priv fn diff(before: Snapshot, after: Snapshot) -> MutationDiff {
+    let keys: Vec<str> = []
+    if before.vocabulary != after.vocabulary { keys.push("vocabulary") }
+    for rule in before.rules {
+        if !after.rules.contains(rule) { keys.push("rule/${rule.id}") }
+    }
+    for rule in after.rules {
+        let key = "rule/${rule.id}"
+        if !keys.contains(key) && !before.rules.contains(rule) { keys.push(move key) }
+    }
+    keys.sort()
+    let result = MutationDiff { base_tx: before.tx.clone(), tx: after.tx.clone(), changed_inputs: [], recomputed_dependents: [] }
+    for key in keys { result.changed_inputs.push(change(key)) }
+    if !keys.is_empty() { result.recomputed_dependents.push(change("decision")) }
+    result
+}
+
+priv fn normalize(mut v: Vocabulary) {
+    v.attributes.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    v.enums.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    for item in mut v.enums {
+        item.members.sort()
+        item.deprecated.sort()
+    }
+}
+
+priv fn remove(mut rules: Vec<Rule>, id: str) -> bool {
+    for i in 0..rules.len() {
+        if rules[i].id == id {
+            return (try rules.remove(i)).is_ok()
+        }
+    }
+    false
+}
+
+priv fn candidate(state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Snapshot fails { Refusal } {
+    if edits.is_empty() { fail .InvalidRequest }
+    if edits.len() > MAX_RULES + 1 { fail .LimitExceeded }
+    let tx = next_tx(state, base_tx)?
+    let next = state.clone()
+    next.tx = move tx
+    let touched: Set<str> = Set.new()
+    let bound = false
+    for edit in edits {
+        match edit {
+            .SetVocabulary { vocabulary } => {
+                if bound { fail .InvalidPolicy(.InvalidVocabulary) }
+                bound = true
+                next.vocabulary = vocabulary.clone()
+                normalize(mut next.vocabulary)
+            }
+            .PutRule { rule } => {
+                if !identifier(rule.id) { fail .InvalidPolicy(.InvalidRule) }
+                if !touched.insert(rule.id.clone()) { fail .InvalidPolicy(.DuplicateRuleId) }
+                let _ = remove(mut next.rules, rule.id)
+                next.rules.push(rule.clone())
+            }
+            .RemoveRule { id } => {
+                if !touched.insert(id.clone()) { fail .InvalidPolicy(.DuplicateRuleId) }
+                if !remove(mut next.rules, id) { fail .InvalidPolicy(.InvalidRule) }
+            }
+        }
+    }
+    next.rules.sort_by { a, b => std.text.cmp(a.id, b.id) }
+    next
+}
+
+pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Mutation fails { Refusal } {
+    let next = candidate(state, base_tx, edits)?
+    let _ = validate(next)?
+    Mutation { diff: diff(state, next), state: next }
+}
+
+pub fn transition(state: Snapshot, base_tx: u64, target: Snapshot) -> Mutation fails { Refusal } {
+    let _ = validate(target)?
+    let next = target.clone()
+    next.tx = next_tx(state, base_tx)?
+    Mutation { diff: diff(state, next), state: next }
+}
+
+priv fn replay(before: Snapshot, after: Snapshot, requests: Vec<Request>) -> Vec<Flip> fails { Refusal } {
+    if requests.len() > MAX_REQUESTS { fail .LimitExceeded }
+    let flips: Vec<Flip> = []
+    for i in 0..requests.len() {
+        let left = evaluate(before, requests[i], false)?.decision
+        let right = evaluate(after, requests[i], false)?.decision
+        if left != right { flips.push(Flip { index: i, before: left, after: right }) }
+    }
+    flips
+}
+
+pub fn impact(state: Snapshot, edits: Vec<Edit>, requests: Vec<Request>) -> Impact fails { Refusal } {
+    let next = candidate(state, unsigned(state.tx)?, edits)?
+    let _ = validate(next)?
+    Impact { flips: replay(state, next, requests)?, tx: state.tx.clone() }
+}
+
+pub fn preview(state: Snapshot, edits: Vec<Edit>, requests: Vec<Request>) -> Preview fails { Refusal } {
+    let next = candidate(state, unsigned(state.tx)?, edits)?
+    let report = audit(next)?
+    let valid = true
+    for item in report.findings {
+        if !(item.code is .ShadowedPermit | .ContradictoryPredicate) { valid = false }
+    }
+    let flips = if valid { replay(state, next, requests)? } else { [] }
+    Preview { audit: report, diff: diff(state, next), flips }
+}

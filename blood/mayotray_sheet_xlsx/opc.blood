@@ -1,0 +1,126 @@
+namespace mayotray.sheet.xlsx
+
+priv const MAX_ARCHIVE: u64 = 37748736
+priv const MAX_ENTRIES: u64 = mayotray.ooxml.MAX_ENTRIES
+priv const MAX_PATH: u64 = mayotray.ooxml.MAX_SHEET_PATH
+
+priv struct Parts {
+    data: Map<str, Vec<u8>>
+    sheets: Map<str, str>
+    styles: Option<str> = .None
+    strings: Option<str> = .None
+}
+
+priv fn package_error(e: mayotray.ooxml.Error) -> XlsxError {
+    match e {
+        .InvalidZip => .InvalidZip
+        .InvalidPath => .InvalidPath
+        .LimitExceeded => .LimitExceeded
+        .MissingPart => .MissingPart
+        .InvalidXml => .InvalidXml
+        .InvalidPackage => .InvalidWorkbook
+        .Unsupported => .Unsupported
+    }
+}
+
+priv fn check_path(path: str) fails { XlsxError } {
+    mayotray.ooxml.check_path(path, .Spreadsheet) catch { e => fail package_error(e) }
+}
+
+priv fn target(doc: Document, i: u64, base: str) -> str fails { XlsxError } {
+    if (attr(doc, i, "TargetMode") ?? "Internal") != "Internal" { fail .InvalidPath }
+    let value = required(doc, i, "Target")?
+    if value.starts_with("/") {
+        let path = value[1..value.len()]
+        check_path(path)?
+        return path.clone()
+    }
+    check_path(value)?
+    if value.len() > MAX_PATH - base.len() { fail .LimitExceeded }
+    "$base$value"
+}
+
+priv fn read_part(parts: Parts, path: str, root: str, ns: str) -> Document fails { XlsxError } {
+    let .Some(data) = parts.data.get_view(path) else { fail .MissingPart }
+    document(data.view_of(), root, ns)?
+}
+
+priv fn read_types(parts: Parts) -> Map<str, str> fails { XlsxError } {
+    let doc = read_part(parts, "[Content_Types].xml", "Types", TYPES)?
+    let result: Map<str, str> = Map.new()
+    for i in children(doc, 0, "Override") {
+        if result.len() == MAX_ENTRIES { fail .LimitExceeded }
+        let name = required(doc, i, "PartName")?
+        if !name.starts_with("/") { fail .InvalidWorkbook }
+        let path = name[1..name.len()]
+        check_path(path)?
+        if result.contains(path) { fail .InvalidWorkbook }
+        let content = required(doc, i, "ContentType")?
+        result.insert(path.clone(), move content)
+    }
+    let .Some(main) = result.get_view("xl/workbook.xml") else { fail .MissingPart }
+    if main != "$MIME.sheet.main+xml" { fail .Unsupported }
+    result
+}
+
+priv fn check_root(parts: Parts) fails { XlsxError } {
+    let doc = read_part(parts, "_rels/.rels", "Relationships", PKG_REL)?
+    let found = false
+    let ids: Set<str> = Set.new()
+    for i in children(doc, 0, "Relationship") {
+        if ids.len() == MAX_ENTRIES { fail .LimitExceeded }
+        let id = required(doc, i, "Id")?
+        if id.is_empty() || !ids.insert(move id) { fail .InvalidWorkbook }
+        if required(doc, i, "Type")? == "$REL/officeDocument" {
+            if found || target(doc, i, "")? != "xl/workbook.xml" { fail .InvalidWorkbook }
+            found = true
+        }
+    }
+    if !found || !parts.data.contains("xl/workbook.xml") { fail .MissingPart }
+}
+
+priv fn read_relationships(mut parts: Parts, types: Map<str, str>) fails { XlsxError } {
+    let doc = read_part(parts, "xl/_rels/workbook.xml.rels", "Relationships", PKG_REL)?
+    let ids: Set<str> = Set.new()
+    let paths: Set<str> = Set.new()
+    for i in children(doc, 0, "Relationship") {
+        if ids.len() == MAX_ENTRIES { fail .LimitExceeded }
+        let id = required(doc, i, "Id")?
+        if id.is_empty() || !ids.insert(id.clone()) { fail .InvalidWorkbook }
+        let uri = required(doc, i, "Type")?
+        let kind = if uri == "$REL/worksheet" { "worksheet" }
+            else if uri == "$REL/styles" { "styles" }
+            else if uri == "$REL/sharedStrings" { "sharedStrings" }
+            else { continue }
+        let path = target(doc, i, "xl/")?
+        if !paths.insert(path.clone()) { fail .InvalidWorkbook }
+        if !parts.data.contains(path) { fail .MissingPart }
+        let .Some(content) = types.get_view(path) else { fail .MissingPart }
+        if content != "$MIME.$kind+xml" { fail .InvalidWorkbook }
+        if kind == "worksheet" {
+            parts.sheets.insert(move id, move path)
+        } else if kind == "styles" {
+            if parts.styles.is_some() { fail .InvalidWorkbook }
+            parts.styles = .Some(move path)
+        } else {
+            if parts.strings.is_some() { fail .InvalidWorkbook }
+            parts.strings = .Some(move path)
+        }
+    }
+}
+
+priv fn read_archive(bytes: [u8], opts: zip.Options) -> Map<str, Vec<u8>> fails { XlsxError } {
+    mayotray.ooxml.read_archive(bytes, opts, .Spreadsheet) catch { e => fail package_error(e) }
+}
+
+priv fn read_package(bytes: [u8]) -> Parts fails { XlsxError } {
+    let data = read_archive(bytes, zip.Options {
+        max_entries: MAX_ENTRIES, max_archive_bytes: MAX_ARCHIVE, max_entry_bytes: MAX_PART,
+        max_inflated_bytes: MAX_TOTAL, max_inflate_bytes: MAX_PART
+    })?
+    let parts = Parts { data, sheets: Map.new() }
+    check_root(parts)?
+    let types = read_types(parts)?
+    read_relationships(mut parts, types)?
+    parts
+}

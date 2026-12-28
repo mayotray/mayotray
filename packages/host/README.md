@@ -1,0 +1,183 @@
+# `@mayotray/host`
+
+**Role:** Host is MIT runtime infrastructure, not a primitive or composed
+application. The browser-clean root implements framing, durable history and
+replay over caller-supplied kits, Brain ports and storage adapters. Host does
+not package its own Wasm or expose `/node`; load guest bytes through a kit's
+loader or supply your own compiled module.
+
+## Install
+
+```sh
+pnpm add @mayotray/host
+# or
+npm install @mayotray/host
+```
+
+## Wasm discovery
+
+`loadEngine(module)` probes `{op:"info",v:1}` over the same zero-import Wasm
+transport as `run`. It returns frozen `info` and a `run(request)` method that
+returns the parsed success or refusal envelope. For `mayotray_run` modules, the
+probe reports ABI and snapshot `schema` versions separately, the `kit` ID,
+supported operation names (`capabilities`), and `hooks` (which may be empty). Operation
+payloads are still owned by the kit. Legacy Sheet and Link supply their existing
+metadata and do not advertise capabilities or hooks. `kind` is npm catalog
+metadata for engine kits, not a field in an ABI v1 discovery reply.
+
+The byte-oriented `run(module, bytes, options)` API still defaults to Sheet
+on legacy modules, accepts the explicit Link and Sheet entrypoints, and also
+recognizes `mayotray_run`. Each module must export exactly one engine entrypoint.
+To build the standalone Table, Facts, and Calendar modules from the monorepo:
+
+```sh
+pnpm --filter @mayotray/host build:wasm /absolute/path/to/output
+```
+
+## Revision-stamped hooks
+
+After a successful durable commit, call
+`runRevisionHooks(engine, {revision, sourceDoc, state, diff})` for engines
+that advertise an operation with phase `revision-stamped`. The helper verifies
+the committed revision against the exact canonical successor, invokes the hook,
+and returns its reply. Hook output is not part of the state or its hash. The
+helper does not persist or publish results, enforce that a commit occurred, or
+provide exactly-once delivery; those are host responsibilities.
+
+## Dirty-row persistence
+
+Kits can implement the optional `projectPatch({before, state, diff})` to
+project only changed rows on ordinary commits. This is trusted kit code: it must
+return the sorted patch for the same row sets as `toRows`, including metadata
+changes and deletions, without mutating its inputs. `fromRows` must reject
+invalid and unrecognized rows. Return `undefined` when a mutation needs full
+projection. The host checks before-images and verifies that the patched rows
+reconstruct the exact canonical successor before committing. Genesis,
+checkpoints, and cold recovery retain full projection checks. The v1 revision
+is still the SHA-256 of the entire canonical snapshot, not a digest of the patch.
+
+## Sortable row keys
+
+`encodeSortableKey` and `decodeSortableKey` use a canonical JSON string of
+lowercase hex as the `Row.key`. Under SQLite `BINARY` collation, the key sorts
+as a tuple in Blood Facts order: `str`, signed 64-bit `int`, `bool`, `entity`.
+Integer atoms use canonical decimal strings; text and entity atoms use UTF-8
+byte order, with embedded NUL escaped. A tuple sorts before its extensions.
+Opt in per relation and version persisted keys before migrating an existing
+relation. The host does not rewrite historical keys.
+
+## Native journal diffs
+
+`createDurableHost` accepts any kit whose diff extends `BaseDiff`
+(`{v: 1, baseTx, tx}`). The host checks the transaction stamp and stores the
+canonical diff unchanged. `changesSince` and non-truncated receipts return
+that same kit-specific shape. A kit can supply `validateDiff(value, baseTx,
+tx)` for payload checks on staging, receipt replay and journal reads.
+
+`countDiff(diff)` sets the number of changes for `diffLimit` and the
+receipt's `counts.changes`. Return a nonnegative safe integer. Without a
+counter, an opaque native diff counts as one unit; the legacy `JournalDiff`
+arrays keep their separate counts and original truncation behavior. Without
+a counter, genesis and fork still use the original zero counts. Truncation
+only affects the receipt, never the journal.
+
+## Retained history
+
+`createWasmBrainPort(module)` exposes `checkRead({floor, at, head})` and
+`verifyRetained({anchor, entries, end})`. Pass the exact trusted anchor and
+end revisions and **inclusive** headers `{base, revision, actor?, receiptId?}`:
+one anchor plus at most 4,096 successors. Keep the anchor's predecessor even
+when the predecessor's rows have expired. Only genesis uses `base: null`.
+The verification checks continuity, not the authenticity of the discarded
+prefix or of metadata.
+
+An adapter may implement `floor(doc)` to return the earliest readable tx.
+The host checks that boundary before loading and will not fall back to
+checkpoints below it. Supply a verified checkpoint at the floor, including
+`checkpoint.header` to verify the inclusive journal header during recovery.
+The host verifies subsequent pages against the previous verified end. If
+retention advances during a read, `load` and `range` should throw
+`HostError("BelowFloor", {floor})`; the host preserves that refusal. These
+APIs do not prune or change the v1 state digest.
+
+## Detached continuation
+
+```ts
+const basis = await host.branchAt(revision);
+const result = await basis.withEdits({ edits, ctx });
+```
+
+`branchAt` authorizes a read and checks the full revision against recovered
+state. `withEdits` uses the supplied context, not the live sampler. It returns
+a new continuation with `anchor`, `state`, `revision`, `diff` and its own
+`withEdits`. Starting at tx 2 produces tx 3, even if the durable head has
+advanced. No receipts, commits or deliveries are published. Reuse the same
+basis for independent scenarios. Use `fork` instead for a new durable
+document at tx 0.
+
+## Strict history and detached replay
+
+Compile the domain guest with `compileBuild(bytes)` before constructing the
+kit, then pass `requireBuild: true` to `createDurableHost` or the kit's durable
+wrapper. `compileBuild` binds the module to the SHA-256 digest of the supplied
+bytes; it does not authenticate the artifact. Starting from independently
+trusted commit pins, verify a slice without writing to live storage:
+
+```ts
+const slice = await host.slice(start.tx, end.tx, end);
+const replay = await host.reexecute(slice, { start, end });
+```
+
+Configure `archive` for `seal()` and `compact()`. Pass `resolveKit` to
+re-execute history made by other measured builds. The detached check returns
+verified state, not an external release or a delivery.
+
+## Tool descriptors
+
+`@mayotray/host/tools.json` is a standalone JSON Schema tool catalog. Importing
+it loads no SDK code, Wasm, storage, transport, or validator. The descriptors
+name host-owned report projections, not additional SDK methods.
+
+Host reports start from history, not an unpinned standalone snapshot. The
+caller resolves `source.document`, `source.at` and `source.proofRef` to
+authorized evidence. Resolve Cut and Tag names with `CutCatalog.resolve`
+and select the pin for the document; check it against the independently
+trusted evidence before reading. A handle is not a path to open or a URL
+to fetch. For paged reports, default `limit` to 256 and `skip` to 0, and
+count rows before applying the page (including skipped rows in `omitted`).
+
+| Descriptor | SDK surface and report projection |
+| --- | --- |
+| `log` | Use the durable host's `slice(start.tx, end.tx, end)` and `restoreSlice` with both trusted pins. Project the anchor and tail `Commit`s in transaction order. Append at most 256 supplied branch, fork, Cut and Tag index rows before paging. A `branchAt` continuation is speculative and only has revisions; a durable `fork` is a distinct document. `CutCatalog.resolve` checks named entries but does not enumerate the catalog. |
+| `diff` | Resolve the `from` and `source` selectors against `bounds.start` and `bounds.end`, respectively. Compare each external pin with the durable host's `pin` and `read({ at })` at the same transaction. For compatible row codecs, compare `kit.toRows` results by relation and canonical key, emitting a `Patch` only when the row differs. A net diff is not the concatenation of journal patches. |
+| `replay` | Resolve the named `ExecutableSlice`, `SliceBounds` and trusted codec. Use `restoreSlice` for `restore` (degraded, no operation execution) or `reexecuteSlice` with the build resolver for `re-execute` (exact). Do not fall back to restore if exact verification fails. The revision/grade is atomic and not paged. |
+| `verify` | Use the same detached slice checks as replay. For a settled Cut, use `CutCatalog.resolve` with the trusted Link module and proof loader, require `settled` assurance and match the external digest of the canonical resolved Cut. For a Use, use `UseLog.get` for content-ID verification, compare its pins with the trusted pins in order, and compare its output digest against the canonical JSON or raw bytes named by `outputRef`. Return one verdict per attempted check; grade distinguishes restore from measured operation re-execution. `verified` covers the whole request even if not all rows are on the page. |
+| `lineage` | Verify the selected document revision. Read cursor bindings from the supplied Link registry using Link's public read APIs; only report recorded deliveries matching that source or target revision. `UseLog.get` gives the input-pin and supersession edges; `OutcomeDag.lineage` checks the winning path and delta, of which the report exposes only choice edges and the final node. This does not discover absent bindings or verify unchosen branches. |
+
+Preserve SDK refusal codes in report refusals. Extra report checks can refuse
+with `PinMismatch` or `OutputMismatch` when an external pin or output does
+not match. Do not treat missing evidence as successful verification.
+
+## Blood counterparts
+
+There is no `mayotray.host` Blood package. `mayotray.abi` provides the canonical
+guest framing; `mayotray.brain` supplies pure history and revision kernels.
+`createWasmBrainPort` needs a Brain-capable guest, such as a compiled
+`@mayotray/brain/wasm/mayotray_brain.wasm`. Run from a Blood 0.0.25 consumer once
+`v0.1.0` is published. With repository access, you can substitute an accessible
+tag or full commit.
+
+```sh
+blood pkg add --path blood/mayotray_abi --name mayotray.abi github:mayotray/mayotray@v0.1.0
+blood pkg add --path blood/mayotray_brain --name mayotray.brain github:mayotray/mayotray@v0.1.0
+blood pkg fetch && blood check
+```
+
+## Trust Boundary
+
+Host checks canonical state and commit continuity against the supplied
+artifacts, storage data and pins. Digests alone do not attest an artifact,
+identify who authorized a mutation or prove that omitted history existed.
+The application owns trusted build and commit pins, authenticated authorization,
+durable storage, explicit context and transport. `MemoryStorage` is not
+persistent across process restarts.

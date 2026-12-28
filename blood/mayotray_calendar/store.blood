@@ -1,0 +1,452 @@
+namespace mayotray.calendar
+
+priv fn store_text(text: str, limit: u64) -> bool {
+    if text.is_empty() || text.len() > limit || text.trim() != text { return false }
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte < 32 || byte == 127 { return false }
+    }
+    true
+}
+
+priv fn check_calendar_context(ctx: Context) fails { CalendarError } {
+    if ctx.seed > std.i64.MAX.to_u64() ||
+        !store_text(ctx.tz_version, 128) || !store_text(ctx.time_zone, 128) {
+        fail .InvalidContext
+    }
+}
+
+priv fn zone_index(zones: Vec<ZoneRecord>, id: str) -> u64 {
+    std.slice.partition_point<ZoneRecord>(zones) { row => row.id < id }
+}
+
+priv fn calendar_index(calendars: Vec<Calendar>, id: str) -> u64 {
+    std.slice.partition_point<Calendar>(calendars) { row => row.id < id }
+}
+
+priv fn event_index(events: Vec<Event>, id: str) -> u64 {
+    std.slice.partition_point<Event>(events) { row => row.id < id }
+}
+
+priv fn check_context_zone(ctx: Context, zones: Vec<ZoneRecord>) fails { CalendarError } {
+    if builtin_zone(ctx.time_zone).is_some() { return }
+    let i = zone_index(zones, ctx.time_zone)
+    if i == zones.len() || zones[i].id != ctx.time_zone { fail .InvalidContext }
+}
+
+priv fn open_zone_record(row: ZoneRecord) -> TimeZone fails { CalendarError } {
+    if !store_text(row.id, 128) || builtin_zone(row.id).is_some() { fail .InvalidZone }
+    match row.source {
+        .Fixed { offset } => if !store_text(offset, 16) { fail .InvalidZone }
+        .Tzif { bytes } => if bytes.len() > TZIF_LIMIT { fail .LimitExceeded }
+    }
+    timezone(row.source)?
+}
+
+pub fn resolve_zone(state: Snapshot, name: str) -> TimeZone fails { CalendarError } {
+    if !store_text(name, 128) { fail .InvalidZone }
+    if builtin_zone(name) is .Some(zone) { return zone }
+    let i = zone_index(state.zones, name)
+    if i == state.zones.len() || state.zones[i].id != name { fail .InvalidZone }
+    open_zone_record(state.zones[i])?
+}
+
+priv fn check_calendar_record(row: Calendar) fails { CalendarError } {
+    if !store_text(row.id, 128) || !store_text(row.name, 512) { fail .InvalidRequest }
+}
+
+priv fn check_holiday_record(row: HolidaySet) fails { CalendarError } {
+    if !store_text(row.id, 128) { fail .InvalidRequest }
+    if row.dates.len() > DATE_LIST_LIMIT { fail .LimitExceeded }
+    for i in 0..row.dates.len() {
+        if i > 0 && row.dates[i - 1] >= row.dates[i] { fail .InvalidSnapshot }
+        let _ = days_from_civil(row.dates[i])?
+    }
+}
+
+priv fn check_event_date(local: LocalDateTime) fails { CalendarError } {
+    if local.date.year < 1 || local.date.year > 9999 { fail .InvalidDate }
+    let _ = local_millis(local)?
+}
+
+priv fn check_date_list(dates: Vec<LocalDateTime>) fails { CalendarError } {
+    for i in 0..dates.len() {
+        if i > 0 && dates[i - 1] >= dates[i] { fail .InvalidSnapshot }
+        check_event_date(dates[i])?
+    }
+}
+
+priv fn check_assertion(value: StateAssertion) fails { CalendarError } {
+    if value.set.len() == 0 || value.set.len() > 16 { fail .InvalidEvent }
+    value.set.for_each { key, text =>
+        if !store_text(key, 64) || text.len() > 256 { fail .InvalidEvent }
+        for i in 0..key.len() {
+            if key.byte(i) > 126 { fail .InvalidEvent }
+        }
+    }
+}
+
+priv fn check_event_interval(zone: TimeZone, local: LocalDateTime, duration: i64, policy: LocalPolicy, gap: GapPolicy)
+    fails { CalendarError } {
+    if duration <= 0 || duration > MAX_DURATION_MS { fail .InvalidEvent }
+    check_event_date(local)?
+    let start = resolve_scheduled(zone, local, policy, gap)?
+    if start > std.i64.MAX - duration { fail .InvalidEvent }
+}
+
+priv fn check_override_start(zone: TimeZone, event: Event, instance: Override) fails { CalendarError } {
+    check_event_date(instance.recurrence_id)?
+    if instance.state is .Some(value) { check_assertion(value)? }
+    if instance.replacement is .Some(replacement) {
+        check_event_interval(zone, replacement.start, replacement.duration_ms, event.policy, event.gap)?
+    }
+}
+
+priv fn check_event_starts(row: Event, zone: TimeZone) fails { CalendarError } {
+    if row.solar.is_some() {
+        check_event_interval(zone, row.start, row.duration_ms, .First, .Shift)?
+    } else {
+        check_event_interval(zone, row.start, row.duration_ms, row.policy, row.gap)?
+    }
+    for i in 0..row.overrides.len() {
+        let instance = row.overrides[i]
+        if i > 0 && row.overrides[i - 1].recurrence_id >= instance.recurrence_id {
+            fail .InvalidSnapshot
+        }
+        check_override_start(zone, row, instance)?
+    }
+}
+
+priv fn catalog_zone(zones: Vec<ZoneRecord>, id: str) -> u64 fails { CalendarError } {
+    let i = zone_index(zones, id)
+    if i == zones.len() || zones[i].id != id { fail .InvalidZone }
+    i
+}
+
+priv fn parsed_zone(state: Snapshot, parsed: Vec<TimeZone>, id: str) -> view TimeZone fails { CalendarError } {
+    parsed[catalog_zone(state.zones, id)?]
+}
+
+priv fn check_event_shape(state: Snapshot, row: Event) fails { CalendarError } {
+    if !store_text(row.id, 128) || !store_text(row.calendar_id, 128) || !store_text(row.zone, 128) {
+        fail .InvalidEvent
+    }
+    let i = calendar_index(state.calendars, row.calendar_id)
+    if i == state.calendars.len() || state.calendars[i].id != row.calendar_id { fail .InvalidEvent }
+    if row.rdates.len() > DATE_LIST_LIMIT || row.exdates.len() > DATE_LIST_LIMIT ||
+        row.overrides.len() > EXCEPTION_LIMIT { fail .LimitExceeded }
+    if row.rrule is .Some(rule) && rule.len() > 4096 { fail .LimitExceeded }
+    if row.title.len() > 512 || row.categories.len() > 16 { fail .LimitExceeded }
+    for category in row.categories {
+        if !store_text(category, 128) { fail .InvalidEvent }
+    }
+    if row.state is .Some(value) { check_assertion(value)? }
+    if row.solar is .Some(solar) { check_solar(solar)? }
+    check_date_list(row.rdates)?
+    check_date_list(row.exdates)?
+    validate_recurrence(row)?
+}
+
+priv fn check_event_record(state: Snapshot, parsed: Vec<TimeZone>, row: Event) fails { CalendarError } {
+    check_event_shape(state, row)?
+    if builtin_zone(row.zone) is .Some(zone) {
+        check_event_starts(row, zone)?
+    } else {
+        check_event_starts(row, parsed_zone(state, parsed, row.zone)?)?
+    }
+}
+
+pub fn validate_event(state: Snapshot, event: Event) fails { CalendarError } {
+    check_event_shape(state, event)?
+    check_event_starts(event, resolve_zone(state, event.zone)?)?
+}
+
+priv fn calendar_weight(row: Calendar) -> u64 { std.json.encode(row).len() + 1 }
+
+priv fn holiday_weight(row: HolidaySet) -> u64 { std.json.encode(row).len() + 1 }
+
+priv fn zone_weight(row: ZoneRecord) -> u64 {
+    let data = match row.source {
+        .Fixed { offset } => r#"{"mode":"fixed","offset":}"#.len() + std.json.str_encoded_len(offset)
+        .Tzif { bytes } => r#"{"bytes":"","mode":"tzif"}"#.len() + 2 * bytes.len()
+    }
+    r#"{"id":,"source":}"#.len() + std.json.str_encoded_len(row.id) + data + 1
+}
+
+priv fn event_weight(row: Event) -> u64 {
+    std.json.encode(to_wire_event(row)).len() + 1
+}
+
+priv fn check_snapshot_weight(state: Snapshot, weight: u64, header: u64) fails { CalendarError } {
+    let separators = [state.calendars.len(), state.events.len(), state.holiday_sets.len(), state.zones.len()]
+    let size = header + weight
+    for n in separators {
+        if n > 0 { size -= 1 }
+    }
+    if size > SNAPSHOT_LIMIT { fail .LimitExceeded }
+}
+
+priv fn update_weight(mut total: u64, removed: u64, added: u64) fails { CalendarError } {
+    total = total - removed + added
+    if total > SNAPSHOT_LIMIT { fail .LimitExceeded }
+}
+
+priv struct StoreCatalog {
+    parsed: Vec<TimeZone>
+    weight: u64
+}
+
+priv fn open_calendar(state: Snapshot) -> StoreCatalog fails { CalendarError } {
+    if state.schema != SCHEMA { fail .UnsupportedVersion }
+    if state.engine != ENGINE { fail .EngineMismatch }
+    if state.calendars.len() > CALENDAR_LIMIT || state.events.len() > EVENT_LIMIT ||
+        state.holiday_sets.len() > HOLIDAY_SET_LIMIT || state.zones.len() > ZONE_LIMIT {
+        fail .LimitExceeded
+    }
+    check_calendar_context(state.ctx)?
+    let catalog = StoreCatalog { parsed: [], weight: 0 }
+    for i in 0..state.calendars.len() {
+        let row = state.calendars[i]
+        if i > 0 && state.calendars[i - 1].id >= row.id { fail .InvalidSnapshot }
+        check_calendar_record(row)?
+        update_weight(mut catalog.weight, 0, calendar_weight(row))?
+    }
+    for i in 0..state.holiday_sets.len() {
+        let row = state.holiday_sets[i]
+        if i > 0 && state.holiday_sets[i - 1].id >= row.id { fail .InvalidSnapshot }
+        check_holiday_record(row)?
+        update_weight(mut catalog.weight, 0, holiday_weight(row))?
+    }
+    for i in 0..state.zones.len() {
+        let row = state.zones[i]
+        if i > 0 && state.zones[i - 1].id >= row.id { fail .InvalidSnapshot }
+        let zone = open_zone_record(row)?
+        update_weight(mut catalog.weight, 0, zone_weight(row))?
+        catalog.parsed.push(move zone)
+    }
+    check_context_zone(state.ctx, state.zones)?
+    for i in 0..state.events.len() {
+        let row = state.events[i]
+        if i > 0 && state.events[i - 1].id >= row.id { fail .InvalidSnapshot }
+        check_event_record(state, catalog.parsed, row)?
+        update_weight(mut catalog.weight, 0, event_weight(row))?
+    }
+    check_snapshot_weight(state, catalog.weight, wire_snapshot_header_size(state.ctx, state.tx))?
+    catalog
+}
+
+pub fn init(ctx: Context) -> Snapshot fails { CalendarError } {
+    check_calendar_context(ctx)?
+    check_context_zone(ctx, [])?
+    Snapshot {
+        ctx: ctx.clone(), engine: ENGINE, schema: SCHEMA, tx: 0,
+        calendars: [], events: [], holiday_sets: [], zones: []
+    }
+}
+
+pub fn validate(state: Snapshot) fails { CalendarError } {
+    let _ = open_calendar(state)?
+}
+
+priv fn calendar_successor(state: Snapshot, base_tx: u64, ctx: Context) -> u64 fails { CalendarError } {
+    if state.tx != base_tx { fail .Conflict { head_tx: state.tx } }
+    if base_tx == std.u64.MAX { fail .LimitExceeded }
+    check_calendar_context(ctx)?
+    if state.ctx.tz_version != ctx.tz_version { fail .InvalidContext }
+    base_tx + 1
+}
+
+priv fn put_catalog_row<T>(mut rows: Vec<T>, at: u64, exists: bool, limit: u64, move row: T)
+    fails { CalendarError } {
+    if exists {
+        rows[at] = move row
+    } else {
+        if rows.len() >= limit { fail .LimitExceeded }
+        rows.insert(at, move row) catch { _ => fail .InvalidRequest }
+    }
+}
+
+priv fn existing_event(events: Vec<Event>, id: str) -> u64 fails { CalendarError } {
+    let i = event_index(events, id)
+    if i == events.len() || events[i].id != id { fail .InvalidEvent }
+    i
+}
+
+priv fn stage_calendar_edit(mut state: Snapshot, mut catalog: StoreCatalog, edit: Edit) fails { CalendarError } {
+    match edit {
+        .CreateCalendar { calendar } => {
+            check_calendar_record(calendar)?
+            let i = calendar_index(state.calendars, calendar.id)
+            if i < state.calendars.len() && state.calendars[i].id == calendar.id { fail .InvalidRequest }
+            update_weight(mut catalog.weight, 0, calendar_weight(calendar))?
+            put_catalog_row(mut state.calendars, i, false, CALENDAR_LIMIT, calendar.clone())?
+        }
+        .DeleteCalendar { calendar_id } => {
+            let i = calendar_index(state.calendars, calendar_id)
+            if i == state.calendars.len() || state.calendars[i].id != calendar_id ||
+                state.events.any({ row => row.calendar_id == calendar_id }) { fail .InvalidRequest }
+            update_weight(mut catalog.weight, calendar_weight(state.calendars[i]), 0)?
+            let _ = state.calendars.try_remove(i)
+        }
+        .UpsertEvent { event } => {
+            check_event_record(state, catalog.parsed, event)?
+            let i = event_index(state.events, event.id)
+            let exists = i < state.events.len() && state.events[i].id == event.id
+            let old = if exists { event_weight(state.events[i]) } else { 0 }
+            update_weight(mut catalog.weight, old, event_weight(event))?
+            put_catalog_row(mut state.events, i, exists, EVENT_LIMIT, event.clone())?
+        }
+        .DeleteEvent { event_id } => {
+            let i = existing_event(state.events, event_id)?
+            update_weight(mut catalog.weight, event_weight(state.events[i]), 0)?
+            let _ = state.events.try_remove(i)
+        }
+        .AddException { event_id, recurrence_id } => {
+            let i = existing_event(state.events, event_id)?
+            check_event_date(recurrence_id)?
+            let at = std.slice.partition_point<LocalDateTime>(state.events[i].exdates) { date => date < recurrence_id }
+            if at < state.events[i].exdates.len() && state.events[i].exdates[at] == recurrence_id {
+                fail .InvalidEvent
+            }
+            let separator: u64 = if state.events[i].exdates.is_empty() { 0 } else { 1 }
+            update_weight(mut catalog.weight, 0, std.json.encode(recurrence_id).len() + separator)?
+            put_catalog_row(mut state.events[i].exdates, at, false, DATE_LIST_LIMIT, recurrence_id)?
+        }
+        .OverrideOccurrence { event_id, instance } => {
+            let i = existing_event(state.events, event_id)?
+            if builtin_zone(state.events[i].zone) is .Some(zone) {
+                check_override_start(zone, state.events[i], instance)?
+            } else {
+                let z = catalog_zone(state.zones, state.events[i].zone)?
+                check_override_start(catalog.parsed[z], state.events[i], instance)?
+            }
+            let at = std.slice.partition_point<Override>(state.events[i].overrides) { row =>
+                row.recurrence_id < instance.recurrence_id
+            }
+            let exists = at < state.events[i].overrides.len() &&
+                state.events[i].overrides[at].recurrence_id == instance.recurrence_id
+            let old_size: u64 = if exists { std.json.encode(to_wire_override(state.events[i].overrides[at])).len() } else { 0 }
+            let separator: u64 = if !exists && !state.events[i].overrides.is_empty() { 1 } else { 0 }
+            update_weight(mut catalog.weight, old_size, std.json.encode(to_wire_override(instance)).len() + separator)?
+            put_catalog_row(mut state.events[i].overrides, at, exists, EXCEPTION_LIMIT, instance.clone())?
+        }
+        .DefineHolidaySet { holiday_set } => {
+            check_holiday_record(holiday_set)?
+            let i = std.slice.partition_point<HolidaySet>(state.holiday_sets) { row => row.id < holiday_set.id }
+            let exists = i < state.holiday_sets.len() && state.holiday_sets[i].id == holiday_set.id
+            let old = if exists { holiday_weight(state.holiday_sets[i]) } else { 0 }
+            update_weight(mut catalog.weight, old, holiday_weight(holiday_set))?
+            put_catalog_row(mut state.holiday_sets, i, exists, HOLIDAY_SET_LIMIT, holiday_set.clone())?
+        }
+        .RegisterZone { zone } => {
+            let i = zone_index(state.zones, zone.id)
+            if i < state.zones.len() && state.zones[i].id == zone.id { fail .InvalidZone }
+            if state.zones.len() >= ZONE_LIMIT { fail .LimitExceeded }
+            let parsed = open_zone_record(zone)?
+            update_weight(mut catalog.weight, 0, zone_weight(zone))?
+            put_catalog_row(mut state.zones, i, false, ZONE_LIMIT, zone.clone())?
+            put_catalog_row(mut catalog.parsed, i, false, ZONE_LIMIT, move parsed)?
+        }
+    }
+}
+
+priv fn edit_reason(error: CalendarError) -> str {
+    match error {
+        .InvalidSnapshot => "NoncanonicalRecord"
+        .InvalidDate => "InvalidDate"
+        .InvalidZone => "InvalidZone"
+        .InvalidRule => "InvalidRule"
+        .InvalidEvent => "InvalidEvent"
+        .AmbiguousLocalTime => "AmbiguousLocalTime"
+        .NonexistentLocalTime => "NonexistentLocalTime"
+        .LimitExceeded => "LimitExceeded"
+        _ => "InvalidRequest"
+    }
+}
+
+priv fn row_diff<T: std.Clone + Eq>(
+    before: Vec<T>, after: Vec<T>, compare: (T, T) -> Ordering, id: (T) -> str
+) -> Vec<Change<T>> {
+    let changes: Vec<Change<T>> = []
+    let a: u64 = 0
+    let b: u64 = 0
+    while a < before.len() || b < after.len() {
+        let ordering: Ordering = if a == before.len() { .Greater } else if b == after.len() { .Less }
+            else { compare(before[a], after[b]) }
+        match ordering {
+            .Less => {
+                changes.push(Change { after: .None, before: .Some(before[a].clone()), id: id(before[a]) })
+                a += 1
+            }
+            .Greater => {
+                changes.push(Change { after: .Some(after[b].clone()), before: .None, id: id(after[b]) })
+                b += 1
+            }
+            _ => {
+                if before[a] != after[b] {
+                    changes.push(Change {
+                        after: .Some(after[b].clone()), before: .Some(before[a].clone()), id: id(after[b])
+                    })
+                }
+                a += 1
+                b += 1
+            }
+        }
+    }
+    changes
+}
+
+priv fn calendar_diff(before: Snapshot, after: Snapshot) -> MutationDiff {
+    MutationDiff {
+        base_tx: before.tx, tx: after.tx, v: SCHEMA,
+        changed_calendars: row_diff(before.calendars, after.calendars,
+            { a, b => std.text.cmp(a.id, b.id) }, { row => row.id.clone() }),
+        changed_events: row_diff(before.events, after.events,
+            { a, b => std.text.cmp(a.id, b.id) }, { row => row.id.clone() }),
+        changed_holiday_sets: row_diff(before.holiday_sets, after.holiday_sets,
+            { a, b => std.text.cmp(a.id, b.id) }, { row => row.id.clone() })
+    }
+}
+
+pub fn apply(state: Snapshot, base_tx: u64, ctx: Context, edits: Vec<Edit>) -> Mutation fails { CalendarError } {
+    let tx = calendar_successor(state, base_tx, ctx)?
+    if edits.len() > EDIT_LIMIT { fail .LimitExceeded }
+    let catalog = open_calendar(state)?
+    let next = state.clone()
+    let header = wire_snapshot_header_size(ctx, tx)
+    for i in 0..edits.len() {
+        try {
+            stage_calendar_edit(mut next, mut catalog, edits[i])?
+            check_snapshot_weight(next, catalog.weight, header)?
+        } catch {
+            error => fail .InvalidEdit { edit_index: i.to_u32(), reason: edit_reason(error) }
+        }
+    }
+    check_context_zone(ctx, next.zones)?
+    check_snapshot_weight(next, catalog.weight, header)?
+    next.ctx = ctx.clone()
+    next.tx = tx
+    let diff = calendar_diff(state, next)
+    Mutation { diff, state: next }
+}
+
+pub fn transition(state: Snapshot, base_tx: u64, ctx: Context, target: Snapshot) -> Mutation fails { CalendarError } {
+    let tx = calendar_successor(state, base_tx, ctx)?
+    validate(state)?
+    let catalog = open_calendar(target)?
+    if ctx.tz_version != target.ctx.tz_version { fail .InvalidContext }
+    check_context_zone(ctx, target.zones)?
+    let next = target.clone()
+    next.ctx = ctx.clone()
+    next.tx = tx
+    check_snapshot_weight(next, catalog.weight, wire_snapshot_header_size(ctx, tx))?
+    let diff = calendar_diff(state, next)
+    Mutation { diff, state: next }
+}
+
+pub fn fork(state: Snapshot) -> Snapshot fails { CalendarError } {
+    validate(state)?
+    let next = state.clone()
+    next.tx = 0
+    next
+}

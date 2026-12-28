@@ -1,0 +1,172 @@
+namespace mayotray.slides.pptx
+
+priv const WRITE_COLOR_MAP: str = """
+<p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
+"""
+priv const WRITE_THEME_FORMAT: str = """
+<a:fmtScheme name="mayotray">
+<a:fillStyleLst>
+<a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+<a:solidFill><a:schemeClr val="phClr"><a:tint val="50000"/></a:schemeClr></a:solidFill>
+<a:solidFill><a:schemeClr val="phClr"><a:shade val="50000"/></a:schemeClr></a:solidFill>
+</a:fillStyleLst>
+<a:lnStyleLst>
+<a:ln w="6350"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln>
+<a:ln w="12700"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln>
+<a:ln w="19050"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln>
+</a:lnStyleLst>
+<a:effectStyleLst>
+<a:effectStyle><a:effectLst/></a:effectStyle>
+<a:effectStyle><a:effectLst/></a:effectStyle>
+<a:effectStyle><a:effectLst/></a:effectStyle>
+</a:effectStyleLst>
+<a:bgFillStyleLst>
+<a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+<a:solidFill><a:schemeClr val="lt1"/></a:solidFill>
+<a:solidFill><a:schemeClr val="lt2"/></a:solidFill>
+</a:bgFillStyleLst>
+</a:fmtScheme></a:themeElements>
+"""
+
+priv fn write_rgb(mut out: std.bytes.Bytes, value: str) fails { PptxError } {
+    if value.len() != 7 || !value.starts_with("#") { fail .InvalidPresentation }
+    for i in 1..7 { if std.enc.hex_nibble(value.byte(i)).is_none() { fail .InvalidPresentation } }
+    out.push_str("<a:srgbClr val=\"${value[1..7]}\"/>")
+}
+
+priv fn write_fill(mut out: std.bytes.Bytes, color: str) fails { PptxError } {
+    out.push_str("<a:solidFill>")
+    write_rgb(mut out, color)?
+    out.push_str("</a:solidFill>")
+}
+
+priv fn write_theme(tokens: Vec<mayotray.slides.Token>) -> std.bytes.Bytes fails { PptxError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<a:theme xmlns:a=\"$WRITE_DML/main\" name=\"mayotray\"><a:themeElements><a:clrScheme name=\"mayotray\">")
+    let names: Vec<str> = ["dk1", "lt1", "dk2", "lt2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink"]
+    let defaults: Vec<str> = ["#000000", "#ffffff", "#18324a", "#edf3f8", "#2455a5", "#e27426", "#07877c", "#8454bd", "#c13f62", "#d7a82f", "#1553ab", "#7d469e"]
+    for i in 0..names.len() {
+        let name = names[i]
+        let color = defaults[i].clone()
+        for token in tokens {
+            if token.kind is .Color && token.key == name { color = token.value.clone() }
+        }
+        out.push_str("<a:$name>")
+        write_rgb(mut out, color)?
+        out.push_str("</a:$name>")
+    }
+    out.push_str("</a:clrScheme><a:fontScheme name=\"mayotray\">")
+    let fonts: Vec<str> = ["major", "minor"]
+    for name in fonts {
+        let font = "Arial"
+        for token in tokens {
+            if token.kind is .Font && token.key == "${name}Font" { font = token.value.clone() }
+        }
+        out.push_str("<a:${name}Font><a:latin typeface=\"")
+        write_xml_value(mut out, font, true)?
+        out.push_str("\"/><a:ea typeface=\"\"/><a:cs typeface=\"\"/></a:${name}Font>")
+    }
+    out.push_str("</a:fontScheme>$WRITE_THEME_FORMAT")
+    let custom = false
+    for token in tokens {
+        if !(token.kind is .Color) || names.contains(token.key) { continue }
+        if !custom { out.push_str("<a:custClrLst>"); custom = true }
+        out.push_str("<a:custClr name=\"")
+        write_xml_value(mut out, token.key, true)?
+        out.push_str("\">")
+        write_rgb(mut out, token.value)?
+        out.push_str("</a:custClr>")
+    }
+    if custom { out.push_str("</a:custClrLst>") }
+    out.push_str("</a:theme>")
+    out
+}
+
+priv fn write_background(mut out: std.bytes.Bytes, color: str) fails { PptxError } {
+    out.push_str("<p:bg><p:bgPr>")
+    write_fill(mut out, color)?
+    out.push_str("</p:bgPr></p:bg>")
+}
+
+priv fn write_transform(mut out: std.bytes.Bytes, tag: str, bounds: mayotray.slides.Bounds) {
+    out.push_str("<$tag><a:off x=\"${bounds.x}\" y=\"${bounds.y}\"/><a:ext cx=\"${bounds.width}\" cy=\"${bounds.height}\"/></$tag>")
+}
+
+priv fn write_master(mut writer: PptxWriter, state: mayotray.slides.Snapshot, deck: mayotray.slides.Deck, i: u64) fails { PptxError } {
+    let master = deck.masters[i]
+    let out = std.bytes.Bytes.new()
+    out.push_str("<p:sldMaster $WRITE_NAMESPACES><p:cSld name=\"")
+    write_xml_value(mut out, master.name, true)?
+    out.push_str("\">")
+    write_background(mut out, export_style(mut writer, state, master.background, .Color, master.id)?)?
+    out.push_str("$WRITE_TREE</p:spTree></p:cSld>$WRITE_COLOR_MAP<p:sldLayoutIdLst>")
+    let rels = WRITE_RELS
+    write_relationship(mut rels, 1, "theme", "../theme/theme1.xml")
+    for j in 0..deck.layouts.len() {
+        if deck.layouts[j].master_id != master.id { continue }
+        write_layout(mut writer, deck.layouts[j], i + 1, j + 1)?
+        write_relationship(mut rels, j + 2, "slideLayout", "../slideLayouts/slideLayout${j + 1}.xml")
+        out.push_str("<p:sldLayoutId id=\"${2147483648 + deck.masters.len() + j}\" r:id=\"rId${j + 2}\"/>")
+    }
+    out.push_str("</p:sldLayoutIdLst></p:sldMaster>")
+    write_part(mut writer, "ppt/slideMasters/slideMaster${i + 1}.xml", out, "$WRITE_PML.slideMaster+xml")?
+    write_part(mut writer, "ppt/slideMasters/_rels/slideMaster${i + 1}.xml.rels", "$rels</Relationships>", "")?
+}
+
+priv fn write_layout(mut writer: PptxWriter, layout: mayotray.slides.Layout, master: u64, index: u64) fails { PptxError } {
+    let kind = if layout.placeholders.is_empty() { "blank" } else { "cust" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("<p:sldLayout $WRITE_NAMESPACES type=\"$kind\" preserve=\"1\"><p:cSld name=\"")
+    write_xml_value(mut out, layout.name, true)?
+    out.push_str("\">$WRITE_TREE")
+    for i in 0..layout.placeholders.len() {
+        let ph = layout.placeholders[i]
+        out.push_str("<p:sp><p:nvSpPr><p:cNvPr id=\"${i + 2}\" name=\"")
+        write_xml_value(mut out, ph.id, true)?
+        out.push_str("\"/><p:cNvSpPr/><p:nvPr><p:ph idx=\"${i + 1}\"/></p:nvPr></p:nvSpPr><p:spPr>")
+        let bounds = export_bounds(mut writer, ph.bounds, "layout/${layout.id}/${ph.id}")?
+        write_transform(mut out, "a:xfrm", bounds)
+        out.push_str("<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:sp>")
+    }
+    out.push_str("</p:spTree></p:cSld></p:sldLayout>")
+    write_part(mut writer, "ppt/slideLayouts/slideLayout$index.xml", out, "$WRITE_PML.slideLayout+xml")?
+    let rels = WRITE_RELS
+    write_relationship(mut rels, 1, "slideMaster", "../slideMasters/slideMaster$master.xml")
+    write_part(mut writer, "ppt/slideLayouts/_rels/slideLayout$index.xml.rels", "$rels</Relationships>", "")?
+}
+
+priv fn write_notes_tree(mut out: std.bytes.Bytes, text: str) fails { PptxError } {
+    out.push_str("<p:cSld>$WRITE_TREE")
+    out.push_str("""
+<p:sp><p:nvSpPr><p:cNvPr id="2" name="Slide"/><p:cNvSpPr/><p:nvPr><p:ph type="sldImg" idx="1"/></p:nvPr></p:nvSpPr>
+<p:spPr><a:xfrm><a:off x="457200" y="457200"/><a:ext cx="5943600" cy="3343275"/></a:xfrm></p:spPr></p:sp>
+<p:sp><p:nvSpPr><p:cNvPr id="3" name="Notes"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="2"/></p:nvPr></p:nvSpPr>
+<p:spPr><a:xfrm><a:off x="457200" y="4114800"/><a:ext cx="5943600" cy="4572000"/></a:xfrm></p:spPr>
+<p:txBody><a:bodyPr/>
+""")
+    write_plain_text(mut out, text)?
+    out.push_str("</p:txBody></p:sp></p:spTree></p:cSld>")
+}
+
+priv fn write_notes_master(mut writer: PptxWriter) fails { PptxError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<p:notesMaster $WRITE_NAMESPACES>")
+    write_notes_tree(mut out, "")?
+    out.push_str("$WRITE_COLOR_MAP</p:notesMaster>")
+    write_part(mut writer, "ppt/notesMasters/notesMaster1.xml", out, "$WRITE_PML.notesMaster+xml")?
+    let rels = WRITE_RELS
+    write_relationship(mut rels, 1, "theme", "../theme/theme1.xml")
+    write_part(mut writer, "ppt/notesMasters/_rels/notesMaster1.xml.rels", "$rels</Relationships>", "")?
+}
+
+priv fn write_notes(mut writer: PptxWriter, text: str, index: u64) fails { PptxError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<p:notes $WRITE_NAMESPACES>")
+    write_notes_tree(mut out, text)?
+    out.push_str("</p:notes>")
+    write_part(mut writer, "ppt/notesSlides/notesSlide$index.xml", out, "$WRITE_PML.notesSlide+xml")?
+    let rels = WRITE_RELS
+    write_relationship(mut rels, 1, "notesMaster", "../notesMasters/notesMaster1.xml")
+    write_relationship(mut rels, 2, "slide", "../slides/slide$index.xml")
+    write_part(mut writer, "ppt/notesSlides/_rels/notesSlide$index.xml.rels", "$rels</Relationships>", "")?
+}

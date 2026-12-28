@@ -1,0 +1,168 @@
+namespace mayotray.sheet
+
+pub struct CellProgram<P> {
+    pub plan: P
+    pub kind: Kind
+    pub mentions: Vec<Mention>
+    pub dynamic: bool = false
+    pub may_spill: bool = false
+    pub reads_formulas: bool = false
+}
+
+pub trait CellEvaluator<P, S> {
+    fn compile_cell(e: Self, input: str, addr: Addr, sheets: Vec<Sheet>, names: Vec<Name>) -> CellProgram<P> from {} fails { Refusal }
+    fn start_cell(e: Self, move plan: P, addr: Addr, ctx: Ctx, calc_tx: u64) -> S from {}
+    fn step_cell(e: Self, mut frame: S, answer: Option<Value>, spills: Vec<Spill>, occupied: Vec<Addr>) -> Step fails { Refusal }
+    fn step_in_book(e: Self, mut frame: S, answer: Option<Value>, spills: Vec<Spill>, occupied: Vec<Addr>, _book: BookInfo) -> Step fails { Refusal } {
+        e.step_cell(mut frame, answer, spills, occupied)?
+    }
+}
+
+pub struct BookInfo {
+    pub sheets: Vec<Sheet> = []
+    pub formulas: Map<Addr, str> = []
+}
+
+priv struct Source<P> {
+    input: str
+    program: CellProgram<P>
+}
+
+priv const SHEET_WORK_LIMIT: u64 = 1000000
+
+priv fn spend_work(mut remaining: u64, count: u64) fails { Refusal } {
+    if remaining < count { fail .LimitExceeded { edit_index: .None } }
+    remaining -= count
+}
+
+@derive(Copy)
+priv struct Continuation<S> {
+    key: Addr
+    frame: S
+    waiting: Option<Addr>
+}
+
+priv struct Calculation {
+    values: Map<Addr, Value>
+    candidates: Map<Addr, Spill>
+    active: Map<Addr, u64>
+    pinned: Set<Addr>
+    value_budget: u64 = SNAPSHOT_LIMIT
+}
+
+priv fn begin_cell<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S>(
+    e: E, sources: Map<Addr, Source<P>>, key: Addr, state: Snapshot
+) -> Continuation<S> from {} fails { Refusal } {
+    let source = sources.get(key) catch { _ => fail .InvalidRequest }
+    let frame = e.start_cell(move source.program.plan, key, state.ctx, state.calc_tx)
+    Continuation { key, frame, waiting: .None }
+}
+
+priv fn demand_root<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S>(
+    e: E, root: Addr, sources: Map<Addr, Source<P>>, state: Snapshot, layout: Footprints, occupied: Vec<Addr>,
+    book: BookInfo, mut calc: Calculation, mut work: u64
+) fails { Refusal } {
+    let stack: Vec<Continuation<S>> = []
+    calc.active.insert(root, 0)
+    stack.push(begin_cell(e, sources, root, state)?)
+    while !stack.is_empty() {
+        spend_work(mut work, 1)?
+        let top = stack.len() - 1
+        let key = stack[top].key
+        let answer: Option<Value> = .None
+        if stack[top].waiting is .Some(request) {
+            let target = layout.owners.lookup(request) ?? request
+            if calc.pinned.contains(target) {
+                answer = .Some(.Error("#CIRC!"))
+            } else if calc.values.contains(target) || !sources.contains(target) {
+                answer = .Some(calc.values.lookup(request) ?? .Blank)
+            } else if calc.active.lookup(target) is .Some(begin) {
+                for i in begin..stack.len() { let _ = calc.pinned.insert(stack[i].key) }
+                answer = .Some(.Error("#CIRC!"))
+            } else {
+                calc.active.insert(target, stack.len())
+                stack.push(begin_cell(e, sources, target, state)?)
+                continue
+            }
+        }
+        let result = e.step_in_book(mut stack[top].frame, answer, layout.spills, occupied, book)?
+        match result {
+            .NeedValue(request) => { stack[top].waiting = .Some(request) }
+            .Done(output) => {
+                let _ = calc.active.remove(key)
+                stack.truncate(top)
+                if calc.pinned.contains(key) {
+                    calc.values.insert(key, .Error("#CIRC!"))
+                } else {
+                    publish_output(mut calc, key, output, layout, mut work)?
+                }
+            }
+        }
+    }
+}
+
+priv fn settled_cells<P>(sources: Map<Addr, Source<P>>, layout: Footprints, calc: Calculation) -> Vec<Cell> fails { Refusal } {
+    let keys = calc.values.keys()
+    keys.sort()
+    let cells: Vec<Cell> = []
+    for key in keys {
+        let .Some(value) = calc.values.lookup(key) else { fail .InvalidRequest }
+        let anchor = layout.owners.lookup(key)
+        let input: Option<str> = .None
+        let kind: Kind = .Spill
+        if sources.get_view(key) is .Some(source) {
+            input = .Some(source.input.clone())
+            kind = source.program.kind
+        } else if anchor.is_none() { fail .InvalidRequest }
+        cells.push(Cell { sheet_id: key.sheet_id, row: key.row, col: key.col, input, kind, value, anchor })
+    }
+    cells
+}
+
+priv fn recalculate<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S>(
+    e: E, sources: Map<Addr, Source<P>>, mut state: Snapshot, dirty: Option<Set<Addr>>, mut work: u64
+) fails { Refusal } {
+    let roots = sources.keys()
+    roots.sort()
+    let book = BookInfo { sheets: state.sheets.clone() }
+    if roots.any({ key => sources.get_view(key) is .Some(src) && src.program.reads_formulas }) {
+        for key in roots {
+            if sources.get_view(key) is .Some(src) && src.program.kind == .Formula {
+                book.formulas.insert(key, src.input.clone())
+            }
+        }
+    }
+    let existing: Map<Addr, Spill> = Map.new()
+    for spill in state.spills { existing.insert(spill_key(spill), spill) }
+    let layout = allocate_spills(sources, state.spills, existing, mut work)?
+    let incremental = dirty.is_some() && state.spills.is_empty()
+    loop {
+        let occupied = roots.clone()
+        if layout.owners.len() > 0 {
+            for child in layout.owners.keys_view() { occupied.push(child) }
+            occupied.sort()
+        }
+        let calc = Calculation {
+            values: Map.new(), candidates: Map.new(), active: Map.new(), pinned: Set.new()
+        }
+        if incremental && dirty is .Some(changed) {
+            for cell in state.cells {
+                let key = cell_key(cell)
+                if !changed.contains(key) { calc.values.insert(key, cell.value.clone()) }
+            }
+        }
+        for root in roots {
+            if !calc.values.contains(root) {
+                demand_root(e, root, sources, state, layout, occupied, book, mut calc, mut work)?
+            }
+        }
+        let next = allocate_spills(sources, state.spills, calc.candidates, mut work)?
+        if layout.spills == next.spills {
+            state.cells = settled_cells(sources, layout, calc)?
+            state.spills = move next.spills
+            return
+        }
+        incremental = false
+        layout = move next
+    }
+}

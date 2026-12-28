@@ -1,0 +1,1633 @@
+[
+  {
+    "name": "mayotray.ledger.inspect",
+    "description": "Validate via LedgerClient.validate and page snapshot accounts, compact entry headers and period closes, in that order. Entry headers carry line counts and reversal links, not posting lines. Resolve and verify a history source in the host before calling the SDK. For each reported page, omitted is total minus returned rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "$defs": {
+        "Account": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "kind": {"type":"string","enum":["asset","liability","equity","income","expense"]},
+            "archivedAt": {"type":"integer","minimum":0,"maximum":4096}
+          },
+          "required": ["id","currency","kind"]
+        },
+        "Close": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "position": {"type":"integer","minimum":0,"maximum":4096},
+            "through": {"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}
+          },
+          "required": ["position","through"]
+        },
+        "Entry": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "date": {"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+            "lines": {"type":"array","items":{"$ref":"#/$defs/Line"},"maxItems":64,"minItems":2},
+            "rate": {"$ref":"#/$defs/Rate"},
+            "reverses": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"}
+          },
+          "required": ["id","date","lines"]
+        },
+        "Line": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "accountId": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "amount": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "side": {"type":"string","enum":["credit","debit"]}
+          },
+          "required": ["accountId","amount","currency","side"]
+        },
+        "Rate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "base": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "quote": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "numerator": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "denominator": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"}
+          },
+          "required": ["base","quote","numerator","denominator"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.ledger/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "accounts": {"type":"array","items":{"$ref":"#/$defs/Account"},"maxItems":1024},
+            "closes": {"type":"array","items":{"$ref":"#/$defs/Close"},"maxItems":1024},
+            "entries": {"type":"array","items":{"$ref":"#/$defs/Entry"},"maxItems":4096}
+          },
+          "required": ["engine","schema","tx","accounts","closes","entries"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "counts": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "accounts": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "entries": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "closes": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["accounts","entries","closes"]
+        },
+        "rows": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"kind":{"const":"account"},"account":{"$ref":"#/$defs/Account"}},
+                "required": ["kind","account"]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {"const":"entry"},
+                  "id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "date": {"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+                  "lineCount": {"type":"integer","minimum":2,"maximum":64},
+                  "reverses": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"}
+                },
+                "required": ["kind","id","date","lineCount"]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"kind":{"const":"close"},"close":{"$ref":"#/$defs/Close"}},
+                "required": ["kind","close"]
+              }
+            ]
+          },
+          "maxItems": 256
+        },
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","counts","rows","total","omitted"],
+      "$defs": {
+        "Account": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "kind": {"type":"string","enum":["asset","liability","equity","income","expense"]},
+            "archivedAt": {"type":"integer","minimum":0,"maximum":4096}
+          },
+          "required": ["id","currency","kind"]
+        },
+        "Close": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "position": {"type":"integer","minimum":0,"maximum":4096},
+            "through": {"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}
+          },
+          "required": ["position","through"]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.ledger.audit",
+    "description": "Call LedgerClient.validate and trialBalance without a date filter. Report native currency totals with unequal debit and credit amounts and any ledger HostError refusal. Clean is determined before paging and does not certify external accounting policy or real-world settlement. Resolve and verify a history source in the host before calling the SDK. For each reported page, omitted is total minus returned rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "$defs": {
+        "Account": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "kind": {"type":"string","enum":["asset","liability","equity","income","expense"]},
+            "archivedAt": {"type":"integer","minimum":0,"maximum":4096}
+          },
+          "required": ["id","currency","kind"]
+        },
+        "Close": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "position": {"type":"integer","minimum":0,"maximum":4096},
+            "through": {"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}
+          },
+          "required": ["position","through"]
+        },
+        "Entry": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "date": {"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+            "lines": {"type":"array","items":{"$ref":"#/$defs/Line"},"maxItems":64,"minItems":2},
+            "rate": {"$ref":"#/$defs/Rate"},
+            "reverses": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"}
+          },
+          "required": ["id","date","lines"]
+        },
+        "Line": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "accountId": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "amount": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "side": {"type":"string","enum":["credit","debit"]}
+          },
+          "required": ["accountId","amount","currency","side"]
+        },
+        "Rate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "base": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "quote": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "numerator": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "denominator": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"}
+          },
+          "required": ["base","quote","numerator","denominator"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.ledger/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "accounts": {"type":"array","items":{"$ref":"#/$defs/Account"},"maxItems":1024},
+            "closes": {"type":"array","items":{"$ref":"#/$defs/Close"},"maxItems":1024},
+            "entries": {"type":"array","items":{"$ref":"#/$defs/Entry"},"maxItems":4096}
+          },
+          "required": ["engine","schema","tx","accounts","closes","entries"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "clean": {"type":"boolean"},
+        "rows": {"type":"array","items":{"$ref":"#/$defs/Finding"},"maxItems":256},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","clean","rows","total","omitted"],
+      "$defs": {
+        "Finding": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"imbalance"},"totals":{"$ref":"#/$defs/TrialTotals"}},
+              "required": ["kind","totals"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"refusal"},
+                "code": {
+                  "type": "string",
+                  "enum": [
+                    "InvalidRequest",
+                    "UnsupportedVersion",
+                    "EngineMismatch",
+                    "InvalidContext",
+                    "Conflict",
+                    "LimitExceeded",
+                    "InvalidDate",
+                    "InvalidAccount",
+                    "DuplicateAccount",
+                    "UnknownAccount",
+                    "ArchivedAccount",
+                    "InvalidAmount",
+                    "CurrencyMismatch",
+                    "InvalidRate",
+                    "UnbalancedEntry",
+                    "DuplicateEntry",
+                    "UnknownEntry",
+                    "InvalidReversal",
+                    "AlreadyReversed",
+                    "PeriodClosed",
+                    "AppendOnly"
+                  ]
+                },
+                "details": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "editIndex": {"type":"integer","minimum":0,"maximum":255},
+                    "headTx": {"$ref":"#/$defs/Tx"}
+                  },
+                  "required": []
+                }
+              },
+              "required": ["kind","code","details"]
+            }
+          ]
+        },
+        "TrialTotals": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "credits": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "debits": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"}
+          },
+          "required": ["currency","credits","debits"]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.ledger.trace",
+    "description": "Call LedgerClient.explainBalance with the account ID. Page native postings, with entry lines, running balances and recorded reversal links; the overall balance is not paged. Resolve and verify a history source in the host before calling the SDK. For each reported page, omitted is total minus returned rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "query": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"accountId":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"}},
+          "required": ["accountId"]
+        }
+      },
+      "required": ["source","limit","skip","query"],
+      "$defs": {
+        "Account": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "kind": {"type":"string","enum":["asset","liability","equity","income","expense"]},
+            "archivedAt": {"type":"integer","minimum":0,"maximum":4096}
+          },
+          "required": ["id","currency","kind"]
+        },
+        "Close": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "position": {"type":"integer","minimum":0,"maximum":4096},
+            "through": {"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}
+          },
+          "required": ["position","through"]
+        },
+        "Entry": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "date": {"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+            "lines": {"type":"array","items":{"$ref":"#/$defs/Line"},"maxItems":64,"minItems":2},
+            "rate": {"$ref":"#/$defs/Rate"},
+            "reverses": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"}
+          },
+          "required": ["id","date","lines"]
+        },
+        "Line": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "accountId": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "amount": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "side": {"type":"string","enum":["credit","debit"]}
+          },
+          "required": ["accountId","amount","currency","side"]
+        },
+        "Rate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "base": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "quote": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "numerator": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "denominator": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"}
+          },
+          "required": ["base","quote","numerator","denominator"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.ledger/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "accounts": {"type":"array","items":{"$ref":"#/$defs/Account"},"maxItems":1024},
+            "closes": {"type":"array","items":{"$ref":"#/$defs/Close"},"maxItems":1024},
+            "entries": {"type":"array","items":{"$ref":"#/$defs/Entry"},"maxItems":4096}
+          },
+          "required": ["engine","schema","tx","accounts","closes","entries"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "account": {"$ref":"#/$defs/Account"},
+        "balance": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+        "normal": {"type":"string","enum":["credit","debit"]},
+        "rows": {"type":"array","items":{"$ref":"#/$defs/Posting"},"maxItems":256},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","account","balance","normal","rows","total","omitted"],
+      "$defs": {
+        "Account": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "kind": {"type":"string","enum":["asset","liability","equity","income","expense"]},
+            "archivedAt": {"type":"integer","minimum":0,"maximum":4096}
+          },
+          "required": ["id","currency","kind"]
+        },
+        "Entry": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "date": {"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+            "lines": {"type":"array","items":{"$ref":"#/$defs/Line"},"maxItems":64,"minItems":2},
+            "rate": {"$ref":"#/$defs/Rate"},
+            "reverses": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"}
+          },
+          "required": ["id","date","lines"]
+        },
+        "Line": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "accountId": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "amount": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "side": {"type":"string","enum":["credit","debit"]}
+          },
+          "required": ["accountId","amount","currency","side"]
+        },
+        "Posting": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "balance": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "delta": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "entry": {"$ref":"#/$defs/Entry"},
+            "reversedBy": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"}
+          },
+          "required": ["balance","delta","entry"]
+        },
+        "Rate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "base": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "quote": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "numerator": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "denominator": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"}
+          },
+          "required": ["base","quote","numerator","denominator"]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.ledger.impact",
+    "description": "Use LedgerClient.accountLedger for account evidence; for an entry select it and its original or reversing entries from the snapshot; for a period select entries dated through the inclusive date and close records through that date. With detached edits (using the explicit ctx), repeat evidence on the result and report changed trialBalance rows and the last close before and after across the journal. No edits are committed. Resolve and verify a history source in the host before calling the SDK. For each reported page, omitted is total minus returned rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "selector": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"account"},
+                "accountId": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"}
+              },
+              "required": ["kind","accountId"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"entry"},
+                "entryId": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"}
+              },
+              "required": ["kind","entryId"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"period"},
+                "through": {"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}
+              },
+              "required": ["kind","through"]
+            }
+          ]
+        },
+        "change": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ctx": {"$ref":"#/$defs/Context"},
+            "edits": {"type":"array","items":{"$ref":"#/$defs/Edit"},"maxItems":256}
+          },
+          "required": ["ctx","edits"]
+        }
+      },
+      "required": ["source","limit","skip","selector"],
+      "$defs": {
+        "Account": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "kind": {"type":"string","enum":["asset","liability","equity","income","expense"]},
+            "archivedAt": {"type":"integer","minimum":0,"maximum":4096}
+          },
+          "required": ["id","currency","kind"]
+        },
+        "Close": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "position": {"type":"integer","minimum":0,"maximum":4096},
+            "through": {"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}
+          },
+          "required": ["position","through"]
+        },
+        "Context": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "clockMs": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,18})$"},
+            "timeZone": {"const":"UTC"},
+            "tzVersion": {"const":"2026e"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"]
+        },
+        "Edit": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "op": {"const":"createAccount"},
+                "id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+                "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+                "kind": {"type":"string","enum":["asset","liability","equity","income","expense"]}
+              },
+              "required": ["op","id","currency","kind"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "op": {"const":"archiveAccount"},
+                "accountId": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"}
+              },
+              "required": ["op","accountId"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "op": {"const":"post"},
+                "id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+                "date": {"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+                "lines": {"type":"array","items":{"$ref":"#/$defs/Line"},"maxItems":64,"minItems":2},
+                "rate": {"oneOf":[{"$ref":"#/$defs/Rate"},{"type":"null"}]}
+              },
+              "required": ["op","id","date","lines"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "op": {"const":"reverse"},
+                "id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+                "date": {"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+                "entryId": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"}
+              },
+              "required": ["op","id","date","entryId"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "op": {"const":"closePeriod"},
+                "through": {"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}
+              },
+              "required": ["op","through"]
+            }
+          ]
+        },
+        "Entry": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "date": {"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+            "lines": {"type":"array","items":{"$ref":"#/$defs/Line"},"maxItems":64,"minItems":2},
+            "rate": {"$ref":"#/$defs/Rate"},
+            "reverses": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"}
+          },
+          "required": ["id","date","lines"]
+        },
+        "Line": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "accountId": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "amount": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "side": {"type":"string","enum":["credit","debit"]}
+          },
+          "required": ["accountId","amount","currency","side"]
+        },
+        "Rate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "base": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "quote": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "numerator": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "denominator": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"}
+          },
+          "required": ["base","quote","numerator","denominator"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.ledger/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "accounts": {"type":"array","items":{"$ref":"#/$defs/Account"},"maxItems":1024},
+            "closes": {"type":"array","items":{"$ref":"#/$defs/Close"},"maxItems":1024},
+            "entries": {"type":"array","items":{"$ref":"#/$defs/Entry"},"maxItems":4096}
+          },
+          "required": ["engine","schema","tx","accounts","closes","entries"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "rows": {"type":"array","items":{"$ref":"#/$defs/Evidence"},"maxItems":256},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "after": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "rows": {"type":"array","items":{"$ref":"#/$defs/Evidence"},"maxItems":256},
+            "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["rows","total","omitted"]
+        },
+        "balanceChanges": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "rows": {"type":"array","items":{"$ref":"#/$defs/BalanceChange"},"maxItems":256},
+            "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["rows","total","omitted"]
+        },
+        "lock": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "before": {"oneOf":[{"$ref":"#/$defs/Close"},{"type":"null"}]},
+            "after": {"oneOf":[{"$ref":"#/$defs/Close"},{"type":"null"}]}
+          },
+          "required": ["before","after"]
+        }
+      },
+      "required": ["tx","rows","total","omitted"],
+      "$defs": {
+        "Balance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "accountId": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "balance": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "credits": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "debits": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "kind": {"type":"string","enum":["asset","liability","equity","income","expense"]},
+            "normal": {"type":"string","enum":["credit","debit"]}
+          },
+          "required": ["accountId","balance","credits","currency","debits","kind","normal"]
+        },
+        "BalanceChange": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "accountId": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "before": {"oneOf":[{"$ref":"#/$defs/Balance"},{"type":"null"}]},
+            "after": {"oneOf":[{"$ref":"#/$defs/Balance"},{"type":"null"}]}
+          },
+          "required": ["accountId","before","after"]
+        },
+        "Close": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "position": {"type":"integer","minimum":0,"maximum":4096},
+            "through": {"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}
+          },
+          "required": ["position","through"]
+        },
+        "Entry": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "date": {"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+            "lines": {"type":"array","items":{"$ref":"#/$defs/Line"},"maxItems":64,"minItems":2},
+            "rate": {"$ref":"#/$defs/Rate"},
+            "reverses": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"}
+          },
+          "required": ["id","date","lines"]
+        },
+        "Evidence": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"posting"},"posting":{"$ref":"#/$defs/Posting"}},
+              "required": ["kind","posting"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"entry"},"entry":{"$ref":"#/$defs/Entry"}},
+              "required": ["kind","entry"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"close"},"close":{"$ref":"#/$defs/Close"}},
+              "required": ["kind","close"]
+            }
+          ]
+        },
+        "Line": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "accountId": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "amount": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "side": {"type":"string","enum":["credit","debit"]}
+          },
+          "required": ["accountId","amount","currency","side"]
+        },
+        "Posting": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "balance": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "delta": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "entry": {"$ref":"#/$defs/Entry"},
+            "reversedBy": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"}
+          },
+          "required": ["balance","delta","entry"]
+        },
+        "Rate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "base": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "quote": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "numerator": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "denominator": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"}
+          },
+          "required": ["base","quote","numerator","denominator"]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.ledger.preview",
+    "description": "Use LedgerClient.apply on the resolved snapshot with its tx as baseTx and the supplied context. Return the native MutationDiff and the full result-state validate/trialBalance audit before paging findings; do not commit. Resolve and verify a history source in the host before calling the SDK. For each reported page, omitted is total minus returned rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "ctx": {"$ref":"#/$defs/Context"},
+        "edits": {"type":"array","items":{"$ref":"#/$defs/Edit"},"maxItems":256}
+      },
+      "required": ["source","limit","skip","ctx","edits"],
+      "$defs": {
+        "Account": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "kind": {"type":"string","enum":["asset","liability","equity","income","expense"]},
+            "archivedAt": {"type":"integer","minimum":0,"maximum":4096}
+          },
+          "required": ["id","currency","kind"]
+        },
+        "Close": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "position": {"type":"integer","minimum":0,"maximum":4096},
+            "through": {"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}
+          },
+          "required": ["position","through"]
+        },
+        "Context": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "clockMs": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,18})$"},
+            "timeZone": {"const":"UTC"},
+            "tzVersion": {"const":"2026e"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"]
+        },
+        "Edit": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "op": {"const":"createAccount"},
+                "id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+                "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+                "kind": {"type":"string","enum":["asset","liability","equity","income","expense"]}
+              },
+              "required": ["op","id","currency","kind"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "op": {"const":"archiveAccount"},
+                "accountId": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"}
+              },
+              "required": ["op","accountId"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "op": {"const":"post"},
+                "id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+                "date": {"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+                "lines": {"type":"array","items":{"$ref":"#/$defs/Line"},"maxItems":64,"minItems":2},
+                "rate": {"oneOf":[{"$ref":"#/$defs/Rate"},{"type":"null"}]}
+              },
+              "required": ["op","id","date","lines"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "op": {"const":"reverse"},
+                "id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+                "date": {"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+                "entryId": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"}
+              },
+              "required": ["op","id","date","entryId"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "op": {"const":"closePeriod"},
+                "through": {"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}
+              },
+              "required": ["op","through"]
+            }
+          ]
+        },
+        "Entry": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "date": {"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+            "lines": {"type":"array","items":{"$ref":"#/$defs/Line"},"maxItems":64,"minItems":2},
+            "rate": {"$ref":"#/$defs/Rate"},
+            "reverses": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"}
+          },
+          "required": ["id","date","lines"]
+        },
+        "Line": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "accountId": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "amount": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "side": {"type":"string","enum":["credit","debit"]}
+          },
+          "required": ["accountId","amount","currency","side"]
+        },
+        "Rate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "base": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "quote": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "numerator": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "denominator": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"}
+          },
+          "required": ["base","quote","numerator","denominator"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.ledger/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "accounts": {"type":"array","items":{"$ref":"#/$defs/Account"},"maxItems":1024},
+            "closes": {"type":"array","items":{"$ref":"#/$defs/Close"},"maxItems":1024},
+            "entries": {"type":"array","items":{"$ref":"#/$defs/Entry"},"maxItems":4096}
+          },
+          "required": ["engine","schema","tx","accounts","closes","entries"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "diff": {"$ref":"#/$defs/MutationDiff"},
+        "audit": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "tx": {"$ref":"#/$defs/Tx"},
+            "clean": {"type":"boolean"},
+            "rows": {"type":"array","items":{"$ref":"#/$defs/Finding"},"maxItems":256},
+            "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["tx","clean","rows","total","omitted"]
+        }
+      },
+      "required": ["diff","audit"],
+      "$defs": {
+        "Finding": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"imbalance"},"totals":{"$ref":"#/$defs/TrialTotals"}},
+              "required": ["kind","totals"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"refusal"},
+                "code": {
+                  "type": "string",
+                  "enum": [
+                    "InvalidRequest",
+                    "UnsupportedVersion",
+                    "EngineMismatch",
+                    "InvalidContext",
+                    "Conflict",
+                    "LimitExceeded",
+                    "InvalidDate",
+                    "InvalidAccount",
+                    "DuplicateAccount",
+                    "UnknownAccount",
+                    "ArchivedAccount",
+                    "InvalidAmount",
+                    "CurrencyMismatch",
+                    "InvalidRate",
+                    "UnbalancedEntry",
+                    "DuplicateEntry",
+                    "UnknownEntry",
+                    "InvalidReversal",
+                    "AlreadyReversed",
+                    "PeriodClosed",
+                    "AppendOnly"
+                  ]
+                },
+                "details": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "editIndex": {"type":"integer","minimum":0,"maximum":255},
+                    "headTx": {"$ref":"#/$defs/Tx"}
+                  },
+                  "required": []
+                }
+              },
+              "required": ["kind","code","details"]
+            }
+          ]
+        },
+        "MutationDiff": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "v": {"const":1},
+            "baseTx": {"$ref":"#/$defs/Tx"},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "changedInputs": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "element": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "named": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "namespace": {"const":"mayotray.ledger"},
+                          "key": {
+                            "type": "string",
+                            "pattern": "^(?:closedThrough|(?:account|entry)/[A-Za-z0-9_.-]+)$"
+                          }
+                        },
+                        "required": ["namespace","key"]
+                      }
+                    },
+                    "required": ["named"]
+                  }
+                },
+                "required": ["element"]
+              }
+            },
+            "recomputedDependents": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "element": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "named": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "namespace": {"const":"mayotray.ledger"},
+                          "key": {
+                            "type": "string",
+                            "pattern": "^(?:trialBalance|balanceSheet|incomeStatement|(?:balance|reversedBy)/[A-Za-z0-9_.-]+)$"
+                          }
+                        },
+                        "required": ["namespace","key"]
+                      }
+                    },
+                    "required": ["named"]
+                  }
+                },
+                "required": ["element"]
+              }
+            }
+          },
+          "required": ["v","baseTx","tx","changedInputs","recomputedDependents"]
+        },
+        "TrialTotals": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "credits": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "debits": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"}
+          },
+          "required": ["currency","credits","debits"]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.ledger.trialBalance",
+    "description": "Call LedgerClient.trialBalance with an optional asOfDate (null means opening balances only). Page native account balances and independently page per-currency totals with the same offset and limit. Resolve and verify a history source in the host before calling the SDK. For each reported page, omitted is total minus returned rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "asOfDate": {"oneOf":[{"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},{"type":"null"}]}
+      },
+      "required": ["source","limit","skip"],
+      "$defs": {
+        "Account": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "kind": {"type":"string","enum":["asset","liability","equity","income","expense"]},
+            "archivedAt": {"type":"integer","minimum":0,"maximum":4096}
+          },
+          "required": ["id","currency","kind"]
+        },
+        "Close": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "position": {"type":"integer","minimum":0,"maximum":4096},
+            "through": {"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}
+          },
+          "required": ["position","through"]
+        },
+        "Entry": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "date": {"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+            "lines": {"type":"array","items":{"$ref":"#/$defs/Line"},"maxItems":64,"minItems":2},
+            "rate": {"$ref":"#/$defs/Rate"},
+            "reverses": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"}
+          },
+          "required": ["id","date","lines"]
+        },
+        "Line": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "accountId": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "amount": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "side": {"type":"string","enum":["credit","debit"]}
+          },
+          "required": ["accountId","amount","currency","side"]
+        },
+        "Rate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "base": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "quote": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "numerator": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "denominator": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"}
+          },
+          "required": ["base","quote","numerator","denominator"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.ledger/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "accounts": {"type":"array","items":{"$ref":"#/$defs/Account"},"maxItems":1024},
+            "closes": {"type":"array","items":{"$ref":"#/$defs/Close"},"maxItems":1024},
+            "entries": {"type":"array","items":{"$ref":"#/$defs/Entry"},"maxItems":4096}
+          },
+          "required": ["engine","schema","tx","accounts","closes","entries"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "currencyTotals": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "rows": {"type":"array","items":{"$ref":"#/$defs/TrialTotals"},"maxItems":256},
+            "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["rows","total","omitted"]
+        },
+        "rows": {"type":"array","items":{"$ref":"#/$defs/Balance"},"maxItems":256},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","currencyTotals","rows","total","omitted"],
+      "$defs": {
+        "Balance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "accountId": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "balance": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "credits": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "debits": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "kind": {"type":"string","enum":["asset","liability","equity","income","expense"]},
+            "normal": {"type":"string","enum":["credit","debit"]}
+          },
+          "required": ["accountId","balance","credits","currency","debits","kind","normal"]
+        },
+        "TrialTotals": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "credits": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "debits": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"}
+          },
+          "required": ["currency","credits","debits"]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "mode": "read"
+  },
+  {
+    "name": "mayotray.ledger.accountLedger",
+    "description": "Call LedgerClient.accountLedger and page native running-balance postings for the selected account. Resolve and verify a history source in the host before calling the SDK. For each reported page, omitted is total minus returned rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "query": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"accountId":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"}},
+          "required": ["accountId"]
+        }
+      },
+      "required": ["source","limit","skip","query"],
+      "$defs": {
+        "Account": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "kind": {"type":"string","enum":["asset","liability","equity","income","expense"]},
+            "archivedAt": {"type":"integer","minimum":0,"maximum":4096}
+          },
+          "required": ["id","currency","kind"]
+        },
+        "Close": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "position": {"type":"integer","minimum":0,"maximum":4096},
+            "through": {"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}
+          },
+          "required": ["position","through"]
+        },
+        "Entry": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "date": {"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+            "lines": {"type":"array","items":{"$ref":"#/$defs/Line"},"maxItems":64,"minItems":2},
+            "rate": {"$ref":"#/$defs/Rate"},
+            "reverses": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"}
+          },
+          "required": ["id","date","lines"]
+        },
+        "Line": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "accountId": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "amount": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "side": {"type":"string","enum":["credit","debit"]}
+          },
+          "required": ["accountId","amount","currency","side"]
+        },
+        "Rate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "base": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "quote": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "numerator": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "denominator": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"}
+          },
+          "required": ["base","quote","numerator","denominator"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.ledger/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "accounts": {"type":"array","items":{"$ref":"#/$defs/Account"},"maxItems":1024},
+            "closes": {"type":"array","items":{"$ref":"#/$defs/Close"},"maxItems":1024},
+            "entries": {"type":"array","items":{"$ref":"#/$defs/Entry"},"maxItems":4096}
+          },
+          "required": ["engine","schema","tx","accounts","closes","entries"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "rows": {"type":"array","items":{"$ref":"#/$defs/Posting"},"maxItems":256},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","rows","total","omitted"],
+      "$defs": {
+        "Entry": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "date": {"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+            "lines": {"type":"array","items":{"$ref":"#/$defs/Line"},"maxItems":64,"minItems":2},
+            "rate": {"$ref":"#/$defs/Rate"},
+            "reverses": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"}
+          },
+          "required": ["id","date","lines"]
+        },
+        "Line": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "accountId": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "amount": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "side": {"type":"string","enum":["credit","debit"]}
+          },
+          "required": ["accountId","amount","currency","side"]
+        },
+        "Posting": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "balance": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "delta": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "entry": {"$ref":"#/$defs/Entry"},
+            "reversedBy": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"}
+          },
+          "required": ["balance","delta","entry"]
+        },
+        "Rate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "base": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "quote": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "numerator": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"},
+            "denominator": {"type":"string","pattern":"^[1-9][0-9]{0,18}$"}
+          },
+          "required": ["base","quote","numerator","denominator"]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "mode": "read"
+  }
+]

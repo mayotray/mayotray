@@ -1,0 +1,245 @@
+namespace mayotray.facts
+
+priv fn context() -> Ctx {
+    Ctx { clock_ms: -1, seed: 17, time_zone: "UTC", tz_version: "2026e" }
+}
+
+priv fn unary(name: str, value: i64) -> Fact {
+    Fact { predicate: name.clone(), args: [.Int(value)] }
+}
+
+priv fn pair(name: str, a: i64, b: i64) -> Fact {
+    Fact { predicate: name.clone(), args: [.Int(a), .Int(b)] }
+}
+
+priv fn atom(name: str, move args: Vec<Term>) -> AtomPattern {
+    AtomPattern { predicate: name.clone(), args }
+}
+
+priv fn edge(a: i64, b: i64) -> Edit { .Assert { fact: pair("edge", a, b) } }
+
+priv fn direct() -> Rule {
+    Rule {
+        id: "direct", head: atom("reachable", [.Var("X"), .Var("Y")]),
+        body: [.Pos(atom("edge", [.Var("X"), .Var("Y")]))], filters: []
+    }
+}
+
+priv fn recursive() -> Rule {
+    Rule {
+        id: "chain", head: atom("reachable", [.Var("X"), .Var("Z")]),
+        body: [
+            .Pos(atom("reachable", [.Var("X"), .Var("Y")])),
+            .Pos(atom("edge", [.Var("Y"), .Var("Z")]))
+        ], filters: []
+    }
+}
+
+priv fn graph() -> Snapshot fails { FactsRefusal } {
+    apply(init(context())?, 0, context(), [
+        .AddRule { rule: recursive() }, edge(3, 1), edge(1, 2), edge(2, 3), .AddRule { rule: direct() }
+    ])?.state
+}
+
+test "positive recursion closes a cycle exactly once with minimal depth witnesses" {
+    let state = graph()?
+    let all = derived(state)?
+    assert all.len() == 9
+    assert all[0] == pair("reachable", 1, 1)
+    assert all[8] == pair("reachable", 3, 3)
+    let start = pair("edge", 1, 2)
+    let one = pair("reachable", 1, 2)
+    let two = pair("reachable", 1, 3)
+    let direct_proof = explain(state, one)?
+    assert direct_proof == .Derived {
+        fact: one.clone(), rule_id: "direct", premises: [.Asserted { fact: start.clone() }]
+    }
+    assert explain(state, two)? == .Derived {
+        fact: two.clone(), rule_id: "chain",
+        premises: [direct_proof.clone(), .Asserted { fact: pair("edge", 2, 3) }]
+    }
+    assert explain(state, start)? == .Asserted { fact: start.clone() }
+    assert explain(state, pair("reachable", 5, 6))? is .NotDerived
+    let shortcut = apply(state, 1, context(), [edge(1, 3)])?
+    assert explain(shortcut.state, two)? is .Derived { rule_id, .. } && rule_id == "direct"
+    assert shortcut.diff.changed_derived == Changes<Fact> { added: [], removed: [] }
+}
+
+test "goal rows are distinct, sorted by projected tuple, bounded after sorting and read-only" {
+    let state = graph()?
+    let goal: Vec<Literal> = [.Pos(atom("reachable", [.Var("X"), .Var("Y")]))]
+    let rows = query(state, goal, [], ["Y"], .Some(2))?
+    assert rows.len() == 2
+    assert rows[0].bindings == [Binding { name: "Y", value: .Int(1) }]
+    assert rows[1].bindings == [Binding { name: "Y", value: .Int(2) }]
+    assert query(state, goal, [], [], .None)?.len() == 1
+    assert query(state, goal, [], ["X"], .Some(0))?.is_empty()
+    let diagonal: Vec<Literal> = [.Pos(atom("reachable", [.Var("X"), .Var("X")]))]
+    assert query(state, diagonal, [], ["X"], .None)?.len() == 3
+    assert state.tx == 1
+}
+
+priv fn member(name: str) -> AtomPattern { atom(name, [.Var("X")]) }
+
+priv fn implication(id: str, conclusion: str, premise: str) -> Rule {
+    Rule { id: id.clone(), head: member(conclusion), body: [.Pos(member(premise))], filters: [] }
+}
+
+priv fn unless(id: str, conclusion: str, except: str) -> Rule {
+    Rule {
+        id: id.clone(), head: member(conclusion), filters: [],
+        body: [.Neg(member(except)), .Pos(member("node"))]
+    }
+}
+
+priv fn node(n: i64) -> Edit { .Assert { fact: unary("node", n) } }
+
+test "stratified negation waits for lower strata and records absent premises in authored order" {
+    let orphans = unless("a", "orphan", "has_parent")
+    let child = unless("b", "child", "orphan")
+    let parent = implication("z", "has_parent", "adopted")
+    let first = apply(init(context())?, 0, context(), [
+        node(1), node(2), .Assert { fact: unary("adopted", 2) },
+        .AddRule { rule: child }, .AddRule { rule: orphans.clone() }, .AddRule { rule: parent }
+    ])?
+    assert first.diff.changed_derived.added == [unary("child", 2), unary("has_parent", 2), unary("orphan", 1)]
+    assert query(first.state, orphans.body, [], ["X"], .None)? ==
+        [BindingRow { bindings: [Binding { name: "X", value: .Int(1) }] }]
+    assert explain(first.state, unary("orphan", 1))? == .Derived {
+        fact: unary("orphan", 1), rule_id: "a", premises: [
+            .NotDerived { fact: unary("has_parent", 1) }, .Asserted { fact: unary("node", 1) }
+        ]
+    }
+    let second = apply(first.state, 1, context(), [.Assert { fact: unary("adopted", 1) }])?
+    assert second.diff.changed_derived.removed == [unary("orphan", 1)]
+    assert second.diff.changed_derived.added == [unary("child", 1), unary("has_parent", 1)]
+    let third = apply(second.state, 2, context(), [.Retract { fact: unary("adopted", 2) }])?
+    assert third.diff.changed_derived.removed == [unary("child", 2), unary("has_parent", 2)]
+    assert third.diff.changed_derived.added == [unary("orphan", 2)]
+}
+
+test "an improved witness crosses strata even when the first answer came from a deeper proof" {
+    let start = apply(init(context())?, 0, context(), [
+        node(1),
+        .AddRule { rule: implication("a", "one", "node") },
+        .AddRule { rule: implication("b", "two", "one") },
+        .AddRule { rule: implication("c", "three", "two") },
+        .AddRule { rule: implication("d", "goal", "three") },
+        .AddRule { rule: unless("e", "short", "missing") },
+        .AddRule { rule: implication("f", "goal", "short") },
+        .AddRule { rule: implication("g", "next", "goal") },
+        .AddRule { rule: implication("h", "goal", "next") }
+    ])?
+    let proof = explain(start.state, unary("next", 1))?
+    assert proof is .Derived { rule_id, premises, .. } && rule_id == "g" && premises.len() == 1 &&
+        premises[0] is .Derived { rule_id: id, .. } && id == "f"
+}
+
+test "unstratifiable groups exclude unrelated dependencies and dependents, including transient edits" {
+    let a = unless("a", "blue", "red")
+    let b = implication("b", "red", "green")
+    let c = implication("c", "green", "blue")
+    let result = try apply(init(context())?, 0, context(), [
+        node(1), .AddRule { rule: a }, .AddRule { rule: implication("d", "other", "red") },
+        .AddRule { rule: b }, .AddRule { rule: c }, .RemoveRule { id: "a" }
+    ])
+    assert result == .Err(.Unstratifiable { edit_index: .Some(4), predicates: ["blue", "green", "red"] })
+    let cycle = unless("self", "hidden", "hidden")
+    assert (try apply(init(context())?, 0, context(), [.AddRule { rule: cycle }])) ==
+        .Err(.Unstratifiable { edit_index: .Some(0), predicates: ["hidden"] })
+}
+
+test "head, negative, comparison and selection variables are range restricted" {
+    let base = graph()?
+    let head = implication("bad", "out", "node")
+    head.head = atom("out", [.Var("Y")])
+    let negative = unless("bad", "out", "except")
+    negative.body[0] = .Neg(atom("except", [.Var("Y")]))
+    let filter = implication("bad", "out", "node")
+    filter.filters = [Comparison { left: .Var("X"), op: .Eq, right: .Var("Y") }]
+    for rule in [head, negative, filter] {
+        assert (try apply(base, 1, context(), [node(8), .AddRule { rule: rule.clone() }])) ==
+            .Err(.UnsafeRule { edit_index: .Some(1), variable: "Y" })
+    }
+    assert (try query(base, [.Neg(member("node"))], [], [], .None)) is .Err(.UnsafeRule { .. })
+    assert (try query(base, [], [], ["Y"], .None)) is .Err(.UnsafeRule { .. })
+    assert (try query(base, [.Pos(member("node"))], [], ["X", "X"], .None)) is .Err(.InvalidRequest)
+    assert base == graph()?
+}
+
+test "all six comparisons, constants, repeated variables and differently typed values" {
+    let rule = implication("above", "large", "node")
+    rule.filters = [Comparison { left: .Var("X"), op: .Gt, right: .Const(.Int(2)) }]
+    let state = apply(init(context())?, 0, context(), [node(3), node(1), node(2), .AddRule { rule }])?.state
+    assert derived(state)? == [unary("large", 3)]
+    let ops: Vec<ComparisonOp> = [.Eq, .Ne, .Lt, .Lte, .Gt, .Gte]
+    let counts: Vec<u64> = [1, 2, 1, 2, 1, 2]
+    for i in 0..ops.len() {
+        let filter = Comparison { left: .Var("X"), op: ops[i], right: .Const(.Int(2)) }
+        assert query(state, [.Pos(member("node"))], [filter], ["X"], .None)?.len() == counts[i]
+    }
+    let both: Vec<Literal> = [.Pos(member("node")), .Pos(atom("node", [.Var("Y")]))]
+    let pairs = query(state, both, [Comparison { left: .Var("X"), op: .Lt, right: .Var("Y") }], ["Y", "X"], .None)?
+    assert pairs.len() == 3
+    assert pairs[0].bindings == [Binding { name: "Y", value: .Int(2) }, Binding { name: "X", value: .Int(1) }]
+    assert query(state, [.Pos(atom("node", [.Const(.Str("1"))]))], [], [], .None)?.is_empty()
+}
+
+test "ground rules, including negative-only guards, have a single empty substitution" {
+    let rule = Rule {
+        id: "ready", head: atom("ready", [.Const(.Bool(true))]),
+        body: [.Neg(atom("stop", []))], filters: []
+    }
+    let result = apply(init(context())?, 0, context(), [.AddRule { rule }])?
+    assert result.diff.changed_derived.added == [Fact { predicate: "ready", args: [.Bool(true)] }]
+    let stop = Fact { predicate: "stop", args: [] }
+    let next = apply(result.state, 1, context(), [.Assert { fact: stop }])?
+    assert next.diff.changed_derived.removed == result.diff.changed_derived.added
+    assert query(next.state, [], [], [], .None)? == [BindingRow { bindings: [] }]
+}
+
+test "nonlinear recursion joins delta facts in either position and backtracks failed bindings" {
+    let chain = recursive()
+    chain.body[1] = .Pos(atom("reachable", [.Var("Y"), .Var("Z")]))
+    let state = apply(init(context())?, 0, context(), [
+        edge(1, 2), edge(2, 3), edge(3, 4), edge(4, 5), .AddRule { rule: chain }, .AddRule { rule: direct() }
+    ])?.state
+    assert derived(state)?.len() == 10
+    let proof = explain(state, pair("reachable", 1, 5))?
+    assert proof is .Derived { premises, .. } && premises.len() == 2 &&
+        premises[0] is .Derived { fact: left, .. } && left == pair("reachable", 1, 3) &&
+        premises[1] is .Derived { fact: right, .. } && right == pair("reachable", 3, 5)
+    let goal: Vec<Literal> = [
+        .Pos(atom("edge", [.Var("X"), .Const(.Int(3))])),
+        .Pos(atom("reachable", [.Var("Z"), .Var("X")]))
+    ]
+    assert query(state, goal, [], ["Z"], .None)? ==
+        [BindingRow { bindings: [Binding { name: "Z", value: .Int(1) }] }]
+}
+
+test "long acyclic witnesses and expanding proof trees refuse rather than recurse without a bound" {
+    let edits: Vec<Edit> = [.Assert { fact: unary("p0", 1) }]
+    for i in 1..=65 {
+        edits.push(.AddRule { rule: implication("id$i", "p$i", "p${i - 1}") })
+    }
+    let state = apply(init(context())?, 0, context(), edits)?.state
+    assert explain(state, unary("p64", 1))? is .Derived
+    assert (try explain(state, unary("p65", 1))) == .Err(.LimitExceeded { edit_index: .None })
+    let doubling: Vec<Edit> = [.Assert { fact: unary("p0", 1) }]
+    for i in 1..=16 {
+        let rule = implication("id$i", "p$i", "p${i - 1}")
+        rule.body.push(.Pos(member("p${i - 1}")))
+        doubling.push(.AddRule { rule })
+    }
+    let shared = apply(init(context())?, 0, context(), doubling)?.state
+    assert (try explain(shared, unary("p16", 1))) == .Err(.LimitExceeded { edit_index: .None })
+    assert derived(shared)?.len() == 16
+}
+
+test "bound join keys close a hundred-node ring within the evaluation work budget" {
+    let edits: Vec<Edit> = [.AddRule { rule: direct() }, .AddRule { rule: recursive() }]
+    for i in 0..100 { edits.push(edge(i.to_i64(), ((i + 1) % 100).to_i64())) }
+    let result = apply(init(context())?, 0, context(), edits)?
+    assert result.diff.changed_derived.added.len() == 10000
+    assert result.diff.changed_derived.added[9999] == pair("reachable", 99, 99)
+}

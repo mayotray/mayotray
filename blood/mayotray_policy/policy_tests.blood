@@ -1,0 +1,147 @@
+namespace mayotray.policy
+
+priv fn catalog() -> Vocabulary {
+    Vocabulary { principal: "org.Role", action: "sales.Action", resource: "sales.Resource", enums: [
+        Enumeration { name: "org.Role", members: ["VP_Sales", "Rep", "CFO"] },
+        Enumeration { name: "sales.Action", members: ["export_pipeline", "approve_quote"] },
+        Enumeration { name: "sales.Resource", members: ["Quote"] }
+    ], attributes: [Attribute { name: "sheet_margin", kind: .I64 }] }
+}
+
+priv fn quote_rule(id: str, effect: Effect) -> Rule {
+    Rule { id: id.clone(), principal_match: "org.Role::Rep", action_match: "sales.Action::approve_quote",
+        resource_match: .EnumRef("sales.Resource::Quote"), when: [], effect }
+}
+
+priv fn margin(op: Comparison, value: str) -> Predicate {
+    Predicate { attribute: "sheet_margin", op, value: .Scalar(.I64Decimal { value: value.clone() }) }
+}
+
+priv fn quote(value: str) -> Request {
+    Request { principal: "org.Role::Rep", action: "sales.Action::approve_quote", resource: .EnumRef("sales.Resource::Quote"),
+        context: [Input { name: "sheet_margin", value: .Scalar(.I64Decimal { value: value.clone() }) }] }
+}
+
+priv fn baseline() -> Snapshot fails { Refusal } {
+    apply(init(), 0, [.SetVocabulary { vocabulary: catalog() }, .PutRule { rule: quote_rule("open", .Permit) }])?.state
+}
+
+priv fn review() -> Rule {
+    let rule = quote_rule("review", .RequireApproval)
+    rule.priority = 42
+    rule.when = [margin(.Lt, "1000")]
+    rule.obligations = [Obligation { kind: .Approval, role: "org.Role::VP_Sales", quorum: 1 }]
+    rule
+}
+
+test "the same exact predicate drives witnesses, preview and replay without committing" {
+    let state = baseline()?
+    let requests: Vec<Request> = [quote("1000"), quote("-9223372036854775808"), quote("9223372036854775807")]
+    let edits: Vec<Edit> = [.PutRule { rule: review() }]
+    let draft = preview(state, edits, requests)?
+    assert draft.flips == [Flip { before: .Allow, after: .RequireApproval, index: 1 }]
+    assert draft.flips == impact(state, edits, requests)?.flips
+    let result = apply(state, 1, edits)?
+    assert draft.diff == result.diff && draft.audit == audit(result.state)?
+    let proof = trace(result.state, requests[1])?
+    assert proof.decision == .RequireApproval && proof.steps[0].id == "review"
+    assert proof.matched_permits == ["open"] && proof.obligations == review().obligations
+    assert proof.steps[0].predicates[0].actual == requests[1].context[0].value
+    assert state == baseline()?
+}
+
+test "forbid beats every priority and default deny needs no matching rule" {
+    let block = quote_rule("stop", .Forbid)
+    block.priority = std.i32.MIN
+    block.principal_match = "*"
+    let state = apply(baseline()?, 1, [.PutRule { rule: block }, .PutRule { rule: review() }])?.state
+    assert audit(state)?.findings[0].code == .ShadowedPermit
+    let proof = trace(state, quote("1"))?
+    assert proof.decision == .Deny && proof.matched_forbids == ["stop"] && proof.matched_approvals == ["review"]
+    assert proof.obligations.is_empty()
+    let other = quote("1")
+    other.action = "sales.Action::export_pipeline"
+    assert trace(state, other)?.reason == "DefaultDeny"
+    let standalone = apply(state, 2, [.RemoveRule { id: "open" }, .RemoveRule { id: "stop" }])?
+    assert trace(standalone.state, quote("1"))?.decision == .RequireApproval
+}
+
+test "invalid enum references and missing obligations cannot survive a write or transition" {
+    let state = baseline()?
+    let rule = review()
+    rule.obligations[0].role = "org.Role::VP_Sale"
+    assert (try apply(state, 1, [.PutRule { rule: rule.clone() }])) is .Err(.InvalidPolicy(.UnknownEnumMember))
+    rule.obligations.clear()
+    let draft = preview(state, [.PutRule { rule }], [quote("0")])?
+    assert draft.audit.findings[0].code == .MissingObligations && draft.flips.is_empty()
+    let invalid = state.clone()
+    invalid.rules.push(quote_rule("open", .Permit))
+    assert (try transition(state, 1, invalid)) is .Err(.InvalidPolicy(.DuplicateRuleId))
+    let v = catalog()
+    v.enums[0].deprecated = ["Rep"]
+    assert (try apply(state, 1, [.SetVocabulary { vocabulary: v }])) is .Err(.InvalidPolicy(.DeprecatedEnumMember))
+    assert state == baseline()?
+}
+
+test "audit detects impossible integer intervals including open endpoints and exclusions" {
+    let state = baseline()?
+    let rule = quote_rule("bad", .Permit)
+    let cases: Vec<Vec<Predicate>> = [
+        [margin(.Lt, "10"), margin(.Gt, "20")],
+        [margin(.Lt, "-9223372036854775808")],
+        [margin(.Gt, "9223372036854775807")],
+        [margin(.Gte, "4"), margin(.Lt, "5"), margin(.Ne, "4")]
+    ]
+    for predicates in cases {
+        rule.when = predicates.clone()
+        let report = preview(state, [.PutRule { rule: rule.clone() }], [])?
+        assert report.audit.findings[0].code == .ContradictoryPredicate
+    }
+}
+
+test "opaque secret handles need an exact key and scope and canonical wire order" {
+    let state = baseline()?
+    let rule = quote_rule("wild", .Permit)
+    rule.resource_match = .Scalar(.Blank)
+    let wildcard = apply(state, 1, [.PutRule { rule: rule.clone() }])?.state
+    let request = quote("5")
+    request.resource = .SecretRef { key: "api", scope: "prod" }
+    assert std.json.encode(request.resource) == r#"{"key":"api","kind":"secret_ref","scope":"prod"}"#
+    assert trace(wildcard, request)?.decision == .Deny
+    rule.resource_match = request.resource.clone()
+    let allowed = apply(wildcard, 2, [.PutRule { rule }])?.state
+    assert std.json.decode<Snapshot>(std.json.encode(allowed))? == allowed
+    assert trace(allowed, request)?.decision == .Allow
+    request.resource = .SecretRef { key: "api", scope: "test" }
+    assert trace(allowed, request)?.decision == .Deny
+}
+
+test "all six Link values round trip and errors deny even an unconditional permit" {
+    let state = baseline()?
+    let request = quote("0")
+    let values: Vec<mayotray.link.Scalar> = [
+        .Blank, .Text { value: "#DIV/0!" }, .Bool { value: true }, .FloatBits { value: "7ff8000000000000" },
+        .I64Decimal { value: "9223372036854775807" }, .ErrorCode { value: "#DIV/0!" }
+    ]
+    for value in values {
+        request.context[0].value = .Scalar(value.clone())
+        assert std.json.decode<Request>(std.json.encode(request))? == request
+        let proof = trace(state, request)?
+        if value is .I64Decimal { .. } { assert proof.decision == .Allow }
+        else {
+            assert proof.decision == .Deny && proof.errors == request.context
+            if value is .ErrorCode { .. } { assert proof.reason == "ErroredInput" }
+        }
+    }
+}
+
+test "framing refuses duplicate fields, injected operations, oversized batches and unknown versions" {
+    for frame in [
+        r#"{"op":"info","v":1,"\u0076":1}"#, r#"{"kind":"primitive","op":"info","v":1}"#,
+        r#"{"op":"init","ctx":{"clockMs":"0","seed":"-1","timeZone":"UTC","tzVersion":"2026e"},"v":1}"#
+    ] { assert dispatch(frame).contains("\"ok\":false") }
+    let many = std.text.repeat("0,", MAX_REQUESTS)
+    assert dispatch("{\"requests\":[${many}0]}").contains("LimitExceeded")
+    assert dispatch(r#"{"op":"info","v":2}"#).contains("UnsupportedVersion")
+    assert dispatch(r#"{"op":"info","v":1}"#).contains("\"kit\":\"mayotray.policy\"")
+}

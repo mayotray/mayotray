@@ -1,0 +1,203 @@
+namespace mayotray.sheet
+
+priv fn is_matrix(name: str) -> bool {
+    match name {
+        "MDETERM" | "MINVERSE" | "MMULT" | "MUNIT" |
+        "LINEST" | "LOGEST" | "TREND" | "GROWTH" |
+        "FORECAST" | "FORECAST.LINEAR" | "FORECAST.ETS" | "FORECAST.ETS.CONFINT" |
+        "FORECAST.ETS.SEASONALITY" | "FORECAST.ETS.STAT" => true
+        _ => false
+    }
+}
+
+priv fn full_matrix(name: str, args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    let valid = match name {
+        "MDETERM" | "MINVERSE" | "MUNIT" => args.len() == 1
+        "MMULT" => args.len() == 2
+        "FORECAST" | "FORECAST.LINEAR" => args.len() == 3
+        "LINEST" | "LOGEST" | "TREND" | "GROWTH" => args.len() >= 1 && args.len() <= 4
+        "FORECAST.ETS" | "FORECAST.ETS.CONFINT" | "FORECAST.ETS.SEASONALITY" | "FORECAST.ETS.STAT" =>
+            return scalar_arg(.Error("#N/IMPL!"))
+        _ => false
+    }
+    if !valid { return scalar_arg(.Error("#ERROR!")) }
+    if !table_shapes(args, mut work)? { return scalar_arg(.Error("#VALUE!")) }
+    match name {
+        "MUNIT" => matrix_identity(args[0], mut work, mut elements)?
+        "MMULT" => {
+            if matrix_omitted(args, 0) || matrix_omitted(args, 1) { return scalar_arg(.Error("#VALUE!")) }
+            matrix_product(args[0], args[1], mut work, mut elements)?
+        }
+        "MINVERSE" | "MDETERM" => matrix_square(args[0], name == "MINVERSE", mut work, mut elements)?
+        "FORECAST" | "FORECAST.LINEAR" => scalar_arg(matrix_forecast(args, mut work)?)
+        _ => matrix_regression(name, args, mut work, mut elements)?
+    }
+}
+
+priv fn matrix_omitted(args: Vec<Arg>, index: u64) -> bool {
+    index >= args.len() || !args[index].ranged && args[index].reference.is_none() && args[index].values[0] is .Blank
+}
+
+priv fn matrix_identity(arg: Arg, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    let size = finance_number(arg, false, false)
+    let .Number(x) = size else { return scalar_arg(size) }
+    if x < 1.0 || x.trunc() > 16_384.0 { return scalar_arg(.Error("#VALUE!")) }
+    let n = x.trunc().to_u64()
+    if n > 1_000 { return scalar_arg(.Error("#ERROR!")) }
+    reserve_elements(mut elements, n * n)?
+    charge(mut work, n * n)?
+    let values = Vec.filled<Value>(n * n, .Number(0.0))
+    for i in 0..n { values[i * n + i] = .Number(1.0) }
+    Arg { height: n, width: n, values, ranged: true }
+}
+
+priv fn matrix_numbers(arg: Arg, coerce: bool, mut work: u64) -> Result<Vec<f64>, Value> fails { Refusal } {
+    charge(mut work, arg.values.len())?
+    let numbers = Vec.with_capacity<f64>(arg.values.len())
+    for v in arg.values {
+        match v {
+            .Number(x) if !x.is_finite() => return .Err(.Error("#NUM!"))
+            .Number(x) => numbers.push(x)
+            .Error(_) => return .Err(v.clone())
+            .Blank if coerce => numbers.push(0.0)
+            .Bool(b) if coerce => numbers.push(if b { 1.0 } else { 0.0 })
+            _ => return .Err(.Error("#VALUE!"))
+        }
+    }
+    .Ok(numbers)
+}
+
+priv fn matrix_operand(arg: Arg, mut work: u64) -> Result<Vec<f64>, Value> fails { Refusal } {
+    if !arg.ranged && arg.values[0] is .Blank { return .Ok([0.0]) }
+    matrix_numbers(arg, false, mut work)?
+}
+
+priv fn matrix_product(a: Arg, b: Arg, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    if !a.ranged && a.values[0] is .Error(_) { return scalar_arg(a.values[0]) }
+    if !b.ranged && b.values[0] is .Error(_) { return scalar_arg(b.values[0]) }
+    if a.width != b.height { return scalar_arg(.Error("#VALUE!")) }
+    let left = match matrix_operand(a, mut work)? {
+        .Ok(v) => v
+        .Err(e) => return scalar_arg(e)
+    }
+    let right = match matrix_operand(b, mut work)? {
+        .Ok(v) => v
+        .Err(e) => return scalar_arg(e)
+    }
+    let size = a.height * b.width
+    reserve_elements(mut elements, size)?
+    charge(mut work, size * a.width)?
+    let values = Vec.with_capacity<Value>(size)
+    for r in 0..a.height {
+        for c in 0..b.width {
+            let sum = 0.0
+            for k in 0..a.width { sum += left[r * a.width + k] * right[k * b.width + c] }
+            if !sum.is_finite() { return scalar_arg(.Error("#NUM!")) }
+            values.push(.Number(sum))
+        }
+    }
+    Arg { height: a.height, width: b.width, values, ranged: true }
+}
+
+priv fn matrix_square(arg: Arg, inverse: bool, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    let n = arg.width
+    if n != arg.height { return scalar_arg(.Error("#VALUE!")) }
+    let lu = match matrix_numbers(arg, true, mut work)? {
+        .Ok(v) => v
+        .Err(e) => return scalar_arg(e)
+    }
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0..n { order.push(i) }
+    let det: f64 = 1.0
+    for c in 0..n {
+        charge(mut work, (n - c) * (n - c))?
+        let pivot = c
+        for r in c + 1..n {
+            if lu[r * n + c].abs() > lu[pivot * n + c].abs() { pivot = r }
+        }
+        if lu[pivot * n + c].abs() < std.f64.EPSILON {
+            return scalar_arg(if inverse { .Error("#NUM!") } else { .Number(0.0) })
+        }
+        if c != pivot {
+            charge(mut work, n)?
+            let before = order[c]
+            order[c] = order[pivot]
+            order[pivot] = before
+            for k in 0..n {
+                let temp = lu[c * n + k]
+                lu[c * n + k] = lu[pivot * n + k]
+                lu[pivot * n + k] = temp
+            }
+            det = -det
+        }
+        let diagonal = lu[c * n + c]
+        det *= diagonal
+        for r in c + 1..n {
+            let factor = lu[r * n + c] / diagonal
+            lu[r * n + c] = factor
+            for k in c + 1..n {
+                let term = factor * lu[c * n + k]
+                lu[r * n + k] -= term
+            }
+        }
+    }
+    if !inverse { return scalar_arg(finite_number(det)) }
+    reserve_elements(mut elements, n * n)?
+    charge(mut work, n * n * n)?
+    let values = Vec.filled<Value>(n * n, .Blank)
+    let column = Vec.filled<f64>(n, 0.0)
+    for c in 0..n {
+        for r in 0..n {
+            let value = if order[r] == c { 1.0 } else { 0.0 }
+            for k in 0..r { value -= lu[r * n + k] * column[k] }
+            column[r] = value
+        }
+        for i in 0..n {
+            let r = n - i - 1
+            let value = column[r]
+            for k in r + 1..n { value -= lu[r * n + k] * column[k] }
+            column[r] = value / lu[r * n + r]
+            values[r * n + c] = finite_number(column[r])
+        }
+    }
+    Arg { height: n, width: n, values, ranged: true }
+}
+
+priv fn matrix_forecast(args: Vec<Arg>, mut work: u64) -> Value fails { Refusal } {
+    let target = finance_number(args[0], false, false)
+    let .Number(point) = target else { return target }
+    let y = args[1]
+    let x = args[2]
+    if !y.ranged || !x.ranged || y.values.len() != x.values.len() { return .Error("#VALUE!") }
+    if y.width != x.width && !(y.width == 1 && x.height == 1 || y.height == 1 && x.width == 1) {
+        return .Error("#VALUE!")
+    }
+    if y.reference is .Some(a) && x.reference is .Some(b) && a.first.sheet_id != b.first.sheet_id {
+        return .Error("#VALUE!")
+    }
+    charge(mut work, 3 * x.values.len())?
+    for j in 1..3 {
+        for v in args[j].values {
+            if v is .Error(_) {
+                return if args[j].reference.is_some() { v.clone() } else { .Error("#VALUE!") }
+            }
+        }
+    }
+    let count: f64 = 0.0
+    let mean_x = 0.0
+    let mean_y = 0.0
+    let xx = 0.0
+    let xy = 0.0
+    for i in 0..x.values.len() {
+        let .Number(xi) = x.values[i] else { continue }
+        let .Number(yi) = y.values[i] else { continue }
+        count += 1.0
+        let dx = xi - mean_x
+        mean_x += dx / count
+        mean_y += (yi - mean_y) / count
+        xx += dx * (xi - mean_x)
+        xy += dx * (yi - mean_y)
+    }
+    if count < 2.0 || xx == 0.0 || !xx.is_finite() { return .Error("#DIV/0!") }
+    finite_number(mean_y + (xy / xx) * (point - mean_x))
+}

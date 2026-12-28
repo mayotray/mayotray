@@ -1,0 +1,160 @@
+namespace mayotray.sheet
+
+priv fn same_book(a: Snapshot, b: Snapshot) -> bool {
+    if a.schema != b.schema || a.engine != b.engine || a.tx != b.tx || a.calc_tx != b.calc_tx ||
+        a.ctx != b.ctx || a.locale != b.locale || a.date_system != b.date_system || a.sheets != b.sheets ||
+        a.names != b.names || a.spills != b.spills || a.cells.len() != b.cells.len() { return false }
+    for i in 0..a.cells.len() {
+        let x = a.cells[i]
+        let y = b.cells[i]
+        if cell_key(x) != cell_key(y) || x.kind != y.kind || x.anchor != y.anchor ||
+            x.input != y.input || !same_value(x.value, y.value) { return false }
+    }
+    true
+}
+
+priv fn same_changes(a: Vec<Change>, b: Vec<Change>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a[i]
+        let y = b[i]
+        if x.sheet_id != y.sheet_id || x.row != y.row || x.col != y.col || x.formula_hash != y.formula_hash ||
+            !same_value(x.before, y.before) || !same_value(x.after, y.after) { return false }
+    }
+    true
+}
+
+priv fn same_mutation(x: Mutation, y: Mutation) -> bool {
+    let a = x.diff
+    let b = y.diff
+    same_book(x.state, y.state) && a.v == b.v && a.tx == b.tx && a.base_tx == b.base_tx &&
+        a.names_before == b.names_before && a.names_after == b.names_after &&
+        a.sheets_before == b.sheets_before && a.sheets_after == b.sheets_after &&
+        same_changes(a.changed_inputs, b.changed_inputs) && same_changes(a.recomputed_dependents, b.recomputed_dependents)
+}
+
+priv fn cold_reopen(state: Snapshot) -> Snapshot fails { Refusal } {
+    let sources = open_sources(Probe {}, state)?
+    let cold = state.clone()
+    cold.cells.clear()
+    let work = SHEET_WORK_LIMIT
+    recalculate(Probe {}, sources, mut cold, .None, mut work)?
+    cold
+}
+
+priv fn verify_prefixes(history: Vec<Vec<Edit>>) -> bool fails { Refusal } {
+    let fast = probe_init()?
+    let full = probe_init()?
+    let cold = probe_init()?
+    for edits in history {
+        let ctx = probe_ctx()
+        ctx.clock_ms += fast.tx.to_i64()
+        ctx.seed = fast.tx
+        let a = store_apply(Probe {}, fast, fast.tx, ctx, edits)?
+        let b = store_apply_full(Probe {}, full, full.tx, ctx, edits)?
+        let c = store_apply(Probe {}, cold, cold.tx, ctx, edits)?
+        if !same_mutation(a, b) || !same_mutation(a, c) { return false }
+        cold = cold_reopen(c.state)?
+        if !same_book(a.state, cold) || store_integrity(Probe {}, a.state)? != store_integrity(Probe {}, cold)? {
+            return false
+        }
+        fast = move a.state
+        full = move b.state
+    }
+    true
+}
+
+test "incremental closure tracks newly populated ranges and rewritten dependencies without evaluating clean roots" {
+    let first = probe_apply(probe_init()?, [
+        probe_set(1, 2, "=SUM(A1:A4)"), probe_set(1, 3, "=B1"), probe_set(1, 4, "=2"),
+        probe_set(1, 5, "=D1"), probe_set(1, 6, "=E1")
+    ])?
+    let guard = Probe { deny: .Some(probe_addr(1, 6)) }
+    let edits: Vec<Edit> = [probe_set(4, 1, "3")]
+    let next = store_apply(guard, first.state, 1, probe_ctx(), edits)?
+    assert probe_value(next.state, 1, 3, .Number(3.0)) && next.diff.recomputed_dependents.len() == 2
+    assert (try store_apply_full(guard, first.state, 1, probe_ctx(), edits)) is .Err(.InvalidRequest)
+    let rewired = probe_apply(next.state, [probe_set(1, 2, "=D1"), probe_set(1, 4, "4")])?
+    assert probe_value(rewired.state, 1, 3, .Number(4.0)) && probe_value(rewired.state, 1, 6, .Number(4.0))
+    let removed = probe_apply(rewired.state, [probe_set(1, 4, "")])?
+    assert probe_value(removed.state, 1, 3, .Blank) && probe_value(removed.state, 1, 6, .Blank)
+    assert removed.diff.recomputed_dependents.len() == 4
+    assert same_book(cold_reopen(removed.state)?, removed.state)
+}
+
+test "verify every prefix of incremental, full and authored-only cold histories" {
+    verify.property(name: "sheet_history", seed: 49158621578, trials: 64) { mut tape =>
+        let history: Vec<Vec<Edit>> = [[
+            probe_set(1, 1, "1"), probe_set(1, 2, "=SUM(A1:A4)"), probe_set(1, 3, "=B1"),
+            probe_set(2, 2, "=IFERROR(C1,42)"), probe_set(2, 3, "=B2")
+        ]]
+        let inputs: Vec<str> = ["", "2", "-0", "0", "TRUE", "'5", "#N/A", "=A1", "=IF(FALSE,A2,7)"]
+        for i in 0..12 {
+            let row = tape.uint_span(1, 4).to_u32()
+            let choice = tape.pick(inputs.len())
+            let ops: Vec<Edit> = [probe_set(row, 1, inputs[choice])]
+            if tape.bool() { ops.push(probe_set(row, 1, inputs[tape.pick(inputs.len())])) }
+            if i == 3 { ops.push(probe_set(1, 4, "=IFERROR(D1,7)")) }
+            if i == 4 { ops.push(probe_set(1, 4, "=IF(FALSE,D1,7)")) }
+            if i == 5 { ops.push(probe_set(1, 4, "=F3")) }
+            if i == 6 { ops.push(probe_set(2, 6, "=GRID(H1,2,B1)")) }
+            if i >= 6 { ops.push(probe_set(1, 8, "${tape.uint_span(1, 4)}")) }
+            if i == 7 { ops.push(probe_set(3, 7, "block")) }
+            if i == 8 { ops.push(probe_set(3, 7, "")) }
+            if i == 9 { ops.push(.AddSheet { sheet_id: 37, name: "Other" }) }
+            if i == 10 {
+                ops.push(.Set { sheet_id: 37, row: 1, col: 1, input: "=Sheet1!F3" })
+                ops.push(probe_set(1, 9, "=CLOCK()"))
+            }
+            if i == 11 { ops.push(probe_set(2, 6, "")) }
+            history.push(move ops)
+        }
+        (try verify_prefixes(history)) is .Ok(true)
+    }
+}
+
+test "transition restores the catalog and raw inputs but recalculates at the fresh context and revision" {
+    let init = store_init(Probe {}, [Name { name: "Rate", formula: "=12" }], probe_ctx())?
+    let target = probe_apply(init, [
+        probe_set(1, 1, "=Rate"), probe_set(1, 2, "=A1"), probe_set(1, 3, "=CLOCK()"),
+        probe_set(2, 1, "=GRID(2,1,7)")
+    ])?
+    let head = probe_apply(target.state, [
+        .AddSheet { sheet_id: 91, name: "Inputs" }, .Set { sheet_id: 91, row: 1, col: 1, input: "5" },
+        probe_set(1, 1, "4"), probe_set(2, 1, ""), probe_set(2, 2, "remove")
+    ])?
+    let ctx = probe_ctx()
+    ctx.clock_ms = -1
+    let reverted = store_transition(Probe {}, head.state, 2, ctx, target.state)?
+    assert reverted.state.tx == 3 && reverted.state.calc_tx == 3 && reverted.state.ctx == ctx
+    assert reverted.state.sheets == target.state.sheets && reverted.state.spills == target.state.spills
+    assert probe_value(reverted.state, 1, 1, .Number(12.0)) && probe_value(reverted.state, 1, 2, .Number(12.0))
+    assert probe_value(reverted.state, 1, 3, .Number(-1.0))
+    assert reverted.diff.changed_inputs.len() == 4 && reverted.diff.recomputed_dependents.len() == 3
+    assert reverted.diff.changed_inputs[3].sheet_id == 91 && reverted.diff.changed_inputs[3].after is .Blank
+    assert reverted.diff.recomputed_dependents[2].row == 3 && reverted.diff.recomputed_dependents[2].formula_hash.is_none()
+    let different = target.state.clone()
+    different.names[0].formula = "=17"
+    let renamed = store_transition(Probe {}, reverted.state, 3, ctx, different)?
+    assert renamed.diff.changed_inputs.is_empty() && renamed.diff.recomputed_dependents.len() == 2
+    assert renamed.diff.names_before == target.state.names && renamed.diff.names_after == different.names
+    assert probe_value(renamed.state, 1, 2, .Number(17.0))
+    assert (try store_transition(Probe {}, head.state, 1, ctx, init)) is .Err(.Conflict { head_tx: 2 })
+    assert same_book(cold_reopen(reverted.state)?, reverted.state)
+}
+
+test "fork preserves source calculation and children while starting an independent history" {
+    let one = probe_apply(probe_init()?, [probe_set(1, 1, "=GRID(2,2,1)"), probe_set(1, 3, "=CLOCK()")])?
+    let ctx = probe_ctx()
+    ctx.clock_ms = 42
+    let two = store_apply(Probe {}, one.state, 1, ctx, [])?
+    assert two.diff.changed_inputs.is_empty() && two.diff.recomputed_dependents.len() == 1
+    let genesis = store_fork(Probe {}, two.state)?
+    assert genesis.tx == 0 && genesis.calc_tx == 2 && genesis.ctx == ctx
+    assert genesis.spills == two.state.spills && probe_value(genesis, 1, 3, .Number(42.0))
+    assert store_validate(Probe {}, genesis)? == 0
+    let child = probe_apply(genesis, [probe_set(1, 1, "")])?
+    assert child.state.tx == 1 && child.state.calc_tx == 1 && child.state.spills.is_empty()
+    assert two.state.tx == 2 && probe_value(two.state, 2, 2, .Number(4.0))
+    assert probe_value(genesis, 2, 2, .Number(4.0))
+}

@@ -1,0 +1,188 @@
+namespace mayotray.calendar
+
+priv fn test_proposal(start: LocalDateTime, hours: i64) -> ProposeSlotsQuery fails { CalendarError } {
+    let first = local_millis(start)?
+    ProposeSlotsQuery {
+        start_ms: "$first", end_ms: "${first + hours * TEST_HOUR_MS}", step_ms: "3600000", duration_ms: "3600000",
+        meeting_id: "sync", participants: [ProposalParticipant { calendar_id: "work" }]
+    }
+}
+
+test "proposal multiplies in integer millionths, rounding once and clamping only at the end" {
+    assert ppm_product([500003, 700007, 900009]) == 315008
+    assert ppm_product([900009, 500003, 700007]) == 315008
+    assert ppm_product([142500, 142500]) == 20306
+    assert ppm_product([1, 500000]) == 1
+    assert ppm_product([1, 499999]) == 0
+    assert ppm_product([999999, 10000000, 50000]) == 500000
+    assert ppm_product([1000000, 10000000]) == PPM
+    assert ppm_product([0, 10000000]) == 0
+    assert ppm_product(Vec.filled(64, 950000)) == 37524
+}
+
+test "proposal query accepts minimal JSON and returns only available non-overlapping UTC bookings" {
+    let query = std.json.decode<ProposeSlotsQuery>(
+        r#"{"startMs":"0","endMs":"7200000","durationMs":"3600000","stepMs":"1800000","meetingId":"m","participants":[{"calendarId":"work"}]}"#
+    )?
+    let state = query_state([])?
+    let ranked = propose_slots(state, query)?
+    assert ranked.searched == 3 && ranked.feasible == 3
+    assert ranked.proposals.len() == 2
+    assert ranked.proposals[0].all_required_ppm == PPM
+    assert ranked.proposals[0].start_ms == "0" && ranked.proposals[1].start_ms == "3600000"
+    let booked = apply(state, state.tx, state.ctx, ranked.proposals[0].edits)?.state
+    assert booked.events[0].id == "m:work"
+    assert booked.events[0].zone == "UTC"
+    assert wire_proposals(move ranked).contains(r#""op":"upsertEvent""#)
+    assert (try propose_slots(booked, query)).err() == .Some(.InvalidRequest)
+}
+
+test "proposal ranks optional attendance, then burden, and derives hour edges in each participant zone" {
+    let busy = query_event("busy", query_local(2027, 3, 15, 9), .None, "UTC", TEST_HOUR_MS, "team")
+    let state = query_state([busy])?
+    let query = test_proposal(query_local(2027, 3, 15, 9), 3)?
+    query.participants[0].zone = "+05:30"
+    query.participants[0].hours = .Some(ProposalHours { start_minute: 930, end_minute: 1140 })
+    query.participants[0].burden_ppm = 500000
+    query.participants[0].multipliers = ProposalMultipliers { outside_hours: PPM }
+    query.participants.push(ProposalParticipant { calendar_id: "team", optional: true, base_ppm: 850000 })
+    let ranked = propose_slots(state, query)?
+    assert ranked.proposals.len() == 3
+    assert ranked.proposals[0].start_ms == "${local_millis(query_local(2027, 3, 15, 11))?}"
+    assert ranked.proposals[1].burden == ["work"]
+    assert ranked.proposals[1].burden_ppm == 500000
+    assert ranked.proposals[1].people[0].reasons[0].feature == "earlyEdge"
+    assert ranked.proposals[1].optional_expected_ppm == 850000
+    assert ranked.proposals[2].people[0].reasons[0].feature == "outsideHours"
+    assert ranked.proposals[2].people[1].reasons[0].feature == "busy"
+    assert ranked.proposals[2].optional_expected_ppm == 0
+    let branch = fork(state)?
+    let booked = apply(branch, 0, branch.ctx, ranked.proposals[2].edits)?.state
+    let delta = proposal_delta(state, booked, ProposalDeltaQuery {
+        start_ms: query.start_ms, end_ms: query.end_ms
+    })?
+    assert delta.new_hard == 0 && delta.new_soft == 1
+    assert delta.added[0].calendar_id == "team" && state.events.len() == 1
+}
+
+test "proposal applies host multipliers for chains, nearby meetings, tentative holds and holidays" {
+    let start = query_local(2027, 3, 15, 10)
+    let before = query_event("daily", query_local(2027, 3, 15, 8), .None, "UTC", 2 * TEST_HOUR_MS)
+    let hold = query_event("hold", start)
+    hold.tentative = true
+    let state = query_state([before, hold], [
+        .DefineHolidaySet { holiday_set: HolidaySet { id: "office", dates: [start.date] } }
+    ])?
+    let query = test_proposal(start, 1)?
+    assert propose_slots(state, query)?.feasible == 0
+    query.allow_tentative = true
+    query.participants[0].schedule = .Some(BusinessSchedule { holiday_sets: ["office"], workweek: [.Mo] })
+    assert propose_slots(state, query)?.feasible == 0
+    query.score_closures = true
+    query.participants[0].base_ppm = 500003
+    query.participants[0].multipliers = ProposalMultipliers {
+        tentative: .Some(700007), closed: PPM, back_to_back: 900009
+    }
+    let ranked = propose_slots(state, query)?
+    assert ranked.proposals[0].all_required_ppm == 315008
+    assert ranked.proposals[0].people[0].reasons.map { r => r.feature.clone() } ==
+        ["tentative", "closed", "nearBuffer", "backToBack"]
+    assert ranked.proposals[0].people[0].reasons[3].detail.contains("10800000")
+}
+
+test "proposal excludes undersized and occupied rooms, prefers closest fit and refuses hard conflicts" {
+    let start = query_local(2027, 3, 15, 10)
+    let busy = query_event("first", start, .None, "UTC", TEST_HOUR_MS, "room")
+    let block = query_event("last", query_local(2027, 3, 15, 12))
+    let state = query_state([busy, block], [
+        .CreateCalendar { calendar: Calendar { id: "room", name: "Room" } },
+        .CreateCalendar { calendar: Calendar { id: "hall", name: "Hall" } }
+    ])?
+    let query = test_proposal(start, 3)?
+    query.headcount = .Some(3)
+    query.rooms = [ProposalRoom { calendar_id: "team", capacity: 2 }]
+    assert propose_slots(state, query)?.feasible == 0
+    query.rooms.push(ProposalRoom { calendar_id: "hall", capacity: 12 })
+    query.rooms.push(ProposalRoom { calendar_id: "room", capacity: 3 })
+    let ranked = propose_slots(state, query)?
+    assert ranked.feasible == 2
+    let hall = ranked.proposals[0].room.clone().get()?
+    let room = ranked.proposals[1].room.clone().get()?
+    assert hall.fit == "oversized" && hall.calendar_id == "hall"
+    assert room.fit == "exact" && room.calendar_id == "room"
+}
+
+test "proposal spots the full US and UK mismatch between DST Sundays and books repeated hours exactly" {
+    let chicago = tz_test_footer('2', "CST6CDT,M3.2.0,M11.1.0")?
+    let london = tz_test_footer('2', "GMT0BST,M3.5.0/1,M10.5.0")?
+    let state = query_state([], [
+        .RegisterZone { zone: ZoneRecord { id: "Chicago", source: .Tzif { bytes: chicago } } },
+        .RegisterZone { zone: ZoneRecord { id: "London", source: .Tzif { bytes: london } } }
+    ])?
+    let query = test_proposal(query_local(2024, 3, 20, 14), 1)?
+    query.participants[0].zone = "Chicago"
+    query.participants[0].multipliers = ProposalMultipliers { dst_week: 800000 }
+    query.participants.push(ProposalParticipant { calendar_id: "team", zone: "London" })
+    let ranked = propose_slots(state, query)?
+    assert ranked.proposals[0].all_required_ppm == 800000
+    assert ranked.proposals[0].people[0].reasons[0].feature == "dstWeek"
+    assert ranked.proposals[0].people[1].reasons[0].detail.contains("18000")
+    let spring = test_proposal(query_local(2024, 4, 15, 14), 1)?
+    spring.participants = query.participants.clone()
+    assert propose_slots(state, spring)?.proposals[0].people[0].reasons.is_empty()
+    let fall = test_proposal(query_local(2024, 11, 3, 7, 30), 1)?
+    fall.participants = query.participants.clone()
+    let second = propose_slots(state, fall)?
+    let event = apply(state, state.tx, state.ctx, second.proposals[0].edits)?.state.events[0]
+    assert local_millis(event.start)? == wire_signed(fall.start_ms)?
+    assert local_at(resolve_zone(state, "Chicago")?, local_millis(event.start)?)? == query_local(2024, 11, 3, 1, 30)
+    let fold = test_proposal(query_local(2024, 11, 3, 6, 30), 1)?
+    fold.participants[0].zone = "Chicago"
+    fold.participants[0].hours = .Some(ProposalHours { start_minute: 75, end_minute: 105 })
+    assert propose_slots(state, fold)?.proposals[0].people[0].reasons[0].feature == "outsideHours"
+}
+
+test "proposal delta compares pairs and severity, not busy counts, across source and fork" {
+    let start = query_local(2027, 3, 15, 10)
+    let a = query_event("a", start)
+    let b = query_event("b", start)
+    let c = query_event("c", start, .None, "UTC", TEST_HOUR_MS, "team")
+    let d = query_event("d", start, .None, "UTC", TEST_HOUR_MS, "team")
+    d.tentative = true
+    let source = query_state([a, b, c, d])?
+    let branch = fork(source)?
+    let other = query_event("z", start)
+    other.tentative = true
+    let target = apply(branch, 0, source.ctx, [
+        .DeleteEvent { event_id: "b" },
+        .UpsertEvent { event: other },
+        .UpsertEvent { event: query_event("d", start, .None, "UTC", TEST_HOUR_MS, "team") }
+    ])?.state
+    let query = ProposalDeltaQuery { start_ms: "${local_millis(start)?}", end_ms: "${local_millis(start)? + 1000}" }
+    let delta = proposal_delta(source, target, query)?
+    assert delta.new_hard == 1 && delta.resolved_hard == 1 && delta.new_soft == 1 && delta.resolved_soft == 1
+    assert delta.added[0].calendar_id == "team" && !delta.added[0].soft
+    assert delta.added[1].other_event_id == "z" && delta.added[1].soft
+    assert delta.added[1].end_ms == query.end_ms && delta.resolved[1].other_event_id == "b"
+    assert proposal_delta(source, source, query)? == ProposalDelta {}
+    query.calendar_ids = .Some(["work"])
+    assert proposal_delta(source, target, query)?.new_hard == 0
+}
+
+test "proposal refuses invalid factors, unknown zones, duplicate calendars, noncanonical and excessive searches" {
+    let state = query_state([])?
+    let query = test_proposal(query_local(2027, 3, 15), 12)?
+    query.participants[0].base_ppm = 1000001
+    assert (try propose_slots(state, query)).err() == .Some(.InvalidRequest)
+    query.participants[0].base_ppm = PPM
+    query.participants[0].zone = "Unknown"
+    assert (try propose_slots(state, query)).err() == .Some(.InvalidZone)
+    query.participants[0].zone = "UTC"
+    query.rooms = [ProposalRoom { calendar_id: "work", capacity: 5 }]
+    assert (try propose_slots(state, query)).err() == .Some(.InvalidRequest)
+    query.rooms = []
+    query.step_ms = "01"
+    assert (try propose_slots(state, query)).err() == .Some(.InvalidRequest)
+    query.step_ms = "1"
+    assert (try propose_slots(state, query)).err() == .Some(.LimitExceeded)
+}

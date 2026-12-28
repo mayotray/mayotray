@@ -1,0 +1,178 @@
+namespace mayotray.sheet
+
+priv fn reference_column(number: u32) -> str {
+    let column = ""
+    let n = number
+    while n > 0 {
+        let letter = ""
+        std.text.push_char(mut letter, std.text.Char('A' + (n - 1) % 26))
+        letter.push(column)
+        column = move letter
+        n = (n - 1) / 26
+    }
+    column
+}
+
+priv fn relative_index(part: str, base: u32, max: u32) -> Option<u32> {
+    if part.is_empty() { return .Some(base) }
+    let relative = part.starts_with("[") && part.ends_with("]")
+    let digits = if relative { part[1..part.len() - 1] } else { part }
+    let parsed: Option<i64> = try std.num.parse_i64(digits)
+    let .Some(n) = parsed else { return .None }
+    if n < -max.to_i64() || n > max.to_i64() { return .None }
+    let index = if relative { n + base.to_i64() } else { n }
+    if index <= 0 || index > max.to_i64() { return .None }
+    .Some(index.to_u32())
+}
+
+priv fn rc_point(text: str, origin: Addr) -> Option<Addr> {
+    if !text.starts_with("R") { return .None }
+    let .Ok(sep) = try text.find("C") else { return .None }
+    let .Some(row) = relative_index(text[1..sep], origin.row, LAST_FORMULA_ROW) else { return .None }
+    let .Some(col) = relative_index(text[sep + 1..], origin.col, LAST_FORMULA_COL) else { return .None }
+    .Some(Addr { sheet_id: origin.sheet_id, row, col })
+}
+
+priv fn sheet_prefix(name: str) -> str {
+    if name.is_empty() { return "!" }
+    let upper = std.text.upper(name)
+    let quote = upper == "R" || upper == "C" ||
+        rc_point(upper, Addr { sheet_id: 1, row: 1, col: 1 }).is_some()
+    if formula_endpoint(upper, .Some(0)) is .Some(cell) && cell.valid && cell.addr.row > 0 && cell.addr.col > 0 {
+        quote = true
+    }
+    let first = true
+    for c in name.chars() {
+        if c != '_' && !std.text.is_alphabetic(c) && (first || c != '.' && !std.text.is_alphanumeric(c)) {
+            quote = true
+        }
+        first = false
+    }
+    if quote {
+        let escaped = name.replace("'", "''")
+        "'$escaped'!"
+    } else { "$name!" }
+}
+
+priv fn address_text(row: u32, col: u32, mode: u32, a1: bool) -> Value {
+    let absolute_row = mode == 1 || mode == 2
+    let absolute_col = mode == 1 || mode == 3
+    if a1 {
+        if col > LAST_FORMULA_COL { return .Error("#VALUE!") }
+        let out = if absolute_col { "$" } else { "" }
+        out.push(reference_column(col))
+        if absolute_row { out.push("$") }
+        out.push("$row")
+        return .Text(out)
+    }
+    let r = if absolute_row { "R$row" } else { "R[$row]" }
+    let c = if absolute_col { "C$col" } else { "C[$col]" }
+    .Text("$r$c")
+}
+
+priv fn address_function(args: Vec<Arg>) -> Value {
+    if args.len() < 2 || args.len() > 5 { return .Error("#ERROR!") }
+    let numbers: Vec<u32> = [1, 1, 1]
+    for i in 0..std.num.min(3, args.len()) {
+        let v = to_number(finance_scalar(args[i]))
+        let .Number(n) = v else { return v }
+        if n < 1.0 || n >= 2147483648.0 { return .Error("#VALUE!") }
+        numbers[i] = n.to_u32()
+    }
+    if numbers[2] > 4 { return .Error("#VALUE!") }
+    let style = if args.len() > 3 { to_bool(finance_scalar(args[3])) } else { Value.Bool(true) }
+    let .Bool(a1) = style else { return style }
+    let address = address_text(numbers[0], numbers[1], numbers[2], a1)
+    if args.len() < 5 { return address }
+    let prefix = to_text(finance_scalar(args[4]))
+    let .Text(sheet) = prefix else { return prefix }
+    let .Text(text) = address else { return address }
+    .Text("${sheet_prefix(sheet)}$text")
+}
+
+priv fn indirect_area(text: str, a1: bool, addr: Addr, sheets: Vec<Sheet>) -> Option<Mention> {
+    if text.is_empty() { return .None }
+    if a1 {
+        let .Ok(tokens) = try formula_tokens("=$text") else { return .None }
+        if !tokens.all({ t => t is .Sheet(_) | .Word(_) | .Decimal(_) | .Op(":") }) { return .None }
+        let .Ok(plan) = try parse_formula_tokens(tokens, sheets, false) else { return .None }
+        if plan.nodes[plan.root.to_u64()] is .Reference(rect) { return .Some(bind_mention(rect, addr.sheet_id)) }
+        if plan.nodes[plan.root.to_u64()] is .Unary { op: ":", operand } &&
+            plan.nodes[operand.to_u64()] is .Reference(rect) {
+            return .Some(bind_mention(rect, addr.sheet_id))
+        }
+        return .None
+    }
+    let origin = addr
+    let at: u64 = 0
+    if text.contains("!") {
+        let .Sheet(name) = formula_token(text, mut at) else { return .None }
+        let .Some(id) = resolve_sheet(sheets, name) else { return .None }
+        origin.sheet_id = id
+    }
+    let upper = std.text.ascii_upper_str(text[at..].clone())
+    let parts = upper.split(":")
+    if parts.is_empty() || parts.len() > 2 { return .None }
+    let .Some(first) = rc_point(parts[0], origin) else { return .None }
+    let .Some(last) = rc_point(parts[parts.len() - 1], origin) else { return .None }
+    .Some(sheet_mention(Mention { first, last }, origin.sheet_id))
+}
+
+priv fn indirect_function(args: Vec<Arg>, addr: Addr, sheets: Vec<Sheet>, mut work: u64) -> Arg fails { Refusal } {
+    if args.is_empty() || args.len() > 2 { return scalar_arg(.Error("#ERROR!")) }
+    let value = to_text(finance_scalar(args[0]))
+    let .Text(text) = value else { return scalar_arg(value) }
+    let style = if args.len() == 2 { to_bool(finance_scalar(args[1])) } else { Value.Bool(true) }
+    let .Bool(a1) = style else { return scalar_arg(style) }
+    charge(mut work, text.len() + sheets.len())?
+    let .Some(area) = indirect_area(text, a1, addr, sheets) else { return scalar_arg(.Error("#REF!")) }
+    reference_arg(area, false)
+}
+
+priv fn reference_error(arg: Arg) -> Arg {
+    if !arg.ranged && arg.values.get_view(0) is .Some(.Error(code)) { return scalar_arg(.Error(code.clone())) }
+    scalar_arg(.Error("#VALUE!"))
+}
+
+priv fn offset_function(args: Vec<Arg>) -> Arg {
+    if args.len() < 3 || args.len() > 5 { return scalar_arg(.Error("#ERROR!")) }
+    let .Some(rect) = args[0].reference else { return reference_error(args[0]) }
+    let parts: Vec<i64> = [0, 0, args[0].height.to_i64(), args[0].width.to_i64()]
+    for i in 1..args.len() {
+        let v = to_number(finance_scalar(args[i]))
+        let .Number(n) = v else { return scalar_arg(v) }
+        if n.abs() > 2147483647.0 { return scalar_arg(.Error("#REF!")) }
+        parts[i - 1] = if i >= 3 && n < 1.0 { n.ceil().to_i64() } else { n.to_i64() }
+    }
+    if parts[2] == 0 || parts[3] == 0 { return scalar_arg(.Error("#REF!")) }
+    if parts[2] < 0 || parts[3] < 0 { return scalar_arg(.Error("#VALUE!")) }
+    let row = rect.first.row.to_i64() + parts[0]
+    let col = rect.first.col.to_i64() + parts[1]
+    if row < 1 || row + parts[2] > 1048577 || col < 1 || col + parts[3] > 16385 {
+        return scalar_arg(.Error("#REF!"))
+    }
+    let first = Addr { sheet_id: rect.first.sheet_id, row: row.to_u32(), col: col.to_u32() }
+    let last = Addr { sheet_id: first.sheet_id, row: (row + parts[2] - 1).to_u32(), col: (col + parts[3] - 1).to_u32() }
+    reference_arg(Mention { first, last }, false)
+}
+
+priv fn reference_shape(name: str, args: Vec<Arg>, addr: Addr, mut elements: u64) -> Arg fails { Refusal } {
+    let rows = name == "ROW" || name == "ROWS"
+    if args.len() > 1 || args.is_empty() && name != "ROW" && name != "COLUMN" {
+        return scalar_arg(.Error("#ERROR!"))
+    }
+    if args.is_empty() { return scalar_arg(.Number(if rows { addr.row.to_f64() } else { addr.col.to_f64() })) }
+    let arg = args[0]
+    if name == "ISREF" { return scalar_arg(.Bool(arg.reference.is_some())) }
+    if arg.reference.is_none() && !arg.ranged && arg.values[0] is .Error(_) { return scalar_arg(arg.values[0]) }
+    if name == "AREAS" { return scalar_arg(.Number(1.0)) }
+    let n = if rows { arg.height } else { arg.width }
+    if name == "ROWS" || name == "COLUMNS" { return scalar_arg(.Number(n.to_f64())) }
+    let .Some(rect) = arg.reference else { return reference_error(arg) }
+    let start = if rows { rect.first.row } else { rect.first.col }
+    if n == 1 { return scalar_arg(.Number(start.to_f64())) }
+    reserve_elements(mut elements, n)?
+    let values = Vec.with_capacity<Value>(n)
+    for i in 0..n { values.push(.Number(start.to_f64() + i.to_f64())) }
+    Arg { values, ranged: true, height: if rows { n } else { 1 }, width: if rows { 1 } else { n } }
+}

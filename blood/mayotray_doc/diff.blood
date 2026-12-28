@@ -1,0 +1,84 @@
+namespace mayotray.doc
+
+priv struct Dirty {
+    inputs: Set<str> = Set.new()
+    dependents: Set<str> = Set.new()
+    blocks: Set<str> = Set.new()
+    sections: Set<str> = Set.new()
+    slides: Set<str> = Set.new()
+}
+
+priv fn changes(keys: Set<str>) -> Vec<mayotray.link.ChangedElement> {
+    let ordered = keys.items()
+    ordered.sort()
+    let result: Vec<mayotray.link.ChangedElement> = []
+    for key in move ordered {
+        result.push(mayotray.link.ChangedElement { element: .Named { key, r#namespace: "mayotray.doc" } })
+    }
+    result
+}
+
+priv fn mark_node(mut dirty: Dirty, node: Node<Part>, direct: bool) {
+    let key = if node.kind is .Slide {
+        let _ = dirty.slides.insert(node.id.clone())
+        "slide/${node.id}"
+    } else {
+        let _ = dirty.sections.insert(node.id.clone())
+        "section/${node.id}"
+    }
+    if direct { let _ = dirty.inputs.insert(move key) }
+    else { let _ = dirty.dependents.insert(move key) }
+}
+
+priv fn collect(mut dirty: Dirty, a: Snapshot, b: Snapshot, left: ResolvedAst, right: ResolvedAst) {
+    for token in a.doc_root.theme {
+        if !b.doc_root.theme.contains(token) { let _ = dirty.inputs.insert("theme/${token.key}") }
+    }
+    for slot in a.doc_slots {
+        let i = slot_index(b.doc_slots, slot.slot_key)
+        if i == b.doc_slots.len() || b.doc_slots[i] != slot { let _ = dirty.inputs.insert("slot/${slot.slot_key}") }
+    }
+    let positions: Map<str, u64> = Map.new()
+    for i in 0..b.doc_nodes.len() { positions.insert(b.doc_nodes[i].id.clone(), i) }
+    for i in 0..a.doc_nodes.len() {
+        let node = a.doc_nodes[i]
+        let j = positions.lookup(node.id) ?? b.doc_nodes.len()
+        let absent = j == b.doc_nodes.len() || node.kind != b.doc_nodes[j].kind
+        let direct = absent || i != j || node.title != b.doc_nodes[j].title
+        let affected = direct
+        for k in 0..node.blocks.len() {
+            let block = node.blocks[k]
+            let edited = absent || k >= b.doc_nodes[j].blocks.len() || block != b.doc_nodes[j].blocks[k]
+            if edited || left.nodes[i].blocks[k] != right.nodes[j].blocks[k] {
+                affected = true
+                let _ = dirty.blocks.insert(block.id.clone())
+                if edited { let _ = dirty.inputs.insert("block/${block.id}") }
+                else { let _ = dirty.dependents.insert("block/${block.id}") }
+            }
+        }
+        if affected { mark_node(mut dirty, node, direct) }
+    }
+}
+
+priv fn compare(before: Snapshot, after: Snapshot, left: ResolvedAst, right: ResolvedAst) -> MutationDiff {
+    let dirty = Dirty {}
+    if before.doc_root.kind != after.doc_root.kind || before.doc_root.title != after.doc_root.title {
+        let _ = dirty.inputs.insert("root")
+    }
+    collect(mut dirty, before, after, left, right)
+    collect(mut dirty, after, before, right, left)
+    let blocks = dirty.blocks.items()
+    let sections = dirty.sections.items()
+    let slides = dirty.slides.items()
+    blocks.sort()
+    sections.sort()
+    slides.sort()
+    MutationDiff {
+        base_tx: before.tx.clone(), blocks, changed_inputs: changes(dirty.inputs),
+        recomputed_dependents: changes(dirty.dependents), sections, slides, tx: after.tx.clone()
+    }
+}
+
+pub fn diff_revisions(before: Snapshot, after: Snapshot) -> MutationDiff fails { Refusal } {
+    compare(before, after, render_resolved_ast(before)?, render_resolved_ast(after)?)
+}

@@ -1,0 +1,178 @@
+namespace mayotray.calendar
+
+priv fn test_assertion(value: str, priority: i32 = 0) -> StateAssertion {
+    let set: Map<str, str> = []
+    set.insert("heat", value.clone())
+    StateAssertion { priority, set }
+}
+
+test "calendar state uses occurrence priority then actual start then stable identity and rule order" {
+    let a = query_event("a", query_local(1970, 1, 1))
+    a.busy = false
+    a.state = .Some(test_assertion("first"))
+    let b = query_event("b", query_local(1970, 1, 1))
+    b.state = .Some(test_assertion("second"))
+    let c = query_event("c", query_local(1970, 1, 1, 0, 1))
+    c.state = .Some(test_assertion("later"))
+    let state = query_state([c, b, a])?
+    let query = std.json.decode<ActiveAtQuery>(r#"{"instantMs":"0","rules":[{"match":{"uid":"a"},"set":{"heat":"rule1"}},{"match":{"uid":"a"},"set":{"heat":"rule2"}}],"defaults":{"lamp":"off"}}"#)?
+    let result = active_at(state, query)?
+    assert result.count == 2
+    assert !result.active[0].busy
+    let heat = result.state.get("heat")?
+    assert heat.value == "first" && heat.decided_by == "order"
+    assert heat.contenders.map { item => item.value.clone() } == ["first", "rule1", "rule2", "second"]
+    assert heat.contenders[0].rule.is_none() && heat.contenders[2].rule == .Some(1)
+    let lamp = result.state.get("lamp")?
+    assert lamp.value == "off" && lamp.by.is_none() && lamp.decided_by == "default"
+    query.instant_ms = "60000"
+    let later = active_at(state, query)?.state.get("heat")?
+    assert later.value == "later" && later.decided_by == "start"
+    query.rules[0].priority = 5
+    let winner = active_at(state, query)?.state.get("heat")?
+    assert winner.value == "rule1" && winner.decided_by == "priority"
+}
+
+test "calendar state combines transparent sources and external facts using exact normalized rule matches" {
+    let item = query_event("x", query_local(1970, 1, 1))
+    item.busy = false
+    let source = std.json.decode<WireSnapshot>(encode_wire_snapshot(query_state([item])?)?)?
+    let query = std.json.decode<ActiveAtQuery>(r#"{"instantMs":"0","external":[{"calendar":"family","uid":"a","startMs":"-1","endMs":"1","title":" VACATION  ","categories":["ÉtÉ"],"busy":false}],"rules":[{"match":{"calendar":"work","uid":"x"},"set":{"heat":"low"}},{"match":{"calendar":"family","uid":"a","title":"vacation","category":" été "},"set":{"heat":"off"},"priority":2},{"match":{"calendar":"family","title":"vac"},"set":{"heat":"wrong"},"priority":100}]}"#)?
+    let sources = state_sources([WireStateSource { calendar: "work", state: source }])?
+    let state = init(query_context())?
+    let active = active_at(state, query, sources)?
+    assert active.count == 2 && active.active[0].calendar == "work"
+    let decision = active.state.get("heat")?
+    assert decision.value == "off" && decision.contenders.len() == 2
+    assert decision.contenders[0].calendar == "family" && decision.contenders[0].rule == .Some(1)
+    query.instant_ms = "1"
+    assert active_at(state, query, sources)?.state.get("heat")?.value == "low"
+}
+
+test "calendar state uses moved instance assertions, inheriting the master only when omitted" {
+    let start = query_local(1970, 1, 1)
+    let item = query_event("daily", start, .Some("FREQ=DAILY;COUNT=3"))
+    item.state = .Some(test_assertion("master"))
+    item.overrides = [
+        Override {
+            recurrence_id: start, state: .Some(test_assertion("moved")),
+            replacement: .Some(Replacement { start: query_local(1970, 1, 1, 1), duration_ms: 1 })
+        },
+        Override {
+            recurrence_id: query_local(1970, 1, 2),
+            replacement: .Some(Replacement { start: query_local(1970, 1, 1, 2), duration_ms: 1 })
+        },
+        Override { recurrence_id: query_local(1970, 1, 3), replacement: .None }
+    ]
+    let state = query_state([item])?
+    let result = next_transitions(state, NextTransitionsQuery { after_ms: "-1" })?
+    assert result.count == 4 && result.complete && result.next_ms.is_none()
+    assert result.occurrences[0].recurrence_id == .Some(start)
+    assert result.state_changes[0].changes.get("heat")?.value == .Some("moved")
+    assert result.state_changes[1].changes.get("heat")?.value.is_none()
+    assert result.state_changes[2].changes.get("heat")?.value == .Some("master")
+}
+
+test "calendar state pages include all tied ends before starts and only effective value changes" {
+    let state = init(query_context())?
+    let query = std.json.decode<NextTransitionsQuery>(r#"{"afterMs":"0","untilMs":"30","n":1,"defaults":{"heat":"idle"},"external":[{"calendar":"a","uid":"z","startMs":"0","endMs":"10","state":{"set":{"heat":"on"}}},{"calendar":"a","uid":"c","startMs":"10","endMs":"30","state":{"set":{"heat":"low"}}},{"calendar":"a","uid":"b","startMs":"10","endMs":"20","state":{"set":{"heat":"on"}}}]}"#)?
+    let first = next_transitions(state, query)?
+    assert first.active.len() == 1 && first.state.get("heat")?.value == "on"
+    assert first.count == 3 && !first.complete && first.next_ms == .Some("10")
+    assert first.occurrences[first.transitions[1].occurrence].uid == "b"
+    assert first.transitions.map { t => t.kind.clone() } == ["end", "start", "start"]
+    assert first.state_changes.is_empty()
+    query.after_ms = "10"
+    query.n = .None
+    let rest = next_transitions(state, query)?
+    assert rest.count == 2 && rest.complete && rest.next_ms.is_none()
+    assert rest.state.get("heat")?.decided_by == "order"
+    assert rest.state_changes[0].at_ms == "20"
+    let change = rest.state_changes[0].changes.get("heat")?
+    assert change.was == .Some("on") && change.value == .Some("low")
+    assert rest.state_changes[1].at_ms == "30"
+    let expired = rest.state_changes[1].changes.get("heat")?
+    assert expired.was == .Some("low") && expired.value == .Some("idle") && expired.by.is_none()
+    query.after_ms = "0"
+    query.until_ms = .Some("10")
+    query.n = .Some(1)
+    let tied = next_transitions(state, query)?
+    assert tied.count == 3 && tied.complete && tied.next_ms.is_none()
+}
+
+test "calendar state rejects invalid ranges, ambiguous identities and unbounded query data" {
+    let state = init(query_context())?
+    let query = NextTransitionsQuery { after_ms: "-0" }
+    assert (try next_transitions(state, query)).is_err()
+    query.after_ms = "1"
+    query.until_ms = .Some("1")
+    assert (try next_transitions(state, query)).is_err()
+    query.until_ms = .Some("31622400002")
+    assert (try next_transitions(state, query)) is .Err(.LimitExceeded)
+    query.until_ms = .None
+    query.n = .Some(1001)
+    assert (try next_transitions(state, query)) is .Err(.LimitExceeded)
+    query.n = .Some(1)
+    let item = StateOccurrence { calendar: "weather", uid: "rain", start_ms: "0", end_ms: "10" }
+    query.external = [item.clone(), item]
+    assert (try next_transitions(state, query)).is_err()
+    query.external[0].uid = "snow"
+    query.external[0].calendar = "self"
+    assert (try next_transitions(state, query)).is_err()
+    query.external = []
+    query.defaults.insert("é", "value")
+    assert (try next_transitions(state, query)).is_err()
+}
+
+test "calendar state pages dense series without expanding a full year" {
+    let events: Vec<Event> = []
+    for i in 0..40 {
+        events.push(query_event("daily-$i", query_local(1970, 1, 1), .Some("FREQ=DAILY")))
+    }
+    let state = query_state(events)?
+    let first = next_transitions(state, NextTransitionsQuery { after_ms: "-1" })?
+    assert first.next_ms == .Some("0") && first.count == 40
+    let second = next_transitions(state, NextTransitionsQuery { after_ms: "0" })?
+    assert second.next_ms == .Some("3600000") && second.count == 40
+    assert second.active.len() == 40 && second.occurrences.len() == 40
+}
+
+test "calendar state resolves ties by source order before uid and preserves external calendar order" {
+    let own = query_event("z", query_local(1970, 1, 1))
+    own.state = .Some(test_assertion("own"))
+    let other = query_event("a", query_local(1970, 1, 1))
+    other.state = .Some(test_assertion("source"))
+    let source = query_state([other])?
+    let sources: Vec<StateSource> = [
+        StateSource { calendar: "z", state: source.clone() }, StateSource { calendar: "a", state: source }
+    ]
+    let query = ActiveAtQuery { instant_ms: "0" }
+    for name in ["weather", "family"] {
+        query.external.push(StateOccurrence {
+            calendar: name.clone(), uid: "a", start_ms: "0", end_ms: "1", state: .Some(test_assertion("fact"))
+        })
+    }
+    let state = query_state([own])?
+    let decision = active_at(state, query, sources)?.state.get("heat")?
+    assert decision.decided_by == "order" && decision.value == "own"
+    assert decision.contenders.map { row => row.calendar.clone() } == ["self", "z", "a", "weather", "family"]
+    query.external[0].calendar = "a"
+    assert (try active_at(state, query, sources)) is .Err(.InvalidRequest)
+}
+
+test "calendar state handles the full signed instant range and bounds active assertion fanout" {
+    let state = init(query_context())?
+    let query = NextTransitionsQuery { after_ms: "9223372036854775806" }
+    query.external = [StateOccurrence {
+        calendar: "sensor", uid: "a", start_ms: "-9223372036854775808", end_ms: "9223372036854775807"
+    }]
+    let page = next_transitions(state, query)?
+    assert page.active.len() == 1 && page.count == 1 && page.complete
+    assert page.transitions[0].at_ms == "9223372036854775807"
+    for i in 0..1000 {
+        query.external.push(StateOccurrence {
+            calendar: "sensor", uid: "device-$i", start_ms: "0", end_ms: "9223372036854775807"
+        })
+    }
+    assert (try next_transitions(state, query)) is .Err(.LimitExceeded)
+}

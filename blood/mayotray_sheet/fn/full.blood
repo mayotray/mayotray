@@ -1,0 +1,100 @@
+namespace mayotray.sheet
+
+@derive(Copy)
+priv struct FullSet {}
+
+impl FunctionSet for FullSet {
+    fn schedule(_set: FullSet, mut frame: EvalFrame, name: str, args: Vec<u32>) fails { Refusal } {
+        if !schedule_higher(mut frame, name, args)? {
+            FinanceSet {}.schedule(mut frame, name, args)?
+        }
+    }
+
+    fn extra(_set: FullSet, mut frame: EvalFrame, action: FinanceAction) fails { Refusal } {
+        match action {
+            .Higher(task) => step_higher(mut frame, task)?
+            .ChooseIndex(args) => choose_index(mut frame, args)?
+            _ => step_finance(mut frame, action)?
+        }
+    }
+
+    fn collect(_set: FullSet, mut acc: Accumulator, v: Value, referenced: bool, array: bool) {
+        FinanceSet {}.collect(mut acc, v, referenced, array)
+    }
+
+    fn apply_call(set: FullSet, name: str, args: Vec<Arg>, mut frame: EvalFrame, book: BookInfo) -> Arg fails { Refusal } {
+        match name {
+            "RAND" | "RANDBETWEEN" | "RANDARRAY" | "NOW" | "TODAY" =>
+                volatile_function(name, args, frame.ctx, frame.addr, frame.calc_tx, mut frame.draw, mut frame.work, mut frame.elements)?
+            "INDIRECT" => indirect_function(args, frame.addr, book.sheets, mut frame.work)?
+            "ROW" | "ROWS" | "COLUMN" | "COLUMNS" | "ISREF" | "AREAS" =>
+                reference_shape(name, args, frame.addr, mut frame.elements)?
+            "FORMULATEXT" | "ISFORMULA" => formula_metadata(name, args, book, mut frame.work, mut frame.elements)?
+            "SHEET" | "SHEETS" => scalar_arg(sheet_info(name, args, book.sheets, frame.addr))
+            "CELL" => cell_info(args, mut frame, book)
+            "CELL.TYPE" => scalar_arg(.Text(match args[0].values[0] {
+                .Blank => "b"
+                .Text(_) => "l"
+                _ => "v"
+            }))
+            "INFO" => workbook_info(args, frame.ctx, book.sheets.len(), mut frame.elements)?
+            _ => set.call(name, args, mut frame.work, mut frame.elements)?
+        }
+    }
+
+    fn scalar(_set: FullSet, name: str, args: Vec<Arg>, mut work: u64) -> Arg fails { Refusal } {
+        let elements: u64 = 0
+        full_function(name, args, mut work, mut elements)?
+    }
+
+    fn call(set: FullSet, name: str, args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+        if canonical_tier(name) != .Some("tier3_full") {
+            return FinanceSet {}.call(name, args, mut work, mut elements)?
+        }
+        if args.any({ arg => arg.ranged }) && (is_predicate(name) || map_datetime(name) ||
+            map_strings(name) || map_math(name) || map_engineering(name) || map_distribution(name) || map_stats(name)) {
+            return map_scalars(set, name, args, mut work, mut elements)?
+        }
+        full_function(name, args, mut work, mut elements)?
+    }
+}
+
+priv fn full_function(name: str, args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    if is_math(name) { return full_math(name, args, mut work, mut elements)? }
+    if is_datetime(name) { return full_datetime(name, args, mut work, mut elements)? }
+    if is_strings(name) { return full_strings(name, args, mut work, mut elements)? }
+    if is_stats(name) { return full_stats(name, args, mut work, mut elements)? }
+    if is_arrays(name) { return full_arrays(name, args, mut work, mut elements)? }
+    if is_engineering(name) { return full_engineering(name, args, mut work, mut elements)? }
+    if is_distribution(name) { return full_distribution(name, args, mut work, mut elements)? }
+    if is_matrix(name) { return full_matrix(name, args, mut work, mut elements)? }
+    if is_database(name) { return full_database(name, args, mut work, mut elements)? }
+    match name {
+        "ADDRESS" => scalar_arg(address_function(args))
+        "OFFSET" => offset_function(args)
+        "HYPERLINK" => scalar_arg(hyperlink(args))
+        _ => scalar_arg(information_value(name, args))
+    }
+}
+
+priv fn workbook_info(args: Vec<Arg>, ctx: Ctx, sheet_count: u64, mut elements: u64) -> Arg fails { Refusal } {
+    if args.len() != 1 { return scalar_arg(.Error("#ERROR!")) }
+    let key = to_text(finance_scalar(args[0]))
+    let .Text(text) = key else { return scalar_arg(key) }
+    scalar_arg(match std.text.ascii_upper_str(text) {
+        "SYSTEM" => .Text("browser")
+        "TIMEZONE" => .Text(ctx.time_zone.clone())
+        "TIMEZONES" => {
+            let names = zone_names()
+            reserve_elements(mut elements, names.len())?
+            let values = Vec.with_capacity<Value>(names.len())
+            for zone in names { values.push(.Text(zone.clone())) }
+            return Arg { height: names.len(), width: 1, ranged: true, values }
+        }
+        "RECALC" => .Text("Automatic")
+        "RELEASE" => .Text(ENGINE)
+        "NUMFILE" => .Number(sheet_count.to_f64())
+        "DIRECTORY" | "ORIGIN" | "OSVERSION" => .Error("#N/IMPL!")
+        _ => .Error("#VALUE!")
+    })
+}

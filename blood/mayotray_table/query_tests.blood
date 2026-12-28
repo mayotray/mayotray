@@ -1,0 +1,250 @@
+namespace mayotray.table
+
+priv fn query_fixture() -> Snapshot {
+    Snapshot {
+        schema: SCHEMA, engine: ENGINE, tx: 7,
+        ctx: Ctx { clock_ms: 0, seed: 0, time_zone: "UTC", tz_version: TZ_VERSION },
+        tables: [Table {
+            name: "things",
+            columns: [
+                Column { name: "label", kind: .Text },
+                Column { name: "n", kind: .Int64 },
+                Column { name: "team", kind: .Select { options: ["blue", "red"] } },
+            ],
+            rows: [
+                Row { id: "a", cells: [
+                    Cell { column: "label", value: .Text("alpha") },
+                    Cell { column: "n", value: .Int64(4) },
+                    Cell { column: "team", value: .Select("red") },
+                ] },
+                Row { id: "b", cells: [
+                    Cell { column: "label", value: .Text("beta") },
+                    Cell { column: "team", value: .Select("blue") },
+                ] },
+                Row { id: "c", cells: [
+                    Cell { column: "label", value: .Text("alpine") },
+                    Cell { column: "n", value: .Int64(9) },
+                    Cell { column: "team", value: .Select("red") },
+                ] },
+                Row { id: "d", cells: [
+                    Cell { column: "label", value: .Text("alpha") },
+                    Cell { column: "n", value: .Int64(4) },
+                    Cell { column: "team", value: .Select("red") },
+                ] },
+                Row { id: "e", cells: [
+                    Cell { column: "label", value: .Text("gamma") },
+                    Cell { column: "n", value: .Int64(-2) },
+                ] },
+            ],
+            views: [ViewSpec { name: "saved", filter: .Some(.IsNull { column: "n" }) }],
+        }],
+    }
+}
+
+test "query filters and projects sparse rows" {
+    let state = query_fixture()
+    let spec = ViewSpec {
+        name: "search",
+        filter: .Some(.And([
+            .Or([.Contains { column: "label", value: "alp" }, .IsNull { column: "n" }]),
+            .Not(Box.new(.Eq { column: "label", value: .Text("alpine") })),
+        ])),
+        sort: [SortKey { column: "n", direction: .Desc, nulls: .First }],
+        select: ["n", "label"],
+        offset: 1, limit: .Some(2),
+    }
+    let result = query(state, "things", spec)?
+    let .Rows(rows) = result.data else { fail Refusal.InvalidRequest }
+    assert result.tx == 7
+    assert rows.len() == 2
+    assert rows[0].id == "a" && rows[1].id == "d"
+    assert rows[0].cells == [
+        Cell { column: "label", value: .Text("alpha") },
+        Cell { column: "n", value: .Int64(4) },
+    ]
+    let saved = query_view(state, "things", "saved")?
+    let .Rows(saved_rows) = saved.data else { fail Refusal.InvalidRequest }
+    assert saved_rows.len() == 1 && saved_rows[0].id == "b"
+}
+
+test "query comparisons do not match missing cells" {
+    let state = query_fixture()
+    let spec = ViewSpec { name: "not_four", filter: .Some(.Ne { column: "n", value: .Int64(4) }) }
+    let .Rows(rows) = query(state, "things", spec)?.data else { fail Refusal.InvalidRequest }
+    assert rows.len() == 2 && rows[0].id == "c" && rows[1].id == "e"
+    let matching = ViewSpec {
+        name: "ranges",
+        filter: .Some(.And([
+            .In { column: "n", values: [.Int64(-2), .Int64(4), .Int64(9)] },
+            .IsNotNull { column: "team" },
+            .Gt { column: "n", value: .Int64(-2) },
+            .Gte { column: "n", value: .Int64(4) },
+            .Lt { column: "n", value: .Int64(9) },
+            .Lte { column: "n", value: .Int64(4) },
+        ])),
+    }
+    let .Rows(found) = query(state, "things", matching)?.data else { fail Refusal.InvalidRequest }
+    assert found.len() == 2 && found[0].id == "a" && found[1].id == "d"
+}
+
+test "query aggregates after filtering and sorts before pagination" {
+    let state = query_fixture()
+    let totals = ViewSpec {
+        name: "totals",
+        filter: .Some(.Ne { column: "label", value: .Text("alpine") }),
+        group_by: ["team", "label"],
+        aggregates: [
+            Aggregate { name: "rows", op: .Count },
+            Aggregate { name: "numbers", op: .Count, column: .Some("n") },
+            Aggregate { name: "total", op: .Sum, column: .Some("n") },
+            Aggregate { name: "mean", op: .Avg, column: .Some("n") },
+            Aggregate { name: "min", op: .Min, column: .Some("n") },
+            Aggregate { name: "max", op: .Max, column: .Some("n") },
+        ],
+        sort: [
+            SortKey { column: "total", direction: .Desc, nulls: .First },
+            SortKey { column: "team", direction: .Desc },
+        ],
+    }
+    let .Groups(groups) = query(state, "things", totals)?.data else { fail Refusal.InvalidRequest }
+    assert groups.len() == 3
+    assert groups[0].keys == [.Some(.Select("blue")), .Some(.Text("beta"))]
+    assert groups[0].values == [.Some(.Int64(1)), .Some(.Int64(0)), .None, .None, .None, .None]
+    assert groups[1].keys == [.Some(.Select("red")), .Some(.Text("alpha"))]
+    assert groups[1].values == [
+        .Some(.Int64(2)), .Some(.Int64(2)), .Some(.Int64(8)), .Some(.Float64(std.f64.to_bits(4.0))),
+        .Some(.Int64(4)), .Some(.Int64(4)),
+    ]
+    assert groups[2].keys == [.None, .Some(.Text("gamma"))]
+    let page = ViewSpec { offset: 1, limit: .Some(1), ..totals }
+    let .Groups(paged) = query(state, "things", page)?.data else { fail Refusal.InvalidRequest }
+    assert paged.len() == 1 && paged[0] == groups[1]
+}
+
+test "query empty global group has zero counts and null values" {
+    let state = query_fixture()
+    let spec = ViewSpec {
+        name: "empty",
+        filter: .Some(.Eq { column: "n", value: .Int64(17) }),
+        aggregates: [
+            Aggregate { name: "rows", op: .Count },
+            Aggregate { name: "numbers", op: .Count, column: .Some("n") },
+            Aggregate { name: "total", op: .Sum, column: .Some("n") },
+            Aggregate { name: "mean", op: .Avg, column: .Some("n") },
+        ],
+    }
+    let .Groups(groups) = query(state, "things", spec)?.data else { fail Refusal.InvalidRequest }
+    assert groups.len() == 1 && groups[0].keys.is_empty()
+    assert groups[0].values == [.Some(.Int64(0)), .Some(.Int64(0)), .None, .None]
+    let keyed = ViewSpec { group_by: ["team"], ..spec }
+    let .Groups(no_groups) = query(state, "things", keyed)?.data else { fail Refusal.InvalidRequest }
+    assert no_groups.is_empty()
+}
+
+priv fn query_numbers(kind: ColumnType, values: Vec<CellValue>) -> Snapshot {
+    let state = query_fixture()
+    let rows: Vec<Row> = []
+    for i in 0..values.len() {
+        rows.push(Row { id: "n$i", cells: [Cell { column: "n", value: values[i].clone() }] })
+    }
+    Snapshot { tables: [Table { name: "numbers", columns: [Column { name: "n", kind: kind.clone() }], rows, views: [] }], ..state }
+}
+
+test "query floats use exact bits for equality ordering and grouping" {
+    let state = query_numbers(.Float64, [
+        .Float64(0), .Float64(0x7ff8000000000002), .Float64(0x8000000000000000),
+        .Float64(0xfff8000000000001), .Float64(0x7ff8000000000001), .Float64(0x7ff8000000000001),
+    ])
+    let spec = ViewSpec { name: "ordered", sort: [SortKey { column: "n" }] }
+    let .Rows(rows) = query(state, "numbers", spec)?.data else { fail Refusal.InvalidRequest }
+    assert rows.len() == 6
+    assert rows[0].id == "n3" && rows[1].id == "n2" && rows[2].id == "n0"
+    assert rows[3].id == "n4" && rows[4].id == "n5" && rows[5].id == "n1"
+    let one_float = ViewSpec { name: "nan", filter: .Some(.Eq { column: "n", value: .Float64(0x7ff8000000000001) }) }
+    let .Rows(matched) = query(state, "numbers", one_float)?.data else { fail Refusal.InvalidRequest }
+    assert matched.len() == 2 && matched[0].id == "n4" && matched[1].id == "n5"
+    let grouped = ViewSpec {
+        name: "counts", group_by: ["n"], aggregates: [Aggregate { name: "rows", op: .Count }],
+    }
+    let .Groups(groups) = query(state, "numbers", grouped)?.data else { fail Refusal.InvalidRequest }
+    assert groups.len() == 5
+    assert groups[1].keys == [.Some(.Float64(0x8000000000000000))]
+    assert groups[2].keys == [.Some(.Float64(0))]
+    assert groups[3].keys == [.Some(.Float64(0x7ff8000000000001))]
+    assert groups[3].values == [.Some(.Int64(2))]
+    let extrema = ViewSpec {
+        name: "extrema",
+        aggregates: [Aggregate { name: "min", op: .Min, column: .Some("n") },
+                     Aggregate { name: "max", op: .Max, column: .Some("n") }],
+    }
+    let .Groups(global) = query(state, "numbers", extrema)?.data else { fail Refusal.InvalidRequest }
+    assert global[0].values == [.Some(.Float64(0xfff8000000000001)), .Some(.Float64(0x7ff8000000000002))]
+}
+
+test "query numeric aggregates refuse overflow not just nonfinite inputs" {
+    let sum = ViewSpec { name: "totals", aggregates: [Aggregate { name: "s", op: .Sum, column: .Some("n") }] }
+    let avg = ViewSpec { name: "totals", aggregates: [Aggregate { name: "s", op: .Avg, column: .Some("n") }] }
+    let high = query_numbers(.Int64, [.Int64(std.i64.MAX), .Int64(1)])
+    let low = query_numbers(.Int64, [.Int64(std.i64.MIN), .Int64(-1)])
+    let floats = query_numbers(.Float64, [.Float64(std.f64.MAX.to_bits()), .Float64(std.f64.MAX.to_bits())])
+    let infinity = query_numbers(.Float64, [.Float64(0x7ff0000000000000)])
+    let nan = query_numbers(.Float64, [.Float64(0x7ff8000000000001)])
+    assert (try query(high, "numbers", sum)) is .Err(.AggregateOverflow)
+    assert (try query(low, "numbers", avg)) is .Err(.AggregateOverflow)
+    assert (try query(floats, "numbers", sum)) is .Err(.AggregateOverflow)
+    assert (try query(infinity, "numbers", avg)) is .Err(.AggregateOverflow)
+    assert (try query(nan, "numbers", sum)) is .Err(.AggregateOverflow)
+    let valid = query_numbers(.Float64, [.Float64(std.f64.to_bits(1.5)), .Float64(std.f64.to_bits(2.25))])
+    let .Groups(totals) = query(valid, "numbers", sum)?.data else { fail Refusal.InvalidRequest }
+    assert totals[0].values == [.Some(.Float64(std.f64.to_bits(3.75)))]
+    let .Groups(means) = query(valid, "numbers", avg)?.data else { fail Refusal.InvalidRequest }
+    assert means[0].values == [.Some(.Float64(std.f64.to_bits(1.875)))]
+}
+
+test "query bounds the materialized size of repeated text extrema" {
+    let large = std.text.repeat("x", 16384)
+    let state = query_numbers(.Text, [.Text(large.clone()), .Text("z")])
+    let singleton = ViewSpec {
+        name: "extrema",
+        aggregates: [Aggregate { name: "first", op: .Min, column: .Some("n") }],
+        sort: [SortKey { column: "first" }],
+    }
+    let .Groups(groups) = query(state, "numbers", singleton)?.data else { fail Refusal.InvalidRequest }
+    assert groups[0].values == [.Some(.Text(large.clone()))]
+    let aggregates: Vec<Aggregate> = []
+    for i in 0..130 {
+        aggregates.push(Aggregate { name: "alias$i", op: .Min, column: .Some("n") })
+    }
+    let excessive = ViewSpec { name: "extrema", aggregates }
+    assert (try query(state, "numbers", excessive)) is .Err(.LimitExceeded { edit_index: .None })
+}
+
+test "query refuses invalid specifications and excessive depth" {
+    let state = query_fixture()
+    let invalid = [
+        ViewSpec { name: "" },
+        ViewSpec { name: "invalid", select: ["missing"] },
+        ViewSpec { name: "invalid", select: ["n", "n"] },
+        ViewSpec { name: "invalid", group_by: ["team"], select: ["n"] },
+        ViewSpec { name: "invalid", group_by: ["team"], sort: [SortKey { column: "n" }] },
+        ViewSpec { name: "invalid", group_by: ["team", "team"] },
+        ViewSpec { name: "invalid", group_by: ["team"], aggregates: [Aggregate { name: "team", op: .Count }] },
+        ViewSpec { name: "invalid", aggregates: [Aggregate { name: "total", op: .Sum, column: .Some("team") }] },
+        ViewSpec { name: "invalid", aggregates: [Aggregate { name: "total", op: .Max }] },
+        ViewSpec { name: "invalid", filter: .Some(.Contains { column: "n", value: "4" }) },
+        ViewSpec { name: "invalid", filter: .Some(.Eq { column: "n", value: .Text("4") }) },
+        ViewSpec { name: "invalid", filter: .Some(.In { column: "team", values: [.Select("green")] }) },
+    ]
+    for spec in invalid {
+        assert (try query(state, "things", spec)) is .Err(.InvalidView { edit_index: .None })
+    }
+    assert (try query_view(state, "things", "missing")) is .Err(.InvalidView { edit_index: .None })
+    let predicate = Predicate.IsNull { column: "n" }
+    for _i in 1..PREDICATE_DEPTH { predicate = .Not(Box.new(move predicate)) }
+    let allowed = ViewSpec { name: "allowed", filter: .Some(predicate.clone()) }
+    let _ = query(state, "things", allowed)?
+    let too_deep = ViewSpec { name: "too_deep", filter: .Some(.Not(Box.new(move predicate))) }
+    assert (try query(state, "things", too_deep)) is .Err(.LimitExceeded { edit_index: .None })
+    let too_wide = ViewSpec { name: "too_wide", limit: .Some((READ_LIMIT + 1).to_u32()) }
+    assert (try query(state, "things", too_wide)) is .Err(.LimitExceeded { edit_index: .None })
+}

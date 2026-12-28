@@ -1,0 +1,219 @@
+namespace mayotray.sheet
+
+priv fn syntax_plan(input: str) -> Plan fails { Refusal } {
+    let compiled = compile_formula(input, [], [], "tier1_table")?
+    compiled.plan
+}
+
+priv fn syntax_root(input: str) -> Node fails { Refusal } {
+    let plan = syntax_plan(input)?
+    plan.nodes[plan.root].clone()
+}
+
+priv fn syntax_repeat(text: str, count: u64) -> str {
+    let result: str = ""
+    for _ in 0..count { result.push(text) }
+    result
+}
+
+test "cell entry preserves literal and formula distinctions" {
+    assert syntax_root("")? is .Literal(.Blank)
+    assert syntax_root("'=A1")? is .Literal(.Text("=A1"))
+    assert syntax_root("'")? is .Literal(.Text(""))
+    assert syntax_root("  Text  ")? is .Literal(.Text("  Text  "))
+    assert syntax_root("false")? is .Literal(.Bool(false))
+    assert syntax_root("TRUE")? is .Literal(.Bool(true))
+    assert syntax_root("-0")? is .Literal(.Number(n)) && n.to_bits() == 0x8000000000000000
+    assert syntax_root("+.25e+2")? is .Literal(.Number(n)) && n == 25.0
+    assert syntax_root("=1E-2")? is .Literal(.Number(n)) && n == 0.01
+    assert syntax_root("=1E99999")? is .Literal(.Error("#NUM!"))
+    assert syntax_root("NaN")? is .Literal(.Text("NaN"))
+    assert syntax_root("=FALSE")? is .Literal(.Bool(false))
+    assert syntax_root("=\"\"")? is .Literal(.Text(""))
+    assert syntax_root("=\"one \"\"two\"\" α😀\"")? is .Literal(.Text("one \"two\" α😀"))
+    let literal = compile_formula("-2.75", [], [], TIER)?
+    assert literal.kind == .Literal && !literal.snap
+    for sign in ["+", "-"] {
+        let signed = compile_formula("${sign}A1", [], [], TIER)?
+        assert signed.kind == .Formula && !signed.snap
+        assert signed.plan.nodes[signed.plan.root] is .Unary { op, .. } && op == sign
+    }
+    let formula = compile_formula("=(0.5-0.4-0.1)", [], [], TIER)?
+    assert formula.kind == .Formula && formula.snap
+    assert formula.plan.nodes[formula.plan.root] is .Binary { op: "-", .. }
+}
+
+test "lexical admission reports the first excluded call even before a syntax error" {
+    let third: Option<u64> = .Some(2)
+    for input in ["=IF(FALSE,_xlfn.XLOOKUP(1,A1,A1)+NOW(),0)", "-AbS (1)", "+_xlfn._xlws.filTer\t(", "=)LEN(\"x\")+NOW()", "= Len (\"x\")"] {
+        assert (try admit_for_tier("tier0_calc", input, third)) is .Err(.CapabilityNotInstalled { required_tier: "tier1_table", edit_index: .Some(2) })
+    }
+    assert (try admit_for_tier("tier1_table", "=IF(FALSE,npv(0.1,A1)+NOW(),0)", .None)) is .Err(.CapabilityNotInstalled { required_tier: "tier2_finance", edit_index: .None })
+    assert (try admit_for_tier("tier1_table", "=IF(FALSE,Now ()+NPV(),0)", .None)) is .Err(.CapabilityNotInstalled { required_tier: "tier3_full", .. })
+    for input in ["=\"\"\"RAND()\"\"\"", "='NOW()'!A1", "NPV(1)", "'=NPV(1)", "=_xludf.PI()", "=UNKNOWNM5FN(7)", "=ABS+PI", "=sum(42)"] {
+        admit(input, .None)?
+    }
+    admit_for_tier("tier2_finance", "=LET(PI,LAMBDA(x,x),PI(42))", .None)?
+    admit_for_tier("tier2_finance", "=LAMBDA(RAND,RAND())", .None)?
+    assert (try admit_for_tier("tier2_finance", "=LET(PI,PI(),PI)", .None)) is .Err(.CapabilityNotInstalled { required_tier: "tier3_full", .. })
+    assert (try admit_for_tier("tier2_finance", "=LET(PI,1,PI)+PI()", .None)) is .Err(.CapabilityNotInstalled { required_tier: "tier3_full", .. })
+    assert lookup_min_tier("round") == .Some("tier0_calc")
+    assert lookup_min_tier("_xlfn._xlws.FILTER") == .Some("tier1_table")
+    assert lookup_min_tier("_xlfn.XIRR") == .Some("tier2_finance")
+    assert lookup_min_tier("T.DIST.2T") == .Some("tier3_full")
+    assert lookup_min_tier("_xludf.PI").is_none()
+    assert lookup_min_tier("NOT_A_REAL_FUNCTION").is_none()
+    assert syntax_root("=_xlfn._xlws.filter (A1,A1)")? is .Call { name: "FILTER", .. }
+    assert syntax_root("=UnknownM5Fn(7)")? is .Call { name: "UNKNOWNM5FN", .. }
+}
+
+test "depth is max child plus one regardless of syntax shape" {
+    for count in 64..=65 {
+        let groups = syntax_repeat("(", count)
+        let calls = syntax_repeat("SUM(", count)
+        let close = syntax_repeat(")", count)
+        let unary = syntax_repeat("-", count)
+        let infix = syntax_repeat("+0", count)
+        let postfix = syntax_repeat("%", count)
+        let mixed = syntax_repeat("SUM(", 32)
+        let rest = syntax_repeat("+", count - 32)
+        let end = syntax_repeat(")", 32)
+        for formula in ["=${groups}7$close", "=${calls}7$close", "=${unary}7", "=7$infix", "=7$postfix", "=$mixed${rest}7$end"] {
+            if count == 64 {
+                admit(formula, .Some(7))?
+                assert !(syntax_root(formula)? is .Literal(.Error("#ERROR!")))
+            } else {
+                assert (try admit(formula, .Some(7))) is .Err(.FormulaNestingExceeded { edit_index: .Some(7) })
+                assert (try compile_formula(formula, [], [], TIER)) is .Err(.FormulaNestingExceeded { edit_index: .None })
+            }
+        }
+    }
+    let args = syntax_repeat("1,", 95)
+    assert syntax_root("=SUM(${args}1)")? is .Call { args: flat, .. } && flat.len() == 96
+    let quoted = syntax_repeat("NOW(", 200)
+    admit("=\"$quoted\"", .None)?
+    let large = syntax_repeat("(", 5000)
+    assert (try admit("=${large}1", .None)) is .Err(.FormulaNestingExceeded { .. })
+}
+
+test "operator precedence, exponent associativity and postfix form" {
+    let power = syntax_plan("=-2^3^2")?
+    assert power.nodes[power.root] is .Binary { op: "^", left: 3, right: 4 }
+    assert power.nodes[3] is .Binary { op: "^", left: 1, right: 2 }
+    assert power.nodes[1] is .Unary { op: "-", operand: 0 }
+    let p = syntax_plan("=a1# + 2 * 3% & \"x\" <> FALSE")?
+    assert p.nodes[p.root] is .Binary { op: "<>", left: 8, right: 9 }
+    assert p.nodes[8] is .Binary { op: "&", left: 6, right: 7 }
+    assert p.nodes[6] is .Binary { op: "+", left: 1, right: 5 }
+    assert p.nodes[5] is .Binary { op: "*", left: 2, right: 4 }
+    assert p.nodes[4] is .Unary { op: "%", operand: 3 }
+    assert p.nodes[1] is .Unary { op: "#", operand: 0 }
+    assert syntax_root("=2^-49")? is .Binary { op: "^", .. }
+    assert syntax_root("=A1<=B1")? is .Binary { op: "<=", .. }
+    assert syntax_root("=A1>=B1")? is .Binary { op: ">=", .. }
+    assert syntax_root("=SUM()")? is .Call { args, .. } && args.is_empty()
+    let omitted = syntax_plan("=IF(TRUE,,)")?
+    assert omitted.nodes[1] is .Literal(.Blank)
+    assert omitted.nodes[2] is .Literal(.Blank)
+    assert omitted.nodes[omitted.root] is .Call { args, .. } && args.len() == 3
+}
+
+test "a grouped static rectangle differs from dynamic colon and intersection" {
+    let dynamic = syntax_plan("=SUM((@A1):(A2))")?
+    assert dynamic.nodes[1] is .Unary { op: "@", operand: 0 }
+    assert dynamic.nodes[3] is .Binary { op: ":", left: 1, right: 2 }
+    assert dynamic.mentions.len() == 2
+    let grouped = syntax_plan("=SUM(@(A1:(A2)))")?
+    assert grouped.nodes[0] is .Reference(span) && span.first.row == 1 && span.last.row == 2
+    assert grouped.nodes[1] is .Unary { op: "@", operand: 0 }
+    assert grouped.mentions.len() == 1
+    let one = syntax_plan("=(A1):(A1)")?
+    assert one.nodes[one.root] is .Unary { op: ":", operand: 0 }
+    assert one.nodes[0] is .Reference(span) && span.first == span.last
+    assert one.mentions.len() == 1
+    let named = syntax_plan("=A1:INDEX(B1:B4,1)")?
+    assert named.nodes[named.root] is .Binary { op: ":", .. }
+    assert named.mentions.len() == 2
+}
+
+test "absolute addresses, Unicode sheets, reversed ranges and whole axes use normalized stable IDs" {
+    let sheets: Vec<Sheet> = [Sheet { name: "O'Bríen 1", sheet_id: 37 }, Sheet { name: "West", sheet_id: 5 }]
+    let compiled = compile_formula(r"=SUM('O''BRÍEN 1'!$C$4:($a2),West!B$9,$XFD$1048576,$C:$A,West!$4:$1)", sheets, [], TIER)?
+    let spans = compiled.plan.mentions
+    assert spans.len() == 5
+    assert spans[0].first == Addr { sheet_id: 37, row: 2, col: 1 }
+    assert spans[0].last == Addr { sheet_id: 37, row: 4, col: 3 }
+    assert spans[1].first == Addr { sheet_id: 5, row: 9, col: 2 }
+    assert spans[2].first == Addr { sheet_id: 0, row: 1048576, col: 16384 }
+    assert spans[3].first == Addr { sheet_id: 0, row: 1, col: 1 }
+    assert spans[3].last == Addr { sheet_id: 0, row: 1048576, col: 3 }
+    assert spans[4].first == Addr { sheet_id: 5, row: 1, col: 1 }
+    assert spans[4].last == Addr { sheet_id: 5, row: 4, col: 16384 }
+    for input in ["=Missing!A1:B2", "=A0", "=XFE1", "=A1048577", "=A999999999999999999999999999"] {
+        assert syntax_root(input)? is .Literal(.Error("#REF!"))
+    }
+}
+
+test "array constants are rectangular, row-major, and preserve scalar types" {
+    let plan = syntax_plan("={-1,+.5,\"a\";true,#N/A,FALSE}")?
+    assert plan.nodes[plan.root] is .Array { height: 2, width: 3, items } && items == [0, 1, 2, 3, 4, 5]
+    assert plan.nodes[0] is .Literal(.Number(n)) && n == -1.0
+    assert plan.nodes[1] is .Literal(.Number(n)) && n == 0.5
+    assert plan.nodes[2] is .Literal(.Text("a"))
+    assert plan.nodes[3] is .Literal(.Bool(true))
+    assert plan.nodes[4] is .Literal(.Error("#N/A"))
+    assert plan.nodes[5] is .Literal(.Bool(false))
+    assert syntax_root("={0.3}")? is .Array { width: 1, height: 1, .. }
+    for code in ["#REF!", "#NAME?", "#VALUE!", "#DIV/0!", "#N/A", "#NUM!", "#ERROR!", "#N/IMPL!", "#SPILL!", "#CALC!", "#CIRC!", "#NULL!"] {
+        let lower = std.text.ascii_lower_str(code)
+        assert syntax_root("=$lower")? is .Literal(.Error(error)) && code == error
+    }
+}
+
+test "syntax errors discard partial nodes without rejecting the edit" {
+    for input in ["=", "=1+", "=()", "=SUM(1+)", "=MIN(,1+)", "=(1,2)", "=1 2", "=1)", "=1(2)", "=1.2.3", "=1e+", "=A1:", "=:A1", "=IF(", "=#😀", "=\"α", "='β", "={}", "={A1}", "={1,2;3}", "={1,}", "={+}", "={2", "=A1+\"x\"?"] {
+        let parsed = compile_formula(input, [], [], TIER)?
+        assert parsed.kind == .Formula
+        assert parsed.plan.nodes.len() == 1 && parsed.plan.mentions.is_empty()
+        assert parsed.plan.nodes[parsed.plan.root] is .Literal(.Error("#ERROR!"))
+    }
+}
+
+test "name plans expand only reachable names, including dormant mentions, once across cycles" {
+    let names: Vec<Name> = [
+        Name { name: "rate", formula: "A1+offsetVal" },
+        Name { name: "OffsetVal", formula: "=IF(FALSE,rate,West!B1:B2)" },
+        Name { name: "unused", formula: "NPV(1,C1)" },
+    ]
+    let sheets: Vec<Sheet> = [Sheet { name: "West", sheet_id: 37 }]
+    let compiled = compile_formula("=Rate+rate+D1", sheets, names, "tier0_calc")?
+    assert compiled.names.len() == 2
+    assert compiled.names.contains("RATE") && compiled.names.contains("OFFSETVAL")
+    assert compiled.plan.nodes[0] is .Name("RATE")
+    assert compiled.plan.mentions.len() == 3
+    assert compiled.plan.mentions[0].first.col == 4
+    assert compiled.plan.mentions[1].first.col == 1
+    assert compiled.plan.mentions[2].last == Addr { sheet_id: 37, row: 2, col: 2 }
+    assert (try compile_formula("=unused", sheets, names, "tier0_calc")) is .Err(.CapabilityNotInstalled { required_tier: "tier2_finance", .. })
+    assert (try admit_name_for_tier("tier0_calc", names[2].formula)) is .Err(.CapabilityNotInstalled { required_tier: "tier2_finance", .. })
+}
+
+test "long name chains are iterative and name cycles do not duplicate mentions" {
+    let names: Vec<Name> = []
+    for i in 0..1023 {
+        names.push(Name { name: "item_$i", formula: "item_${i + 1}" })
+    }
+    names.push(Name { name: "item_1023", formula: "=item_0+D3" })
+    let parsed = compile_formula("=ITEM_0", [], names, TIER)?
+    assert parsed.names.len() == 1024
+    assert parsed.plan.mentions.len() == 1
+    assert parsed.plan.mentions[0].first == Addr { sheet_id: 0, row: 3, col: 4 }
+}
+
+test "text size is bounded by scalars, with indexed refusals for oversized text" {
+    let limit = syntax_repeat("😀", 32767)
+    admit(limit, .Some(1))?
+    admit("=\"$limit\"", .Some(2))?
+    assert (try admit("${limit}a", .Some(3))) is .Err(.LimitExceeded { edit_index: .Some(3) })
+    assert (try admit("=\"${limit}a\"", .Some(4))) is .Err(.LimitExceeded { edit_index: .Some(4) })
+}

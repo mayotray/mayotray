@@ -1,0 +1,154 @@
+namespace mayotray.sheet
+
+priv fn dist_beta(name: str, v: [f64; 6], count: u64, mut work: u64) -> f64 fails { Refusal } {
+    let offset: u64 = if name == "BETA.DIST" { 4 } else { 3 }
+    let lower = if count > offset { v[offset] } else { 0.0 }
+    let upper = if count > offset + 1 { v[offset + 1] } else { 1.0 }
+    let width = upper - lower
+    if width <= 0.0 || v[1] <= 0.0 || v[2] <= 0.0 { return std.f64.NAN }
+    if name == "BETA.INV" || name == "BETAINV" {
+        if v[0] <= 0.0 || v[0] >= 1.0 { return std.f64.NAN }
+        return lower + width * dist_quantile(v[0], v[1], v[2], mut work)?
+    }
+    if v[0] < lower || v[0] > upper { return std.f64.NAN }
+    let x = (v[0] - lower) / width
+    if name == "BETADIST" || v[3] != 0.0 { return dist_beta_cdf(x, v[1], v[2], mut work)? }
+    dist_beta_pdf(x, v[1], v[2]) / width
+}
+
+priv fn dist_gamma_family(name: str, v: [f64; 6], mut work: u64) -> f64 fails { Refusal } {
+    let chi = name.starts_with("CHI")
+    let x = v[0]
+    let shape = if chi { v[1].trunc() * 0.5 } else { v[1] }
+    let scale = if chi { 2.0 } else { v[2] }
+    if chi && (shape < 0.5 || shape > 5e9) { return std.f64.NAN }
+    if x < 0.0 || shape <= 0.0 || scale <= 0.0 { return std.f64.NAN }
+    if name.contains("INV") {
+        let p = if name == "CHISQ.INV.RT" || name == "CHIINV" { 1.0 - x } else { x }
+        return scale * dist_quantile(p, shape, 0.0, mut work)?
+    }
+    let scaled = x / scale
+    let upper = name == "CHISQ.DIST.RT" || name == "CHIDIST"
+    let cumulative = if chi { v[2] != 0.0 } else { v[3] != 0.0 }
+    if cumulative || upper { return dist_gamma_tail(scaled, shape, upper, mut work)? }
+    if shape == 1.0 { return (-scaled).exp() / scale }
+    if scaled == 0.0 { return if shape > 1.0 { 0.0 } else { std.f64.NAN } }
+    ((shape - 1.0) * scaled.ln() - scaled - dist_log_gamma(shape)).exp() / scale
+}
+
+priv fn dist_f_tail(x: f64, df1: f64, df2: f64, mut work: u64) -> f64 fails { Refusal } {
+    dist_beta_cdf(df2 / (df2 + df1 * x), df2 * 0.5, df1 * 0.5, mut work)?
+}
+
+priv fn dist_f(name: str, v: [f64; 6], mut work: u64) -> f64 fails { Refusal } {
+    let x = v[0]
+    let df1 = v[1].trunc()
+    let df2 = v[2].trunc()
+    if df1 < 1.0 || df2 < 1.0 || x < 0.0 { return std.f64.NAN }
+    let a = df1 * 0.5
+    let b = df2 * 0.5
+    if name.contains("INV") {
+        let p = if name == "F.INV" { x } else { 1.0 - x }
+        if p < 0.0 || p >= 1.0 { return std.f64.NAN }
+        if p > 0.5 {
+            let t = dist_quantile(1.0 - p, b, a, mut work)?
+            return (1.0 - t) / t * (df2 / df1)
+        }
+        let t = dist_quantile(p, a, b, mut work)?
+        return t / (1.0 - t) * (df2 / df1)
+    }
+    if name != "F.DIST" { return dist_f_tail(x, df1, df2, mut work)? }
+    let scaled = x * (df1 / df2)
+    if v[3] != 0.0 {
+        if scaled > 1.0 { return 1.0 - dist_f_tail(x, df1, df2, mut work)? }
+        return dist_beta_cdf(scaled / (1.0 + scaled), a, b, mut work)?
+    }
+    if x == 0.0 { return 0.0 }
+    (a * scaled.ln() - x.ln() - (a + b) * scaled.log1p() - dist_log_beta(a, b)).exp()
+}
+
+priv fn dist_student_tail(x: f64, df: f64, mut work: u64) -> f64 fails { Refusal } {
+    let square = x * x
+    let tail = if square < df {
+        0.5 * (1.0 - dist_beta_cdf(square / (df + square), 0.5, df * 0.5, mut work)?)
+    } else {
+        0.5 * dist_beta_cdf(df / (df + square), df * 0.5, 0.5, mut work)?
+    }
+    if x < 0.0 { 1.0 - tail } else { tail }
+}
+
+priv fn dist_student_critical(tail: f64, df: f64, mut work: u64) -> f64 fails { Refusal } {
+    if tail == 0.5 { return 0.0 }
+    if df == 1.0 { return 1.0 / (std.f64.PI * tail).tan() }
+    if tail > 0.25 {
+        let t = dist_quantile(1.0 - 2.0 * tail, 0.5, df * 0.5, mut work)?
+        return (df * t / (1.0 - t)).sqrt()
+    }
+    let t = dist_quantile(2.0 * tail, df * 0.5, 0.5, mut work)?
+    (df * (1.0 - t) / t).sqrt()
+}
+
+priv fn dist_student(name: str, v: [f64; 6], mut work: u64) -> Value fails { Refusal } {
+    let x = v[0]
+    let df = v[1].trunc()
+    if df < 1.0 { return .Error("#NUM!") }
+    if name == "T.INV" || name == "T.INV.2T" || name == "TINV" {
+        if x == 0.0 && df == 1.0 { return .Error("#DIV/0!") }
+        if x <= 0.0 { return .Error("#NUM!") }
+        if name == "T.INV" {
+            if x >= 1.0 { return .Error("#NUM!") }
+            let quantile = dist_student_critical(x.min(1.0 - x), df, mut work)?
+            return finite_number(if x < 0.5 { -quantile } else { quantile })
+        }
+        if df != 1.0 && x > 1.0 { return .Error("#NUM!") }
+        let tail = if df == 1.0 { x * 0.5 } else { 1.0 - (1.0 - x * 0.5) }
+        return finite_number(dist_student_critical(tail, df, mut work)?)
+    }
+    if name == "T.DIST" {
+        if v[2] != 0.0 { return finite_number(dist_student_tail(-x, df, mut work)?) }
+        let log_pdf = -0.5 * (df + 1.0) * (x * x / df).log1p() - 0.5 * df.ln() - dist_log_beta(0.5, df * 0.5)
+        return finite_number(log_pdf.exp())
+    }
+    if name != "T.DIST.RT" && x < 0.0 { return .Error("#NUM!") }
+    let tails = if name == "TDIST" { v[2].trunc() } else if name == "T.DIST.2T" { 2.0 } else { 1.0 }
+    if tails != 1.0 && tails != 2.0 { return .Error("#NUM!") }
+    finite_number(tails * dist_student_tail(x, df, mut work)?)
+}
+
+priv fn dist_confidence(student: bool, v: [f64; 6], mut work: u64) -> Value fails { Refusal } {
+    let n = v[2].trunc()
+    if v[0] <= 0.0 || v[0] >= 1.0 || v[1] <= 0.0 || n < 1.0 { return .Error("#NUM!") }
+    if student && n == 1.0 { return .Error("#DIV/0!") }
+    let p = 1.0 - v[0] * 0.5
+    if p == 1.0 { return .Error("#NUM!") }
+    let critical = if student { dist_student_critical(1.0 - p, n - 1.0, mut work)? } else { dist_normal_inv(p, mut work)? }
+    finite_number(critical * v[1] / n.sqrt())
+}
+
+priv fn dist_normal(name: str, v: [f64; 6], mut work: u64) -> f64 fails { Refusal } {
+    let x = v[0]
+    let mean = v[1]
+    let sigma = v[2]
+    if sigma <= 0.0 { return std.f64.NAN }
+    let log_normal = name.starts_with("LOG")
+    if name.contains("INV") {
+        let result = mean + sigma * dist_normal_inv(x, mut work)?
+        return if log_normal { result.exp() } else { result }
+    }
+    if log_normal && x <= 0.0 { return std.f64.NAN }
+    let observed = if log_normal { x.ln() } else { x }
+    if v[3] != 0.0 || name == "LOGNORMDIST" {
+        return 0.5 * dist_erfc((mean - observed) / (sigma * std.f64.sqrt(2.0)))
+    }
+    let z = (observed - mean) / sigma
+    dist_normal_pdf(z) / sigma / (if log_normal { x } else { 1.0 })
+}
+
+priv fn dist_weibull(x: f64, shape: f64, scale: f64, cumulative: bool) -> f64 {
+    if x < 0.0 || shape <= 0.0 || scale <= 0.0 { return std.f64.NAN }
+    let t = x / scale
+    let power = t.pow(shape)
+    if cumulative { return -(-power).expm1() }
+    if power.is_infinite() { return 0.0 }
+    shape / scale * t.pow(shape - 1.0) * (-power).exp()
+}

@@ -1,0 +1,337 @@
+namespace mayotray.calendar
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct StateMatch {
+    pub calendar: Option<str> = .None
+    pub category: Option<str> = .None
+    pub title: Option<str> = .None
+    pub uid: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct StateRule {
+    @std.Json(rename: "match") pub criteria: StateMatch
+    pub priority: i32 = 0
+    pub set: Map<str, str>
+}
+
+@derive(Eq, Show)
+pub struct StateSource { pub calendar: str, pub state: Snapshot }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireStateSource { calendar: str, state: WireSnapshot }
+
+priv fn state_sources(wire: Vec<WireStateSource>) -> Vec<StateSource> fails { CalendarError, std.json.Bad } {
+    if wire.len() > 16 { fail .LimitExceeded }
+    let result: Vec<StateSource> = []
+    for item in wire {
+        result.push(StateSource { calendar: item.calendar.clone(), state: from_wire_snapshot(item.state)? })
+    }
+    result
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct StateOccurrence {
+    pub busy: bool = true
+    pub calendar: str
+    pub calendar_id: str = ""
+    pub categories: Vec<str> = []
+    pub end_ms: str
+    pub recurrence_id: Option<LocalDateTime> = .None
+    pub start_ms: str
+    pub state: Option<StateAssertion> = .None
+    pub tentative: bool = false
+    pub title: str = ""
+    pub uid: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct ActiveAtQuery {
+    pub defaults: Map<str, str> = []
+    pub external: Vec<StateOccurrence> = []
+    pub instant_ms: str
+    pub rules: Vec<StateRule> = []
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct NextTransitionsQuery {
+    pub after_ms: str
+    pub defaults: Map<str, str> = []
+    pub external: Vec<StateOccurrence> = []
+    pub n: Option<u32> = .None
+    pub rules: Vec<StateRule> = []
+    pub until_ms: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct StateContender {
+    pub calendar: str
+    pub priority: i32
+    pub recurrence_id: Option<LocalDateTime>
+    pub rule: Option<u64>
+    pub start_ms: str
+    pub uid: str
+    pub value: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct StateDecision {
+    pub by: Option<StateContender>
+    pub contenders: Vec<StateContender>
+    pub decided_by: str
+    pub value: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ActiveAtResult {
+    pub active: Vec<StateOccurrence>
+    pub count: u64
+    pub instant_ms: str
+    pub state: Map<str, StateDecision>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct KeyChange {
+    pub by: Option<StateContender>
+    pub decided_by: str
+    pub value: Option<str>
+    pub was: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct StateChange { pub at_ms: str, pub changes: Map<str, KeyChange> }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct StateTransition { pub at_ms: str, pub kind: str, pub occurrence: u64 }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NextTransitionsResult {
+    pub active: Vec<u64>
+    pub after_ms: str
+    pub complete: bool
+    pub count: u64
+    pub next_ms: Option<str>
+    pub occurrences: Vec<StateOccurrence>
+    pub state: Map<str, StateDecision>
+    pub state_changes: Vec<StateChange>
+    pub transitions: Vec<StateTransition>
+    pub until_ms: str
+}
+
+priv struct StateSpan {
+    calendar: u64
+    row: u64
+    uid: str
+    recurrence_id: Option<LocalDateTime>
+    start: i64
+    end: i64
+}
+
+@derive(Copy, Eq, Ord)
+priv struct Boundary { at: i64, starts: bool, span: u64 }
+
+priv fn collect_spans(mut spans: Vec<StateSpan>, state: Snapshot, catalog: StoreCatalog, calendar: u64,
+    window: Interval, mut work: u64) fails { CalendarError } {
+    let occurrences = query_occurrences(state, catalog, window, .None, .None, false, mut work)?
+    if spans.len() + occurrences.len() > MAX_OCCURRENCES { fail .LimitExceeded }
+    for item in move occurrences {
+        let row = existing_event(state.events, item.event_id)?
+        spans.push(StateSpan {
+            calendar, row, uid: item.event_id, recurrence_id: .Some(item.recurrence_id),
+            start: item.start_ms, end: item.end_ms
+        })
+    }
+}
+
+priv fn check_read_assertion(value: StateAssertion) fails { CalendarError } {
+    check_assertion(value) catch { _ => fail .InvalidRequest }
+}
+
+priv fn check_external(item: StateOccurrence) fails { CalendarError } {
+    if !store_text(item.calendar, 128) || !store_text(item.uid, 128) ||
+        (!item.calendar_id.is_empty() && !store_text(item.calendar_id, 128)) ||
+        item.title.len() > 512 || item.categories.len() > 16 { fail .InvalidRequest }
+    for category in item.categories {
+        if category.len() > 128 { fail .InvalidRequest }
+    }
+    if item.recurrence_id is .Some(local) { check_event_date(local)? }
+    if item.state is .Some(assertion) { check_read_assertion(assertion)? }
+}
+
+priv fn collect_external(mut spans: Vec<StateSpan>, external: Vec<StateOccurrence>,
+    mut calendars: Map<str, u64>, source_count: u64) fails { CalendarError } {
+    for i in 0..external.len() {
+        let item = external[i]
+        check_external(item)?
+        let start = wire_signed(item.start_ms)?
+        let end = wire_signed(item.end_ms)?
+        if start >= end { fail .InvalidRequest }
+        let next = calendars.len()
+        let calendar = calendars.ensure_str(item.calendar, next)
+        if calendar <= source_count { fail .InvalidRequest }
+        spans.push(StateSpan { calendar, row: i, uid: item.uid.clone(), recurrence_id: item.recurrence_id, start, end })
+    }
+}
+
+priv fn state_span_order(a: StateSpan, b: StateSpan) -> Ordering {
+    Ord.cmp(a.calendar, b.calendar).then(Ord.cmp(a.uid, b.uid)).then(Ord.cmp(a.recurrence_id, b.recurrence_id))
+}
+
+priv fn has_full_page(spans: Vec<StateSpan>, after: i64, through: i64, limit: u64) -> bool {
+    let latest = after
+    let earlier: u64 = 0
+    let tied: u64 = 0
+    for span in spans {
+        for at in [span.start, span.end] {
+            if at <= after || at > through { continue }
+            if at > latest {
+                earlier += tied
+                tied = 0
+                latest = at
+            }
+            if at == latest { tied += 1 } else { earlier += 1 }
+            if earlier >= limit { return true }
+        }
+    }
+    false
+}
+
+priv fn state_spans(state: Snapshot, sources: Vec<StateSource>, external: Vec<StateOccurrence>,
+    after: i64, until: i64, limit: u64, mut work: u64) -> Vec<StateSpan> fails { CalendarError } {
+    if sources.len() > 16 || external.len() > EVENT_LIMIT { fail .LimitExceeded }
+    let spans: Vec<StateSpan> = []
+    let calendars: Map<str, u64> = []
+    calendars.insert("self", 0)
+    let catalogs: Vec<StoreCatalog> = [open_calendar(state)?]
+    let events = state.events.len()
+    for source in sources {
+        if !store_text(source.calendar, 128) || calendars.contains(source.calendar) { fail .InvalidRequest }
+        let position = calendars.len()
+        calendars.insert(source.calendar.clone(), position)
+        catalogs.push(open_calendar(source.state)?)
+        events += source.state.events.len()
+    }
+    collect_external(mut spans, external, mut calendars, sources.len())?
+    let reach = if events * 367 <= MAX_OCCURRENCES { 366 * DAY_MS } else { DAY_MS }
+    loop {
+        let through = std.num.min(until, std.i64.saturating_add(after, reach))
+        let window = Interval { start_ms: after, end_ms: std.i64.saturating_add(through, 1) }
+        spans.truncate(external.len())
+        collect_spans(mut spans, state, catalogs[0], 0, window, mut work)?
+        for i in 0..sources.len() {
+            collect_spans(mut spans, sources[i].state, catalogs[i + 1], i + 1, window, mut work)?
+        }
+        if through == until || has_full_page(spans, after, through, limit) { break }
+        reach *= 8
+    }
+    spans.sort_by(state_span_order)
+    spans
+}
+
+priv fn page_boundaries(spans: Vec<StateSpan>, after: i64, until: i64, limit: u64)
+    -> (Vec<Boundary>, Option<i64>) fails { CalendarError } {
+    let edges: Vec<Boundary> = []
+    for i in 0..spans.len() {
+        let span = spans[i]
+        if i > 0 && state_span_order(spans[i - 1], span) == .Equal { fail .InvalidRequest }
+        if span.end <= after || span.start > until { continue }
+        if span.start > after { edges.push(Boundary { at: span.start, starts: true, span: i }) }
+        if span.end <= until { edges.push(Boundary { at: span.end, starts: false, span: i }) }
+    }
+    edges.sort()
+    if edges.len() <= limit { return (edges, .None) }
+    let last = edges[limit - 1].at
+    if edges[edges.len() - 1].at == last { return (edges, .None) }
+    let count = std.slice.partition_point<Boundary>(edges) { edge => edge.at <= last }
+    edges.truncate(count)
+    (edges, .Some(last))
+}
+
+priv fn state_occurrence(span: StateSpan, calendar: str, event: Event) -> StateOccurrence {
+    let recurrence_id = span.recurrence_id
+    let assertion: Option<StateAssertion> = .None
+    if recurrence_id is .Some(local) {
+        let i = std.slice.partition_point<Override>(event.overrides) { row => row.recurrence_id < local }
+        if i < event.overrides.len() && event.overrides[i].recurrence_id == local {
+            assertion = event.overrides[i].state.clone()
+        }
+    }
+    if assertion.is_none() { assertion = event.state.clone() }
+    StateOccurrence {
+        busy: event.busy, calendar: calendar.clone(), calendar_id: event.calendar_id.clone(),
+        categories: event.categories.clone(), end_ms: "${span.end}", recurrence_id,
+        start_ms: "${span.start}", state: assertion, tentative: event.tentative,
+        title: event.title.clone(), uid: event.id.clone()
+    }
+}
+
+priv fn state_page(state: Snapshot, sources: Vec<StateSource>, external: Vec<StateOccurrence>,
+    after: i64, until: i64, limit: u64, mut work: u64, mut budget: u64)
+    -> (NextTransitionsResult, Vec<Boundary>) fails { CalendarError } {
+    let spans = state_spans(state, sources, external, after, until, limit, mut work)?
+    let (edges, cursor) = page_boundaries(spans, after, until, limit)?
+    let end = cursor ?? until
+    let active: Vec<u64> = []
+    let occurrences: Vec<StateOccurrence> = []
+    let indices = Vec.filled<u64>(spans.len(), 0)
+    for i in 0..spans.len() {
+        let span = spans[i]
+        if span.start > end || span.end <= after { continue }
+        indices[i] = occurrences.len()
+        if span.start <= after {
+            if active.len() >= 1000 { fail .LimitExceeded }
+            active.push(occurrences.len())
+        }
+        let item = if span.calendar == 0 {
+            state_occurrence(span, "self", state.events[span.row])
+        } else if span.calendar <= sources.len() {
+            let source = sources[span.calendar - 1]
+            state_occurrence(span, source.calendar, source.state.events[span.row])
+        } else { external[span.row].clone() }
+        spend(mut budget, std.json.encode(item).len())?
+        occurrences.push(move item)
+    }
+    for edge in mut edges { edge.span = indices[edge.span] }
+    let page = NextTransitionsResult {
+        active, after_ms: "$after", complete: cursor.is_none(), count: edges.len(),
+        next_ms: cursor.map { move instant => "$instant" }, occurrences, state: [],
+        state_changes: [], transitions: [], until_ms: "$until"
+    }
+    (page, edges)
+}
+
+pub fn active_at(state: Snapshot, query: ActiveAtQuery, sources: Vec<StateSource> = [])
+    -> ActiveAtResult fails { CalendarError } {
+    let instant = wire_signed(query.instant_ms)?
+    let page = read_state(state, sources, query.external, query.rules, query.defaults, instant, instant, 1)?
+    ActiveAtResult {
+        count: page.active.len(), active: page.occurrences, instant_ms: query.instant_ms.clone(), state: page.state
+    }
+}
+
+pub fn next_transitions(state: Snapshot, query: NextTransitionsQuery, sources: Vec<StateSource> = [])
+    -> NextTransitionsResult fails { CalendarError } {
+    let after = wire_signed(query.after_ms)?
+    let horizon = std.i64.saturating_add(after, 366 * DAY_MS)
+    let until = match query.until_ms {
+        .Some(value) => wire_signed(value)?
+        .None => horizon
+    }
+    let n = query.n ?? (if query.until_ms.is_some() { 1000 } else { 10 })
+    if n == 0 || until <= after { fail .InvalidRequest }
+    if n > 1000 || until > horizon { fail .LimitExceeded }
+    read_state(state, sources, query.external, query.rules, query.defaults, after, until, n.to_u64())?
+}

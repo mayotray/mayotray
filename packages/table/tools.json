@@ -1,0 +1,3150 @@
+[
+  {
+    "name": "mayotray.table.inspect",
+    "description": "Use TableClient.validate and summarize table, column, row and saved-view counts from the canonical snapshot. Page per-table summaries in snapshot order.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "additionalProperties": false,
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":4096},
+                "at": {
+                  "type": "object",
+                  "properties": {"kind":{"enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":1024}},
+                  "required": ["kind","id"],
+                  "additionalProperties": false
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":1024}
+              },
+              "required": ["kind","document","at","proofRef"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Context": {
+          "type": "object",
+          "properties": {
+            "clockMs": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,18})$"},
+            "timeZone": {"const":"UTC"},
+            "tzVersion": {"const":"2026e"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"],
+          "additionalProperties": false
+        },
+        "CellValue": {
+          "oneOf": [
+            {"type":"array","prefixItems":[{"const":"text"},{"type":"string"}],"items":false,"minItems":2,"maxItems":2},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"int64"},{"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"float64"},{"type":"string","pattern":"^[0-9a-f]{16}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"date"},{"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"select"},{"type":"string"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"ref"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {"type":"array","prefixItems":[{"const":"bool"},{"type":"boolean"}],"items":false,"minItems":2,"maxItems":2}
+          ]
+        },
+        "ColumnKind": {
+          "oneOf": [
+            {
+              "type": "array",
+              "prefixItems": [{"enum":["text","int64","float64","bool","date"]}],
+              "items": false,
+              "minItems": 1,
+              "maxItems": 1
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"select"},{"type":"array","items":{"type":"string"},"maxItems":256,"minItems":1}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"ref"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "Column": {
+          "type": "object",
+          "properties": {
+            "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "kind": {"$ref":"#/$defs/ColumnKind"},
+            "default": {"oneOf":[{"$ref":"#/$defs/CellValue"},{"type":"null"}]},
+            "onDelete": {"enum":["restrict","setNull"]},
+            "required": {"type":"boolean"},
+            "unique": {"type":"boolean"}
+          },
+          "required": ["name","kind","default","onDelete","required","unique"],
+          "additionalProperties": false
+        },
+        "Cell": {
+          "type": "object",
+          "properties": {"column":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"value":{"$ref":"#/$defs/CellValue"}},
+          "required": ["column","value"],
+          "additionalProperties": false
+        },
+        "TableRow": {
+          "type": "object",
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "cells": {"type":"array","items":{"$ref":"#/$defs/Cell"},"maxItems":256}
+          },
+          "required": ["id","cells"],
+          "additionalProperties": false
+        },
+        "Predicate": {
+          "oneOf": [
+            {
+              "type": "array",
+              "prefixItems": [
+                {"enum":["eq","ne","lt","lte","gt","gte"]},
+                {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                {"$ref":"#/$defs/CellValue"}
+              ],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"contains"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},{"type":"string"}],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {"const":"in"},
+                {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                {"type":"array","items":{"$ref":"#/$defs/CellValue"}}
+              ],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"enum":["isNull","isNotNull"]},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {"type":"array","prefixItems":[{"enum":["and","or"]}],"items":{"$ref":"#/$defs/Predicate"},"minItems":1},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"not"},{"$ref":"#/$defs/Predicate"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "Aggregate": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "op": {"const":"count"},
+                "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "column": {"oneOf":[{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},{"type":"null"}]}
+              },
+              "required": ["op","name","column"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "op": {"enum":["sum","min","max","avg"]},
+                "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "column": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}
+              },
+              "required": ["op","name","column"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "ViewSpec": {
+          "type": "object",
+          "properties": {
+            "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "filter": {"oneOf":[{"$ref":"#/$defs/Predicate"},{"type":"null"}]},
+            "sort": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "column": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                  "direction": {"enum":["asc","desc"]},
+                  "nulls": {"enum":["first","last"]}
+                },
+                "required": ["column","direction","nulls"],
+                "additionalProperties": false
+              }
+            },
+            "select": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"maxItems":256},
+            "groupBy": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"maxItems":256},
+            "aggregates": {"type":"array","items":{"$ref":"#/$defs/Aggregate"}},
+            "limit": {"oneOf":[{"type":"integer","minimum":0,"maximum":10000},{"type":"null"}]},
+            "offset": {"type":"integer","minimum":0,"maximum":4294967295}
+          },
+          "required": ["name","filter","sort","select","groupBy","aggregates","limit","offset"],
+          "additionalProperties": false
+        },
+        "Table": {
+          "type": "object",
+          "properties": {
+            "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "columns": {"type":"array","items":{"$ref":"#/$defs/Column"},"maxItems":256},
+            "rows": {"type":"array","items":{"$ref":"#/$defs/TableRow"},"maxItems":10000},
+            "views": {"type":"array","items":{"$ref":"#/$defs/ViewSpec"},"maxItems":256}
+          },
+          "required": ["name","columns","rows","views"],
+          "additionalProperties": false
+        },
+        "Snapshot": {
+          "type": "object",
+          "properties": {
+            "schema": {"const":1},
+            "engine": {"const":"mayotray.table/1"},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "ctx": {"$ref":"#/$defs/Context"},
+            "tables": {"type":"array","items":{"$ref":"#/$defs/Table"},"maxItems":256}
+          },
+          "required": ["schema","engine","tx","ctx","tables"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "tables": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "columns": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "dataRows": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "views": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "table": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+              "columns": {"type":"integer","minimum":0,"maximum":9007199254740991},
+              "dataRows": {"type":"integer","minimum":0,"maximum":9007199254740991},
+              "views": {"type":"integer","minimum":0,"maximum":9007199254740991}
+            },
+            "required": ["table","columns","dataRows","views"],
+            "additionalProperties": false
+          },
+          "maxItems": 256
+        }
+      },
+      "required": ["tx","tables","columns","dataRows","views","total","omitted","rows"],
+      "additionalProperties": false
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.table.audit",
+    "description": "Use TableClient.validate to check the entire snapshot, including schema, stored rows, reference constraints and saved view definitions. Report its structured validation refusal; this does not execute each saved query.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "additionalProperties": false,
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":4096},
+                "at": {
+                  "type": "object",
+                  "properties": {"kind":{"enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":1024}},
+                  "required": ["kind","id"],
+                  "additionalProperties": false
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":1024}
+              },
+              "required": ["kind","document","at","proofRef"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Context": {
+          "type": "object",
+          "properties": {
+            "clockMs": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,18})$"},
+            "timeZone": {"const":"UTC"},
+            "tzVersion": {"const":"2026e"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"],
+          "additionalProperties": false
+        },
+        "CellValue": {
+          "oneOf": [
+            {"type":"array","prefixItems":[{"const":"text"},{"type":"string"}],"items":false,"minItems":2,"maxItems":2},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"int64"},{"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"float64"},{"type":"string","pattern":"^[0-9a-f]{16}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"date"},{"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"select"},{"type":"string"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"ref"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {"type":"array","prefixItems":[{"const":"bool"},{"type":"boolean"}],"items":false,"minItems":2,"maxItems":2}
+          ]
+        },
+        "ColumnKind": {
+          "oneOf": [
+            {
+              "type": "array",
+              "prefixItems": [{"enum":["text","int64","float64","bool","date"]}],
+              "items": false,
+              "minItems": 1,
+              "maxItems": 1
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"select"},{"type":"array","items":{"type":"string"},"maxItems":256,"minItems":1}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"ref"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "Column": {
+          "type": "object",
+          "properties": {
+            "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "kind": {"$ref":"#/$defs/ColumnKind"},
+            "default": {"oneOf":[{"$ref":"#/$defs/CellValue"},{"type":"null"}]},
+            "onDelete": {"enum":["restrict","setNull"]},
+            "required": {"type":"boolean"},
+            "unique": {"type":"boolean"}
+          },
+          "required": ["name","kind","default","onDelete","required","unique"],
+          "additionalProperties": false
+        },
+        "Cell": {
+          "type": "object",
+          "properties": {"column":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"value":{"$ref":"#/$defs/CellValue"}},
+          "required": ["column","value"],
+          "additionalProperties": false
+        },
+        "TableRow": {
+          "type": "object",
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "cells": {"type":"array","items":{"$ref":"#/$defs/Cell"},"maxItems":256}
+          },
+          "required": ["id","cells"],
+          "additionalProperties": false
+        },
+        "Predicate": {
+          "oneOf": [
+            {
+              "type": "array",
+              "prefixItems": [
+                {"enum":["eq","ne","lt","lte","gt","gte"]},
+                {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                {"$ref":"#/$defs/CellValue"}
+              ],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"contains"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},{"type":"string"}],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {"const":"in"},
+                {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                {"type":"array","items":{"$ref":"#/$defs/CellValue"}}
+              ],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"enum":["isNull","isNotNull"]},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {"type":"array","prefixItems":[{"enum":["and","or"]}],"items":{"$ref":"#/$defs/Predicate"},"minItems":1},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"not"},{"$ref":"#/$defs/Predicate"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "Aggregate": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "op": {"const":"count"},
+                "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "column": {"oneOf":[{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},{"type":"null"}]}
+              },
+              "required": ["op","name","column"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "op": {"enum":["sum","min","max","avg"]},
+                "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "column": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}
+              },
+              "required": ["op","name","column"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "ViewSpec": {
+          "type": "object",
+          "properties": {
+            "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "filter": {"oneOf":[{"$ref":"#/$defs/Predicate"},{"type":"null"}]},
+            "sort": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "column": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                  "direction": {"enum":["asc","desc"]},
+                  "nulls": {"enum":["first","last"]}
+                },
+                "required": ["column","direction","nulls"],
+                "additionalProperties": false
+              }
+            },
+            "select": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"maxItems":256},
+            "groupBy": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"maxItems":256},
+            "aggregates": {"type":"array","items":{"$ref":"#/$defs/Aggregate"}},
+            "limit": {"oneOf":[{"type":"integer","minimum":0,"maximum":10000},{"type":"null"}]},
+            "offset": {"type":"integer","minimum":0,"maximum":4294967295}
+          },
+          "required": ["name","filter","sort","select","groupBy","aggregates","limit","offset"],
+          "additionalProperties": false
+        },
+        "Table": {
+          "type": "object",
+          "properties": {
+            "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "columns": {"type":"array","items":{"$ref":"#/$defs/Column"},"maxItems":256},
+            "rows": {"type":"array","items":{"$ref":"#/$defs/TableRow"},"maxItems":10000},
+            "views": {"type":"array","items":{"$ref":"#/$defs/ViewSpec"},"maxItems":256}
+          },
+          "required": ["name","columns","rows","views"],
+          "additionalProperties": false
+        },
+        "Snapshot": {
+          "type": "object",
+          "properties": {
+            "schema": {"const":1},
+            "engine": {"const":"mayotray.table/1"},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "ctx": {"$ref":"#/$defs/Context"},
+            "tables": {"type":"array","items":{"$ref":"#/$defs/Table"},"maxItems":256}
+          },
+          "required": ["schema","engine","tx","ctx","tables"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "$ref": "#/$defs/Audit",
+      "$defs": {
+        "Refusal": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "enum": [
+                "InvalidRequest",
+                "UnsupportedVersion",
+                "EngineMismatch",
+                "InvalidContext",
+                "Conflict",
+                "InvalidEdit",
+                "InvalidView",
+                "RequiredViolation",
+                "UniqueViolation",
+                "TypeMismatch",
+                "ReferentialIntegrityViolation",
+                "LimitExceeded",
+                "AggregateOverflow"
+              ]
+            },
+            "details": {
+              "type": "object",
+              "properties": {
+                "editIndex": {"type":"integer","minimum":0,"maximum":4095},
+                "headTx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+              },
+              "additionalProperties": false
+            }
+          },
+          "required": ["code","details"],
+          "additionalProperties": false
+        },
+        "Audit": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+                "clean": {"const":true},
+                "total": {"const":0},
+                "omitted": {"const":0},
+                "rows": {"type":"array","items":{"$ref":"#/$defs/Refusal"},"maxItems":0}
+              },
+              "required": ["tx","clean","total","omitted","rows"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+                "clean": {"const":false},
+                "total": {"const":1},
+                "omitted": {"type":"integer","minimum":0,"maximum":1},
+                "rows": {"type":"array","items":{"$ref":"#/$defs/Refusal"},"maxItems":1}
+              },
+              "required": ["tx","clean","total","omitted","rows"],
+              "additionalProperties": false
+            }
+          ]
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.table.trace",
+    "description": "Use TableClient.validate, then show the stored row or saved ViewSpec and its column schema from the canonical snapshot. Page selected evidence first, then columns. This is stored evidence, not aggregate-contributor or operator-level query explanation.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "table": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+        "target": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"row"},"id":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}},
+              "required": ["kind","id"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"view"},"name":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}},
+              "required": ["kind","name"],
+              "additionalProperties": false
+            }
+          ]
+        }
+      },
+      "required": ["source","limit","skip","table","target"],
+      "additionalProperties": false,
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":4096},
+                "at": {
+                  "type": "object",
+                  "properties": {"kind":{"enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":1024}},
+                  "required": ["kind","id"],
+                  "additionalProperties": false
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":1024}
+              },
+              "required": ["kind","document","at","proofRef"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Context": {
+          "type": "object",
+          "properties": {
+            "clockMs": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,18})$"},
+            "timeZone": {"const":"UTC"},
+            "tzVersion": {"const":"2026e"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"],
+          "additionalProperties": false
+        },
+        "CellValue": {
+          "oneOf": [
+            {"type":"array","prefixItems":[{"const":"text"},{"type":"string"}],"items":false,"minItems":2,"maxItems":2},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"int64"},{"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"float64"},{"type":"string","pattern":"^[0-9a-f]{16}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"date"},{"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"select"},{"type":"string"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"ref"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {"type":"array","prefixItems":[{"const":"bool"},{"type":"boolean"}],"items":false,"minItems":2,"maxItems":2}
+          ]
+        },
+        "ColumnKind": {
+          "oneOf": [
+            {
+              "type": "array",
+              "prefixItems": [{"enum":["text","int64","float64","bool","date"]}],
+              "items": false,
+              "minItems": 1,
+              "maxItems": 1
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"select"},{"type":"array","items":{"type":"string"},"maxItems":256,"minItems":1}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"ref"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "Column": {
+          "type": "object",
+          "properties": {
+            "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "kind": {"$ref":"#/$defs/ColumnKind"},
+            "default": {"oneOf":[{"$ref":"#/$defs/CellValue"},{"type":"null"}]},
+            "onDelete": {"enum":["restrict","setNull"]},
+            "required": {"type":"boolean"},
+            "unique": {"type":"boolean"}
+          },
+          "required": ["name","kind","default","onDelete","required","unique"],
+          "additionalProperties": false
+        },
+        "Cell": {
+          "type": "object",
+          "properties": {"column":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"value":{"$ref":"#/$defs/CellValue"}},
+          "required": ["column","value"],
+          "additionalProperties": false
+        },
+        "TableRow": {
+          "type": "object",
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "cells": {"type":"array","items":{"$ref":"#/$defs/Cell"},"maxItems":256}
+          },
+          "required": ["id","cells"],
+          "additionalProperties": false
+        },
+        "Predicate": {
+          "oneOf": [
+            {
+              "type": "array",
+              "prefixItems": [
+                {"enum":["eq","ne","lt","lte","gt","gte"]},
+                {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                {"$ref":"#/$defs/CellValue"}
+              ],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"contains"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},{"type":"string"}],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {"const":"in"},
+                {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                {"type":"array","items":{"$ref":"#/$defs/CellValue"}}
+              ],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"enum":["isNull","isNotNull"]},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {"type":"array","prefixItems":[{"enum":["and","or"]}],"items":{"$ref":"#/$defs/Predicate"},"minItems":1},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"not"},{"$ref":"#/$defs/Predicate"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "Aggregate": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "op": {"const":"count"},
+                "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "column": {"oneOf":[{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},{"type":"null"}]}
+              },
+              "required": ["op","name","column"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "op": {"enum":["sum","min","max","avg"]},
+                "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "column": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}
+              },
+              "required": ["op","name","column"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "ViewSpec": {
+          "type": "object",
+          "properties": {
+            "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "filter": {"oneOf":[{"$ref":"#/$defs/Predicate"},{"type":"null"}]},
+            "sort": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "column": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                  "direction": {"enum":["asc","desc"]},
+                  "nulls": {"enum":["first","last"]}
+                },
+                "required": ["column","direction","nulls"],
+                "additionalProperties": false
+              }
+            },
+            "select": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"maxItems":256},
+            "groupBy": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"maxItems":256},
+            "aggregates": {"type":"array","items":{"$ref":"#/$defs/Aggregate"}},
+            "limit": {"oneOf":[{"type":"integer","minimum":0,"maximum":10000},{"type":"null"}]},
+            "offset": {"type":"integer","minimum":0,"maximum":4294967295}
+          },
+          "required": ["name","filter","sort","select","groupBy","aggregates","limit","offset"],
+          "additionalProperties": false
+        },
+        "Table": {
+          "type": "object",
+          "properties": {
+            "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "columns": {"type":"array","items":{"$ref":"#/$defs/Column"},"maxItems":256},
+            "rows": {"type":"array","items":{"$ref":"#/$defs/TableRow"},"maxItems":10000},
+            "views": {"type":"array","items":{"$ref":"#/$defs/ViewSpec"},"maxItems":256}
+          },
+          "required": ["name","columns","rows","views"],
+          "additionalProperties": false
+        },
+        "Snapshot": {
+          "type": "object",
+          "properties": {
+            "schema": {"const":1},
+            "engine": {"const":"mayotray.table/1"},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "ctx": {"$ref":"#/$defs/Context"},
+            "tables": {"type":"array","items":{"$ref":"#/$defs/Table"},"maxItems":256}
+          },
+          "required": ["schema","engine","tx","ctx","tables"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "found": {"type":"boolean"},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "rows": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {"kind":{"const":"row"},"row":{"$ref":"#/$defs/TableRow"}},
+                "required": ["kind","row"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {"kind":{"const":"view"},"view":{"$ref":"#/$defs/ViewSpec"}},
+                "required": ["kind","view"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {"kind":{"const":"column"},"column":{"$ref":"#/$defs/Column"}},
+                "required": ["kind","column"],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "maxItems": 256
+        }
+      },
+      "required": ["tx","found","total","omitted","rows"],
+      "additionalProperties": false,
+      "$defs": {
+        "CellValue": {
+          "oneOf": [
+            {"type":"array","prefixItems":[{"const":"text"},{"type":"string"}],"items":false,"minItems":2,"maxItems":2},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"int64"},{"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"float64"},{"type":"string","pattern":"^[0-9a-f]{16}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"date"},{"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"select"},{"type":"string"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"ref"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {"type":"array","prefixItems":[{"const":"bool"},{"type":"boolean"}],"items":false,"minItems":2,"maxItems":2}
+          ]
+        },
+        "ColumnKind": {
+          "oneOf": [
+            {
+              "type": "array",
+              "prefixItems": [{"enum":["text","int64","float64","bool","date"]}],
+              "items": false,
+              "minItems": 1,
+              "maxItems": 1
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"select"},{"type":"array","items":{"type":"string"},"maxItems":256,"minItems":1}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"ref"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "Column": {
+          "type": "object",
+          "properties": {
+            "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "kind": {"$ref":"#/$defs/ColumnKind"},
+            "default": {"oneOf":[{"$ref":"#/$defs/CellValue"},{"type":"null"}]},
+            "onDelete": {"enum":["restrict","setNull"]},
+            "required": {"type":"boolean"},
+            "unique": {"type":"boolean"}
+          },
+          "required": ["name","kind","default","onDelete","required","unique"],
+          "additionalProperties": false
+        },
+        "Cell": {
+          "type": "object",
+          "properties": {"column":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"value":{"$ref":"#/$defs/CellValue"}},
+          "required": ["column","value"],
+          "additionalProperties": false
+        },
+        "TableRow": {
+          "type": "object",
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "cells": {"type":"array","items":{"$ref":"#/$defs/Cell"},"maxItems":256}
+          },
+          "required": ["id","cells"],
+          "additionalProperties": false
+        },
+        "Predicate": {
+          "oneOf": [
+            {
+              "type": "array",
+              "prefixItems": [
+                {"enum":["eq","ne","lt","lte","gt","gte"]},
+                {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                {"$ref":"#/$defs/CellValue"}
+              ],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"contains"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},{"type":"string"}],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {"const":"in"},
+                {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                {"type":"array","items":{"$ref":"#/$defs/CellValue"}}
+              ],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"enum":["isNull","isNotNull"]},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {"type":"array","prefixItems":[{"enum":["and","or"]}],"items":{"$ref":"#/$defs/Predicate"},"minItems":1},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"not"},{"$ref":"#/$defs/Predicate"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "Aggregate": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "op": {"const":"count"},
+                "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "column": {"oneOf":[{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},{"type":"null"}]}
+              },
+              "required": ["op","name","column"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "op": {"enum":["sum","min","max","avg"]},
+                "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "column": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}
+              },
+              "required": ["op","name","column"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "ViewSpec": {
+          "type": "object",
+          "properties": {
+            "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "filter": {"oneOf":[{"$ref":"#/$defs/Predicate"},{"type":"null"}]},
+            "sort": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "column": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                  "direction": {"enum":["asc","desc"]},
+                  "nulls": {"enum":["first","last"]}
+                },
+                "required": ["column","direction","nulls"],
+                "additionalProperties": false
+              }
+            },
+            "select": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"maxItems":256},
+            "groupBy": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"maxItems":256},
+            "aggregates": {"type":"array","items":{"$ref":"#/$defs/Aggregate"}},
+            "limit": {"oneOf":[{"type":"integer","minimum":0,"maximum":10000},{"type":"null"}]},
+            "offset": {"type":"integer","minimum":0,"maximum":4294967295}
+          },
+          "required": ["name","filter","sort","select","groupBy","aggregates","limit","offset"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.table.impact",
+    "description": "Use TableClient.validate and the selected table's stored ViewSpecs. Page structural candidates: every saved view for a row, or views with a projection, filter, sort, grouping or aggregate dependency on the selected column. This is same-table evidence, not an executed delta or cross-table cascade prediction.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "table": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+        "target": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"row"},"id":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}},
+              "required": ["kind","id"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"column"},"name":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}},
+              "required": ["kind","name"],
+              "additionalProperties": false
+            }
+          ]
+        }
+      },
+      "required": ["source","limit","skip","table","target"],
+      "additionalProperties": false,
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":4096},
+                "at": {
+                  "type": "object",
+                  "properties": {"kind":{"enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":1024}},
+                  "required": ["kind","id"],
+                  "additionalProperties": false
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":1024}
+              },
+              "required": ["kind","document","at","proofRef"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Context": {
+          "type": "object",
+          "properties": {
+            "clockMs": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,18})$"},
+            "timeZone": {"const":"UTC"},
+            "tzVersion": {"const":"2026e"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"],
+          "additionalProperties": false
+        },
+        "CellValue": {
+          "oneOf": [
+            {"type":"array","prefixItems":[{"const":"text"},{"type":"string"}],"items":false,"minItems":2,"maxItems":2},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"int64"},{"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"float64"},{"type":"string","pattern":"^[0-9a-f]{16}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"date"},{"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"select"},{"type":"string"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"ref"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {"type":"array","prefixItems":[{"const":"bool"},{"type":"boolean"}],"items":false,"minItems":2,"maxItems":2}
+          ]
+        },
+        "ColumnKind": {
+          "oneOf": [
+            {
+              "type": "array",
+              "prefixItems": [{"enum":["text","int64","float64","bool","date"]}],
+              "items": false,
+              "minItems": 1,
+              "maxItems": 1
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"select"},{"type":"array","items":{"type":"string"},"maxItems":256,"minItems":1}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"ref"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "Column": {
+          "type": "object",
+          "properties": {
+            "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "kind": {"$ref":"#/$defs/ColumnKind"},
+            "default": {"oneOf":[{"$ref":"#/$defs/CellValue"},{"type":"null"}]},
+            "onDelete": {"enum":["restrict","setNull"]},
+            "required": {"type":"boolean"},
+            "unique": {"type":"boolean"}
+          },
+          "required": ["name","kind","default","onDelete","required","unique"],
+          "additionalProperties": false
+        },
+        "Cell": {
+          "type": "object",
+          "properties": {"column":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"value":{"$ref":"#/$defs/CellValue"}},
+          "required": ["column","value"],
+          "additionalProperties": false
+        },
+        "TableRow": {
+          "type": "object",
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "cells": {"type":"array","items":{"$ref":"#/$defs/Cell"},"maxItems":256}
+          },
+          "required": ["id","cells"],
+          "additionalProperties": false
+        },
+        "Predicate": {
+          "oneOf": [
+            {
+              "type": "array",
+              "prefixItems": [
+                {"enum":["eq","ne","lt","lte","gt","gte"]},
+                {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                {"$ref":"#/$defs/CellValue"}
+              ],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"contains"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},{"type":"string"}],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {"const":"in"},
+                {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                {"type":"array","items":{"$ref":"#/$defs/CellValue"}}
+              ],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"enum":["isNull","isNotNull"]},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {"type":"array","prefixItems":[{"enum":["and","or"]}],"items":{"$ref":"#/$defs/Predicate"},"minItems":1},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"not"},{"$ref":"#/$defs/Predicate"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "Aggregate": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "op": {"const":"count"},
+                "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "column": {"oneOf":[{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},{"type":"null"}]}
+              },
+              "required": ["op","name","column"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "op": {"enum":["sum","min","max","avg"]},
+                "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "column": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}
+              },
+              "required": ["op","name","column"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "ViewSpec": {
+          "type": "object",
+          "properties": {
+            "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "filter": {"oneOf":[{"$ref":"#/$defs/Predicate"},{"type":"null"}]},
+            "sort": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "column": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                  "direction": {"enum":["asc","desc"]},
+                  "nulls": {"enum":["first","last"]}
+                },
+                "required": ["column","direction","nulls"],
+                "additionalProperties": false
+              }
+            },
+            "select": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"maxItems":256},
+            "groupBy": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"maxItems":256},
+            "aggregates": {"type":"array","items":{"$ref":"#/$defs/Aggregate"}},
+            "limit": {"oneOf":[{"type":"integer","minimum":0,"maximum":10000},{"type":"null"}]},
+            "offset": {"type":"integer","minimum":0,"maximum":4294967295}
+          },
+          "required": ["name","filter","sort","select","groupBy","aggregates","limit","offset"],
+          "additionalProperties": false
+        },
+        "Table": {
+          "type": "object",
+          "properties": {
+            "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "columns": {"type":"array","items":{"$ref":"#/$defs/Column"},"maxItems":256},
+            "rows": {"type":"array","items":{"$ref":"#/$defs/TableRow"},"maxItems":10000},
+            "views": {"type":"array","items":{"$ref":"#/$defs/ViewSpec"},"maxItems":256}
+          },
+          "required": ["name","columns","rows","views"],
+          "additionalProperties": false
+        },
+        "Snapshot": {
+          "type": "object",
+          "properties": {
+            "schema": {"const":1},
+            "engine": {"const":"mayotray.table/1"},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "ctx": {"$ref":"#/$defs/Context"},
+            "tables": {"type":"array","items":{"$ref":"#/$defs/Table"},"maxItems":256}
+          },
+          "required": ["schema","engine","tx","ctx","tables"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "found": {"type":"boolean"},
+        "precision": {"const":"structural-candidates"},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "rows": {"type":"array","items":{"$ref":"#/$defs/ViewSpec"},"maxItems":256}
+      },
+      "required": ["tx","found","precision","total","omitted","rows"],
+      "additionalProperties": false,
+      "$defs": {
+        "CellValue": {
+          "oneOf": [
+            {"type":"array","prefixItems":[{"const":"text"},{"type":"string"}],"items":false,"minItems":2,"maxItems":2},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"int64"},{"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"float64"},{"type":"string","pattern":"^[0-9a-f]{16}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"date"},{"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"select"},{"type":"string"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"ref"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {"type":"array","prefixItems":[{"const":"bool"},{"type":"boolean"}],"items":false,"minItems":2,"maxItems":2}
+          ]
+        },
+        "Predicate": {
+          "oneOf": [
+            {
+              "type": "array",
+              "prefixItems": [
+                {"enum":["eq","ne","lt","lte","gt","gte"]},
+                {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                {"$ref":"#/$defs/CellValue"}
+              ],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"contains"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},{"type":"string"}],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {"const":"in"},
+                {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                {"type":"array","items":{"$ref":"#/$defs/CellValue"}}
+              ],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"enum":["isNull","isNotNull"]},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {"type":"array","prefixItems":[{"enum":["and","or"]}],"items":{"$ref":"#/$defs/Predicate"},"minItems":1},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"not"},{"$ref":"#/$defs/Predicate"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "Aggregate": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "op": {"const":"count"},
+                "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "column": {"oneOf":[{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},{"type":"null"}]}
+              },
+              "required": ["op","name","column"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "op": {"enum":["sum","min","max","avg"]},
+                "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "column": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}
+              },
+              "required": ["op","name","column"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "ViewSpec": {
+          "type": "object",
+          "properties": {
+            "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "filter": {"oneOf":[{"$ref":"#/$defs/Predicate"},{"type":"null"}]},
+            "sort": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "column": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                  "direction": {"enum":["asc","desc"]},
+                  "nulls": {"enum":["first","last"]}
+                },
+                "required": ["column","direction","nulls"],
+                "additionalProperties": false
+              }
+            },
+            "select": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"maxItems":256},
+            "groupBy": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"maxItems":256},
+            "aggregates": {"type":"array","items":{"$ref":"#/$defs/Aggregate"}},
+            "limit": {"oneOf":[{"type":"integer","minimum":0,"maximum":10000},{"type":"null"}]},
+            "offset": {"type":"integer","minimum":0,"maximum":4294967295}
+          },
+          "required": ["name","filter","sort","select","groupBy","aggregates","limit","offset"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.table.preview",
+    "description": "Use TableClient.apply on a detached snapshot at its source transaction, return the native MutationDiff and run TableClient.validate on the entire result for the post-change audit. Pagination applies only to audit evidence; nothing is persisted.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "edits": {"type":"array","items":{"$ref":"#/$defs/Edit"},"maxItems":4096},
+        "ctx": {"$ref":"#/$defs/Context"}
+      },
+      "required": ["source","limit","skip","edits","ctx"],
+      "additionalProperties": false,
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":4096},
+                "at": {
+                  "type": "object",
+                  "properties": {"kind":{"enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":1024}},
+                  "required": ["kind","id"],
+                  "additionalProperties": false
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":1024}
+              },
+              "required": ["kind","document","at","proofRef"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Context": {
+          "type": "object",
+          "properties": {
+            "clockMs": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,18})$"},
+            "timeZone": {"const":"UTC"},
+            "tzVersion": {"const":"2026e"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"],
+          "additionalProperties": false
+        },
+        "CellValue": {
+          "oneOf": [
+            {"type":"array","prefixItems":[{"const":"text"},{"type":"string"}],"items":false,"minItems":2,"maxItems":2},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"int64"},{"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"float64"},{"type":"string","pattern":"^[0-9a-f]{16}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"date"},{"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"select"},{"type":"string"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"ref"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {"type":"array","prefixItems":[{"const":"bool"},{"type":"boolean"}],"items":false,"minItems":2,"maxItems":2}
+          ]
+        },
+        "ColumnKind": {
+          "oneOf": [
+            {
+              "type": "array",
+              "prefixItems": [{"enum":["text","int64","float64","bool","date"]}],
+              "items": false,
+              "minItems": 1,
+              "maxItems": 1
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"select"},{"type":"array","items":{"type":"string"},"maxItems":256,"minItems":1}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"ref"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "Column": {
+          "type": "object",
+          "properties": {
+            "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "kind": {"$ref":"#/$defs/ColumnKind"},
+            "default": {"oneOf":[{"$ref":"#/$defs/CellValue"},{"type":"null"}]},
+            "onDelete": {"enum":["restrict","setNull"]},
+            "required": {"type":"boolean"},
+            "unique": {"type":"boolean"}
+          },
+          "required": ["name","kind","default","onDelete","required","unique"],
+          "additionalProperties": false
+        },
+        "ColumnInput": {
+          "type": "object",
+          "properties": {
+            "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "kind": {"$ref":"#/$defs/ColumnKind"},
+            "default": {"oneOf":[{"$ref":"#/$defs/CellValue"},{"type":"null"}]},
+            "onDelete": {"enum":["restrict","setNull"]},
+            "required": {"type":"boolean"},
+            "unique": {"type":"boolean"}
+          },
+          "required": ["name","kind"],
+          "additionalProperties": false
+        },
+        "Cell": {
+          "type": "object",
+          "properties": {"column":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"value":{"$ref":"#/$defs/CellValue"}},
+          "required": ["column","value"],
+          "additionalProperties": false
+        },
+        "TableRow": {
+          "type": "object",
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "cells": {"type":"array","items":{"$ref":"#/$defs/Cell"},"maxItems":256}
+          },
+          "required": ["id","cells"],
+          "additionalProperties": false
+        },
+        "Fields": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "column": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                  "value": {"oneOf":[{"$ref":"#/$defs/CellValue"},{"type":"null"}]}
+                },
+                "required": ["column","value"],
+                "additionalProperties": false
+              }
+            },
+            {
+              "type": "object",
+              "propertyNames": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+              "additionalProperties": {"oneOf":[{"$ref":"#/$defs/CellValue"},{"type":"null"}]}
+            }
+          ]
+        },
+        "Predicate": {
+          "oneOf": [
+            {
+              "type": "array",
+              "prefixItems": [
+                {"enum":["eq","ne","lt","lte","gt","gte"]},
+                {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                {"$ref":"#/$defs/CellValue"}
+              ],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"contains"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},{"type":"string"}],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {"const":"in"},
+                {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                {"type":"array","items":{"$ref":"#/$defs/CellValue"}}
+              ],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"enum":["isNull","isNotNull"]},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {"type":"array","prefixItems":[{"enum":["and","or"]}],"items":{"$ref":"#/$defs/Predicate"},"minItems":1},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"not"},{"$ref":"#/$defs/Predicate"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "SortInput": {
+          "type": "object",
+          "properties": {
+            "column": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "direction": {"enum":["asc","desc"]},
+            "nulls": {"enum":["first","last"]}
+          },
+          "required": ["column"],
+          "additionalProperties": false
+        },
+        "Aggregate": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "op": {"const":"count"},
+                "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "column": {"oneOf":[{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},{"type":"null"}]}
+              },
+              "required": ["op","name","column"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "op": {"enum":["sum","min","max","avg"]},
+                "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "column": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}
+              },
+              "required": ["op","name","column"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "AggregateInput": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "op": {"const":"count"},
+                "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "column": {"oneOf":[{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},{"type":"null"}]}
+              },
+              "required": ["op","name"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "op": {"enum":["sum","min","max","avg"]},
+                "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "column": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}
+              },
+              "required": ["op","name","column"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "ViewSpec": {
+          "type": "object",
+          "properties": {
+            "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "filter": {"oneOf":[{"$ref":"#/$defs/Predicate"},{"type":"null"}]},
+            "sort": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "column": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                  "direction": {"enum":["asc","desc"]},
+                  "nulls": {"enum":["first","last"]}
+                },
+                "required": ["column","direction","nulls"],
+                "additionalProperties": false
+              }
+            },
+            "select": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"maxItems":256},
+            "groupBy": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"maxItems":256},
+            "aggregates": {"type":"array","items":{"$ref":"#/$defs/Aggregate"}},
+            "limit": {"oneOf":[{"type":"integer","minimum":0,"maximum":10000},{"type":"null"}]},
+            "offset": {"type":"integer","minimum":0,"maximum":4294967295}
+          },
+          "required": ["name","filter","sort","select","groupBy","aggregates","limit","offset"],
+          "additionalProperties": false
+        },
+        "ViewInput": {
+          "type": "object",
+          "properties": {
+            "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "filter": {"oneOf":[{"$ref":"#/$defs/Predicate"},{"type":"null"}]},
+            "sort": {"type":"array","items":{"$ref":"#/$defs/SortInput"}},
+            "select": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"maxItems":256},
+            "groupBy": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"maxItems":256},
+            "aggregates": {"type":"array","items":{"$ref":"#/$defs/AggregateInput"}},
+            "limit": {"oneOf":[{"type":"integer","minimum":0,"maximum":10000},{"type":"null"}]},
+            "offset": {"type":"integer","minimum":0,"maximum":4294967295}
+          },
+          "required": ["name"],
+          "additionalProperties": false
+        },
+        "Table": {
+          "type": "object",
+          "properties": {
+            "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "columns": {"type":"array","items":{"$ref":"#/$defs/Column"},"maxItems":256},
+            "rows": {"type":"array","items":{"$ref":"#/$defs/TableRow"},"maxItems":10000},
+            "views": {"type":"array","items":{"$ref":"#/$defs/ViewSpec"},"maxItems":256}
+          },
+          "required": ["name","columns","rows","views"],
+          "additionalProperties": false
+        },
+        "Snapshot": {
+          "type": "object",
+          "properties": {
+            "schema": {"const":1},
+            "engine": {"const":"mayotray.table/1"},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "ctx": {"$ref":"#/$defs/Context"},
+            "tables": {"type":"array","items":{"$ref":"#/$defs/Table"},"maxItems":256}
+          },
+          "required": ["schema","engine","tx","ctx","tables"],
+          "additionalProperties": false
+        },
+        "Edit": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "op": {"const":"createTable"},
+                "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "columns": {"type":"array","items":{"$ref":"#/$defs/ColumnInput"},"maxItems":256}
+              },
+              "required": ["op","name","columns"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {"op":{"const":"dropTable"},"name":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}},
+              "required": ["op","name"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "op": {"const":"addColumn"},
+                "table": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "column": {"$ref":"#/$defs/ColumnInput"}
+              },
+              "required": ["op","table","column"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "op": {"const":"dropColumn"},
+                "table": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "column": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}
+              },
+              "required": ["op","table","column"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "op": {"enum":["insertRow","upsertRow"]},
+                "table": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "id": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "values": {"$ref":"#/$defs/Fields"}
+              },
+              "required": ["op","table","id","values"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "op": {"const":"updateRow"},
+                "table": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "id": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "patch": {"$ref":"#/$defs/Fields"}
+              },
+              "required": ["op","table","id","patch"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "op": {"const":"deleteRow"},
+                "table": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "id": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}
+              },
+              "required": ["op","table","id"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "op": {"const":"defineView"},
+                "table": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "view": {"$ref":"#/$defs/ViewInput"}
+              },
+              "required": ["op","table","view"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "op": {"const":"dropView"},
+                "table": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}
+              },
+              "required": ["op","table","name"],
+              "additionalProperties": false
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {"diff":{"$ref":"#/$defs/MutationDiff"},"audit":{"$ref":"#/$defs/Audit"}},
+      "required": ["diff","audit"],
+      "additionalProperties": false,
+      "$defs": {
+        "CellValue": {
+          "oneOf": [
+            {"type":"array","prefixItems":[{"const":"text"},{"type":"string"}],"items":false,"minItems":2,"maxItems":2},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"int64"},{"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"float64"},{"type":"string","pattern":"^[0-9a-f]{16}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"date"},{"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"select"},{"type":"string"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"ref"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {"type":"array","prefixItems":[{"const":"bool"},{"type":"boolean"}],"items":false,"minItems":2,"maxItems":2}
+          ]
+        },
+        "ColumnKind": {
+          "oneOf": [
+            {
+              "type": "array",
+              "prefixItems": [{"enum":["text","int64","float64","bool","date"]}],
+              "items": false,
+              "minItems": 1,
+              "maxItems": 1
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"select"},{"type":"array","items":{"type":"string"},"maxItems":256,"minItems":1}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"ref"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "Column": {
+          "type": "object",
+          "properties": {
+            "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "kind": {"$ref":"#/$defs/ColumnKind"},
+            "default": {"oneOf":[{"$ref":"#/$defs/CellValue"},{"type":"null"}]},
+            "onDelete": {"enum":["restrict","setNull"]},
+            "required": {"type":"boolean"},
+            "unique": {"type":"boolean"}
+          },
+          "required": ["name","kind","default","onDelete","required","unique"],
+          "additionalProperties": false
+        },
+        "Cell": {
+          "type": "object",
+          "properties": {"column":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"value":{"$ref":"#/$defs/CellValue"}},
+          "required": ["column","value"],
+          "additionalProperties": false
+        },
+        "TableRow": {
+          "type": "object",
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "cells": {"type":"array","items":{"$ref":"#/$defs/Cell"},"maxItems":256}
+          },
+          "required": ["id","cells"],
+          "additionalProperties": false
+        },
+        "Predicate": {
+          "oneOf": [
+            {
+              "type": "array",
+              "prefixItems": [
+                {"enum":["eq","ne","lt","lte","gt","gte"]},
+                {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                {"$ref":"#/$defs/CellValue"}
+              ],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"contains"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},{"type":"string"}],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {"const":"in"},
+                {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                {"type":"array","items":{"$ref":"#/$defs/CellValue"}}
+              ],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"enum":["isNull","isNotNull"]},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {"type":"array","prefixItems":[{"enum":["and","or"]}],"items":{"$ref":"#/$defs/Predicate"},"minItems":1},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"not"},{"$ref":"#/$defs/Predicate"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "Aggregate": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "op": {"const":"count"},
+                "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "column": {"oneOf":[{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},{"type":"null"}]}
+              },
+              "required": ["op","name","column"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "op": {"enum":["sum","min","max","avg"]},
+                "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "column": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}
+              },
+              "required": ["op","name","column"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "ViewSpec": {
+          "type": "object",
+          "properties": {
+            "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "filter": {"oneOf":[{"$ref":"#/$defs/Predicate"},{"type":"null"}]},
+            "sort": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "column": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                  "direction": {"enum":["asc","desc"]},
+                  "nulls": {"enum":["first","last"]}
+                },
+                "required": ["column","direction","nulls"],
+                "additionalProperties": false
+              }
+            },
+            "select": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"maxItems":256},
+            "groupBy": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"maxItems":256},
+            "aggregates": {"type":"array","items":{"$ref":"#/$defs/Aggregate"}},
+            "limit": {"oneOf":[{"type":"integer","minimum":0,"maximum":10000},{"type":"null"}]},
+            "offset": {"type":"integer","minimum":0,"maximum":4294967295}
+          },
+          "required": ["name","filter","sort","select","groupBy","aggregates","limit","offset"],
+          "additionalProperties": false
+        },
+        "MutationDiff": {
+          "type": "object",
+          "properties": {
+            "v": {"const":1},
+            "baseTx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "rows": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "table": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                  "id": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                  "before": {"oneOf":[{"$ref":"#/$defs/TableRow"},{"type":"null"}]},
+                  "after": {"oneOf":[{"$ref":"#/$defs/TableRow"},{"type":"null"}]}
+                },
+                "required": ["table","id","before","after"],
+                "additionalProperties": false
+              }
+            },
+            "schemas": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "table": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                  "before": {"oneOf":[{"type":"array","items":{"$ref":"#/$defs/Column"},"maxItems":256},{"type":"null"}]},
+                  "after": {"oneOf":[{"type":"array","items":{"$ref":"#/$defs/Column"},"maxItems":256},{"type":"null"}]}
+                },
+                "required": ["table","before","after"],
+                "additionalProperties": false
+              }
+            },
+            "views": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "table": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                  "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                  "before": {"oneOf":[{"$ref":"#/$defs/ViewSpec"},{"type":"null"}]},
+                  "after": {"oneOf":[{"$ref":"#/$defs/ViewSpec"},{"type":"null"}]}
+                },
+                "required": ["table","name","before","after"],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": ["v","baseTx","tx","rows","schemas","views"],
+          "additionalProperties": false
+        },
+        "Refusal": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "enum": [
+                "InvalidRequest",
+                "UnsupportedVersion",
+                "EngineMismatch",
+                "InvalidContext",
+                "Conflict",
+                "InvalidEdit",
+                "InvalidView",
+                "RequiredViolation",
+                "UniqueViolation",
+                "TypeMismatch",
+                "ReferentialIntegrityViolation",
+                "LimitExceeded",
+                "AggregateOverflow"
+              ]
+            },
+            "details": {
+              "type": "object",
+              "properties": {
+                "editIndex": {"type":"integer","minimum":0,"maximum":4095},
+                "headTx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+              },
+              "additionalProperties": false
+            }
+          },
+          "required": ["code","details"],
+          "additionalProperties": false
+        },
+        "Audit": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+                "clean": {"const":true},
+                "total": {"const":0},
+                "omitted": {"const":0},
+                "rows": {"type":"array","items":{"$ref":"#/$defs/Refusal"},"maxItems":0}
+              },
+              "required": ["tx","clean","total","omitted","rows"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+                "clean": {"const":false},
+                "total": {"const":1},
+                "omitted": {"type":"integer","minimum":0,"maximum":1},
+                "rows": {"type":"array","items":{"$ref":"#/$defs/Refusal"},"maxItems":1}
+              },
+              "required": ["tx","clean","total","omitted","rows"],
+              "additionalProperties": false
+            }
+          ]
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.table.query",
+    "description": "Use TableClient.query with the supplied ad hoc ViewSpec fields and page its bounded SDK result. The result is discriminated as row projections or aggregate groups. The SDK can refuse execution at its result or work limits.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "table": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+        "spec": {"$ref":"#/$defs/QuerySpec"}
+      },
+      "required": ["source","limit","skip","table"],
+      "additionalProperties": false,
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":4096},
+                "at": {
+                  "type": "object",
+                  "properties": {"kind":{"enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":1024}},
+                  "required": ["kind","id"],
+                  "additionalProperties": false
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":1024}
+              },
+              "required": ["kind","document","at","proofRef"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Context": {
+          "type": "object",
+          "properties": {
+            "clockMs": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,18})$"},
+            "timeZone": {"const":"UTC"},
+            "tzVersion": {"const":"2026e"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"],
+          "additionalProperties": false
+        },
+        "CellValue": {
+          "oneOf": [
+            {"type":"array","prefixItems":[{"const":"text"},{"type":"string"}],"items":false,"minItems":2,"maxItems":2},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"int64"},{"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"float64"},{"type":"string","pattern":"^[0-9a-f]{16}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"date"},{"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"select"},{"type":"string"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"ref"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {"type":"array","prefixItems":[{"const":"bool"},{"type":"boolean"}],"items":false,"minItems":2,"maxItems":2}
+          ]
+        },
+        "ColumnKind": {
+          "oneOf": [
+            {
+              "type": "array",
+              "prefixItems": [{"enum":["text","int64","float64","bool","date"]}],
+              "items": false,
+              "minItems": 1,
+              "maxItems": 1
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"select"},{"type":"array","items":{"type":"string"},"maxItems":256,"minItems":1}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"ref"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "Column": {
+          "type": "object",
+          "properties": {
+            "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "kind": {"$ref":"#/$defs/ColumnKind"},
+            "default": {"oneOf":[{"$ref":"#/$defs/CellValue"},{"type":"null"}]},
+            "onDelete": {"enum":["restrict","setNull"]},
+            "required": {"type":"boolean"},
+            "unique": {"type":"boolean"}
+          },
+          "required": ["name","kind","default","onDelete","required","unique"],
+          "additionalProperties": false
+        },
+        "Cell": {
+          "type": "object",
+          "properties": {"column":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"value":{"$ref":"#/$defs/CellValue"}},
+          "required": ["column","value"],
+          "additionalProperties": false
+        },
+        "TableRow": {
+          "type": "object",
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "cells": {"type":"array","items":{"$ref":"#/$defs/Cell"},"maxItems":256}
+          },
+          "required": ["id","cells"],
+          "additionalProperties": false
+        },
+        "Predicate": {
+          "oneOf": [
+            {
+              "type": "array",
+              "prefixItems": [
+                {"enum":["eq","ne","lt","lte","gt","gte"]},
+                {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                {"$ref":"#/$defs/CellValue"}
+              ],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"contains"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},{"type":"string"}],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {"const":"in"},
+                {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                {"type":"array","items":{"$ref":"#/$defs/CellValue"}}
+              ],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"enum":["isNull","isNotNull"]},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {"type":"array","prefixItems":[{"enum":["and","or"]}],"items":{"$ref":"#/$defs/Predicate"},"minItems":1},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"not"},{"$ref":"#/$defs/Predicate"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "SortInput": {
+          "type": "object",
+          "properties": {
+            "column": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "direction": {"enum":["asc","desc"]},
+            "nulls": {"enum":["first","last"]}
+          },
+          "required": ["column"],
+          "additionalProperties": false
+        },
+        "Aggregate": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "op": {"const":"count"},
+                "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "column": {"oneOf":[{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},{"type":"null"}]}
+              },
+              "required": ["op","name","column"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "op": {"enum":["sum","min","max","avg"]},
+                "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "column": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}
+              },
+              "required": ["op","name","column"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "AggregateInput": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "op": {"const":"count"},
+                "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "column": {"oneOf":[{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},{"type":"null"}]}
+              },
+              "required": ["op","name"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "op": {"enum":["sum","min","max","avg"]},
+                "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "column": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}
+              },
+              "required": ["op","name","column"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "ViewSpec": {
+          "type": "object",
+          "properties": {
+            "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "filter": {"oneOf":[{"$ref":"#/$defs/Predicate"},{"type":"null"}]},
+            "sort": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "column": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                  "direction": {"enum":["asc","desc"]},
+                  "nulls": {"enum":["first","last"]}
+                },
+                "required": ["column","direction","nulls"],
+                "additionalProperties": false
+              }
+            },
+            "select": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"maxItems":256},
+            "groupBy": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"maxItems":256},
+            "aggregates": {"type":"array","items":{"$ref":"#/$defs/Aggregate"}},
+            "limit": {"oneOf":[{"type":"integer","minimum":0,"maximum":10000},{"type":"null"}]},
+            "offset": {"type":"integer","minimum":0,"maximum":4294967295}
+          },
+          "required": ["name","filter","sort","select","groupBy","aggregates","limit","offset"],
+          "additionalProperties": false
+        },
+        "QuerySpec": {
+          "type": "object",
+          "properties": {
+            "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "filter": {"oneOf":[{"$ref":"#/$defs/Predicate"},{"type":"null"}]},
+            "sort": {"type":"array","items":{"$ref":"#/$defs/SortInput"}},
+            "select": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"maxItems":256},
+            "groupBy": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"maxItems":256},
+            "aggregates": {"type":"array","items":{"$ref":"#/$defs/AggregateInput"}}
+          },
+          "additionalProperties": false
+        },
+        "Table": {
+          "type": "object",
+          "properties": {
+            "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "columns": {"type":"array","items":{"$ref":"#/$defs/Column"},"maxItems":256},
+            "rows": {"type":"array","items":{"$ref":"#/$defs/TableRow"},"maxItems":10000},
+            "views": {"type":"array","items":{"$ref":"#/$defs/ViewSpec"},"maxItems":256}
+          },
+          "required": ["name","columns","rows","views"],
+          "additionalProperties": false
+        },
+        "Snapshot": {
+          "type": "object",
+          "properties": {
+            "schema": {"const":1},
+            "engine": {"const":"mayotray.table/1"},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "ctx": {"$ref":"#/$defs/Context"},
+            "tables": {"type":"array","items":{"$ref":"#/$defs/Table"},"maxItems":256}
+          },
+          "required": ["schema","engine","tx","ctx","tables"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "kind": {"const":"rows"},
+            "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "rows": {"type":"array","items":{"$ref":"#/$defs/TableRow"},"maxItems":256}
+          },
+          "required": ["tx","kind","total","omitted","rows"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "kind": {"const":"groups"},
+            "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "rows": {"type":"array","items":{"$ref":"#/$defs/Group"},"maxItems":256}
+          },
+          "required": ["tx","kind","total","omitted","rows"],
+          "additionalProperties": false
+        }
+      ],
+      "$defs": {
+        "CellValue": {
+          "oneOf": [
+            {"type":"array","prefixItems":[{"const":"text"},{"type":"string"}],"items":false,"minItems":2,"maxItems":2},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"int64"},{"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"float64"},{"type":"string","pattern":"^[0-9a-f]{16}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"date"},{"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"select"},{"type":"string"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"ref"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {"type":"array","prefixItems":[{"const":"bool"},{"type":"boolean"}],"items":false,"minItems":2,"maxItems":2}
+          ]
+        },
+        "Cell": {
+          "type": "object",
+          "properties": {"column":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"value":{"$ref":"#/$defs/CellValue"}},
+          "required": ["column","value"],
+          "additionalProperties": false
+        },
+        "TableRow": {
+          "type": "object",
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "cells": {"type":"array","items":{"$ref":"#/$defs/Cell"},"maxItems":256}
+          },
+          "required": ["id","cells"],
+          "additionalProperties": false
+        },
+        "Group": {
+          "type": "object",
+          "properties": {
+            "keys": {"type":"array","items":{"oneOf":[{"$ref":"#/$defs/CellValue"},{"type":"null"}]},"maxItems":256},
+            "values": {"type":"array","items":{"oneOf":[{"$ref":"#/$defs/CellValue"},{"type":"null"}]}}
+          },
+          "required": ["keys","values"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "mode": "read"
+  },
+  {
+    "name": "mayotray.table.queryView",
+    "description": "Use TableClient.queryView to run a stored view, including its saved ordering, limit and offset, then page that bounded SDK result as row projections or aggregate groups.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "table": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+        "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}
+      },
+      "required": ["source","limit","skip","table","name"],
+      "additionalProperties": false,
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":4096},
+                "at": {
+                  "type": "object",
+                  "properties": {"kind":{"enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":1024}},
+                  "required": ["kind","id"],
+                  "additionalProperties": false
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":1024}
+              },
+              "required": ["kind","document","at","proofRef"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Context": {
+          "type": "object",
+          "properties": {
+            "clockMs": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,18})$"},
+            "timeZone": {"const":"UTC"},
+            "tzVersion": {"const":"2026e"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"],
+          "additionalProperties": false
+        },
+        "CellValue": {
+          "oneOf": [
+            {"type":"array","prefixItems":[{"const":"text"},{"type":"string"}],"items":false,"minItems":2,"maxItems":2},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"int64"},{"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"float64"},{"type":"string","pattern":"^[0-9a-f]{16}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"date"},{"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"select"},{"type":"string"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"ref"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {"type":"array","prefixItems":[{"const":"bool"},{"type":"boolean"}],"items":false,"minItems":2,"maxItems":2}
+          ]
+        },
+        "ColumnKind": {
+          "oneOf": [
+            {
+              "type": "array",
+              "prefixItems": [{"enum":["text","int64","float64","bool","date"]}],
+              "items": false,
+              "minItems": 1,
+              "maxItems": 1
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"select"},{"type":"array","items":{"type":"string"},"maxItems":256,"minItems":1}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"ref"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "Column": {
+          "type": "object",
+          "properties": {
+            "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "kind": {"$ref":"#/$defs/ColumnKind"},
+            "default": {"oneOf":[{"$ref":"#/$defs/CellValue"},{"type":"null"}]},
+            "onDelete": {"enum":["restrict","setNull"]},
+            "required": {"type":"boolean"},
+            "unique": {"type":"boolean"}
+          },
+          "required": ["name","kind","default","onDelete","required","unique"],
+          "additionalProperties": false
+        },
+        "Cell": {
+          "type": "object",
+          "properties": {"column":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"value":{"$ref":"#/$defs/CellValue"}},
+          "required": ["column","value"],
+          "additionalProperties": false
+        },
+        "TableRow": {
+          "type": "object",
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "cells": {"type":"array","items":{"$ref":"#/$defs/Cell"},"maxItems":256}
+          },
+          "required": ["id","cells"],
+          "additionalProperties": false
+        },
+        "Predicate": {
+          "oneOf": [
+            {
+              "type": "array",
+              "prefixItems": [
+                {"enum":["eq","ne","lt","lte","gt","gte"]},
+                {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                {"$ref":"#/$defs/CellValue"}
+              ],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"contains"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},{"type":"string"}],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {"const":"in"},
+                {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                {"type":"array","items":{"$ref":"#/$defs/CellValue"}}
+              ],
+              "items": false,
+              "minItems": 3,
+              "maxItems": 3
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"enum":["isNull","isNotNull"]},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {"type":"array","prefixItems":[{"enum":["and","or"]}],"items":{"$ref":"#/$defs/Predicate"},"minItems":1},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"not"},{"$ref":"#/$defs/Predicate"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "Aggregate": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "op": {"const":"count"},
+                "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "column": {"oneOf":[{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},{"type":"null"}]}
+              },
+              "required": ["op","name","column"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "op": {"enum":["sum","min","max","avg"]},
+                "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "column": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}
+              },
+              "required": ["op","name","column"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "ViewSpec": {
+          "type": "object",
+          "properties": {
+            "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "filter": {"oneOf":[{"$ref":"#/$defs/Predicate"},{"type":"null"}]},
+            "sort": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "column": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                  "direction": {"enum":["asc","desc"]},
+                  "nulls": {"enum":["first","last"]}
+                },
+                "required": ["column","direction","nulls"],
+                "additionalProperties": false
+              }
+            },
+            "select": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"maxItems":256},
+            "groupBy": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"maxItems":256},
+            "aggregates": {"type":"array","items":{"$ref":"#/$defs/Aggregate"}},
+            "limit": {"oneOf":[{"type":"integer","minimum":0,"maximum":10000},{"type":"null"}]},
+            "offset": {"type":"integer","minimum":0,"maximum":4294967295}
+          },
+          "required": ["name","filter","sort","select","groupBy","aggregates","limit","offset"],
+          "additionalProperties": false
+        },
+        "Table": {
+          "type": "object",
+          "properties": {
+            "name": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "columns": {"type":"array","items":{"$ref":"#/$defs/Column"},"maxItems":256},
+            "rows": {"type":"array","items":{"$ref":"#/$defs/TableRow"},"maxItems":10000},
+            "views": {"type":"array","items":{"$ref":"#/$defs/ViewSpec"},"maxItems":256}
+          },
+          "required": ["name","columns","rows","views"],
+          "additionalProperties": false
+        },
+        "Snapshot": {
+          "type": "object",
+          "properties": {
+            "schema": {"const":1},
+            "engine": {"const":"mayotray.table/1"},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "ctx": {"$ref":"#/$defs/Context"},
+            "tables": {"type":"array","items":{"$ref":"#/$defs/Table"},"maxItems":256}
+          },
+          "required": ["schema","engine","tx","ctx","tables"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "kind": {"const":"rows"},
+            "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "rows": {"type":"array","items":{"$ref":"#/$defs/TableRow"},"maxItems":256}
+          },
+          "required": ["tx","kind","total","omitted","rows"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "kind": {"const":"groups"},
+            "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "rows": {"type":"array","items":{"$ref":"#/$defs/Group"},"maxItems":256}
+          },
+          "required": ["tx","kind","total","omitted","rows"],
+          "additionalProperties": false
+        }
+      ],
+      "$defs": {
+        "CellValue": {
+          "oneOf": [
+            {"type":"array","prefixItems":[{"const":"text"},{"type":"string"}],"items":false,"minItems":2,"maxItems":2},
+            {
+              "type": "array",
+              "prefixItems": [{"const":"int64"},{"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"float64"},{"type":"string","pattern":"^[0-9a-f]{16}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"date"},{"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"select"},{"type":"string"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [{"const":"ref"},{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {"type":"array","prefixItems":[{"const":"bool"},{"type":"boolean"}],"items":false,"minItems":2,"maxItems":2}
+          ]
+        },
+        "Cell": {
+          "type": "object",
+          "properties": {"column":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"value":{"$ref":"#/$defs/CellValue"}},
+          "required": ["column","value"],
+          "additionalProperties": false
+        },
+        "TableRow": {
+          "type": "object",
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "cells": {"type":"array","items":{"$ref":"#/$defs/Cell"},"maxItems":256}
+          },
+          "required": ["id","cells"],
+          "additionalProperties": false
+        },
+        "Group": {
+          "type": "object",
+          "properties": {
+            "keys": {"type":"array","items":{"oneOf":[{"$ref":"#/$defs/CellValue"},{"type":"null"}]},"maxItems":256},
+            "values": {"type":"array","items":{"oneOf":[{"$ref":"#/$defs/CellValue"},{"type":"null"}]}}
+          },
+          "required": ["keys","values"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "mode": "read"
+  }
+]

@@ -1,0 +1,245 @@
+namespace mayotray.sheet.xlsx
+
+priv const DECL: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+priv const STYLES: str = """
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>
+  <fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
+  <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+  <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+  <cellXfs count="2">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" quotePrefix="1"/>
+  </cellXfs>
+  <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
+</styleSheet>
+"""
+
+priv struct Layout {
+    tabs: Vec<Vec<u64>> = []
+    arrays: Map<mayotray.sheet.Addr, mayotray.sheet.Spill>
+    strings: Map<str, u64>
+    count: u64 = 0
+}
+
+priv fn layout(book: mayotray.sheet.Snapshot) -> Layout fails { XlsxError } {
+    check_catalog(book)?
+    let result = Layout { arrays: Map.new(), strings: Map.new() }
+    let positions: Map<u32, u64> = Map.new()
+    for sheet in book.sheets {
+        positions.insert(sheet.sheet_id, result.tabs.len())
+        result.tabs.push([])
+    }
+    let occupied = footprints(book.spills)?
+    for s in book.spills { result.arrays.insert(origin(s), s) }
+    let seen: Set<mayotray.sheet.Addr> = Set.new()
+    let text_bytes: u64 = 0
+    for i in 0..book.cells.len() {
+        let c = book.cells[i]
+        let key = address(c.sheet_id, c.row, c.col)?
+        let .Some(tab) = positions.lookup(c.sheet_id) else { fail .InvalidSheet }
+        if !seen.insert(key) { fail .InvalidCell }
+        result.tabs[tab].push(i)
+        if occupied.remove(key) is .Some(anchor) {
+            if key == anchor {
+                if !(c.kind is .Formula) { fail .InvalidSpill }
+            } else if !(c.kind is .Spill) || c.anchor != .Some(anchor) { fail .InvalidSpill }
+        } else if c.kind is .Spill { fail .InvalidSpill }
+        if c.kind is .Spill {
+            if c.input.is_some() { fail .InvalidSpill }
+        } else {
+            let .Some(input) = c.input else { fail .InvalidCell }
+            if c.anchor.is_some() || input.is_empty() { fail .InvalidCell }
+            if input.len() > 131072 { fail .LimitExceeded }
+            text_bytes += input.len()
+        }
+        if c.value is .Text(text) {
+            if std.text.char_count(text) > MAX_TEXT { fail .LimitExceeded }
+            text_bytes += text.len()
+            if !(c.kind is .Formula) {
+                if !result.strings.contains(text) { result.strings.insert(text.clone(), result.strings.len()) }
+                result.count += 1
+            }
+        }
+        if text_bytes > MAX_TOTAL { fail .LimitExceeded }
+    }
+    if occupied.len() > 0 { fail .InvalidSpill }
+    for tab in mut result.tabs {
+        tab.sort_by { a, b => Ord.cmp(cell_addr(book.cells[a]), cell_addr(book.cells[b])) }
+    }
+    result
+}
+
+priv fn start_part(root: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("$DECL<$root xmlns=\"$MAIN\" xmlns:r=\"$REL\" xmlns:m=\"$EXT\" ")
+    out.push_str("xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" mc:Ignorable=\"m\"")
+    out
+}
+
+priv fn write_book(book: mayotray.sheet.Snapshot) -> std.bytes.Bytes fails { XlsxError } {
+    let out = start_part("workbook")
+    out.push_str(" m:tx=\"${book.tx}\" m:calcTx=\"${book.calc_tx}\"><sheets>")
+    for i in 0..book.sheets.len() {
+        let sheet = book.sheets[i]
+        out.push_str("<sheet name=\"")
+        xml.escape_attr(mut out, encode_string(sheet.name))
+        out.push_str("\" sheetId=\"${sheet.sheet_id}\" r:id=\"rId${i + 1}\"/>")
+    }
+    out.push_str("</sheets>")
+    if !book.names.is_empty() {
+        out.push_str("<definedNames>")
+        for item in book.names {
+            out.push_str("<definedName name=\"")
+            xml.escape_attr(mut out, encode_string(item.name))
+            out.push_str("\"")
+            if !item.formula.starts_with("=") { out.push_str(" m:bare=\"1\"") }
+            out.push_str(">")
+            write_formula(mut out, item.formula)?
+            out.push_str("</definedName>")
+            if out.len() > MAX_PART { fail .LimitExceeded }
+        }
+        out.push_str("</definedNames>")
+    }
+    out.push_str("<calcPr calcId=\"191029\" fullCalcOnLoad=\"0\"/></workbook>")
+    out
+}
+
+priv fn write_strings(plan: Layout) -> std.bytes.Bytes fails { XlsxError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("$DECL<sst xmlns=\"$MAIN\" count=\"${plan.count}\" uniqueCount=\"${plan.strings.len()}\">")
+    for text in plan.strings.keys_view() {
+        out.push_str("<si><t xml:space=\"preserve\">")
+        xml.escape_text(mut out, encode_string(text))
+        out.push_str("</t></si>")
+        if out.len() > MAX_PART { fail .LimitExceeded }
+    }
+    out.push_str("</sst>")
+    out
+}
+
+priv fn write_cell(mut out: std.bytes.Bytes, cell: mayotray.sheet.Cell, plan: Layout) fails { XlsxError } {
+    let coord = a1(cell.row, cell.col)?
+    let input = cell.input ?? ""
+    let formula = cell.kind is .Formula
+    out.push_str("<c r=\"$coord\"")
+    let raw = match cell.value {
+        .Blank => {
+            if cell.kind is .Literal { fail .InvalidCell }
+            if formula { out.push_str(" m:blank=\"1\"") }
+            ""
+        }
+        .Number(n) => decimal(n)?
+        .Bool(value) => {
+            out.push_str(" t=\"b\"")
+            if value { "1" } else { "0" }
+        }
+        .Error(code) => {
+            if !code.starts_with("#") || code.len() > 128 { fail .InvalidCell }
+            for c in code.chars() { if c < 32 || c == 0xfffe || c == 0xffff { fail .InvalidCell } }
+            out.push_str(" t=\"e\"")
+            code
+        }
+        .Text(text) => {
+            if formula {
+                out.push_str(" t=\"str\"")
+                encode_string(text)
+            } else {
+                out.push_str(" t=\"s\"")
+                if cell.kind is .Literal && input != text {
+                    if input != "'$text" { fail .InvalidCell }
+                    out.push_str(" s=\"1\"")
+                }
+                let .Some(index) = plan.strings.lookup(text) else { fail .InvalidSharedString }
+                "$index"
+            }
+        }
+    }
+    if cell.kind is .Literal && !(cell.value is .Text(_)) && input != raw {
+        check_spelling(input, cell.value)?
+        out.push_str(" m:input=\"")
+        xml.escape_attr(mut out, encode_string(input))
+        out.push_str("\"")
+    }
+    out.push_str(">")
+    if formula {
+        out.push_str("<f")
+        if !input.starts_with("=") {
+            if !input.starts_with("+") && !input.starts_with("-") { fail .InvalidCell }
+            out.push_str(" m:bare=\"1\"")
+        }
+        if plan.arrays.lookup(cell_addr(cell)) is .Some(s) {
+            let last = a1(s.row + s.height - 1, s.col + s.width - 1)?
+            out.push_str(" t=\"array\" ref=\"$coord:$last\"")
+        }
+        out.push_str(">")
+        write_formula(mut out, input)?
+        out.push_str("</f>")
+    }
+    out.push_str("<v>")
+    xml.escape_text(mut out, raw)
+    out.push_str("</v></c>")
+}
+
+priv fn write_sheet(book: mayotray.sheet.Snapshot, plan: Layout, tab: u64) -> std.bytes.Bytes fails { XlsxError } {
+    let out = start_part("worksheet")
+    out.push_str("><sheetData>")
+    let row: u32 = 0
+    for index in plan.tabs[tab] {
+        let c = book.cells[index]
+        if c.row != row {
+            if row > 0 { out.push_str("</row>") }
+            row = c.row
+            out.push_str("<row r=\"$row\">")
+        }
+        write_cell(mut out, c, plan)?
+        if out.len() > MAX_PART { fail .LimitExceeded }
+    }
+    if row > 0 { out.push_str("</row>") }
+    out.push_str("</sheetData></worksheet>")
+    out
+}
+
+priv struct PackageWriter {
+    archive: zip.Archive
+    total: u64 = 0
+}
+
+priv fn put(mut pkg: PackageWriter, path: str, data: [u8]) fails { XlsxError } {
+    if data.len() > MAX_PART || data.len() > MAX_TOTAL - pkg.total { fail .LimitExceeded }
+    pkg.total += data.len()
+    pkg.archive.put(path, data, .Deflated) catch { _ => fail .InvalidZip }
+}
+
+priv fn add_part(mut rels: str, mut types: str, id: u64, path: str, kind: str) {
+    rels.push("<Relationship Id=\"rId$id\" Type=\"$REL/$kind\" Target=\"$path\"/>")
+    types.push("<Override PartName=\"/xl/$path\" ContentType=\"$MIME.$kind+xml\"/>")
+}
+
+pub fn export_xlsx(snapshot: mayotray.sheet.Snapshot) -> Vec<u8> fails { XlsxError } {
+    let plan = layout(snapshot)?
+    let pkg = PackageWriter { archive: zip.Archive.new() }
+    let root = "$DECL<Relationships xmlns=\"$PKG_REL\"><Relationship Id=\"rId1\" Type=\"$REL/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"
+    put(mut pkg, "_rels/.rels", root)?
+    put(mut pkg, "xl/workbook.xml", write_book(snapshot)?)?
+    let types = "$DECL<Types xmlns=\"$TYPES\">"
+    types.push("<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>")
+    types.push("<Default Extension=\"xml\" ContentType=\"application/xml\"/>")
+    types.push("<Override PartName=\"/xl/workbook.xml\" ContentType=\"$MIME.sheet.main+xml\"/>")
+    let rels = "$DECL<Relationships xmlns=\"$PKG_REL\">"
+    let n = snapshot.sheets.len()
+    for i in 0..n {
+        let path = "worksheets/sheet${i + 1}.xml"
+        add_part(mut rels, mut types, i + 1, path, "worksheet")
+        put(mut pkg, "xl/$path", write_sheet(snapshot, plan, i)?)?
+    }
+    add_part(mut rels, mut types, n + 1, "sharedStrings.xml", "sharedStrings")
+    add_part(mut rels, mut types, n + 2, "styles.xml", "styles")
+    rels.push("</Relationships>")
+    types.push("</Types>")
+    put(mut pkg, "xl/sharedStrings.xml", write_strings(plan)?)?
+    put(mut pkg, "xl/styles.xml", STYLES)?
+    put(mut pkg, "xl/_rels/workbook.xml.rels", rels)?
+    put(mut pkg, "[Content_Types].xml", types)?
+    pkg.archive.to_bytes()
+}

@@ -1,0 +1,90 @@
+namespace mayotray.pipeline
+
+priv fn example() -> Definition {
+    Definition {
+        name: "ship", version: 1, nodes: [
+            Node { id: "start", kind: "trigger" },
+            Node { id: "send", kind: "action", target: "ship",
+                retry: Retry { max_attempts: 2, backoff_ms: 50, fallback_port: "failed" } },
+            Node { id: "done", kind: "sink" },
+            Node { id: "review", kind: "sink" }
+        ], edges: [
+            Edge { from: "start", to: "send" }, Edge { from: "send", to: "done" },
+            Edge { from: "send", to: "review", port: "failed" }
+        ]
+    }
+}
+
+test "retry timers preserve attempts, reject early or duplicate completions and route dead letters" {
+    let def = example()
+    let first = start_run(def, "job", [], 0)?
+    assert first.commands[0].command_id == "job/send/1/action"
+    let error = StepResult { command_id: "job/send/1/action", at_utc: 20, ok: false, error: "busy" }
+    let wait = advance(def, first, error)?
+    assert wait.commands[0].wake_at_utc == 70 && wait.steps[1].attempts == 1
+    let snapshot = Snapshot { definition: .Some(def.clone()), engine: ENGINE, runs: [first.clone()], schema: 1, tx: "1" }
+    let plan = preview(snapshot, [.Advance { run_id: "job", result: error.clone() }])?
+    assert plan.diff.recomputed_dependents.len() == 1 && plan.trace[0].error == "busy"
+    assert (try advance(def, wait, error)).err() is .Some(.InvalidResult)
+    let wake = StepResult { command_id: "job/send/1/retry", at_utc: 69, ok: true }
+    assert (try advance(def, wait, wake)).err() is .Some(.InvalidResult)
+    wake.at_utc = 70
+    let second = advance(def, wait, wake)?
+    assert second.commands[0].command_id == "job/send/2/action"
+    let dead = advance(def, second, StepResult {
+        command_id: "job/send/2/action", at_utc: 71, ok: false, error: "unavailable"
+    })?
+    assert dead.status == "dead" && dead.dead_letters[0].attempts == 2
+    assert dead.steps[2].status == "skipped" && dead.steps[3].status == "completed"
+    assert dead.commands.is_empty()
+}
+
+test "Tarjan witnesses include self loops, not descendants; draft findings block launch" {
+    let def = example()
+    def.edges.push(Edge { from: "send", to: "send" })
+    let draft = apply(init(), 0, [.SetDefinition { definition: def.clone() }])?
+    let findings = audit(draft.state)?
+    assert findings[0].code == "Cycle" && findings[0].witness == ["send"]
+    assert (try start_run(def, "job", [], 1)).err() is .Some(.InvalidDefinition)
+    let bad = example()
+    bad.nodes[1].retry.max_attempts = 0
+    assert compile(bad)?.findings[0].code == "InvalidRetry"
+}
+
+test "Link scalars round trip without coercion, structured errors prevent action commands" {
+    let values: Vec<mayotray.link.Scalar> = [
+        .Blank, .Text { value: "#DIV/0!" }, .Bool { value: false }, .I64Decimal { value: "9223372036854775807" },
+        .FloatBits { value: "8000000000000000" }, .ErrorCode { value: "#DIV/0!" }
+    ]
+    for value in values {
+        let run = start_run(example(), "job", [Field { key: "x", value: value.clone() }], 0)?
+        assert run.steps[0].output[0].value == value
+        if value is .ErrorCode { .. } { assert run.status == "blocked" && run.commands.is_empty() }
+        else { assert run.commands[0].payload[0].value == value }
+        assert std.json.decode<Run>(std.json.encode(run))? == run
+    }
+    assert (try start_run(example(), "job", [Field { key: "x", value: .I64Decimal { value: "01" } }], 0)).is_err()
+}
+
+test "replay rejects fabricated commands and history transitions keep their own tx" {
+    let first = apply(init(), 0, [.SetDefinition { definition: example() }])?
+    let started = apply(first.state, 1, [.StartRun { run_id: "job", at_utc: 0, payload: [] }])?
+    assert started.diff.runs == ["job"] && trace(started.state, "step/job/send")?[0].parents == ["start"]
+    assert impact(started.state, "node/send")?.active_runs == ["job"]
+    let reverted = transition(started.state, 2, first.state)?
+    assert reverted.state.runs.is_empty() && reverted.state.tx == "3"
+    assert fork(started.state)?.tx == "0"
+    let bad = started.state.clone()
+    bad.runs[0].commands[0].target = "other"
+    assert (try validate(bad)).err() is .Some(.InvalidSnapshot)
+    assert (try apply(first.state, 0, [.StartRun { run_id: "x", at_utc: 1, payload: [] }])).err() is
+        .Some(.Conflict { head_tx: "1" })
+}
+
+test "wire rejects extra fields duplicate keys invalid context and unknown versions" {
+    for frame in [
+        r#"{"op":"info","v":1,"\u0076":1}"#, r#"{"op":"info","v":1,"kind":"primitive"}"#,
+        r#"{"op":"init","v":1,"ctx":{"clockMs":"0","seed":"-1","timeZone":"UTC","tzVersion":"2026e"}}"#
+    ] { assert dispatch(frame).contains("\"ok\":false") }
+    assert dispatch(r#"{"op":"info","v":2}"#).contains("UnsupportedVersion")
+}

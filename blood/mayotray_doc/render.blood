@@ -1,0 +1,254 @@
+namespace mayotray.doc
+
+priv fn check_text(text: str) fails { Refusal } {
+    if text.len() > MAX_TEXT { fail .LimitExceeded }
+    for i in 0..text.len() {
+        if text.byte(i) < 32 || text.byte(i) == 127 { fail .InvalidRequest }
+    }
+}
+
+priv fn check_key(key: str, max: u64 = 96) fails { Refusal } {
+    if key.is_empty() || key.len() > max || key.trim() != key { fail .InvalidRequest }
+    check_text(key)?
+}
+
+priv fn asset(text: str) -> bool {
+    if !(text.starts_with("https://") && text.len() > 8 ||
+        (text.starts_with("asset:") || text.starts_with("brand:")) && text.len() > 6) { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+            c is ':' | '/' | '.' | '_' | '-' | '?' | '=' | '&' | '%' | '#' | '~') { return false }
+    }
+    true
+}
+
+priv fn hundredths(decimal: str) -> str {
+    let negative = decimal.starts_with("-")
+    let start: u64 = if negative { 1 } else { 0 }
+    let result = if negative { "-" } else { "" }
+    if decimal.len() <= start + 2 {
+        result.push("0.")
+        if decimal.len() == start + 1 { result.push("0") }
+        result.push(decimal[start..decimal.len()])
+    } else {
+        let dot = decimal.len() - 2
+        result.push(decimal[start..dot])
+        result.push(".")
+        result.push(decimal[dot..decimal.len()])
+    }
+    result
+}
+
+priv fn formatted(binding: Binding, value: mayotray.link.Scalar, at: Location) -> str fails { Refusal } {
+    mayotray.link.validate_scalar(value) catch { _ => fail .InvalidRequest }
+    match value {
+        .ErrorCode { value: code } => fail .ErrorValueBlocked { location: at.clone(), error_code: code.clone() }
+        .Text { value: text } => {
+            check_text(text)?
+            if text.trim() == "undefined" { fail .TypeMismatch { location: at.clone() } }
+            if text.trim() is "#DIV/0!" | "#REF!" | "#N/A" | "#VALUE!" | "#NAME?" | "#NUM!" | "#NULL!" {
+                fail .ErrorValueBlocked { location: at.clone(), error_code: text.trim() }
+            }
+            if binding.expected is .Text ||
+                binding.expected is .Date && text.len() == 10 && (try std.time.parse_date(text)).is_ok() ||
+                binding.expected is .AssetUri && asset(text) { return text.clone() }
+        }
+        .I64Decimal { value: decimal } => {
+            match binding.expected {
+                .I64 => return decimal.clone()
+                .CurrencyMinor => {
+                    let amount = hundredths(decimal)
+                    if binding.format is .Some(code) { return "$code $amount" }
+                    return amount
+                }
+                .PercentBps => return "${hundredths(decimal)}%"
+                _ => {}
+            }
+        }
+        .Blank => fail .UnboundSlot { location: at.clone() }
+        _ => {}
+    }
+    fail .TypeMismatch { location: at.clone() }
+}
+
+priv fn resolve_slot(state: Snapshot, binding: Binding, at: Location, mut used: Set<str>) -> Resolved fails { Refusal } {
+    check_key(binding.slot_key)?
+    let _ = used.insert(binding.slot_key.clone())
+    if binding.format is .Some(code) {
+        if !(binding.expected is .CurrencyMinor) || code.len() != 3 { fail .InvalidRequest }
+        for i in 0..3 {
+            if code.byte(i) < 'A' || code.byte(i) > 'Z' { fail .InvalidRequest }
+        }
+    }
+    let fallback: Option<str> = .None
+    if binding.fallback is .Some(value) { fallback = .Some(formatted(binding, value, at)?) }
+    let provenance = Provenance { fallback: true, slot_key: binding.slot_key.clone(), source_doc: .None, source_rev: .None }
+    let i = slot_index(state.doc_slots, binding.slot_key)
+    if i < state.doc_slots.len() && state.doc_slots[i].slot_key == binding.slot_key {
+        let slot = state.doc_slots[i]
+        provenance.source_doc = .Some(slot.source_doc.clone())
+        provenance.source_rev = .Some(slot.source_rev.clone())
+        if !(slot.value is .Blank) {
+            provenance.fallback = false
+            return Resolved { text: formatted(binding, slot.value, at)?, provenance: .Some(provenance) }
+        }
+    }
+    let .Some(text) = fallback else { fail .UnboundSlot { location: at.clone() } }
+    Resolved { text, provenance: .Some(provenance) }
+}
+
+priv fn resolve_part(state: Snapshot, node_id: str, block: Block<Part>, part: Part, mut used: Set<str>)
+    -> Resolved fails { Refusal } {
+    let image = block.kind is .AssetRef
+    let result = match part {
+        .Literal { text } => {
+            check_text(text)?
+            Resolved { text: text.clone() }
+        }
+        .Token { token } => {
+            let found: Option<str> = .None
+            for entry in state.doc_root.theme {
+                if entry.key == token {
+                    found = .Some(entry.value.clone())
+                    break
+                }
+            }
+            let .Some(text) = found else { fail .InvalidRequest }
+            Resolved { text, token: .Some(token.clone()) }
+        }
+        .Slot { slot } => {
+            let at = Location { block_id: block.id.clone(), node_id: node_id.clone(), slot_key: slot.slot_key.clone() }
+            if image && !(slot.expected is .AssetUri) { fail .TypeMismatch { location: at } }
+            resolve_slot(state, slot, at, mut used)?
+        }
+    }
+    if image && !asset(result.text) { fail .InvalidRequest }
+    result
+}
+
+priv fn size<T: std.Json>(value: T) -> u64 {
+    let empty: [u8; 0] = []
+    let bytes: u64 = 0
+    std.Json.to_json(value, mut empty, mut bytes)
+    bytes
+}
+
+priv fn shape(block: Block<Part>) fails { Refusal } {
+    let rows = block.rows
+    if rows.is_empty() { fail .InvalidRequest }
+    if rows.len() > 256 { fail .LimitExceeded }
+    match block.kind {
+        .Table | .Bullets => {}
+        .AssetRef => { if rows.len() != 1 || rows[0].len() != 1 { fail .InvalidRequest } }
+        _ => { if rows.len() != 1 { fail .InvalidRequest } }
+    }
+    for row in rows {
+        if row.is_empty() || block.kind is .Table && row.len() != rows[0].len() { fail .InvalidRequest }
+        if row.len() > 64 { fail .LimitExceeded }
+    }
+}
+
+pub fn render_resolved_ast(state: Snapshot) -> ResolvedAst fails { Refusal } {
+    check_header(state)?
+    if size(state) > MAX_BYTES { fail .LimitExceeded }
+    let nodes: Vec<Node<Resolved>> = []
+    let ids: Set<str> = Set.new()
+    let block_ids: Set<str> = Set.new()
+    let used: Set<str> = Set.new()
+    let parts: u64 = 0
+    let bytes: u64 = 0
+    for node in state.doc_nodes {
+        check_key(node.id)?
+        check_text(node.title)?
+        if !ids.insert(node.id.clone()) || (node.kind is .Slide) != (state.doc_root.kind is .Deck) { fail .InvalidRequest }
+        let blocks: Vec<Block<Resolved>> = []
+        for block in node.blocks {
+            check_key(block.id)?
+            if !block_ids.insert(block.id.clone()) { fail .InvalidRequest }
+            if block_ids.len() > MAX_BLOCKS { fail .LimitExceeded }
+            shape(block)?
+            let rows: Vec<Vec<Resolved>> = []
+            for row in block.rows {
+                let cells: Vec<Resolved> = []
+                parts += row.len()
+                if parts > MAX_PARTS { fail .LimitExceeded }
+                for part in row {
+                    let resolved = resolve_part(state, node.id, block, part, mut used)?
+                    bytes += size(resolved)
+                    if bytes > MAX_BYTES { fail .LimitExceeded }
+                    cells.push(move resolved)
+                }
+                rows.push(move cells)
+            }
+            blocks.push(Block { id: block.id.clone(), kind: block.kind, rows })
+        }
+        nodes.push(Node { blocks, id: node.id.clone(), kind: node.kind, title: node.title.clone() })
+    }
+    for slot in state.doc_slots {
+        if !used.contains(slot.slot_key) { fail .InvalidRequest }
+    }
+    let ast = ResolvedAst { nodes, root: state.doc_root.clone(), tx: state.tx.clone() }
+    if size(ast) > MAX_BYTES { fail .LimitExceeded }
+    ast
+}
+
+priv fn escape(mut out: str, text: str) {
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) is '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '~' | '#' | '&' {
+            out.push(text[start..i])
+            out.push("\\")
+            start = i
+        }
+    }
+    out.push(text[start..text.len()])
+}
+
+priv fn markdown_block(mut out: str, block: Block<Resolved>) {
+    out.push("\n")
+    if block.kind is .AssetRef {
+        out.push("![")
+        escape(mut out, block.id)
+        out.push("](${block.rows[0][0].text})\n")
+        return
+    }
+    for i in 0..block.rows.len() {
+        let row = block.rows[i]
+        match block.kind {
+            .Heading => out.push("### ")
+            .Callout => out.push("> ")
+            .Bullets => out.push("- ")
+            .Table => out.push("|")
+            _ => {}
+        }
+        for cell in row {
+            if block.kind is .Table { out.push(" ") }
+            escape(mut out, cell.text)
+            if block.kind is .Table { out.push(" |") }
+        }
+        out.push("\n")
+        if i == 0 && block.kind is .Table {
+            out.push("|")
+            for _ in row { out.push(" --- |") }
+            out.push("\n")
+        }
+    }
+}
+
+pub fn render_markdown(state: Snapshot) -> str fails { Refusal } {
+    let ast = render_resolved_ast(state)?
+    let out = "# "
+    escape(mut out, ast.root.title)
+    out.push("\n")
+    for i in 0..ast.nodes.len() {
+        let node = ast.nodes[i]
+        if i > 0 && node.kind is .Slide { out.push("\n---\n") }
+        out.push("\n## ")
+        escape(mut out, node.title)
+        out.push("\n")
+        for block in node.blocks { markdown_block(mut out, block) }
+    }
+    if out.len() > MAX_BYTES * 2 { fail .LimitExceeded }
+    out
+}

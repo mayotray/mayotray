@@ -1,0 +1,80 @@
+namespace mayotray.slides
+
+priv fn metric(value: mayotray.link.Scalar, tx: str = "1") -> Edit {
+    .Bind { slot: Slot {
+        slot_key: "margin", source_doc: "finance/march", value: value.clone(),
+        source_rev: Revision { engine: "mayotray.sheet/1", tx: tx.clone(), digest: std.text.repeat("c", 64) }
+    } }
+}
+
+priv fn report_slide() -> Slide {
+    Slide { id: "report", notes: "Hold for questions.", elements: [
+        Element { id: "value", bounds: Bounds { x: 127, y: 254, width: 9000000, height: 1000000 },
+            content: .LinkSlot { slot_key: "margin" } }
+    ] }
+}
+
+test "typed errors remain inspectable while publication fails even on a different or hidden slide" {
+    let draft = report_slide()
+    draft.hidden = true
+    let start = apply(init(), 0, [.SetDeck { deck: Deck {}, slides: [Slide { id: "intro" }, draft] }])?
+    assert start.state.deck.width == 12192000 && start.state.deck.height == 6858000
+    assert (try publication(start.state)).err() is .Some(.UnboundSlot { slot_key: "margin" })
+    for code in ["#DIV/0!", "#REF!", "#N/A", "denied"] {
+        let blocked = apply(start.state, 1, [metric(.ErrorCode { value: code.clone() })])?
+        assert blocked.diff.changed_inputs.len() == 1 && blocked.diff.recomputed_dependents.len() == 2
+        assert (try render_slide_svg(blocked.state, "intro")).err() is .Some(.ErrorValueBlocked { .. })
+        assert (try render_deck_svg(blocked.state)).err() is .Some(.ErrorValueBlocked { .. })
+        assert audit(blocked.state)?[0].code == "slot_error"
+        let repaired = apply(blocked.state, 2, [metric(.I64Decimal { value: "-9223372036854775808" }, "2")])?
+        assert render_slide_svg(repaired.state, "report")?.contains("-9223372036854775808")
+        assert (try apply(repaired.state, 3, [metric(.Blank)])).err() is .Some(.StaleRevision { .. })
+        assert (try apply(repaired.state, 3, [metric(.Blank, "2")])).err() is .Some(.StaleRevision { .. })
+    }
+}
+
+test "selectors retain exact source revision changes through transitions and forks" {
+    let first = apply(init(), 0, [.SetSlide { slide: report_slide() }, metric(.Text { value: "21%" })])?
+    let second = apply(first.state, 1, [metric(.Text { value: "21%" }, "2")])?
+    assert render_deck_svg(first.state)? == render_deck_svg(second.state)?
+    assert second.diff.slides == ["report"] && second.diff.elements == ["value"]
+    let reset = transition(second.state, 2, first.state)?
+    assert reset.state.tx == "3" && reset.state.slots == first.state.slots
+    assert reset.diff == diff_revisions(second.state, reset.state)?
+    let detached = fork(reset.state)?
+    assert detached.tx == "0" && detached.slides == first.state.slides
+    let done = apply(detached, 0, [.RemoveSlide { slide_id: "report" }, .Unbind { slot_key: "margin" }])?
+    assert done.state.slides.is_empty() && done.state.slots.is_empty()
+    assert (try apply(done.state, 1, [.RemoveSlide { slide_id: "report" }])).err() is .Some(.InvalidRequest)
+    assert (try apply(done.state, 0, [metric(.Blank)])).err() is .Some(.Conflict { head_tx: "1" })
+}
+
+test "exact Link wire tags and geometry reject invalid encodings atomically" {
+    let values: Vec<mayotray.link.Scalar> = [
+        .Blank, .Text { value: "hi" }, .Bool { value: true }, .FloatBits { value: "8000000000000000" },
+        .I64Decimal { value: "9223372036854775807" }, .ErrorCode { value: "#REF!" }
+    ]
+    for item in values {
+        let applied = apply(init(), 0, [metric(item)])?
+        assert applied.state.slots[0].value == item
+        assert std.json.decode<Snapshot>(std.json.encode(applied.state))? == applied.state
+    }
+    let state = init()
+    for item in [metric(.FloatBits { value: "abc" }), metric(.I64Decimal { value: "9223372036854775808" })] {
+        assert (try apply(state, 0, [item.clone()])).err() is .Some(.InvalidRequest)
+    }
+    let bad = report_slide()
+    bad.elements[0].bounds.x = std.i64.MIN
+    assert (try apply(state, 0, [.SetSlide { slide: bad }])).err() is .Some(.LimitExceeded)
+    assert state == init()
+}
+
+test "slides requires strict framed JSON and explicit temporal context" {
+    for frame in [
+        r#"{"op":"info","v":1,"\u0076":1}"#, r#"{"kind":"primitive","op":"info","v":1}"#,
+        r#"{"op":"init","ctx":{"clockMs":"0","seed":"-1","timeZone":"UTC","tzVersion":"2026e"},"v":1}"#,
+        r#"{"op":"init","ctx":{"clockMs":"0","seed":"0","timeZone":"PST","tzVersion":"2026e"},"v":1}"#
+    ] { assert dispatch(frame).contains("\"ok\":false") }
+    assert dispatch(r#"{"op":"info","v":2}"#).contains("UnsupportedVersion")
+    assert dispatch(r#"{"op":"info","v":1}"#).contains("\"kit\":\"mayotray.slides\"")
+}

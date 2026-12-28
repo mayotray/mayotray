@@ -1,0 +1,164 @@
+namespace mayotray.facts
+
+test "sparse state and net changes are canonical independently of insertion order" {
+    let start = init(context())?
+    let edits: Vec<Edit> = [
+        node(3), .AddRule { rule: implication("z", "large", "node") },
+        node(1), .AddRule { rule: implication("a", "small", "node") }, node(1)
+    ]
+    let result = apply(start, 0, context(), edits)?
+    edits.reverse()
+    assert result == apply(start, 0, context(), edits)?
+    assert result.state.facts == [unary("node", 1), unary("node", 3)]
+    assert result.state.rules[0].id == "a" && result.state.rules[1].id == "z"
+    assert result.diff.changed_assertions.added == result.state.facts
+    assert result.diff.changed_rules.added == result.state.rules
+    assert result.diff.changed_derived.added ==
+        [unary("large", 1), unary("large", 3), unary("small", 1), unary("small", 3)]
+    let next = apply(result.state, 1, context(), [
+        node(1), node(2), .Retract { fact: unary("node", 2) }, .Retract { fact: unary("node", 2) },
+        .RemoveRule { id: "a" }, .AddRule { rule: result.state.rules[0].clone() }
+    ])?
+    assert next.diff.changed_assertions == Changes<Fact> { added: [], removed: [] }
+    assert next.diff.changed_derived == Changes<Fact> { added: [], removed: [] }
+    assert next.diff.changed_rules == Changes<Rule> { added: [], removed: [] }
+    assert next.state.tx == 2 && next.diff.tx == 2 && next.diff.base_tx == 1
+    assert apply(next.state, 2, context(), [])?.state.tx == 3
+}
+
+test "retractions remove only unsupported conclusions, rule replacement records both images" {
+    let state = graph()?
+    let cut = apply(state, 1, context(), [.Retract { fact: pair("edge", 3, 1) }])?
+    assert cut.diff.changed_assertions.removed == [pair("edge", 3, 1)]
+    assert cut.diff.changed_derived.removed == [
+        pair("reachable", 1, 1), pair("reachable", 2, 1), pair("reachable", 2, 2),
+        pair("reachable", 3, 1), pair("reachable", 3, 2), pair("reachable", 3, 3)
+    ]
+    assert cut.diff.changed_derived.added.is_empty()
+    let removed = apply(cut.state, 2, context(), [.RemoveRule { id: "chain" }])?
+    assert removed.diff.changed_derived.removed == [pair("reachable", 1, 3)]
+    assert removed.diff.changed_rules.removed == [recursive()]
+    let replacement = direct()
+    replacement.head.predicate = "adjacent"
+    let changed = apply(removed.state, 3, context(), [
+        .RemoveRule { id: "direct" }, .AddRule { rule: replacement.clone() }
+    ])?
+    assert changed.diff.changed_rules == Changes<Rule> { added: [replacement], removed: [direct()] }
+    assert changed.diff.changed_derived.removed == [pair("reachable", 1, 2), pair("reachable", 2, 3)]
+    assert changed.diff.changed_derived.added == [pair("adjacent", 1, 2), pair("adjacent", 2, 3)]
+}
+
+test "multiple proofs and an asserted conclusion use set semantics and asserted precedence" {
+    let first = apply(init(context())?, 0, context(), [
+        node(9), .AddRule { rule: implication("b", "kept", "node") },
+        .AddRule { rule: implication("a", "kept", "node") }
+    ])?
+    let fact = unary("kept", 9)
+    assert explain(first.state, fact)? is .Derived { rule_id, .. } && rule_id == "a"
+    let next = apply(first.state, 1, context(), [.RemoveRule { id: "a" }])?
+    assert next.diff.changed_derived == Changes<Fact> { added: [], removed: [] }
+    assert explain(next.state, fact)? is .Derived { rule_id, .. } && rule_id == "b"
+    let promoted = apply(next.state, 2, context(), [.Assert { fact: fact.clone() }])?
+    assert promoted.diff.changed_derived.removed == [fact.clone()]
+    assert explain(promoted.state, fact)? is .Asserted
+    let again = apply(promoted.state, 3, context(), [.Retract { fact: fact.clone() }])?
+    assert again.diff.changed_derived.added == [fact.clone()]
+    assert explain(again.state, fact)? is .Derived
+}
+
+test "transition appends a successor, fork restores the same inputs at local zero" {
+    let old = graph()?
+    let changed = apply(old, 1, context(), [
+        .RemoveRule { id: "direct" }, .Retract { fact: pair("edge", 1, 2) }
+    ])?
+    let back = transition(changed.state, 2, context(), old)?
+    assert back.state.tx == 3 && back.diff.tx == 3 && back.diff.base_tx == 2
+    assert back.diff.changed_derived.added == changed.diff.changed_derived.removed
+    assert back.diff.changed_assertions.added == changed.diff.changed_assertions.removed
+    assert back.diff.changed_rules.added == changed.diff.changed_rules.removed
+    assert back.state.facts == old.facts && back.state.rules == old.rules
+    let imported = transition(init(context())?, 0, context(), changed.state)?
+    assert imported.state.tx == 1 && imported.state.facts == changed.state.facts
+    assert (try transition(changed.state, 1, context(), old)) == .Err(.Conflict { head_tx: 2 })
+    let local = fork(back.state)?
+    assert local.tx == 0 && derived(local)? == derived(old)?
+    assert apply(local, 0, context(), [node(7)])?.state.tx == 1
+    assert old.tx == 1 && old.facts.len() == 3
+}
+
+test "ordered admission enforces names, predicate arities and unique rules, atomically" {
+    let original = graph()?
+    for invalid in ["", "9", "_node", "Node", "é", "node-name", "node:", std.text.repeat("a", 65)] {
+        assert (try apply(original, 1, context(), [node(1), .Assert { fact: unary(invalid, 2) }])) ==
+            .Err(.InvalidEdit { edit_index: 1 })
+    }
+    let ok = unary(std.text.repeat("a", 64), 7)
+    assert apply(original, 1, context(), [.Assert { fact: ok }])?.state.tx == 2
+    let two: Vec<Edit> = [node(1), .Assert { fact: pair("node", 1, 2) }]
+    assert (try apply(original, 1, context(), two)) ==
+        .Err(.ArityMismatch { edit_index: .Some(1), predicate: "node" })
+    let invalid_rule = implication("new", "node", "reachable")
+    assert (try apply(original, 1, context(), [.AddRule { rule: invalid_rule }])) ==
+        .Err(.ArityMismatch { edit_index: .Some(0), predicate: "reachable" })
+    assert (try apply(original, 1, context(), [node(1), .AddRule { rule: direct() }])) ==
+        .Err(.InvalidEdit { edit_index: 1 })
+    assert (try apply(original, 1, context(), [.RemoveRule { id: "chain" }, .RemoveRule { id: "chain" }])) ==
+        .Err(.InvalidEdit { edit_index: 1 })
+    assert (try explain(original, unary("edge", 1))) is .Err(.ArityMismatch { .. })
+    assert (try query(original, [.Pos(member("edge"))], [], [], .None)) is .Err(.ArityMismatch { .. })
+    assert original == graph()?
+}
+
+test "validation rejects noncanonical, duplicate, corrupted and unsupported snapshots" {
+    let state = graph()?
+    state.facts.reverse()
+    assert (try validate(state)) is .Err(.InvalidRequest)
+    state.facts.reverse()
+    state.rules.reverse()
+    assert (try fork(state)) is .Err(.InvalidRequest)
+    state.rules.reverse()
+    state.facts.push(pair("edge", 3, 1))
+    assert (try derived(state)) is .Err(.InvalidRequest)
+    state = graph()?
+    state.rules.push(direct())
+    assert (try validate(state)) is .Err(.InvalidRequest)
+    state = init(context())?
+    state.engine = "mayotray.facts/2"
+    assert (try transition(graph()?, 1, context(), state)) is .Err(.EngineMismatch)
+    state = graph()?
+    state.schema = 2
+    assert (try apply(state, 1, context(), [])) is .Err(.UnsupportedVersion)
+}
+
+test "heterogeneous atoms retain tag identity and a numeric, bytewise total order" {
+    let values: Vec<AtomVal> = [
+        .Entity("a"), .Bool(true), .Int(10), .Str("a"), .Int(-2), .Bool(false), .Str("A"), .Int(2), .Str("é")
+    ]
+    let edits: Vec<Edit> = []
+    for value in values {
+        edits.push(.Assert { fact: Fact { predicate: "mixed", args: [value.clone()] } })
+    }
+    let state = apply(init(context())?, 0, context(), edits)?.state
+    let expected: Vec<AtomVal> = [
+        .Str("A"), .Str("a"), .Str("é"), .Int(-2), .Int(2), .Int(10), .Bool(false), .Bool(true), .Entity("a")
+    ]
+    assert state.facts.len() == expected.len()
+    for i in 0..expected.len() { assert state.facts[i].args[0] == expected[i] }
+    let invalid = Fact { predicate: "mixed", args: [.Entity(" bad id ")] }
+    assert (try apply(state, 1, context(), [.Assert { fact: invalid }])) is .Err(.InvalidEdit { .. })
+}
+
+test "bounded evaluation refuses an explosive cartesian result without committing the rule" {
+    let edits: Vec<Edit> = []
+    for i in 0..225 { edits.push(node(i.to_i64())) }
+    let start = apply(init(context())?, 0, context(), edits)?.state
+    let product = Rule {
+        id: "product", head: atom("pair", [.Var("X"), .Var("Y")]),
+        body: [.Pos(member("node")), .Pos(atom("node", [.Var("Y")]))], filters: []
+    }
+    assert (try apply(start, 1, context(), [.AddRule { rule: product }])) ==
+        .Err(.LimitExceeded { edit_index: .Some(0) })
+    assert start.tx == 1 && start.rules.is_empty()
+    assert (try query(start, [], [], [], .Some(10001))) == .Err(.LimitExceeded { edit_index: .None })
+    assert (try apply(start, 1, context(), Vec.filled<Edit>(EDIT_LIMIT + 1, node(1)))) is .Err(.LimitExceeded { .. })
+}

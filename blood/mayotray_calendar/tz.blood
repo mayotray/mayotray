@@ -1,0 +1,596 @@
+namespace mayotray.calendar
+
+priv const DAY_SECONDS: i64 = 86400
+priv const GREGORIAN_CYCLE_SECONDS: i64 = 12622780800
+priv const TZIF_HEADER_SIZE: u64 = 44
+priv const TZIF_FOOTER_LIMIT: u64 = 1024
+
+priv fn floor_div(value: i64, divisor: i64) -> i64 {
+    let q = value / divisor
+    if value % divisor < 0 { q - 1 } else { q }
+}
+
+priv fn floor_mod(value: i64, divisor: i64) -> i64 {
+    let r = value % divisor
+    if r < 0 { r + divisor } else { r }
+}
+
+pub fn is_leap_year(year: i32) -> bool { std.time.is_leap(year) }
+
+pub fn month_length(year: i32, month: u8) -> u8 {
+    if month < 1 || month > 12 { return 0 }
+    std.time.days_in_month(year, std.time.Month(month))
+}
+
+pub fn days_from_civil(date: CivilDate) -> i64 fails { CalendarError } {
+    if date.day == 0 || date.day > month_length(date.year, date.month) { fail .InvalidDate }
+    std.time.days_from_civil(std.time.Date {
+        year: date.year, month: std.time.Month(date.month), day: std.time.Day(date.day)
+    })
+}
+
+pub fn civil_from_days(days: i64) -> CivilDate fails { CalendarError } {
+    if days < std.time.CIVIL_MIN_DAY || days > std.time.CIVIL_MAX_DAY { fail .InvalidDate }
+    let date = std.time.civil_from_days(days)
+    CivilDate { year: date.year, month: date.month, day: date.day }
+}
+
+pub fn weekday_from_days(days: i64) -> Weekday {
+    match (floor_mod(days, 7) + 3) % 7 {
+        0 => .Mo
+        1 => .Tu
+        2 => .We
+        3 => .Th
+        4 => .Fr
+        5 => .Sa
+        _ => .Su
+    }
+}
+
+pub fn weekday_index(day: Weekday) -> i64 {
+    match day {
+        .Mo => 0
+        .Tu => 1
+        .We => 2
+        .Th => 3
+        .Fr => 4
+        .Sa => 5
+        .Su => 6
+    }
+}
+
+/// ISO week-year and week number; week 1 contains the year's first Thursday.
+pub fn iso_week(date: CivilDate) -> (i32, u8) fails { CalendarError } {
+    let days = days_from_civil(date)?
+    let thursday = days + 3 - weekday_index(weekday_from_days(days))
+    let year = civil_from_days(thursday)?.year
+    let jan1 = days_from_civil(CivilDate { year, month: 1, day: 1 })?
+    (year, ((thursday - jan1) / 7 + 1).to_u8())
+}
+
+pub fn seconds_to_millis(seconds: i64) -> i64 fails { CalendarError } {
+    seconds.checked_mul(1000) ?? fail .LimitExceeded
+}
+
+/// Floor division so a pre-epoch partial second uses its preceding whole second.
+pub fn millis_to_seconds(millis: i64) -> i64 { floor_div(millis, 1000) }
+
+priv fn join_millis(seconds: i64, millisecond: i64) -> i64 fails { CalendarError } {
+    if seconds == millis_to_seconds(std.i64.MIN) {
+        let min_millisecond = floor_mod(std.i64.MIN, 1000)
+        if millisecond < min_millisecond { fail .LimitExceeded }
+        return std.i64.MIN + (millisecond - min_millisecond)
+    }
+    seconds_to_millis(seconds)?.checked_add(millisecond) ?? fail .LimitExceeded
+}
+
+pub fn local_seconds(local: LocalDateTime) -> i64 fails { CalendarError } {
+    if local.hour >= 24 || local.minute >= 60 || local.second >= 60 || local.millisecond >= 1000 {
+        fail .InvalidDate
+    }
+    days_from_civil(local.date)? * DAY_SECONDS + local.hour.to_i64() * 3600 +
+        local.minute.to_i64() * 60 + local.second.to_i64()
+}
+
+pub fn local_millis(local: LocalDateTime) -> i64 fails { CalendarError } {
+    join_millis(local_seconds(local)?, local.millisecond.to_i64())?
+}
+
+priv fn local_from_parts(seconds: i64, millisecond: u16) -> LocalDateTime fails { CalendarError } {
+    let date = civil_from_days(floor_div(seconds, DAY_SECONDS))?
+    let time = floor_mod(seconds, DAY_SECONDS)
+    LocalDateTime {
+        date, hour: (time / 3600).to_u8(), minute: (time / 60 % 60).to_u8(),
+        second: (time % 60).to_u8(), millisecond
+    }
+}
+
+pub fn local_from_seconds(seconds: i64) -> LocalDateTime fails { CalendarError } {
+    local_from_parts(seconds, 0)?
+}
+
+pub fn local_from_millis(millis: i64) -> LocalDateTime fails { CalendarError } {
+    local_from_parts(millis_to_seconds(millis), floor_mod(millis, 1000).to_u16())?
+}
+
+@derive(Copy)
+priv struct TzTransition { at: i64, offset: i32 }
+
+@derive(Copy)
+priv enum TzRuleDay {
+    Julian(i32)
+    Ordinal(i32)
+    MonthWeekday { month: u8, week: i32, weekday: i32 }
+}
+
+@derive(Copy)
+priv struct TzRule { day: TzRuleDay, seconds: i32 }
+
+@derive(Copy)
+priv struct TzDaylight { offset: i32, start: TzRule, end: TzRule }
+
+@derive(Copy)
+priv struct TzPosix { standard: i32, daylight: Option<TzDaylight> }
+
+/// A validated, deterministic timezone with no connection to the process timezone or clock.
+pub struct TimeZone {
+    priv base_offset: i32
+    priv transitions: Vec<TzTransition>
+    priv other_offsets: Vec<i32>
+    priv footer: Option<TzPosix>
+}
+
+priv fn fixed_zone(offset: i32) -> TimeZone {
+    TimeZone { base_offset: offset, transitions: [], other_offsets: [], footer: .None }
+}
+
+priv fn tz_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn fixed_offset(name: str) -> Option<i32> {
+    if name.len() != 6 || name.byte(3) != ':' { return .None }
+    let sign = name.byte(0)
+    if sign != '+' && sign != '-' { return .None }
+    let a = name.byte(1)
+    let b = name.byte(2)
+    let c = name.byte(4)
+    let d = name.byte(5)
+    if !tz_digit(a) || !tz_digit(b) || !tz_digit(c) || !tz_digit(d) { return .None }
+    let hour = (a - '0').to_i32() * 10 + (b - '0').to_i32()
+    let minute = (c - '0').to_i32() * 10 + (d - '0').to_i32()
+    if hour > 23 || minute > 59 { return .None }
+    let seconds = hour * 3600 + minute * 60
+    .Some(if sign == '-' { -seconds } else { seconds })
+}
+
+pub fn builtin_zone(name: str) -> Option<TimeZone> {
+    if name == "UTC" { return .Some(fixed_zone(0)) }
+    let .Some(offset) = fixed_offset(name) else { return .None }
+    .Some(fixed_zone(offset))
+}
+
+pub fn timezone(source: ZoneSource) -> TimeZone fails { CalendarError } {
+    match source {
+        .Fixed { offset } => builtin_zone(offset) ?? fail .InvalidZone
+        .Tzif { bytes } => parse_tzif(bytes)?
+    }
+}
+
+priv fn tz_byte(bytes: [u8], at: u64) -> u8 {
+    if at < bytes.len() { bytes[at] } else { 0 }
+}
+
+priv fn tz_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn posix_name(bytes: [u8], mut at: u64) -> (u64, u64) fails { CalendarError } {
+    let quoted = tz_byte(bytes, at) == '<'
+    if quoted { at += 1 }
+    let start = at
+    while at < bytes.len() {
+        let c = bytes[at]
+        if !tz_alpha(c) && !(quoted && (tz_digit(c) || c == '+' || c == '-')) { break }
+        at += 1
+    }
+    let end = at
+    if end - start < 3 { fail .InvalidZone }
+    if quoted {
+        if tz_byte(bytes, at) != '>' { fail .InvalidZone }
+        at += 1
+    }
+    (start, end)
+}
+
+priv fn posix_number(bytes: [u8], mut at: u64, max: i32) -> i32 fails { CalendarError } {
+    if !tz_digit(tz_byte(bytes, at)) { fail .InvalidZone }
+    let n: i32 = 0
+    while tz_digit(tz_byte(bytes, at)) {
+        n = n * 10 + (bytes[at] - '0').to_i32()
+        if n > max { fail .InvalidZone }
+        at += 1
+    }
+    n
+}
+
+priv fn posix_hms(bytes: [u8], mut at: u64, hour_max: i32, signed: bool) -> i32 fails { CalendarError } {
+    let sign: i32 = 1
+    let c = tz_byte(bytes, at)
+    if signed && (c == '+' || c == '-') {
+        if c == '-' { sign = -1 }
+        at += 1
+    }
+    let hours = posix_number(bytes, mut at, hour_max)?
+    let minutes: i32 = 0
+    let seconds: i32 = 0
+    if tz_byte(bytes, at) == ':' {
+        at += 1
+        minutes = posix_number(bytes, mut at, 59)?
+        if tz_byte(bytes, at) == ':' {
+            at += 1
+            seconds = posix_number(bytes, mut at, 59)?
+        }
+    }
+    sign * (hours * 3600 + minutes * 60 + seconds)
+}
+
+priv fn posix_rule(bytes: [u8], mut at: u64, extended: bool) -> TzRule fails { CalendarError } {
+    let day: TzRuleDay = match tz_byte(bytes, at) {
+        'J' => {
+            at += 1
+            let n = posix_number(bytes, mut at, 365)?
+            if n == 0 { fail .InvalidZone }
+            .Julian(n)
+        }
+        'M' => {
+            at += 1
+            let month = posix_number(bytes, mut at, 12)?
+            if month == 0 || tz_byte(bytes, at) != '.' { fail .InvalidZone }
+            at += 1
+            let week = posix_number(bytes, mut at, 5)?
+            if week == 0 || tz_byte(bytes, at) != '.' { fail .InvalidZone }
+            at += 1
+            let weekday = posix_number(bytes, mut at, 6)?
+            .MonthWeekday { month: month.to_u8(), week, weekday }
+        }
+        _ => .Ordinal(posix_number(bytes, mut at, 365)?)
+    }
+    let seconds = if tz_byte(bytes, at) == '/' {
+        at += 1
+        posix_hms(bytes, mut at, if extended { 167 } else { 24 }, extended)?
+    } else { 7200 }
+    TzRule { day, seconds }
+}
+
+priv struct TzFooter {
+    zone: TzPosix
+    standard_name: (u64, u64)
+    daylight_name: (u64, u64)
+}
+
+priv fn posix_footer(bytes: [u8], extended: bool) -> TzFooter fails { CalendarError } {
+    let at: u64 = 0
+    let standard_name = posix_name(bytes, mut at)?
+    let standard = -posix_hms(bytes, mut at, 24, true)?
+    if at == bytes.len() {
+        return TzFooter {
+            zone: TzPosix { standard, daylight: .None }, standard_name, daylight_name: (0, 0)
+        }
+    }
+    let daylight_name = posix_name(bytes, mut at)?
+    let offset = if tz_byte(bytes, at) == ',' { standard + 3600 } else {
+        -posix_hms(bytes, mut at, 24, true)?
+    }
+    if tz_byte(bytes, at) != ',' { fail .InvalidZone }
+    at += 1
+    let start = posix_rule(bytes, mut at, extended)?
+    if tz_byte(bytes, at) != ',' { fail .InvalidZone }
+    at += 1
+    let end = posix_rule(bytes, mut at, extended)?
+    if at != bytes.len() { fail .InvalidZone }
+    TzFooter { zone: TzPosix { standard, daylight: .Some(TzDaylight { offset, start, end }) },
+        standard_name, daylight_name }
+}
+
+priv fn posix_transition(rule: TzRule, year: i32, prior: i32) -> i64 {
+    let jan1 = std.time.days_from_civil(std.time.Date {
+        year, month: std.time.Month(1), day: std.time.Day(1)
+    })
+    let day = match rule.day {
+        .Julian(n) => jan1 + n.to_i64() - 1 + (if n >= 60 && is_leap_year(year) { 1i64 } else { 0i64 })
+        .Ordinal(n) => jan1 + n.to_i64()
+        .MonthWeekday { month, week, weekday } => {
+            let first = std.time.days_from_civil(std.time.Date {
+                year, month: std.time.Month(month), day: std.time.Day(1)
+            })
+            let first_weekday = (weekday_index(weekday_from_days(first)) + 1) % 7
+            let d = floor_mod(weekday.to_i64() - first_weekday, 7) + (week.to_i64() - 1) * 7
+            first + (if d >= month_length(year, month).to_i64() { d - 7 } else { d })
+        }
+    }
+    day * DAY_SECONDS + rule.seconds.to_i64() - prior.to_i64()
+}
+
+priv fn posix_dst(zone: TzPosix, seconds: i64) -> bool {
+    let .Some(daylight) = zone.daylight else { return false }
+    let t = floor_mod(seconds, GREGORIAN_CYCLE_SECONDS)
+    let year = std.time.civil_from_days(t / DAY_SECONDS).year
+    let latest = std.i64.MIN
+    let dst = false
+    let y = year - 2
+    while y <= year + 1 {
+        let start = posix_transition(daylight.start, y, zone.standard)
+        let end = posix_transition(daylight.end, y, daylight.offset)
+        if end <= t && end > latest {
+            latest = end
+            dst = false
+        }
+        if start <= t && start >= latest {
+            latest = start
+            dst = true
+        }
+        y += 1
+    }
+    dst
+}
+
+priv fn posix_offset(zone: TzPosix, dst: bool) -> i32 {
+    if zone.daylight is .Some(daylight) {
+        if dst { return daylight.offset }
+    }
+    zone.standard
+}
+
+@derive(Copy)
+priv struct TzHeader {
+    version: u8
+    ut: u64
+    standard: u64
+    leaps: u64
+    times: u64
+    types: u64
+    chars: u64
+}
+
+priv fn tz_header(bytes: [u8], at: u64) -> TzHeader fails { CalendarError } {
+    if at + TZIF_HEADER_SIZE > bytes.len() { fail .InvalidZone }
+    if bytes[at] != 'T' || bytes[at + 1] != 'Z' || bytes[at + 2] != 'i' || bytes[at + 3] != 'f' {
+        fail .InvalidZone
+    }
+    let version = bytes[at + 4]
+    if version != '2' && version != '3' { fail .InvalidZone }
+    for i in 5..20 {
+        if bytes[at + i] != 0 { fail .InvalidZone }
+    }
+    let ut = std.bytes.load_u32_be(bytes, at + 20).to_u64()
+    let standard = std.bytes.load_u32_be(bytes, at + 24).to_u64()
+    let leaps = std.bytes.load_u32_be(bytes, at + 28).to_u64()
+    let times = std.bytes.load_u32_be(bytes, at + 32).to_u64()
+    let types = std.bytes.load_u32_be(bytes, at + 36).to_u64()
+    let chars = std.bytes.load_u32_be(bytes, at + 40).to_u64()
+    if types == 0 || types > 256 || chars == 0 ||
+        (ut != 0 && ut != types) || (standard != 0 && standard != types) {
+        fail .InvalidZone
+    }
+    TzHeader { version, ut, standard, leaps, times, types, chars }
+}
+
+priv fn tz_block_size(h: TzHeader, width: u64) -> u64 {
+    h.times * (width + 1) + h.types * 6 + h.chars + h.leaps * (width + 4) + h.standard + h.ut
+}
+
+priv fn tz_leaps(bytes: [u8], at: u64, count: u64) fails { CalendarError } {
+    let previous: i64 = 0
+    let correction: i64 = 0
+    for i in 0..count {
+        let record = at + i * 12
+        let t = std.bytes.load_i64_be(bytes, record)
+        let next = std.bytes.load_i32_be(bytes, record + 8).to_i64()
+        if t < previous || (i != 0 && t - previous < 2419199) ||
+            (next - correction != 1 && next - correction != -1) {
+            fail .InvalidZone
+        }
+        previous = t
+        correction = next
+    }
+}
+
+priv fn tz_check_footer(
+    bytes: [u8], footer: TzFooter, text: [u8], record: u64, designations: [u8],
+    last: TzTransition
+) fails { CalendarError } {
+    let dst = posix_dst(footer.zone, last.at)
+    if dst != (bytes[record + 4] == 1) || posix_offset(footer.zone, dst) != last.offset { fail .InvalidZone }
+    let (from, to) = if dst { footer.daylight_name } else { footer.standard_name }
+    let d = bytes[record + 5].to_u64()
+    if d + (to - from) >= designations.len() { fail .InvalidZone }
+    for i in from..to {
+        if designations[d + (i - from)] != text[i] { fail .InvalidZone }
+    }
+    if designations[d + (to - from)] != 0 { fail .InvalidZone }
+}
+
+priv fn parse_tzif(bytes: [u8]) -> TimeZone fails { CalendarError } {
+    if bytes.len() > TZIF_LIMIT { fail .LimitExceeded }
+    let compatibility = tz_header(bytes, 0)?
+    let header = TZIF_HEADER_SIZE + tz_block_size(compatibility, 4)
+    let h = tz_header(bytes, header)?
+    if h.version != compatibility.version { fail .InvalidZone }
+    let times = header + TZIF_HEADER_SIZE
+    let types = times + h.times * 8
+    let records = types + h.times
+    let designations = records + h.types * 6
+    let leaps = designations + h.chars
+    let standard = leaps + h.leaps * 12
+    let ut = standard + h.standard
+    let end = ut + h.ut
+    if end + 2 > bytes.len() || bytes[leaps - 1] != 0 ||
+        bytes[end] != '\n' || bytes[bytes.len() - 1] != '\n' { fail .InvalidZone }
+    let text = bytes[end + 1..bytes.len() - 1]
+    if text.len() > TZIF_FOOTER_LIMIT { fail .LimitExceeded }
+    let parsed: Option<TzFooter> = if text.is_empty() { .None } else { .Some(posix_footer(text, h.version == '3')?) }
+    let base_offset = std.bytes.load_i32_be(bytes, records)
+    let other_offsets: Vec<i32> = []
+    for i in 0..h.types {
+        let record = records + i * 6
+        let offset = std.bytes.load_i32_be(bytes, record)
+        if offset == std.i32.MIN || bytes[record + 4] > 1 || bytes[record + 5].to_u64() >= h.chars {
+            fail .InvalidZone
+        }
+        let std_flag = if h.standard == 0 { 0u8 } else { bytes[standard + i] }
+        let ut_flag = if h.ut == 0 { 0u8 } else { bytes[ut + i] }
+        if std_flag > 1 || ut_flag > std_flag { fail .InvalidZone }
+        if offset != base_offset && !other_offsets.contains(offset) { other_offsets.push(offset) }
+    }
+    tz_leaps(bytes, leaps, h.leaps)?
+    let transitions: Vec<TzTransition> = Vec.with_capacity(h.times)
+    let last_raw = std.i64.MIN
+    let last_posix = std.i64.MIN
+    let last_record = records
+    let leap: u64 = 0
+    let correction: i64 = 0
+    for i in 0..h.times {
+        let raw = std.bytes.load_i64_be(bytes, times + i * 8)
+        let index = bytes[types + i].to_u64()
+        if index >= h.types || (i > 0 && raw <= last_raw) { fail .InvalidZone }
+        while leap < h.leaps {
+            let record = leaps + leap * 12
+            let when = std.bytes.load_i64_be(bytes, record)
+            if when > raw { break }
+            let next = std.bytes.load_i32_be(bytes, record + 8).to_i64()
+            if when == raw && next > correction { fail .InvalidZone }
+            correction = next
+            leap += 1
+        }
+        let at = raw.checked_sub(correction) ?? fail .InvalidZone
+        if i > 0 && at <= last_posix { fail .InvalidZone }
+        last_record = records + index * 6
+        let offset = std.bytes.load_i32_be(bytes, last_record)
+        transitions.push(TzTransition { at, offset })
+        last_raw = raw
+        last_posix = at
+    }
+    let footer: Option<TzPosix> = if parsed is .Some(f) {
+        if h.times > 0 {
+            tz_check_footer(bytes, f, text, last_record, bytes[designations..leaps], transitions[h.times - 1])?
+        }
+        let offset = f.zone.standard
+        if offset != base_offset && !other_offsets.contains(offset) { other_offsets.push(offset) }
+        if f.zone.daylight is .Some(daylight) {
+            if daylight.offset != base_offset && !other_offsets.contains(daylight.offset) {
+                other_offsets.push(daylight.offset)
+            }
+        }
+        .Some(f.zone)
+    } else { .None }
+    TimeZone { base_offset, transitions: move transitions, other_offsets: move other_offsets, footer }
+}
+
+/// Inclusive bounds, in seconds east of UTC, over all explicit and recurring offsets.
+pub fn offset_bounds(zone: TimeZone) -> (i32, i32) {
+    let min = zone.base_offset
+    let max = zone.base_offset
+    for offset in zone.other_offsets {
+        if offset < min { min = offset }
+        if offset > max { max = offset }
+    }
+    (min, max)
+}
+
+/// Returns seconds east of UTC. An empty TZif footer retains the final recorded offset.
+pub fn offset_at(zone: TimeZone, unix_seconds: i64) -> i32 {
+    let n = zone.transitions.len()
+    if zone.footer is .Some(footer) {
+        if n == 0 || unix_seconds >= zone.transitions[n - 1].at {
+            return posix_offset(footer, posix_dst(footer, unix_seconds))
+        }
+    }
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if zone.transitions[mid].at <= unix_seconds { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { zone.base_offset } else { zone.transitions[lo - 1].offset }
+}
+
+pub fn local_at(zone: TimeZone, unix_ms: i64) -> LocalDateTime fails { CalendarError } {
+    let seconds = millis_to_seconds(unix_ms)
+    local_from_parts(seconds + offset_at(zone, seconds).to_i64(), floor_mod(unix_ms, 1000).to_u16())?
+}
+
+priv fn match_local_offset(
+    zone: TimeZone, wall: i64, offset: i32, mut first: Option<i64>, mut second: Option<i64>
+) {
+    let candidate = wall - offset.to_i64()
+    if zone.footer is .Some(footer) {
+        if zone.transitions.is_empty() || candidate >= zone.transitions[zone.transitions.len() - 1].at {
+            if offset != footer.standard {
+                let .Some(daylight) = footer.daylight else { return }
+                if offset != daylight.offset { return }
+            }
+        }
+    }
+    if offset_at(zone, candidate) != offset { return }
+    if first is .Some(a) {
+        if candidate < a {
+            second = .Some(a)
+            first = .Some(candidate)
+        } else if second.is_none() || candidate < (second ?? candidate) {
+            second = .Some(candidate)
+        }
+    } else {
+        first = .Some(candidate)
+    }
+}
+
+priv fn local_query_cost(zone: TimeZone) -> u64 {
+    let offsets = 1 + zone.other_offsets.len()
+    if zone.footer.is_some() { offsets + 8 } else { offsets }
+}
+
+/// Resolves a wall time to Unix milliseconds. Gaps are refused for every policy.
+pub fn resolve_local(zone: TimeZone, local: LocalDateTime, policy: LocalPolicy) -> i64 fails { CalendarError } {
+    let wall = local_seconds(local)?
+    let first: Option<i64> = .None
+    let second: Option<i64> = .None
+    match_local_offset(zone, wall, zone.base_offset, mut first, mut second)
+    for offset in zone.other_offsets {
+        match_local_offset(zone, wall, offset, mut first, mut second)
+    }
+    let .Some(a) = first else { fail .NonexistentLocalTime }
+    let seconds = if second is .Some(b) {
+        match policy {
+            .First => a
+            .Second => b
+            .Reject => fail .AmbiguousLocalTime
+        }
+    } else { a }
+    join_millis(seconds, local.millisecond.to_i64())?
+}
+
+priv fn resolve_scheduled(zone: TimeZone, local: LocalDateTime, policy: LocalPolicy, gap: GapPolicy)
+    -> i64 fails { CalendarError } {
+    resolve_local(zone, local, policy) catch {
+        CalendarError.NonexistentLocalTime => {
+            if gap == .Skip { fail .NonexistentLocalTime }
+            let wall = local_seconds(local)?
+            for i in 0..=zone.other_offsets.len() {
+                let before = if i == 0 { zone.base_offset } else { zone.other_offsets[i - 1] }
+                let shifted = wall - before.to_i64()
+                let after = offset_at(zone, shifted)
+                if after > before && offset_at(zone, wall - after.to_i64()) == before {
+                    return join_millis(shifted, local.millisecond.to_i64())?
+                }
+            }
+            fail .NonexistentLocalTime
+        }
+        other => fail other
+    }
+}
+
+pub fn schedule_next_after_completion(zone: TimeZone, completed_ms: i64, days: i32,
+    policy: LocalPolicy = .First, gap: GapPolicy = .Shift) -> i64 fails { CalendarError } {
+    if days <= 0 { fail .InvalidRequest }
+    let local = local_at(zone, completed_ms)?
+    local.date = civil_from_days(days_from_civil(local.date)? + days.to_i64())?
+    check_event_date(local)?
+    resolve_scheduled(zone, local, policy, gap)?
+}

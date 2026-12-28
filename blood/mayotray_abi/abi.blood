@@ -1,0 +1,50 @@
+namespace mayotray.abi
+
+pub const VERSION: u32 = 1
+pub const FRAME_LIMIT: u64 = 8388608
+pub const MAX_DEPTH: u64 = 32
+pub const MAX_NODES: u64 = 500000
+
+priv const LIMIT_EXCEEDED: str = r#"{"code":"LimitExceeded","details":{},"ok":false,"v":1}"#
+
+pub fn write(frame: str, mut output: [u8]) -> u32 {
+    if frame.len() > FRAME_LIMIT {
+        return write(LIMIT_EXCEEDED, mut output)
+    }
+    if frame.len() <= output.len() {
+        for i in 0..frame.len() { output[i] = frame.byte(i) }
+    }
+    frame.len().to_u32()
+}
+
+@derive(std.Json)
+pub struct Hook { pub op: str, pub phase: str }
+
+@derive(std.Json)
+pub struct Info {
+    pub abi: u32 = VERSION
+    pub capabilities: Vec<str>
+    pub hooks: Vec<Hook> = []
+    pub kit: str
+    pub schema: u32
+}
+
+@derive(std.Json)
+priv struct InfoReply { ok: bool, v: u32, value: Info }
+
+priv fn operation(input: [u8]) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(input).field("op")?.as_str()?
+}
+
+priv fn is_success(frame: str) -> bool fails { std.json.Bad } {
+    std.json.Cursor.new(frame).field("ok")?.as_bool()?
+}
+
+pub fn run(input: [u8], mut output: [u8], dispatch: [u8] -> str, describe: () -> Info) -> u32 {
+    if input.len() > FRAME_LIMIT { return write(LIMIT_EXCEEDED, mut output) }
+    let reply = dispatch(input)
+    if (is_success(reply) ?? false) && (operation(input) ?? "") == "info" {
+        return write(std.json.encode(InfoReply { ok: true, v: VERSION, value: describe() }), mut output)
+    }
+    write(reply, mut output)
+}

@@ -1,0 +1,242 @@
+namespace mayotray.csv
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Column {
+    pub name: str
+    pub kind: str
+    pub scale: u32 = 0
+}
+
+priv fn table_shape(height: u64, width: u64, columns: Vec<Column>) fails { Error } {
+    if height == 0 || width == 0 { fail invalid("EmptyTable") }
+    if height > MAX_ROWS || width > MAX_COLS || width * height > MAX_CELLS {
+        fail invalid("LimitExceeded")
+    }
+    if !columns.is_empty() && columns.len() != width { fail invalid("InvalidColumns") }
+}
+
+priv fn table_column_type(column: Column) -> mayotray.table.ColumnType fails { Error } {
+    if column.scale > decimal.Decimal.MAX_SCALE.to_u32() || column.kind != "decimal" && column.scale != 0 {
+        fail invalid("InvalidScale")
+    }
+    match column.kind {
+        "text" | "timestamp" => .Text
+        "int64" | "decimal" => .Int64
+        "bool" => .Bool
+        "date" => .Date
+        _ => fail invalid("InvalidColumns")
+    }
+}
+
+priv fn table_column_order(columns: Vec<Column>) -> Vec<u64> fails { Error } {
+    let order: Vec<u64> = []
+    for i in 0..columns.len() {
+        if columns[i].name.is_empty() || columns[i].name.len() > 64 { fail invalid("InvalidColumns") }
+        order.push(i)
+    }
+    order.sort_by { a, b => std.text.cmp(columns[a].name, columns[b].name) }
+    for i in 1..order.len() {
+        if columns[order[i - 1]].name == columns[order[i]].name { fail invalid("InvalidColumns") }
+    }
+    order
+}
+
+priv fn table_row_id(n: u64) -> str {
+    let digits = "$n"
+    "r${std.text.repeat("0", 5 - digits.len())}$digits"
+}
+
+priv fn table_value(column: Column, value: str, row: u64, col: u64) -> mayotray.table.CellValue fails { Error } {
+    let bad = Error { code: "InvalidValue", location: "R${row}C$col", detail: "Expected ${column.kind}" }
+    match column.kind {
+        "text" => .Text(value.clone())
+        "int64" => .Int64(std.num.parse_i64(value) ?? fail bad)
+        "decimal" => {
+            let amount = decimal.Decimal.parse_exact(value) ?? fail bad
+            let scaled = amount.rescale_exact(column.scale.to_u8()) ?? fail bad
+            let (lo, hi, negative, _) = scaled.to_parts()
+            let units = decimal.Decimal.from_parts(lo, hi, negative, 0) ?? fail bad
+            .Int64(units.to_i64_trunc() ?? fail bad)
+        }
+        "bool" => match value {
+            "true" => .Bool(true)
+            "false" => .Bool(false)
+            _ => fail bad
+        }
+        "date" => {
+            let _ = std.time.parse_date(value) ?? fail bad
+            .Date(value.clone())
+        }
+        "timestamp" => {
+            let _ = std.time.parse_rfc3339(value) ?? fail bad
+            .Text(value.clone())
+        }
+        _ => fail bad
+    }
+}
+
+priv fn import_table(rows: Vec<Vec<str>>, ctx: str, table_name: str, header: bool, columns: Vec<Column>) -> str fails { Error } {
+    if rows.is_empty() { fail invalid("EmptyTable") }
+    table_shape(rows.len(), rows[0].len(), columns)?
+    let context = mayotray.table.decode_context(ctx) ?? fail invalid("InvalidContext")
+    let state = mayotray.table.init(context) ?? fail invalid("InvalidContext")
+    let fields = columns.clone()
+    for i in 0..rows[0].len() {
+        if columns.is_empty() {
+            let name = if header { rows[0][i].clone() } else { "C${i + 1}" }
+            fields.push(Column { name, kind: "text" })
+        } else if header && rows[0][i] != columns[i].name {
+            fail Error { code: "InvalidColumns", location: "R1C${i + 1}", detail: "Header does not match schema" }
+        }
+    }
+    let order = table_column_order(fields)?
+    let table = mayotray.table.Table { name: table_name.clone(), columns: [], rows: [], views: [] }
+    for i in order {
+        table.columns.push(mayotray.table.Column { name: fields[i].name.clone(), kind: table_column_type(fields[i])? })
+    }
+    let start: u64 = if header { 1 } else { 0 }
+    let remaining = mayotray.table.SNAPSHOT_LIMIT
+    for r in start..rows.len() {
+        if rows[r].len() != fields.len() { fail invalid("RaggedRow") }
+        let row = mayotray.table.Row { id: table_row_id(r - start + 1), cells: [] }
+        for i in order {
+            let value = rows[r][i]
+            if value.is_empty() { continue }
+            let cost = fields[i].name.len() + value.len()
+            if value.len() > MAX_FIELD || cost > remaining { fail invalid("LimitExceeded") }
+            remaining -= cost
+            row.cells.push(mayotray.table.Cell {
+                column: fields[i].name.clone(), value: table_value(fields[i], value, r + 1, i + 1)?
+            })
+        }
+        table.rows.push(move row)
+    }
+    state.tables.push(move table)
+    mayotray.table.encode_snapshot(state) catch {
+        mayotray.table.Refusal.LimitExceeded { .. } => fail invalid("LimitExceeded")
+        _ => fail invalid("InvalidTable")
+    }
+}
+
+priv fn default_table_fields(table: mayotray.table.Table, header: bool) -> Vec<Column> {
+    let fields: Vec<Column> = []
+    let generated = !header
+    for column in table.columns {
+        let kind = match column.kind {
+            .Int64 => "int64"
+            .Date => "date"
+            .Bool => "bool"
+            _ => "text"
+        }
+        fields.push(Column { name: column.name.clone(), kind })
+        if generated {
+            let name = column.name
+            let n = if name.starts_with("C") { std.num.parse_u64(name[1..name.len()]) ?? 0 } else { 0 }
+            generated = n > 0 && n <= table.columns.len() && name == "C$n"
+        }
+    }
+    if generated {
+        fields.sort_by { a, b =>
+            if a.name.len() == b.name.len() { std.text.cmp(a.name, b.name) }
+            else { Ord.cmp(a.name.len(), b.name.len()) }
+        }
+    }
+    fields
+}
+
+priv fn table_projection(table: mayotray.table.Table, fields: Vec<Column>, partial: bool, mut losses: Vec<Loss>) -> Vec<u64> fails { Error } {
+    let order = table_column_order(fields)?
+    for i in 0..table.columns.len() {
+        let column = table.columns[i]
+        let field = fields[order[i]]
+        let location = "${table.name}.${column.name}"
+        if field.name != column.name { fail invalid("InvalidColumns") }
+        let kind = table_column_type(field)?
+        if column.kind is .Select(_) | .Ref(_) | .Float64 {
+            if field.kind != "text" { fail invalid("InvalidColumns") }
+            let detail = match column.kind {
+                .Select(_) => "Select options omitted; values exported as text"
+                .Ref(_) => "References exported as row IDs without links"
+                _ => "Float64 exported as unsigned integer bit patterns"
+            }
+            disclose(mut losses, partial, "UnsupportedColumn", location, detail)?
+        } else if kind != column.kind { fail invalid("InvalidColumns") }
+        if column.required || column.unique || column.default.is_some() || column.on_delete is .SetNull {
+            disclose(mut losses, partial, "ColumnConstraints", location, "Column constraints and defaults omitted")?
+        }
+    }
+    order
+}
+
+priv fn table_field(value: mayotray.table.CellValue, column: Column, location: str, partial: bool, mut losses: Vec<Loss>) -> str fails { Error } {
+    match value {
+        .Text(text) | .Select(text) | .Ref(text) | .Date(text) => {
+            if column.kind == "timestamp" && (try std.time.parse_rfc3339(text)).is_err() {
+                fail Error { code: "InvalidValue", location: location.clone(), detail: "Expected timestamp" }
+            }
+            if text.is_empty() {
+                disclose(mut losses, partial, "EmptyText", location, "Empty text indistinguishable from null")?
+            }
+            text.clone()
+        }
+        .Int64(number) => {
+            let amount = decimal.Decimal.from_i64_scale(number, column.scale.to_u8()) ?? fail invalid("InvalidScale")
+            amount.to_str()
+        }
+        .Bool(flag) => if flag { "true" } else { "false" }
+        .Float64(bits) => "$bits"
+    }
+}
+
+priv fn export_table(snapshot: str, table_name: str, header: bool, columns: Vec<Column>, partial: bool) -> Grid fails { Error } {
+    let state = mayotray.table.decode_snapshot(snapshot) catch {
+        mayotray.table.Refusal.LimitExceeded { .. } => fail invalid("LimitExceeded")
+        _ => fail invalid("InvalidSnapshot")
+    }
+    let selected: u64 = 0
+    while selected < state.tables.len() && !table_name.is_empty() && state.tables[selected].name != table_name {
+        selected += 1
+    }
+    if selected == state.tables.len() { fail invalid("TableNotFound") }
+    let table = state.tables[selected]
+    table_shape(table.rows.len() + (if header { 1 } else { 0 }), table.columns.len(), columns)?
+    let result = Grid { rows: [], losses: [] }
+    for i in 0..state.tables.len() {
+        if i != selected {
+            disclose(mut result.losses, partial, "AdditionalTable", state.tables[i].name, "Only one table can be exported")?
+        }
+    }
+    for saved in table.views {
+        disclose(mut result.losses, partial, "SavedView", "${table.name}.${saved.name}", "View definition omitted")?
+    }
+    let fields = if columns.is_empty() { default_table_fields(table, header) } else { columns.clone() }
+    let order = table_projection(table, fields, partial, mut result.losses)?
+    if header {
+        let names: Vec<str> = []
+        for field in fields { names.push(field.name.clone()) }
+        result.rows.push(move names)
+    }
+    let custom_ids = false
+    for r in 0..table.rows.len() {
+        let row = table.rows[r]
+        if !custom_ids && row.id != table_row_id(r + 1) {
+            disclose(mut result.losses, partial, "RowIdentity", table.name, "Custom row IDs omitted")?
+            custom_ids = true
+        }
+        let record = Vec.filled<str>(fields.len(), "")
+        let next: u64 = 0
+        for i in order {
+            if next == row.cells.len() { break }
+            let cell = row.cells[next]
+            if fields[i].name != cell.column { continue }
+            next += 1
+            let location = "${table.name}.${row.id}.${cell.column}"
+            record[i] = table_field(cell.value, fields[i], location, partial, mut result.losses)?
+            if record[i].len() > MAX_FIELD { fail invalid("LimitExceeded") }
+        }
+        if next != row.cells.len() { fail invalid("InvalidColumns") }
+        result.rows.push(move record)
+    }
+    result
+}

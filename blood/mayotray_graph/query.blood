@@ -1,0 +1,258 @@
+namespace mayotray.graph
+
+@derive(Copy)
+priv struct Arc { edge: u64, node: u64 }
+
+priv struct Index { arcs: Vec<Vec<Arc>> }
+
+priv fn index_graph(state: Snapshot, direction: Direction, kinds: Option<Vec<str>>) -> Index fails { Refusal } {
+    if kinds is .Some(values) {
+        if values.len() > MAX_KINDS { fail .LimitExceeded }
+        for kind in values { check_id(kind)? }
+    }
+    let arcs: Vec<Vec<Arc>> = Vec.with_capacity(state.nodes.len())
+    for _ in 0..state.nodes.len() { arcs.push([]) }
+    for i in 0..state.edges.len() {
+        let edge = state.edges[i]
+        if kinds is .Some(values) && !values.contains(edge.kind) { continue }
+        let from = require_node(state, edge.from)?
+        let to = require_node(state, edge.to)?
+        if !(direction is .Upstream) { arcs[from].push(Arc { node: to, edge: i }) }
+        if direction is .Upstream || (direction is .Both && from != to) {
+            arcs[to].push(Arc { node: from, edge: i })
+        }
+    }
+    for row in mut arcs {
+        row.sort_by { a, b => if a.node == b.node { Ord.cmp(a.edge, b.edge) } else { Ord.cmp(a.node, b.node) } }
+    }
+    Index { arcs }
+}
+
+priv fn roots_for(state: Snapshot, ids: Vec<str>) -> Vec<u64> fails { Refusal } {
+    if ids.len() > MAX_NODES { fail .LimitExceeded }
+    let seeds: Vec<u64> = []
+    let seen: Vec<bool> = Vec.filled(state.nodes.len(), false)
+    for id in ids {
+        let i = require_node(state, id)?
+        if !seen[i] {
+            seen[i] = true
+            seeds.push(i)
+        }
+    }
+    seeds.sort()
+    seeds
+}
+
+@derive(Copy)
+priv struct Step { depth: u64, parent: u64, edge: u64 }
+
+priv struct Walk { marks: Vec<Option<Step>>, order: Vec<u64> }
+
+priv fn breadth(index: Index, seeds: Vec<u64>, depth: u64) -> Walk {
+    let walk = Walk { marks: Vec.filled(index.arcs.len(), .None), order: seeds.clone() }
+    for i in seeds { walk.marks[i] = .Some(Step { depth: 0, parent: i, edge: 0 }) }
+    let head: u64 = 0
+    while head < walk.order.len() {
+        let i = walk.order[head]
+        head += 1
+        let .Some(step) = walk.marks[i] else { continue }
+        if step.depth == depth { continue }
+        for arc in index.arcs[i] {
+            if walk.marks[arc.node].is_none() {
+                walk.marks[arc.node] = .Some(Step { depth: step.depth + 1, parent: i, edge: arc.edge })
+                walk.order.push(arc.node)
+            }
+        }
+    }
+    walk
+}
+
+@derive(Copy)
+priv struct Frame { node: u64, next: u64 }
+
+priv fn depth_first(index: Index, seed: u64, depth: u64, target: Option<u64>) -> Walk {
+    let walk = Walk { marks: Vec.filled(index.arcs.len(), .None), order: [seed] }
+    walk.marks[seed] = .Some(Step { depth: 0, parent: seed, edge: 0 })
+    let stack: Vec<Frame> = [Frame { node: seed, next: 0 }]
+    while !stack.is_empty() {
+        let top = stack.len() - 1
+        let frame = stack[top]
+        if target is .Some(goal) && frame.node == goal { break }
+        if top == depth || frame.next == index.arcs[frame.node].len() {
+            let _ = stack.pop() catch { NotFound { .. } => break }
+            continue
+        }
+        let arc = index.arcs[frame.node][frame.next]
+        stack[top].next += 1
+        if walk.marks[arc.node].is_some() { continue }
+        walk.marks[arc.node] = .Some(Step { depth: top + 1, parent: frame.node, edge: arc.edge })
+        walk.order.push(arc.node)
+        stack.push(Frame { node: arc.node, next: 0 })
+    }
+    walk
+}
+
+priv fn path_for(state: Snapshot, walk: Walk, node: u64) -> Path {
+    let path = Path { edges: [], nodes: [state.nodes[node].id.clone()] }
+    let i = node
+    while walk.marks[i] is .Some(step) && step.depth > 0 {
+        path.edges.push(state.edges[step.edge].id.clone())
+        path.nodes.push(state.nodes[step.parent].id.clone())
+        i = step.parent
+    }
+    path.edges.reverse()
+    path.nodes.reverse()
+    path
+}
+
+priv fn emit_visit(state: Snapshot, walk: Walk, node: u64, mut budget: u64) -> Visit fails { Refusal } {
+    let .Some(step) = walk.marks[node] else { fail .InvalidRequest }
+    let items = step.depth * 2 + 1
+    if items > budget { fail .LimitExceeded }
+    budget -= items
+    Visit { distance: step.depth, node_id: state.nodes[node].id.clone(), path: path_for(state, walk, node) }
+}
+
+priv fn visits(state: Snapshot, walk: Walk, include_seeds: bool) -> Vec<Visit> fails { Refusal } {
+    let result: Vec<Visit> = []
+    let budget = PATH_ITEM_LIMIT
+    for node in walk.order {
+        if !include_seeds && walk.marks[node] is .Some(step) && step.depth == 0 { continue }
+        result.push(emit_visit(state, walk, node, mut budget)?)
+    }
+    result
+}
+
+priv fn check_depth(depth: u64) fails { Refusal } {
+    if depth > MAX_DEPTH { fail .LimitExceeded }
+}
+
+pub fn bfs(state: Snapshot, node_id: str, max_depth: u64, direction: Direction,
+    edge_kinds: Option<Vec<str>> = .None) -> Vec<Visit> fails { Refusal } {
+    let _ = validate(state)?
+    check_depth(max_depth)?
+    let index = index_graph(state, direction, edge_kinds)?
+    visits(state, breadth(index, [require_node(state, node_id)?], max_depth), true)?
+}
+
+pub fn dfs(state: Snapshot, node_id: str, max_depth: u64, direction: Direction,
+    edge_kinds: Option<Vec<str>> = .None) -> Vec<Visit> fails { Refusal } {
+    let _ = validate(state)?
+    check_depth(max_depth)?
+    let index = index_graph(state, direction, edge_kinds)?
+    visits(state, depth_first(index, require_node(state, node_id)?, max_depth, .None), true)?
+}
+
+pub fn k_hop_neighborhood(state: Snapshot, node_id: str, max_depth: u64, direction: Direction,
+    edge_kinds: Option<Vec<str>> = .None) -> Vec<Visit> fails { Refusal } {
+    bfs(state, node_id, max_depth, direction, edge_kinds)?
+}
+
+pub fn blast_radius(state: Snapshot, node_ids: Vec<str>, edge_kinds: Option<Vec<str>> = .None,
+    max_depth: u64 = MAX_DEPTH) -> Vec<Visit> fails { Refusal } {
+    let _ = validate(state)?
+    check_depth(max_depth)?
+    let index = index_graph(state, .Downstream, edge_kinds)?
+    visits(state, breadth(index, roots_for(state, node_ids)?, max_depth), false)?
+}
+
+pub fn upstream_lineage(state: Snapshot, node_ids: Vec<str>, edge_kinds: Option<Vec<str>> = .None,
+    max_depth: u64 = MAX_DEPTH) -> Lineage fails { Refusal } {
+    let _ = validate(state)?
+    check_depth(max_depth)?
+    let index = index_graph(state, .Upstream, edge_kinds)?
+    let walk = breadth(index, roots_for(state, node_ids)?, max_depth)
+    let result = Lineage { ancestors: [], roots: [] }
+    let budget = PATH_ITEM_LIMIT
+    for node in walk.order {
+        if walk.marks[node] is .Some(step) && step.depth != 0 {
+            result.ancestors.push(emit_visit(state, walk, node, mut budget)?)
+        }
+        if index.arcs[node].is_empty() {
+            result.roots.push(emit_visit(state, walk, node, mut budget)?)
+        }
+    }
+    result
+}
+
+priv fn graph_id(index: u64) -> graph.NodeId { graph.NodeId.from_u32(index.to_u32()) }
+
+priv fn projection(index: Index) -> graph.CsrDiGraph<(), ()> fails { Refusal } {
+    let edges: Vec<(graph.NodeId, graph.NodeId)> = []
+    for i in 0..index.arcs.len() {
+        for arc in index.arcs[i] { edges.push((graph_id(i), graph_id(arc.node))) }
+    }
+    graph.CsrDiGraph.from_edges(index.arcs.len(), edges) catch { _ => fail .LimitExceeded }
+}
+
+pub fn strongly_connected_components(state: Snapshot, edge_kinds: Option<Vec<str>> = .None
+    ) -> Vec<Vec<str>> fails { Refusal } {
+    let _ = validate(state)?
+    let parts = projection(index_graph(state, .Downstream, edge_kinds)?)?.tarjan_scc()
+    let groups: Vec<Vec<str>> = []
+    for i in 0..parts.len() {
+        let group: Vec<str> = []
+        for node in parts.component(i) { group.push(state.nodes[node.index()].id.clone()) }
+        group.sort()
+        groups.push(move group)
+    }
+    groups.sort_by { a, b => std.text.cmp(a[0], b[0]) }
+    groups
+}
+
+pub fn topological_sort(state: Snapshot, edge_kinds: Option<Vec<str>> = .None) -> Vec<str> fails { Refusal } {
+    let _ = validate(state)?
+    let index = index_graph(state, .Downstream, edge_kinds)?
+    let size = state.nodes.len()
+    let degrees: Vec<u64> = Vec.filled(size, 0)
+    for row in index.arcs {
+        for arc in row { degrees[arc.node] += 1 }
+    }
+    let ready: std.BinaryHeap<u64> = std.BinaryHeap.new()
+    for i in 0..size {
+        if degrees[i] == 0 { ready.push(size - i) }
+    }
+    let result: Vec<str> = []
+    while ready.pop() is .Some(key) {
+        let i = size - key
+        result.push(state.nodes[i].id.clone())
+        for arc in index.arcs[i] {
+            degrees[arc.node] -= 1
+            if degrees[arc.node] == 0 { ready.push(size - arc.node) }
+        }
+    }
+    if result.len() != size { fail .CycleDetected }
+    result
+}
+
+priv fn weight_of(edge: Edge) -> u64 { (edge.weight ?? 1).to_u64() }
+
+pub fn shortest_path(state: Snapshot, from: str, to: str, edge_kinds: Option<Vec<str>> = .None
+    ) -> Option<WeightedPath> fails { Refusal } {
+    let _ = validate(state)?
+    let start = require_node(state, from)?
+    let goal = require_node(state, to)?
+    let forward = index_graph(state, .Downstream, edge_kinds)?
+    let edges: Vec<(graph.NodeId, graph.NodeId, u64)> = []
+    for i in 0..forward.arcs.len() {
+        for arc in forward.arcs[i] { edges.push((graph_id(arc.node), graph_id(i), weight_of(state.edges[arc.edge]))) }
+    }
+    let reverse = graph.CsrDiGraph.from_weighted_edges(state.nodes.len(), edges) catch { _ => fail .LimitExceeded }
+    let distances = reverse.dijkstra_distances_u64(graph_id(goal)) catch { _ => fail .LimitExceeded }
+    let .Some(cost) = distances.distance(graph_id(start)) else { return .None }
+    let tight = Index { arcs: Vec.with_capacity(forward.arcs.len()) }
+    for i in 0..forward.arcs.len() {
+        let row: Vec<Arc> = []
+        if distances.distance(graph_id(i)) is .Some(current) {
+            for arc in forward.arcs[i] {
+                if distances.distance(graph_id(arc.node)) is .Some(next) && current == next + weight_of(state.edges[arc.edge]) {
+                    row.push(arc)
+                }
+            }
+        }
+        tight.arcs.push(move row)
+    }
+    let walk = depth_first(tight, start, state.nodes.len(), .Some(goal))
+    if walk.marks[goal].is_none() { fail .InvalidRequest }
+    .Some(WeightedPath { cost, path: path_for(state, walk, goal) })
+}

@@ -1,0 +1,124 @@
+namespace mayotray.sheet
+
+priv fn strings_match(s: str, at: u64, delimiter: str, insensitive: bool, mut work: u64) -> Option<u64> fails { Refusal } {
+    let pos = at
+    for c in delimiter.chars() {
+        charge(mut work, 1)?
+        if pos == s.len() { return .None }
+        let actual = std.text.decode_char(s, pos)
+        if actual.c != c && (!insensitive || std.text.lower_char(actual.c) != std.text.lower_char(c)) { return .None }
+        pos += actual.len
+    }
+    .Some(pos)
+}
+
+priv fn strings_part(name: str, args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { TextError, Refusal } {
+    let s = strings_read(args[0], mut work)?
+    let delimiter = strings_read(args[1], mut work)?
+    let instance = if args.len() > 2 { strings_number(args[2])?.floor() } else { 1.0 }
+    let insensitive = args.len() > 3 && strings_number(args[3])? != 0.0
+    let match_end = if args.len() > 4 { strings_number(args[4])? } else { 0.0 }
+    if instance == 0.0 || (match_end != 0.0 && match_end != 1.0) { return scalar_arg(.Error("#VALUE!")) }
+    if delimiter.len() > s.len() { return scalar_arg(.Error(if args.len() > 2 { "#VALUE!" } else { "#N/A" })) }
+    let before = name == "TEXTBEFORE"
+    let reverse = instance < 0.0
+    if delimiter.is_empty() {
+        return scalar_arg(.Text(if before == reverse { s } else { "" }))
+    }
+    let remaining = instance.abs()
+    let at: u64 = if reverse { s.len() } else { 0 }
+    for _ in 0..s.char_count() {
+        if strings_match(s, at, delimiter, insensitive, mut work)? is .Some(end) {
+            remaining -= 1.0
+            if remaining == 0.0 {
+                return scalar_arg(.Text(if before { s[0..at].clone() } else { s[end..].clone() }))
+            }
+        }
+        at = if reverse { std.text.char_start_before(s, at) } else { at + std.text.decode_char(s, at).len }
+    }
+    if match_end == 1.0 && instance.abs() == 1.0 {
+        return scalar_arg(.Text(if before != reverse { s } else { "" }))
+    }
+    if args.len() < 6 { return scalar_arg(.Error("#N/A")) }
+    let fallback = args[5]
+    if !fallback.ranged && fallback.values[0] is .Blank { return scalar_arg(.Text("")) }
+    if fallback.ranged {
+        reserve_elements(mut elements, fallback.values.len())?
+        charge(mut work, fallback.values.len())?
+    }
+    fallback.clone()
+}
+
+priv fn strings_delimiters(arg: Arg, column: bool, mut work: u64) -> Vec<str> fails { TextError, Refusal } {
+    charge(mut work, arg.values.len())?
+    let result: Vec<str> = []
+    for v in arg.values {
+        match v {
+            .Blank => {}
+            .Text(s) => {
+                if !s.is_empty() { result.push(text_input(v, mut work)?) }
+                else if column { fail TextError { code: "#VALUE!" } }
+            }
+            .Number(n) => result.push(strings_plain(n))
+            .Error(code) if !arg.ranged => fail TextError { code: code.clone() }
+            _ => fail TextError { code: "#VALUE!" }
+        }
+    }
+    result
+}
+
+priv fn strings_fields(s: str, delimiters: Vec<str>, ignore: bool, insensitive: bool, mut work: u64) -> Vec<str> fails { Refusal } {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    while !delimiters.is_empty() && at < s.len() {
+        let next = at
+        for delimiter in delimiters {
+            if strings_match(s, at, delimiter, insensitive, mut work)? is .Some(end) {
+                next = end
+                break
+            }
+        }
+        if next == at {
+            at += std.text.decode_char(s, at).len
+        } else {
+            if !ignore || at > start { out.push(s[start..at].clone()) }
+            start = next
+            at = next
+        }
+    }
+    if !ignore || start < s.len() { out.push(s[start..].clone()) }
+    out
+}
+
+priv fn strings_split(args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { TextError, Refusal } {
+    let s = strings_read(args[0], mut work)?
+    let columns = strings_delimiters(args[1], true, mut work)?
+    let rows: Vec<str> = if args.len() >= 3 { strings_delimiters(args[2], false, mut work)? } else { [] }
+    if columns.is_empty() && rows.is_empty() { return scalar_arg(.Error("#VALUE!")) }
+    let ignore = args.len() >= 4 && strings_bool(args[3])?
+    let insensitive = args.len() >= 5 && strings_number(args[4])? != 0.0
+    let pad: Value = if args.len() >= 6 && !args[5].ranged && !(args[5].values[0] is .Blank) {
+        args[5].values[0].clone()
+    } else { .Error("#N/A") }
+    let parts = strings_fields(s, rows, ignore, insensitive, mut work)?
+    let lines: Vec<Vec<str>> = []
+    let width: u64 = 0
+    for part in parts {
+        let fields = strings_fields(part, columns, ignore, insensitive, mut work)?
+        width = std.num.max(width, fields.len())
+        lines.push(move fields)
+    }
+    if width == 0 { return scalar_arg(.Error("#VALUE!")) }
+    let height = lines.len()
+    reserve_elements(mut elements, height * width)?
+    charge(mut work, height * width)?
+    let values = Vec.with_capacity<Value>(height * width)
+    let pad_cost: u64 = if pad is .Text(t) { t.char_count() } else { 0 }
+    for line in lines {
+        for field in line { values.push(.Text(field.clone())) }
+        charge(mut work, pad_cost * (width - line.len()))?
+        for _ in line.len()..width { values.push(pad.clone()) }
+    }
+    Arg { height, width, values, ranged: true }
+}

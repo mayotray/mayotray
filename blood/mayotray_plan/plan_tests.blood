@@ -1,0 +1,174 @@
+namespace mayotray.plan
+
+priv fn date(day: u8) -> mayotray.calendar.CivilDate {
+    mayotray.calendar.CivilDate { year: 2026, month: 3, day }
+}
+
+priv fn project() -> Snapshot fails { PlanError } {
+    init(Context { clock_ms: "0", seed: "0", time_zone: "UTC", tz_version: "2026e" }, Calendar {
+        start: date(6), holiday_sets: [mayotray.calendar.HolidaySet { id: "closed", dates: [date(9)] }]
+    })?
+}
+
+priv fn dependency(from: str, kind: str = "FS", lag: i32 = 0) -> Dependency {
+    Dependency { from: from.clone(), kind: kind.clone(), lag }
+}
+
+priv fn rule(kind: str, day: u8, hour: u8) -> Option<Constraint> {
+    .Some(Constraint { kind: kind.clone(), at: .Some(WorkDate { date: date(day), hour }) })
+}
+
+test "mixed precedence projects real business dates and both kinds of slack" {
+    let state = project()?
+    state.tasks = [
+        Task { id: "a", duration_days: 1 },
+        Task { id: "b", duration_hours: 4, dependencies: [dependency("a", "FS", -1)] },
+        Task { id: "c", duration_hours: 2, dependencies: [dependency("a", "SS", 3)] },
+        Task { id: "d", duration_hours: 1, dependencies: [dependency("b", "FF", 1), dependency("c", "SF", 2)] },
+        Task { id: "end", dependencies: [dependency("d")] }
+    ]
+    let result = schedule(state)?
+    assert result.makespan == 12
+    assert result.critical_tasks == ["a", "b", "d", "end"]
+    assert result.tasks[1].early_start.hour == 7
+    assert result.tasks[1].early_finish.ms == "1773144000000"
+    assert result.tasks[2].late_start.hour == 10
+    assert result.tasks[2].total_float == 7
+    assert result.tasks[2].free_float == 7
+    assert result.tasks[4].early_start == result.tasks[4].early_finish
+}
+
+test "hard starts and finishes, deadlines, early bounds and infeasible edits" {
+    let state = project()?
+    state.tasks = [
+        Task { id: "a", constraint: .Some(Constraint { kind: "ASAP" }), duration_hours: 2 },
+        Task { id: "b", constraint: rule("SNET", 10, 10), duration_hours: 1 },
+        Task { id: "c", constraint: rule("FNLT", 6, 15), duration_hours: 4 },
+        Task { id: "d", constraint: rule("MFO", 10, 17), duration_hours: 5 },
+        Task { id: "e", constraint: rule("MSO", 10, 10), duration_days: 1 }
+    ]
+    let out = schedule(state)?
+    assert out.makespan == 17
+    assert out.tasks[0].total_float == 15
+    assert out.tasks[1].early_start.hour == 9
+    assert out.tasks[2].late_start.hour == 2
+    assert out.tasks[3].early_start.hour == 11 && out.tasks[3].total_float == 0
+    assert out.tasks[4].early_start.hour == 9 && out.tasks[4].total_float == 0
+    state.tasks[2].dependencies = [dependency("b")]
+    assert (try schedule(state)) is .Err(.InfeasibleConstraint { task: "c" })
+    state.tasks[2].constraint = rule("MSO", 9, 11)
+    assert (try schedule(state)) is .Err(.InvalidDate)
+}
+
+test "canonical SCC witness is a closed directed path, including self loops" {
+    let state = project()?
+    state.tasks = [
+        Task { id: "a", dependencies: [dependency("b")] },
+        Task { id: "b", dependencies: [dependency("c")] },
+        Task { id: "c", dependencies: [dependency("a")] },
+        Task { id: "d", dependencies: [dependency("d")] }
+    ]
+    let .Err(.CycleDetected { witness: path }) = try schedule(state) else { assert false; return }
+    assert path == ["a", "c", "b", "a"]
+    state.tasks[0].dependencies = []
+    let .Err(.CycleDetected { witness: single }) = try schedule(state) else { assert false; return }
+    assert single == ["d", "d"]
+}
+
+test "actual finish changes duration and propagates forward and backward through sparse diffs" {
+    let state = project()?
+    state.tasks = [
+        Task { id: "a", duration_hours: 2 },
+        Task { id: "b", duration_hours: 4 },
+        Task { id: "release", dependencies: [dependency("a"), dependency("b")] }
+    ]
+    let done = Task {
+        id: "a", duration_hours: 2, progress: 100, actual_start: .Some(WorkDate { date: date(6), hour: 9 }),
+        actual_finish: .Some(WorkDate { date: date(10), hour: 10 })
+    }
+    let next = apply(state, "0", state.ctx, [.UpsertTask { task: done }])?
+    assert next.diff.changed_inputs == [change("task", "a")]
+    assert next.diff.recomputed_dependents == [change("task", "b"), change("task", "release"), change("project", "criticalPath")]
+    let delta = compare(state, next.state)?
+    assert delta.entered_critical == ["a"] && delta.left_critical == ["b"]
+    assert delta.makespan_delta == 5
+    assert delta.delayed_milestones == [Shift { id: "release", start_delta: 5, finish_delta: 5 }]
+    assert (try apply(next.state, "0", state.ctx, [])) is .Err(.Conflict { head_tx: "1" })
+    let reverted = transition(next.state, "1", state.ctx, state)?
+    assert reverted.state.tx == "2" && fork(reverted.state)? == state
+}
+
+test "resource sweep splits days, nets concurrent handoffs and ignores milestones" {
+    let state = project()?
+    state.resources = [Resource { id: "staff", capacity: 100 }]
+    let assignment = Assignment { resource: "staff", units: 60 }
+    state.tasks = [
+        Task { id: "a", assignments: [assignment.clone()], duration_hours: 10 },
+        Task { id: "b", assignments: [assignment.clone()], duration_hours: 2 },
+        Task { id: "c", assignments: [assignment.clone()], duration_days: 1, dependencies: [dependency("b")] },
+        Task { id: "d", assignments: [assignment.clone()] }
+    ]
+    let out = schedule(state)?
+    assert out.conflicts.len() == 2
+    assert out.conflicts[0].units == 120 && out.conflicts[0].start_ms == out.tasks[0].early_start.ms
+    assert out.conflicts[1].end_ms == out.tasks[0].early_finish.ms
+    assert out.conflicts[0].end_ms != out.conflicts[1].start_ms
+}
+
+test "bounds, referential integrity and invalid calendars fail closed" {
+    let state = project()?
+    state.tasks = [Task { id: "x", duration_days: 2049 }]
+    assert (try validate(state)) is .Err(.LimitExceeded)
+    state.tasks = [Task { id: "x", dependencies: [dependency("absent")] }]
+    assert (try validate(state)) is .Err(.InvalidDependency)
+    state.tasks = [Task { id: "x", assignments: [Assignment { resource: "absent", units: 1 }] }]
+    assert (try validate(state)) is .Err(.InvalidResource)
+    state.tasks = [Task { id: "x", progress: 101 }]
+    assert (try validate(state)) is .Err(.InvalidTask)
+    state.tasks = Vec.filled<Task>(TASK_LIMIT + 1, Task { id: "x" })
+    assert (try validate(state)) is .Err(.LimitExceeded)
+    state.tasks = []
+    state.calendar.workweek = []
+    assert (try validate(state)) is .Err(.InvalidCalendar)
+    state.calendar.workweek = [.Mo]
+    state.ctx.time_zone = "America/New_York"
+    assert (try validate(state)) is .Err(.InvalidZone)
+}
+
+test "working horizon and overload interval limits are inclusive" {
+    let state = project()?
+    state.resources = [Resource { id: "a", capacity: 1 }, Resource { id: "b", capacity: 1 }]
+    state.tasks = [Task {
+        id: "long", duration_days: 2048,
+        assignments: [Assignment { resource: "a", units: 2 }, Assignment { resource: "b", units: 2 }]
+    }]
+    assert schedule(state)?.conflicts.len() == CONFLICT_LIMIT
+    state.tasks.push(Task { id: "overlap", duration_hours: 1, assignments: [Assignment { resource: "a", units: 1 }] })
+    assert (try validate(state)) is .Err(.LimitExceeded)
+    state.tasks[1] = Task { id: "overlap", dependencies: [dependency("long", "FS", 1)] }
+    assert (try validate(state)) is .Err(.LimitExceeded)
+}
+
+test "calendar rolls a nonworking origin and uses a custom workweek and shift" {
+    let state = project()?
+    state.calendar.workweek = [.Mo, .Tu, .We, .Th, .Su]
+    state.calendar.start_hour = 7
+    state.calendar.hours_per_day = 6
+    state.tasks = [Task { id: "a", duration_days: 1, duration_hours: 1 }]
+    let out = schedule(state)?
+    assert out.makespan == 7
+    let first = mayotray.calendar.days_from_civil(date(8))? * 86400000 + 7 * 3600000
+    let last = mayotray.calendar.days_from_civil(date(10))? * 86400000 + 8 * 3600000
+    assert out.tasks[0].early_start.ms == "$first" && out.finish_ms == "$last"
+}
+
+test "strict wire checks and canonical state round trip" {
+    for bad in [
+        r#"{"op":"info","v":1,"unexpected":false}"#, r#"{"op":"info","v":1,"v":1}"#,
+        r#"{"op":"info","v":1,"\u0076":1}"#, r#"{"op":"info","v":-0}"#
+    ] { assert dispatch(bad) == refusal("InvalidRequest") }
+    assert dispatch(r#"{"op":"info","v":2}"#) == refusal("UnsupportedVersion")
+    let state = project()?
+    let text = std.json.encode(state)
+    assert dispatch("{\"op\":\"validate\",\"state\":$text,\"v\":1}") == success(Valid { tx: "0" })
+}

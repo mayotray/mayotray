@@ -1,0 +1,201 @@
+namespace mayotray.sheet
+
+priv fn arrays_error_rank(code: str) -> u8 {
+    match code {
+        "#NULL!" => 1
+        "#DIV/0!" => 2
+        "#VALUE!" => 3
+        "#REF!" => 4
+        "#NAME?" => 5
+        "#NUM!" => 6
+        "#N/A" => 7
+        _ => 8
+    }
+}
+
+priv fn arrays_precision(n: f64) -> f64 {
+    std.num.parse_f64(std.text.fmt_f64_sci(n, 14)) catch { std.Malformed { .. } => n }
+}
+
+priv fn arrays_compare(a: Value, b: Value, binary: bool, mut work: u64) -> Ordering fails { Refusal } {
+    charge(mut work, 1)?
+    if a is .Text(x) && b is .Text(y) { charge(mut work, x.len() + y.len())? }
+    if a is .Number(x) && b is .Number(y) {
+        let diff = (x - y).abs()
+        if diff < std.f64.EPSILON { return .Equal }
+        if !binary && diff <= x.abs().max(y.abs()) * 1e-14 {
+            let delta = arrays_precision(x) - arrays_precision(y)
+            if delta.abs() < std.f64.EPSILON { return .Equal }
+        }
+    }
+    if binary { return array_order(a, b, false) }
+    if a is .Error(x) && b is .Error(y) { return Ord.cmp(arrays_error_rank(x), arrays_error_rank(y)) }
+    if (a is .Blank && b is .Bool(false)) || (a is .Bool(false) && b is .Blank) { return .Equal }
+    value_cmp(a, b)
+}
+
+priv fn arrays_sort_compare(args: Vec<Arg>, descending: Vec<bool>, a: u64, b: u64, mut work: u64) -> Ordering fails { Refusal } {
+    for i in 0..descending.len() {
+        let key = 2 * i + 1
+        let stride = if args[key].height == 1 { 1 } else { args[key].width }
+        let left = a * stride
+        let right = b * stride
+        if args[key].values[left] is .Blank || args[key].values[right] is .Blank {
+            charge(mut work, 1)?
+            let ord = array_order(args[key].values[left], args[key].values[right], false)
+            if !(ord is .Equal) { return ord }
+        } else {
+            let ord = arrays_compare(args[key].values[left], args[key].values[right], false, mut work)?
+            if !(ord is .Equal) { return if descending[i] { ord.reverse() } else { ord } }
+        }
+    }
+    .Equal
+}
+
+priv fn arrays_sort(args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { ArraysError, Refusal } {
+    let rows = args[0].height
+    let descending: Vec<bool> = []
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i].closure.is_some() { return scalar_arg(.Error("#VALUE!")) }
+        if !args[i].ranged && args[i].values[0] is .Error(_) { return scalar_arg(args[i].values[0]) }
+        if args[i].height != rows && !(args[i].height == 1 && args[i].width == rows) {
+            return scalar_arg(.Error("#VALUE!"))
+        }
+        let direction = arrays_number(args, i + 1, 1.0)?.trunc()
+        if direction.abs() != 1.0 { return scalar_arg(.Error("#VALUE!")) }
+        descending.push(direction < 0.0)
+        i += 2
+    }
+    let indices = Vec.with_capacity<u64>(rows)
+    for row in 0..rows { indices.push(row) }
+    indices.sort_by { a, b => arrays_sort_compare(args, descending, a, b, mut work)? }?
+    let result = array_select(args[0], false, indices, mut work, mut elements)?
+    if !args[0].ranged && result.values[0] is .Blank { result.values[0] = .Number(0.0) }
+    result
+}
+
+priv fn arrays_lookup(args: Vec<Arg>, mut work: u64) -> Arg fails { Refusal } {
+    if args[0].values.len() != 1 { return scalar_arg(.Error("#VALUE!")) }
+    if !args[1].ranged {
+        if args[1].values[0] is .Error(_) { return scalar_arg(args[1].values[0]) }
+        return scalar_arg(.Error("#N/A"))
+    }
+    if args.len() == 3 && args[1].height > 1 && args[1].width > 1 { return scalar_arg(.Error("#ERROR!")) }
+    let columns = args[1].width > args[1].height
+    let lo: u64 = 0
+    let hi = if columns { args[1].width } else { args[1].height }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let i = table_offset(args[1], columns, mid, 0)
+        match arrays_compare(args[1].values[i], args[0].values[0], false, mut work)? {
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+            .Equal => {
+                lo = mid + 1
+                break
+            }
+        }
+    }
+    if lo == 0 { return scalar_arg(.Error("#N/A")) }
+    if args.len() == 3 {
+        if !args[2].ranged && args[2].values[0] is .Error(_) { return scalar_arg(args[2].values[0]) }
+        if args[2].height > 1 && args[2].width > 1 { return scalar_arg(.Error("#ERROR!")) }
+        if !args[2].ranged || lo > args[2].values.len() { return scalar_arg(.Error("#N/A")) }
+        return scalar_arg(args[2].values[lo - 1])
+    }
+    let last = if columns { args[1].height - 1 } else { args[1].width - 1 }
+    scalar_arg(args[1].values[table_offset(args[1], columns, lo - 1, last)])
+}
+
+priv fn arrays_binary_pos(keys: Vec<Value>, key: Value, mode: f64, reverse: bool, mut work: u64) -> Option<u64> fails { Refusal } {
+    let count = keys.len()
+    let lo: u64 = 0
+    let hi = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let pos = if reverse { count - mid - 1 } else { mid }
+        let order = arrays_compare(keys[pos], key, true, mut work)?
+        if order is .Less { lo = mid + 1 }
+        else if order is .Equal && mode == 1.0 && !reverse {
+            let first = mid
+            while first > 1 && arrays_compare(keys[first - 1], key, true, mut work)? is .Equal { first -= 1 }
+            return .Some(first)
+        } else { hi = mid }
+    }
+    if lo < count {
+        let pos = if reverse { count - lo - 1 } else { lo }
+        if mode == 1.0 || arrays_compare(keys[pos], key, true, mut work)? is .Equal { return .Some(pos) }
+    }
+    if lo == 0 || mode == 1.0 { return .None }
+    let pos = if reverse { count - lo } else { lo - 1 }
+    if mode == 0.0 && !(arrays_compare(keys[pos], key, false, mut work)? is .Equal) { return .None }
+    .Some(pos)
+}
+
+priv fn arrays_linear_pos(keys: Vec<Value>, key: Value, mode: f64, reverse: bool, mut work: u64) -> Option<u64> fails { Refusal } {
+    let pattern = if mode == 2.0 { table_pattern(key, mut work)? } else { [] }
+    let best: Option<u64> = .None
+    for step in 0..keys.len() {
+        let pos = if reverse { keys.len() - step - 1 } else { step }
+        if mode == 2.0 && key is .Text(_) {
+            charge(mut work, 1)?
+            if !(keys[pos] is .Text(_)) { continue }
+            if !pattern.is_empty() {
+                if table_wildcard(pattern, keys[pos], mut work)? { return .Some(pos) }
+                continue
+            }
+        }
+        let order = arrays_compare(keys[pos], key, false, mut work)?
+        if order is .Equal { return .Some(pos) }
+        if (mode == -1.0 && order is .Less) || (mode == 1.0 && order is .Greater) {
+            if best is .Some(previous) {
+                let cmp = arrays_compare(keys[previous], keys[pos], false, mut work)?
+                if (mode == -1.0 && cmp is .Less) || (mode == 1.0 && cmp is .Greater) {
+                    best = .Some(pos)
+                }
+            } else { best = .Some(pos) }
+        }
+    }
+    best
+}
+
+priv fn arrays_regex_pos(keys: Vec<Value>, key: Value, reverse: bool, mut work: u64) -> Arg fails { Refusal } {
+    let .Text(pattern) = key else { return scalar_arg(.Error("#N/A")) }
+    let compiled = strings_compile(pattern, mut work) catch {
+        TextError { code } => return scalar_arg(.Error(code))
+        _ => ?
+    }
+    for step in 0..keys.len() {
+        charge(mut work, 1)?
+        let pos = if reverse { keys.len() - step - 1 } else { step }
+        let text = match keys[pos] {
+            .Text(s) => s.clone()
+            .Number(n) => strings_plain(n)
+            .Bool(b) => if b { "true" } else { "false" }
+            _ => continue
+        }
+        if strings_scan(compiled, text, 0, mut work)?.is_some() { return scalar_arg(.Number((pos + 1).to_f64())) }
+    }
+    scalar_arg(.Error("#N/A"))
+}
+
+priv fn arrays_xmatch(args: Vec<Arg>, mut work: u64) -> Arg fails { ArraysError, Refusal } {
+    if args[0].values.len() != 1 { return scalar_arg(.Error("#VALUE!")) }
+    let mode = arrays_number(args, 2, 0.0)?.floor()
+    if mode < -1.0 || mode > 3.0 { return scalar_arg(.Error("#VALUE!")) }
+    let search = arrays_number(args, 3, 1.0)?.floor()
+    if search.abs() != 1.0 && search.abs() != 2.0 { return scalar_arg(.Error("#VALUE!")) }
+    if !args[1].ranged && args[1].values[0] is .Error(_) { return scalar_arg(args[1].values[0]) }
+    if !args[1].ranged || (args[1].height > 1 && args[1].width > 1) { return scalar_arg(.Error("#VALUE!")) }
+    let pos = if search.abs() == 2.0 {
+        if mode >= 2.0 { return scalar_arg(.Error("#VALUE!")) }
+        arrays_binary_pos(args[1].values, args[0].values[0], mode, search < 0.0, mut work)?
+    } else if mode == 3.0 {
+        return arrays_regex_pos(args[1].values, args[0].values[0], search < 0.0, mut work)?
+    } else {
+        arrays_linear_pos(args[1].values, args[0].values[0], mode, search < 0.0, mut work)?
+    }
+    let .Some(i) = pos else { return scalar_arg(.Error("#N/A")) }
+    scalar_arg(.Number((i + 1).to_f64()))
+}

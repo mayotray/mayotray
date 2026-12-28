@@ -1,0 +1,179 @@
+namespace mayotray.slides.pptx
+
+priv fn write_plain_text(mut out: std.bytes.Bytes, text: str) fails { PptxError } {
+    for line in text.split("\n") {
+        out.push_str("<a:p><a:r><a:t>")
+        write_xml_value(mut out, line, false)?
+        out.push_str("</a:t></a:r></a:p>")
+    }
+}
+
+priv fn write_runs(mut out: std.bytes.Bytes, mut writer: PptxWriter, state: mayotray.slides.Snapshot,
+    runs: Vec<mayotray.slides.Run>, align: mayotray.slides.Align, id: str) fails { PptxError } {
+    let alignment = match align { .Left => "l", .Center => "ctr", .Right => "r" }
+    let paragraph = "<a:p><a:pPr algn=\"$alignment\"><a:buNone/></a:pPr>"
+    out.push_str(paragraph)
+    for run in runs {
+        let size = export_style(mut writer, state, run.size, .Size, id)?
+        let emu = std.num.parse_u64(size) catch { _ => fail .InvalidPresentation }
+        let points = (emu + 63) / 127
+        if points < 100 {
+            report_export_loss(mut writer, "FontSize", id, "Raised text size to the PowerPoint minimum of one point")?
+            points = 100
+        } else if points * 127 != emu {
+            report_export_loss(mut writer, "FontSize", id, "Rounded text size to a hundredth of a point")?
+        }
+        let props = std.bytes.Bytes.new()
+        props.push_str("<a:rPr sz=\"$points\" b=\"${run.bold}\" i=\"${run.italic}\">")
+        write_fill(mut props, export_style(mut writer, state, run.color, .Color, id)?)?
+        props.push_str("<a:latin typeface=\"")
+        write_xml_value(mut props, export_style(mut writer, state, run.font, .Font, id)?, true)?
+        props.push_str("\"/></a:rPr>")
+        let first = true
+        for line in run.text.split("\n") {
+            if !first { out.push_str("</a:p>$paragraph") }
+            first = false
+            if out.len() > WRITE_PART_LIMIT { fail .LimitExceeded }
+            if line.is_empty() { continue }
+            out.push_str("<a:r>")
+            out.push_bytes(props)
+            out.push_str("<a:t>")
+            write_xml_value(mut out, line, false)?
+            out.push_str("</a:t></a:r>")
+        }
+    }
+    out.push_str("</a:p>")
+}
+
+priv fn write_paint(mut out: std.bytes.Bytes, mut writer: PptxWriter, state: mayotray.slides.Snapshot,
+    shape: mayotray.slides.Shape, paint: mayotray.slides.Paint, id: str) fails { PptxError } {
+    let preset = match shape {
+        .Rect => "rect"
+        .RoundRect => "roundRect"
+        .Ellipse => "ellipse"
+        .Line => "line"
+        .Arrow => "rightArrow"
+    }
+    out.push_str("<a:prstGeom prst=\"$preset\"><a:avLst/></a:prstGeom>")
+    write_fill(mut out, export_style(mut writer, state, paint.fill, .Color, id)?)?
+    let width = paint.stroke_width
+    if width > 20116800 {
+        report_export_loss(mut writer, "StrokeWidth", id, "Clamped shape outline to the PowerPoint maximum")?
+        width = 20116800
+    }
+    out.push_str("<a:ln w=\"$width\">")
+    if width == 0 { out.push_str("<a:noFill/>") }
+    else { write_fill(mut out, export_style(mut writer, state, paint.stroke, .Color, id)?)? }
+    out.push_str("</a:ln>")
+}
+
+priv fn write_table(mut out: std.bytes.Bytes, rows: Vec<Vec<mayotray.link.Scalar>>, box: mayotray.slides.Bounds) fails { PptxError } {
+    if rows.is_empty() || rows[0].is_empty() { fail .InvalidPresentation }
+    let columns = rows[0].len().to_i64()
+    let count = rows.len().to_i64()
+    out.push_str("<a:graphicData uri=\"$WRITE_DML/table\"><a:tbl><a:tblPr/><a:tblGrid>")
+    for i in 0..rows[0].len() {
+        let index = i.to_i64()
+        let width = (index + 1) * box.width / columns - index * box.width / columns
+        out.push_str("<a:gridCol w=\"$width\"/>")
+    }
+    out.push_str("</a:tblGrid>")
+    for i in 0..rows.len() {
+        let index = i.to_i64()
+        let height = (index + 1) * box.height / count - index * box.height / count
+        out.push_str("<a:tr h=\"$height\">")
+        for cell in rows[i] {
+            out.push_str("<a:tc><a:txBody><a:bodyPr/>")
+            write_plain_text(mut out, mayotray.slides.scalar_text(cell))?
+            out.push_str("</a:txBody><a:tcPr/></a:tc>")
+        }
+        out.push_str("</a:tr>")
+    }
+    out.push_str("</a:tbl></a:graphicData>")
+}
+
+priv fn write_placeholder(layout: mayotray.slides.Layout, key: str) -> str {
+    if !key.is_empty() {
+        for i in 0..layout.placeholders.len() {
+            if layout.placeholders[i].id == key { return "<p:ph idx=\"${i + 1}\"/>" }
+        }
+    }
+    ""
+}
+
+priv fn write_slide(mut writer: PptxWriter, state: mayotray.slides.Snapshot, deck: mayotray.slides.Deck, index: u64) fails { PptxError } {
+    let slide = state.slides[index]
+    let n = index + 1
+    let rels = WRITE_RELS
+    let layout: u64 = 0
+    for i in 0..deck.layouts.len() {
+        if deck.layouts[i].id.is_empty() || deck.layouts[i].id == slide.layout_id {
+            layout = i + 1
+            break
+        }
+    }
+    if layout == 0 { fail .InvalidPresentation }
+    write_relationship(mut rels, 1, "slideLayout", "../slideLayouts/slideLayout$layout.xml")
+    if !slide.notes.is_empty() {
+        write_notes(mut writer, slide.notes, n)?
+        write_relationship(mut rels, 2, "notesSlide", "../notesSlides/notesSlide$n.xml")
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("<p:sld $WRITE_NAMESPACES")
+    if slide.hidden { out.push_str(" show=\"0\"") }
+    out.push_str("><p:cSld name=\"${slide.id}\">")
+    if !slide.background.is_empty() {
+        write_background(mut out, export_style(mut writer, state, slide.background, .Color, slide.id)?)?
+    }
+    out.push_str(WRITE_TREE)
+    for i in 0..slide.elements.len() {
+        let element = slide.elements[i]
+        let box = export_bounds(mut writer, mayotray.slides.geometry(state, slide, element), element.id)?
+        let ph = write_placeholder(deck.layouts[layout - 1], element.placeholder)
+        if ph.is_empty() && !element.placeholder.is_empty() {
+            report_export_loss(mut writer, "MissingPlaceholder", element.id, "Used explicit bounds for unresolved placeholder ${element.placeholder}")?
+        }
+        let nv = "<p:cNvPr id=\"${i + 2}\" name=\"${element.id}\"/>"
+        if element.content is .Table { .. } || element.content is .ChartSpec { .. } {
+            out.push_str("<p:graphicFrame><p:nvGraphicFramePr>$nv<p:cNvGraphicFramePr/><p:nvPr>$ph</p:nvPr></p:nvGraphicFramePr>")
+            write_transform(mut out, "p:xfrm", box)
+            out.push_str("<a:graphic>")
+            if element.content is .Table { rows } {
+                write_table(mut out, rows, box)?
+            } else if element.content is .ChartSpec { plot, series } {
+                write_chart(mut writer, plot, series, element.id)?
+                write_relationship(mut rels, i + 3, "chart", "../charts/chart${writer.charts}.xml")
+                out.push_str("<a:graphicData uri=\"$WRITE_DML/chart\"><c:chart xmlns:c=\"$WRITE_DML/chart\" r:id=\"rId${i + 3}\"/></a:graphicData>")
+            }
+            out.push_str("</a:graphic></p:graphicFrame>")
+        } else {
+            let nv_shape = if element.content is .Shape { .. } { "<p:cNvSpPr/>" } else { "<p:cNvSpPr txBox=\"1\"/>" }
+            out.push_str("<p:sp><p:nvSpPr>$nv$nv_shape<p:nvPr>$ph</p:nvPr></p:nvSpPr><p:spPr>")
+            write_transform(mut out, "a:xfrm", box)
+            if element.content is .Shape { paint, shape } {
+                write_paint(mut out, mut writer, state, shape, paint, element.id)?
+                out.push_str("</p:spPr>")
+            } else {
+                out.push_str("<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/></p:spPr>")
+                out.push_str("<p:txBody><a:bodyPr lIns=\"0\" tIns=\"0\" rIns=\"0\" bIns=\"0\"/>")
+                match element.content {
+                    .TextBox { runs, text_align } => write_runs(mut out, mut writer, state, runs, text_align, element.id)?
+                    .AssetSlot { slot_key } | .LinkSlot { slot_key } => {
+                        if element.content is .AssetSlot { .. } {
+                            report_export_loss(mut writer, "AssetSlot", element.id, "Wrote the asset URI as text; no image bytes were supplied")?
+                        }
+                        let .Some(value) = mayotray.slides.slot_value(state, slot_key) else { fail .InvalidPresentation }
+                        write_plain_text(mut out, mayotray.slides.scalar_text(value))?
+                    }
+                    _ => fail .InvalidPresentation
+                }
+                out.push_str("</p:txBody>")
+            }
+            out.push_str("</p:sp>")
+        }
+        if out.len() > WRITE_PART_LIMIT { fail .LimitExceeded }
+    }
+    out.push_str("</p:spTree></p:cSld></p:sld>")
+    write_part(mut writer, "ppt/slides/slide$n.xml", out, "$WRITE_PML.slide+xml")?
+    write_part(mut writer, "ppt/slides/_rels/slide$n.xml.rels", "$rels</Relationships>", "")?
+}

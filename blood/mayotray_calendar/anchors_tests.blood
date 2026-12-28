@@ -1,0 +1,71 @@
+namespace mayotray.calendar
+
+test "calendar gap shifting uses the actual offset delta and keeps nominal recurrence ids" {
+    let data = tz_test_footer('2', "CST6CDT,M3.2.0,M11.1.0")?
+    let id = "America/Chicago"
+    let wall = query_local(2027, 3, 14, 2, 30)
+    let event = query_event("boiler", query_local(2027, 3, 13, 2, 30), .Some("FREQ=DAILY;COUNT=2"), id)
+    event.gap = .Shift
+    event.policy = .Reject
+    event.rdates = [wall]
+    let state = query_state([event], [.RegisterZone { zone: ZoneRecord { id: id.clone(), source: .Tzif { bytes: data } } }])?
+    let zone = resolve_zone(state, id)?
+    let start = local_millis(query_local(2027, 3, 14, 8, 30))?
+    let instances = expand(state, start, start + DAY_MS)?
+    assert instances.len() == 1 && instances[0].recurrence_id == wall
+    assert instances[0].start_ms == start && local_at(zone, start)? == query_local(2027, 3, 14, 3, 30)
+    assert trace(state, "boiler", wall)?.reason == "shifted"
+    let completed = local_millis(query_local(2027, 3, 11, 8, 30))?
+    assert schedule_next_after_completion(zone, completed, 3)? == start
+    assert (try schedule_next_after_completion(zone, completed, 3, .First, .Skip)) is .Err(.NonexistentLocalTime)
+    assert (try schedule_next_after_completion(zone, completed, 0)) is .Err(.InvalidRequest)
+    let partial = timezone(.Tzif { bytes: tz_test_footer('2', "CST6CDT5:30,M3.2.0,M11.1.0")? })?
+    let missing = query_local(2027, 3, 14, 2, 10)
+    missing.millisecond = 345
+    let shifted = local_at(partial, resolve_scheduled(partial, missing, .First, .Shift)?)?
+    assert shifted.hour == 2 && shifted.minute == 40 && shifted.millisecond == 345
+}
+
+test "calendar solar days drive availability, exclusions, overrides and trace across midnight" {
+    let eve = query_local(2027, 5, 17, 18)
+    let absent = query_local(2027, 5, 18, 18)
+    let event = query_event("porch", eve, .Some("FREQ=DAILY;COUNT=3"), "+02:00")
+    event.solar = .Some(Solar {
+        at: "sunset", lat: "69.6492", lon: "18.9553", offset_minutes: 30, duration_minutes: .Some(5)
+    })
+    let state = query_state([event.clone()])?
+    let start = 1810592373000i64 + 1800000
+    let intervals = expand(state, start + 1, start + DAY_MS)?
+    assert intervals.len() == 1 && intervals[0].recurrence_id == eve
+    assert intervals[0].start_ms == start && intervals[0].end_ms == start + 300000
+    assert free_busy(state, ["work"], start - 1, start + DAY_MS, 0)?.busy ==
+        [Interval { start_ms: start, end_ms: start + 300000 }]
+    assert trace(state, "porch", absent)?.reason == "noSolarEvent"
+    assert trace(state, "porch", eve)?.solar.get()?.instant_ms == .Some("1810592373000")
+    event.exdates = [eve]
+    event.overrides = [Override {
+        recurrence_id: absent, replacement: .Some(Replacement { start: eve, duration_ms: TEST_HOUR_MS })
+    }]
+    let moved = query_state([event])?
+    assert trace(moved, "porch", eve)?.reason == "excluded"
+    assert trace(moved, "porch", absent)?.reason == "override"
+    let items = expand(moved, start - DAY_MS, start + DAY_MS)?
+    assert items.len() == 1 && items[0].recurrence_id == absent
+    assert items[0].start_ms == local_millis(eve)? - 2 * TEST_HOUR_MS
+}
+
+test "calendar rejects invalid solar coordinates and ranges on admission" {
+    let event = query_event("porch", query_local(2027, 5, 17))
+    let state = query_state([])?
+    for lat in ["", "1.", "-.1", "00.5", "1e1", "+4", "-90.1", "1.1234567", "NaN", "1.5.3"] {
+        event.solar = .Some(Solar { at: "sunset", lat: lat.clone(), lon: "0" })
+        assert (try validate_event(state, event)) is .Err(.InvalidEvent)
+    }
+    event.solar = .Some(Solar { at: "sunset", lat: "0", lon: "0", duration_minutes: .Some(0) })
+    assert (try validate_event(state, event)) is .Err(.InvalidEvent)
+    event.solar = .Some(Solar { at: "sunset", lat: "0", lon: "0", offset_minutes: -721 })
+    assert (try validate_event(state, event)) is .Err(.InvalidEvent)
+    event.solar = .None
+    event.state = .Some(StateAssertion { set: [] })
+    assert (try validate_event(state, event)) is .Err(.InvalidEvent)
+}

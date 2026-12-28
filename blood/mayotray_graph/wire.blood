@@ -1,0 +1,192 @@
+namespace mayotray.graph
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireState {
+    constraints: Vec<EdgeConstraint>
+    ctx: Context
+    edges: Vec<Edge>
+    engine: str
+    nodes: Vec<Node>
+    schema: u32
+    tx: str
+}
+
+@derive(std.Json)
+priv struct WireMutation { diff: MutationDiff, state: WireState }
+
+@derive(std.Json)
+priv struct Genesis { state: WireState }
+
+@derive(std.Json)
+priv struct Valid { tx: str }
+
+@derive(Copy, std.Json)
+priv struct Success<T> { ok: bool, v: u32, value: T }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Details {
+    @std.Json(omit_empty) head_tx: Option<str> = .None
+    @std.Json(omit_empty) id: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct Failure { code: str, details: Details, ok: bool, v: u32 }
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
+priv enum Request {
+    Info { v: u32 }
+    Init { v: u32, ctx: Context }
+    Validate { v: u32, state: WireState }
+    Fork { v: u32, state: WireState }
+    Apply { v: u32, state: WireState, base_tx: str, ctx: Context, edits: Vec<Edit> }
+    Transition { v: u32, state: WireState, base_tx: str, ctx: Context, target: WireState }
+    Bfs { v: u32, state: WireState, node_id: str, max_depth: u64, direction: Direction, edge_kinds: Option<Vec<str>> }
+    Dfs { v: u32, state: WireState, node_id: str, max_depth: u64, direction: Direction, edge_kinds: Option<Vec<str>> }
+    KHopNeighborhood { v: u32, state: WireState, node_id: str, max_depth: u64, direction: Direction, edge_kinds: Option<Vec<str>> }
+    TopologicalSort { v: u32, state: WireState, edge_kinds: Option<Vec<str>> }
+    StronglyConnectedComponents { v: u32, state: WireState, edge_kinds: Option<Vec<str>> }
+    ShortestPath { v: u32, state: WireState, from: str, to: str, edge_kinds: Option<Vec<str>> }
+    BlastRadius { v: u32, state: WireState, node_ids: Vec<str>, edge_kinds: Option<Vec<str>>, max_depth: Option<u64> }
+    UpstreamLineage { v: u32, state: WireState, node_ids: Vec<str>, edge_kinds: Option<Vec<str>>, max_depth: Option<u64> }
+}
+
+priv fn unsigned(text: str) -> u64 fails { Refusal } {
+    let n = std.num.parse_u64(text) catch { _ => fail .InvalidRequest }
+    if "$n" != text { fail .InvalidRequest }
+    n
+}
+
+priv fn to_wire(move state: Snapshot) -> WireState {
+    let tx = "${state.tx}"
+    WireState { constraints: state.constraints, ctx: state.ctx, edges: state.edges, engine: state.engine,
+        nodes: state.nodes, schema: state.schema, tx }
+}
+
+priv fn from_wire(move wire: WireState) -> Snapshot fails { Refusal } {
+    let tx = unsigned(wire.tx)?
+    Snapshot { constraints: wire.constraints, ctx: wire.ctx, edges: wire.edges, engine: wire.engine,
+        nodes: wire.nodes, schema: wire.schema, tx }
+}
+
+priv fn encoded_len<T: std.Json>(item: T) -> u64 {
+    let empty: [u8; 0] = []
+    let size: u64 = 0
+    std.Json.to_json(item, mut empty, mut size)
+    size
+}
+
+priv fn item_sizes<T: std.Json>(items: Vec<T>) -> u64 {
+    let size = if items.is_empty() { 0 } else { items.len() - 1 }
+    for item in items {
+        size += encoded_len(item)
+        if size > SNAPSHOT_LIMIT { break }
+    }
+    size
+}
+
+priv fn snapshot_size(state: Snapshot) -> u64 {
+    let header = WireState {
+        constraints: [], ctx: state.ctx.clone(), edges: [], engine: state.engine.clone(), nodes: [],
+        schema: state.schema, tx: "${state.tx}"
+    }
+    encoded_len(header) + item_sizes(state.nodes) + item_sizes(state.edges) + item_sizes(state.constraints)
+}
+
+priv fn info() -> mayotray.abi.Info {
+    mayotray.abi.Info {
+        kit: "mayotray.graph", schema: SCHEMA, capabilities: [
+            "apply", "bfs", "blastRadius", "dfs", "fork", "init", "kHopNeighborhood", "shortestPath",
+            "stronglyConnectedComponents", "topologicalSort", "transition", "upstreamLineage", "validate"
+        ]
+    }
+}
+
+priv fn reply<T: std.Json>(move value: T) -> str {
+    std.json.encode(Success { ok: true, v: mayotray.abi.VERSION, value })
+}
+
+priv fn mutation_reply(move mutation: Mutation) -> str {
+    reply(WireMutation { diff: mutation.diff, state: to_wire(move mutation.state) })
+}
+
+priv fn route(move request: Request) -> str fails { Refusal } {
+    match move request {
+        .Info { .. } => reply(info())
+        .Init { ctx, .. } => reply(Genesis { state: to_wire(init(ctx)?) })
+        .Fork { state, .. } => reply(Genesis { state: to_wire(fork(from_wire(move state)?)?) })
+        .Validate { state, .. } => {
+            let tx = validate(from_wire(move state)?)?
+            reply(Valid { tx: "$tx" })
+        }
+        .Apply { state, base_tx, ctx, edits, .. } =>
+            mutation_reply(apply(from_wire(move state)?, unsigned(base_tx)?, ctx, move edits)?)
+        .Transition { state, base_tx, ctx, target, .. } =>
+            mutation_reply(transition(from_wire(move state)?, unsigned(base_tx)?, ctx, from_wire(move target)?)?)
+        .Bfs { state, node_id, max_depth, direction, edge_kinds, .. } =>
+            reply(bfs(from_wire(move state)?, node_id, max_depth, direction, edge_kinds)?)
+        .Dfs { state, node_id, max_depth, direction, edge_kinds, .. } =>
+            reply(dfs(from_wire(move state)?, node_id, max_depth, direction, edge_kinds)?)
+        .KHopNeighborhood { state, node_id, max_depth, direction, edge_kinds, .. } =>
+            reply(k_hop_neighborhood(from_wire(move state)?, node_id, max_depth, direction, edge_kinds)?)
+        .TopologicalSort { state, edge_kinds, .. } =>
+            reply(topological_sort(from_wire(move state)?, edge_kinds)?)
+        .StronglyConnectedComponents { state, edge_kinds, .. } =>
+            reply(strongly_connected_components(from_wire(move state)?, edge_kinds)?)
+        .ShortestPath { state, from, to, edge_kinds, .. } =>
+            reply(shortest_path(from_wire(move state)?, from, to, edge_kinds)?)
+        .BlastRadius { state, node_ids, edge_kinds, max_depth, .. } =>
+            reply(blast_radius(from_wire(move state)?, node_ids, edge_kinds, max_depth ?? MAX_DEPTH)?)
+        .UpstreamLineage { state, node_ids, edge_kinds, max_depth, .. } =>
+            reply(upstream_lineage(from_wire(move state)?, node_ids, edge_kinds, max_depth ?? MAX_DEPTH)?)
+    }
+}
+
+priv fn array_limit(key: str, _depth: u64) -> u64 {
+    match key {
+        "nodes" | "nodeIds" => MAX_NODES
+        "edits" => MAX_EDITS
+        "edges" => MAX_EDGES
+        "properties" => MAX_PROPERTIES
+        "constraints" | "edgeKinds" | "sourceKinds" | "targetKinds" => MAX_KINDS
+        _ => MAX_EDGES
+    }
+}
+
+priv fn handle(input: [u8]) -> str fails { Refusal, std.json.Bad } {
+    mayotray.abi.preflight(input, mayotray.abi.Limits {
+        depth: .Containers, max_string: MAX_TEXT_BYTES, numbers: .Signed {},
+        array_limit
+    }) catch {
+        mayotray.abi.FrameError.LimitExceeded { .. } => fail .LimitExceeded
+        _ => fail .InvalidRequest
+    }
+    if std.json.Cursor.new(input).field("v")?.as_u64()? != mayotray.abi.VERSION.to_u64() { fail .UnsupportedVersion }
+    route(std.json.decode_bytes<Request>(input)?)?
+}
+
+priv fn refusal(code: str, move details: Details = Details {}) -> str {
+    std.json.encode(Failure { code: code.clone(), details, ok: false, v: mayotray.abi.VERSION })
+}
+
+pub fn dispatch(input: [u8]) -> str {
+    let frame = handle(input) catch {
+        std.json.Bad { .. } | Refusal.InvalidRequest => refusal("InvalidRequest")
+        Refusal.InvalidContext => refusal("InvalidContext")
+        Refusal.UnsupportedVersion => refusal("UnsupportedVersion")
+        Refusal.EngineMismatch => refusal("EngineMismatch")
+        Refusal.Conflict { head_tx } => refusal("Conflict", head_tx: .Some("$head_tx"))
+        Refusal.UnknownNode { id } => refusal("UnknownNode", id: .Some(id))
+        Refusal.DuplicateNode { id } => refusal("DuplicateNode", id: .Some(id))
+        Refusal.UnknownEdge { id } => refusal("UnknownEdge", id: .Some(id))
+        Refusal.DuplicateEdge { id } => refusal("DuplicateEdge", id: .Some(id))
+        Refusal.ConstraintViolation { id } => refusal("ConstraintViolation", id: .Some(id))
+        Refusal.CycleDetected => refusal("CycleDetected")
+        Refusal.NegativeWeight { id } => refusal("NegativeWeight", id: .Some(id))
+        Refusal.LimitExceeded => refusal("LimitExceeded")
+    }
+    if frame.len() > mayotray.abi.FRAME_LIMIT { return refusal("LimitExceeded") }
+    frame
+}

@@ -1,0 +1,171 @@
+namespace mayotray.slides.pptx
+
+priv fn child_names(name: str) -> str {
+    match name {
+        "p:presentation" => "p:sldMasterIdLst p:notesMasterIdLst p:sldIdLst p:sldSz p:notesSz p:defaultTextStyle"
+        "p:sldMasterIdLst" => "p:sldMasterId"
+        "p:notesMasterIdLst" => "p:notesMasterId"
+        "p:sldIdLst" => "p:sldId"
+        "p:sldLayoutIdLst" => "p:sldLayoutId"
+        "p:sld" | "p:notes" | "p:sldLayout" => "p:cSld p:clrMapOvr p:extLst"
+        "p:sldMaster" => "p:cSld p:clrMap p:sldLayoutIdLst p:txStyles p:extLst"
+        "p:notesMaster" => "p:cSld p:clrMap p:notesStyle p:extLst"
+        "p:cSld" => "p:bg p:spTree p:extLst"
+        "p:clrMapOvr" => "a:masterClrMapping"
+        "p:extLst" => "p:ext"
+        "p:ext" => "p14:creationId"
+        "p:bg" => "p:bgPr p:bgRef"
+        "p:bgPr" => "a:solidFill a:effectLst"
+        "p:spTree" => "p:nvGrpSpPr p:grpSpPr p:sp p:cxnSp p:graphicFrame"
+        "p:nvGrpSpPr" => "p:cNvPr p:cNvGrpSpPr p:nvPr"
+        "p:grpSpPr" => "a:xfrm"
+        "p:sp" => "p:nvSpPr p:spPr p:style p:txBody"
+        "p:cxnSp" => "p:nvCxnSpPr p:spPr p:style"
+        "p:nvSpPr" => "p:cNvPr p:cNvSpPr p:nvPr"
+        "p:nvCxnSpPr" => "p:cNvPr p:cNvCxnSpPr p:nvPr"
+        "p:cNvSpPr" => "a:spLocks"
+        "p:cNvCxnSpPr" => "a:cxnSpLocks"
+        "p:nvPr" => "p:ph"
+        "p:spPr" => "a:xfrm a:prstGeom a:solidFill a:noFill a:ln a:effectLst"
+        "p:xfrm" | "a:xfrm" => "a:off a:ext a:chOff a:chExt"
+        "a:prstGeom" => "a:avLst"
+        "p:style" => "a:lnRef a:fillRef a:effectRef a:fontRef"
+        "a:ln" => "a:solidFill a:noFill a:headEnd a:tailEnd"
+        "p:bgRef" | "a:solidFill" | "a:lnRef" | "a:fillRef" | "a:effectRef" | "a:fontRef" => "a:srgbClr a:schemeClr a:sysClr a:prstClr"
+        "p:graphicFrame" => "p:nvGraphicFramePr p:xfrm a:graphic"
+        "p:nvGraphicFramePr" => "p:cNvPr p:cNvGraphicFramePr p:nvPr"
+        "p:cNvGraphicFramePr" => "a:graphicFrameLocks"
+        "a:graphic" => "a:graphicData"
+        "a:graphicData" => "a:tbl"
+        "a:tbl" => "a:tblPr a:tblGrid a:tr"
+        "a:tblPr" => "a:tableStyleId"
+        "a:tblGrid" => "a:gridCol"
+        "a:tr" => "a:tc"
+        "a:tc" => "a:txBody a:tcPr"
+        "p:txBody" | "a:txBody" => "a:bodyPr a:lstStyle a:p"
+        "a:bodyPr" => "a:spAutoFit a:noAutofit a:normAutofit"
+        "a:p" => "a:pPr a:r a:br a:endParaRPr"
+        "a:pPr" => "a:buNone a:defRPr"
+        "a:r" => "a:rPr a:t"
+        "a:br" => "a:rPr"
+        "a:rPr" | "a:defRPr" | "a:endParaRPr" => "a:solidFill a:latin"
+        _ => ""
+    }
+}
+
+priv fn attr_names(name: str) -> str {
+    match name {
+        "p:presentation" => "saveSubsetFonts autoCompressPictures"
+        "p:sldMasterId" | "p:sldId" | "p:sldLayoutId" | "p:notesMasterId" => "id r:id"
+        "p:sldSz" | "p:notesSz" => "cx cy type"
+        "p:sld" => "show"
+        "p:sldLayout" => "type preserve matchingName"
+        "p:sldMaster" | "p:notesMaster" => "preserve"
+        "p:cSld" => "name"
+        "p:clrMap" => "bg1 bg2 tx1 tx2 accent1 accent2 accent3 accent4 accent5 accent6 hlink folHlink"
+        "p:ext" => "uri"
+        "p14:creationId" => "val"
+        "p:cNvPr" => "id name"
+        "p:cNvSpPr" => "txBox"
+        "a:spLocks" | "a:graphicFrameLocks" | "a:cxnSpLocks" => "noGrp noChangeAspect noRot"
+        "p:ph" => "type idx sz orient"
+        "a:off" | "a:chOff" => "x y"
+        "a:ext" | "a:chExt" => "cx cy"
+        "a:prstGeom" => "prst"
+        "a:ln" => "w"
+        "a:headEnd" | "a:tailEnd" => "type"
+        "p:bgRef" | "a:lnRef" | "a:fillRef" | "a:effectRef" | "a:fontRef" => "idx"
+        "a:srgbClr" | "a:schemeClr" | "a:sysClr" | "a:prstClr" => "val lastClr"
+        "a:graphicData" => "uri"
+        "a:tblPr" => "firstRow bandRow firstCol lastRow lastCol bandCol"
+        "a:gridCol" => "w"
+        "a:tr" => "h"
+        "a:bodyPr" => "wrap rtlCol anchor"
+        "a:pPr" => "algn"
+        "a:rPr" | "a:defRPr" | "a:endParaRPr" => "b i sz lang dirty smtClean"
+        "a:latin" => "typeface"
+        "a:t" => "xml:space"
+        _ => ""
+    }
+}
+
+priv fn member(list: str, value: str) -> bool {
+    " $list ".contains(" $value ")
+}
+
+priv fn check_fields(doc: mayotray.ooxml.Document, i: u64, mut ids: Set<u64>) fails { PptxError } {
+    let node = doc.nodes[i]
+    match node.name {
+        "p:cNvPr" => {
+            let id = std.num.parse_u64(required(doc, i, "id")?) catch { _ => fail .InvalidPresentation }
+            if id > 4294967295 || !ids.insert(id) { fail .InvalidPresentation }
+        }
+        "a:off" | "a:chOff" => {
+            let _ = numeric(doc, i, "x")?
+            let _ = numeric(doc, i, "y")?
+        }
+        "a:ext" | "a:chExt" | "p:sldSz" | "p:notesSz" => {
+            if numeric(doc, i, "cx")? < 0 || numeric(doc, i, "cy")? < 0 { fail .InvalidPresentation }
+        }
+        "a:gridCol" => if numeric(doc, i, "w")? <= 0 { fail .InvalidPresentation }
+        "a:tr" => if numeric(doc, i, "h")? <= 0 { fail .InvalidPresentation }
+        "a:srgbClr" => { let _ = rgb(required(doc, i, "val")?)? }
+        "a:rPr" | "a:endParaRPr" | "a:defRPr" => {
+            let _ = flag(doc, i, "b", false)?
+            let _ = flag(doc, i, "i", false)?
+            if node.attrs.contains("sz") {
+                let size = numeric(doc, i, "sz")?
+                if size < 1 || size > 78740 { fail .InvalidPresentation }
+            }
+        }
+        "a:tblPr" | "a:spLocks" | "a:cxnSpLocks" | "a:graphicFrameLocks" => {
+            for key in node.attrs.keys_view() {
+                if member(attr_names(node.name), key) { let _ = flag(doc, i, key, false)? }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn inspect_markup(doc: mayotray.ooxml.Document, mut policy: ImportPolicy) fails { PptxError } {
+    let template = doc.nodes[0].name is "p:sldMaster" | "p:sldLayout" | "p:notesMaster"
+    let parents: Vec<u64> = []
+    let ids: Set<u64> = Set.new()
+    let i: u64 = 0
+    while i < doc.nodes.len() {
+        while !parents.is_empty() && doc.nodes[parents[parents.len() - 1]].after <= i {
+            let _ = parents.pop() catch { _ => fail .InvalidXml }
+        }
+        let node = doc.nodes[i]
+        if !parents.is_empty() {
+            let parent = doc.nodes[parents[parents.len() - 1]].name
+            if !member(child_names(parent), node.name) {
+                dropped(mut policy, "UnsupportedMarkup", "${doc.path}#$i", "Dropped ${node.name} under $parent")?
+                i = node.after
+                continue
+            }
+        }
+        if node.name is "p:txStyles" | "p:defaultTextStyle" | "p:notesStyle" || template && node.name == "p:txBody" {
+            for j in i + 1..node.after {
+                let tag = doc.nodes[j].name
+                if !member("p:titleStyle p:bodyStyle p:otherStyle a:bodyPr a:lstStyle a:p a:fld a:pPr a:defPPr a:r a:rPr a:t a:br a:endParaRPr a:spAutoFit a:normAutofit a:noAutofit a:buNone a:buChar a:buFont a:spcBef a:spcPct a:defRPr a:solidFill a:schemeClr a:srgbClr a:tint a:latin a:ea a:cs a:lvl1pPr a:lvl2pPr a:lvl3pPr a:lvl4pPr a:lvl5pPr a:lvl6pPr a:lvl7pPr a:lvl8pPr a:lvl9pPr", tag) {
+                    dropped(mut policy, "UnsupportedMarkup", "${doc.path}#$j", "Dropped $tag in template style")?
+                }
+            }
+            i = node.after
+            continue
+        }
+        if !(node.name is "a:t" | "a:tableStyleId") && !node.text.trim().is_empty() { fail .InvalidXml }
+        check_fields(doc, i, mut ids)?
+        for key in node.attrs.keys_view() {
+            if node.name == "a:bodyPr" && (key is "lIns" | "tIns" | "rIns" | "bIns") && numeric(doc, i, key)? == 0 {
+                continue
+            }
+            if !member(attr_names(node.name), key) {
+                dropped(mut policy, "UnsupportedAttribute", "${doc.path}#$i", "Dropped ${node.name} attribute $key")?
+            }
+        }
+        parents.push(i)
+        i += 1
+    }
+}

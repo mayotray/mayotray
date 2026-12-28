@@ -1,0 +1,150 @@
+namespace mayotray.link
+
+pub const SCHEMA: u32 = 1
+pub const ENGINE: str = "mayotray.link/1"
+pub const LINK_LIMIT: u64 = 1024
+pub const CHANGE_LIMIT: u64 = 4096
+pub const HEAD_LIMIT: u64 = 4096
+pub const MAX_RETRIES: u32 = 5
+
+@derive(Eq, Ord, Show, std.Json)
+@std.Json(rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
+pub enum ElementRef {
+    SheetCell { col: u32, row: u32, sheet_id: u32 }
+    SheetRange { c1: u32, c2: u32, r1: u32, r2: u32, sheet_id: u32 }
+    SheetName { name: str }
+    Named { key: str, r#namespace: str }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Endpoint { pub doc: str, pub element: ElementRef }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Dependency { pub doc: str, pub input: ElementRef, pub output: ElementRef }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase", deny_unknown_fields)
+pub enum Mode { Push, Pull }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LinkSpec {
+    pub enabled: bool
+    pub id: str
+    pub mode: Mode
+    pub source: Endpoint
+    pub target: Endpoint
+    pub transform: str
+}
+
+@derive(Eq, Show)
+pub struct Revision { pub digest: str, pub engine: str, pub tx: u64 }
+
+@derive(Eq, Show)
+pub struct AppliedDelivery {
+    pub source_rev: Revision
+    pub target_tx: u64
+    pub target_rev: Option<Revision> = .None
+    pub request_id: Option<str> = .None
+    pub mapping_version: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct RetryState {
+    pub attempts: u32
+    pub dead_letter: bool
+    pub reason: str
+    pub source_rev: Revision
+}
+
+@derive(Eq, Show)
+pub struct LinkCursor {
+    pub last_applied: Option<AppliedDelivery>
+    pub link_id: str
+    pub observed_through: Option<Revision> = .None
+    pub retry: Option<RetryState>
+}
+
+@derive(Eq, Show)
+pub struct LinkRegistry { pub cursors: Vec<LinkCursor>, pub links: Vec<LinkSpec>, pub schema: u32 }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ChangedElement { pub element: ElementRef }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Action { Deliver, FullResync }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct Delivery { pub action: Action, pub link: LinkSpec, pub request_id: str }
+
+@derive(Eq, Show)
+pub struct PropagationPlan {
+    pub deliveries: Vec<Delivery>
+    pub source_doc: str
+    pub source_rev: Revision
+}
+
+@derive(Eq, Show)
+pub enum DeliveryOutcome {
+    Applied { target_tx: u64 }
+    Deferred { reason: str }
+    DeadLetter { reason: str }
+}
+
+@derive(Eq, Show)
+pub struct DocHead { pub doc: str, pub revision: Revision }
+
+@derive(Eq, Show)
+pub struct CutMember { pub digest: str, pub doc: str, pub tx: u64 }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum CutReason {
+    MissingSource
+    MissingTarget
+    DigestMismatch
+    UnknownHistory
+    SourceBehind
+    TargetBehind
+    Unobserved
+    Pending
+    DeadLetter
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CutBlocker { pub link_id: str, pub reason: CutReason }
+
+@derive(Eq, Show, std.Json)
+pub struct CutCheck { pub blockers: Vec<CutBlocker>, pub consistent: bool, pub settled: bool }
+
+@derive(Eq, Show)
+pub struct StaleLink {
+    pub lag: u64
+    pub last_applied: Option<AppliedDelivery>
+    pub link: LinkSpec
+    pub retry: Option<RetryState>
+    pub source_head: Revision
+}
+
+@derive(Eq, Show)
+pub struct SearchIndexEvent { pub endpoint: Endpoint, pub revision: Revision }
+
+@derive(Eq, Show)
+pub enum LinkRefusal {
+    InvalidRequest
+    UnsupportedVersion
+    LimitExceeded
+    InvalidRegistry
+    InvalidLink { link_id: str }
+    DuplicateLink { link_id: str }
+    UnknownLink { link_id: str }
+    CycleDetected { path: Vec<str> }
+    RevisionMismatch { tx: u64 }
+    RegressiveDelivery { link_id: str }
+}

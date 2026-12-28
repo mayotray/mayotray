@@ -1,0 +1,213 @@
+namespace mayotray.sheet
+
+priv fn installed_functions() -> CalcSet { CalcSet {} }
+
+priv fn installed_zone(name: str) -> bool { name == "UTC" }
+
+priv fn canonical_tier(name: str) -> Option<str> {
+    match name {
+        "AVERAGE" | "IF" | "MAX" | "MIN" | "ROUND" | "SUM" => .Some("tier0_calc")
+        "ABS" | "AND" | "AVERAGEIF" | "AVERAGEIFS" | "CONCAT" | "CONCATENATE" | "COUNT" | "COUNTA"
+            | "COUNTIF" | "COUNTIFS" | "DATE" | "DAY" | "EDATE" | "EOMONTH" | "FILTER" | "FIND"
+            | "HLOOKUP" | "IFERROR" | "INDEX" | "LEFT" | "LEN" | "LOWER" | "MATCH" | "MID" | "MONTH"
+            | "NOT" | "OR" | "RIGHT" | "SEARCH" | "SORT" | "SUBSTITUTE" | "SUMIF" | "SUMIFS" | "TEXT"
+            | "TRIM" | "UNIQUE" | "UPPER" | "VALUE" | "VLOOKUP" | "WEEKDAY" | "XLOOKUP" | "YEAR" => .Some("tier1_table")
+        "ACCRINT" | "ACCRINTM" | "AMORDEGRC" | "AMORLINC" | "COUPDAYBS" | "COUPDAYS" | "COUPDAYSNC"
+            | "COUPNCD" | "COUPNUM" | "COUPPCD" | "CUMIPMT" | "CUMPRINC" | "DB" | "DDB" | "DISC"
+            | "DOLLARDE" | "DOLLARFR" | "DURATION" | "EFFECT" | "FV" | "FVSCHEDULE" | "INTRATE" | "IPMT"
+            | "IRR" | "ISPMT" | "LAMBDA" | "LET" | "MDURATION" | "MIRR" | "NOMINAL" | "NPER" | "NPV"
+            | "ODDFPRICE" | "ODDFYIELD" | "ODDLPRICE" | "ODDLYIELD" | "PDURATION" | "PMT" | "PPMT"
+            | "PRICE" | "PRICEDISC" | "PRICEMAT" | "PV" | "RATE" | "RECEIVED" | "RRI" | "SLN" | "SYD"
+            | "TBILLEQ" | "TBILLPRICE" | "TBILLYIELD" | "VDB" | "XIRR" | "XNPV" | "YIELD" | "YIELDDISC"
+            | "YIELDMAT" => .Some("tier2_finance")
+        "ACOS" | "ACOSH" | "ACOT" | "ACOTH" | "ADDRESS" | "ARABIC" | "AREAS" | "ARRAYTOTEXT" | "ASC"
+            | "ASIN" | "ASINH" | "ATAN" | "ATAN2" | "ATANH" | "AVEDEV" | "AVERAGEA" | "BASE" | "BESSELI"
+            | "BESSELJ" | "BESSELK" | "BESSELY" | "BETA.DIST" | "BETA.INV" | "BETADIST" | "BETAINV"
+            | "BIN2DEC" | "BIN2HEX" | "BIN2OCT" | "BINOM.DIST" | "BINOM.DIST.RANGE" | "BINOM.INV"
+            | "BINOMDIST" | "BITAND" | "BITLSHIFT" | "BITOR" | "BITRSHIFT" | "BITXOR" | "BYCOL" | "BYROW"
+            | "CEILING" | "CEILING.MATH" | "CEILING.PRECISE" | "CELL" | "CHAR" | "CHIDIST" | "CHIINV"
+            | "CHISQ.DIST" | "CHISQ.DIST.RT" | "CHISQ.INV" | "CHISQ.INV.RT" | "CHISQ.TEST" | "CHITEST"
+            | "CHOOSE" | "CHOOSECOLS" | "CHOOSEROWS" | "CLEAN" | "CODE" | "COLUMN" | "COLUMNS" | "COMBIN"
+            | "COMBINA" | "COMPLEX" | "CONFIDENCE" | "CONFIDENCE.NORM" | "CONFIDENCE.T" | "CONVERT"
+            | "CORREL" | "COS" | "COSH" | "COT" | "COTH" | "COUNTBLANK" | "COVAR" | "COVARIANCE.P"
+            | "COVARIANCE.S" | "CRITBINOM" | "CSC" | "CSCH" | "DATEDIF" | "DATEVALUE" | "DAVERAGE"
+            | "DAYS" | "DAYS360" | "DCOUNT" | "DCOUNTA" | "DEC2BIN" | "DEC2HEX" | "DEC2OCT" | "DECIMAL"
+            | "DEGREES" | "DELTA" | "DEVSQ" | "DGET" | "DMAX" | "DMIN" | "DOLLAR" | "DPRODUCT" | "DROP"
+            | "DSTDEV" | "DSTDEVP" | "DSUM" | "DVAR" | "DVARP" | "ECMA.CEILING" | "ENCODEURL" | "ERF"
+            | "ERF.PRECISE" | "ERFC" | "ERFC.PRECISE" | "ERROR.TYPE" | "EVEN" | "EXACT" | "EXP"
+            | "EXPAND" | "EXPON.DIST" | "EXPONDIST" | "F.DIST" | "F.DIST.RT" | "F.INV" | "F.INV.RT"
+            | "F.TEST" | "FACT" | "FACTDOUBLE" | "FALSE" | "FDIST" | "FINDB" | "FINV" | "FISHER"
+            | "FISHERINV" | "FIXED" | "FLOOR" | "FLOOR.MATH" | "FLOOR.PRECISE" | "FORECAST"
+            | "FORECAST.ETS" | "FORECAST.ETS.CONFINT" | "FORECAST.ETS.SEASONALITY" | "FORECAST.ETS.STAT"
+            | "FORECAST.LINEAR" | "FORMULATEXT" | "FREQUENCY" | "FTEST" | "GAMMA" | "GAMMA.DIST"
+            | "GAMMA.INV" | "GAMMADIST" | "GAMMAINV" | "GAMMALN" | "GAMMALN.PRECISE" | "GAUSS" | "GCD"
+            | "GEOMEAN" | "GESTEP" | "GROWTH" | "HARMEAN" | "HEX2BIN" | "HEX2DEC" | "HEX2OCT" | "HOUR"
+            | "HSTACK" | "HYPERLINK" | "HYPGEOM.DIST" | "HYPGEOMDIST" | "IFNA" | "IFS" | "IMABS"
+            | "IMAGINARY" | "IMARGUMENT" | "IMCONJUGATE" | "IMCOS" | "IMCOSH" | "IMCOT" | "IMCSC"
+            | "IMCSCH" | "IMDIV" | "IMEXP" | "IMLN" | "IMLOG10" | "IMLOG2" | "IMPOWER" | "IMPRODUCT"
+            | "IMREAL" | "IMSEC" | "IMSECH" | "IMSIN" | "IMSINH" | "IMSQRT" | "IMSUB" | "IMSUM" | "IMTAN"
+            | "INDIRECT" | "INFO" | "INT" | "INTERCEPT" | "ISBLANK" | "ISERR" | "ISERROR" | "ISEVEN"
+            | "ISFORMULA" | "ISLOGICAL" | "ISNA" | "ISNONTEXT" | "ISNUMBER" | "ISO.CEILING" | "ISODD"
+            | "ISOMITTED" | "ISOWEEKNUM" | "ISREF" | "ISTEXT" | "KURT" | "LARGE" | "LCM" | "LEFTB"
+            | "LENB" | "LINEST" | "LN" | "LOG" | "LOG10" | "LOGEST" | "LOGINV" | "LOGNORM.DIST"
+            | "LOGNORM.INV" | "LOGNORMDIST" | "LOOKUP" | "MAKEARRAY" | "MAP" | "MAXA" | "MAXIFS"
+            | "MDETERM" | "MEDIAN" | "MIDB" | "MINA" | "MINIFS" | "MINUTE" | "MINVERSE" | "MMULT" | "MOD"
+            | "MODE" | "MODE.MULT" | "MODE.SNGL" | "MROUND" | "MULTINOMIAL" | "MUNIT" | "N" | "NA"
+            | "NEGBINOM.DIST" | "NEGBINOMDIST" | "NETWORKDAYS" | "NETWORKDAYS.INTL" | "NORM.DIST"
+            | "NORM.INV" | "NORM.S.DIST" | "NORM.S.INV" | "NORMDIST" | "NORMINV" | "NORMSDIST"
+            | "NORMSINV" | "NOW" | "NUMBERVALUE" | "OCT2BIN" | "OCT2DEC" | "OCT2HEX" | "ODD" | "OFFSET"
+            | "PEARSON" | "PERCENTILE" | "PERCENTILE.EXC" | "PERCENTILE.INC" | "PERCENTOF"
+            | "PERCENTRANK" | "PERCENTRANK.EXC" | "PERCENTRANK.INC" | "PERMUT" | "PERMUTATIONA" | "PHI"
+            | "PI" | "POISSON" | "POISSON.DIST" | "POWER" | "PROB" | "PRODUCT" | "PROPER" | "QUARTILE"
+            | "QUARTILE.EXC" | "QUARTILE.INC" | "QUOTIENT" | "RADIANS" | "RAND" | "RANDARRAY"
+            | "RANDBETWEEN" | "RANK" | "RANK.AVG" | "RANK.EQ" | "REDUCE" | "REGEXEXTRACT"
+            | "REGEXREPLACE" | "REGEXTEST" | "REPLACE" | "REPLACEB" | "REPT" | "RIGHTB" | "ROMAN"
+            | "ROUNDDOWN" | "ROUNDUP" | "ROW" | "ROWS" | "RSQ" | "SCAN" | "SEARCHB" | "SEC" | "SECH"
+            | "SECOND" | "SEQUENCE" | "SERIESSUM" | "SHEET" | "SHEETS" | "SIGN" | "SIN" | "SINH" | "SKEW"
+            | "SKEW.P" | "SLOPE" | "SMALL" | "SORTBY" | "SQRT" | "SQRTPI" | "STANDARDIZE" | "STDEV"
+            | "STDEV.P" | "STDEV.S" | "STDEVA" | "STDEVP" | "STDEVPA" | "STEYX" | "SUBTOTAL"
+            | "SUMPRODUCT" | "SUMSQ" | "SUMX2MY2" | "SUMX2PY2" | "SUMXMY2" | "SWITCH" | "T" | "T.DIST"
+            | "T.DIST.2T" | "T.DIST.RT" | "T.INV" | "T.INV.2T" | "T.TEST" | "TAKE" | "TAN" | "TANH"
+            | "TDIST" | "TEXTAFTER" | "TEXTBEFORE" | "TEXTJOIN" | "TEXTSPLIT" | "TIME" | "TIMEVALUE"
+            | "TINV" | "TOCOL" | "TODAY" | "TOROW" | "TRANSPOSE" | "TREND" | "TRIMMEAN" | "TRIMRANGE"
+            | "TRUE" | "TRUNC" | "TTEST" | "TYPE" | "UNICHAR" | "UNICODE" | "VALUETOTEXT" | "VAR"
+            | "VAR.P" | "VAR.S" | "VARA" | "VARP" | "VARPA" | "VSTACK" | "WEEKNUM" | "WEIBULL"
+            | "WEIBULL.DIST" | "WORKDAY" | "WORKDAY.INTL" | "WRAPCOLS" | "WRAPROWS" | "XMATCH" | "XOR"
+            | "YEARFRAC" | "Z.TEST" | "ZTEST" => .Some("tier3_full")
+        _ => .None
+    }
+}
+
+pub fn lookup_min_tier(name: str) -> Option<str> {
+    canonical_tier(call_spelling(name))
+}
+
+priv fn tier_level(tier: str) -> u8 fails { Refusal } {
+    match tier {
+        "tier0_calc" => 0
+        "tier1_table" => 1
+        "tier2_finance" => 2
+        "tier3_full" | "tier3_xlsx" => 3
+        _ => fail .InvalidRequest
+    }
+}
+
+priv struct BindingScope {
+    function: str
+    start: u64
+    locals: Set<str> = []
+    pending: str = ""
+    argument: u64 = 0
+}
+
+priv fn bind_argument(mut scope: BindingScope, tokens: Vec<Lexeme>, at: u64) {
+    if scope.function == "LET" && scope.argument % 2 == 1 {
+        if !scope.pending.is_empty() {
+            let _ = scope.locals.insert(scope.pending.clone())
+            scope.pending = ""
+        }
+    } else if at == scope.start + 1 && tokens[scope.start] is .Local(name) {
+        if scope.function == "LAMBDA" {
+            let _ = scope.locals.insert(name.clone())
+            if name.starts_with("_XLOP.") || name.starts_with("_XLPM.") {
+                let _ = scope.locals.insert(name[6..].clone())
+            }
+        } else if scope.function == "LET" {
+            scope.pending = name.clone()
+        }
+    }
+    scope.argument += 1
+    scope.start = at + 1
+}
+
+priv fn declaration(scope: BindingScope, name: str, pos: u64) -> bool {
+    if scope.start != pos || name == "TRUE" || name == "FALSE" || name.contains("$") { return false }
+    if scope.function != "LAMBDA" && !(scope.function == "LET" && scope.argument % 2 == 0) { return false }
+    if formula_endpoint(name, .Some(0)) is .Some(point) && point.addr.row != 0 && point.addr.col != 0 { return false }
+    true
+}
+
+priv fn admit_calls(mut tokens: Vec<Lexeme>, level: u8, edit_index: Option<u64>) fails { Refusal } {
+    if level == 3 && tokens.any({ t => t is .Op("[") }) {
+        let normalized: Vec<Lexeme> = []
+        let i: u64 = 0
+        while i < tokens.len() {
+            if i + 3 < tokens.len() && tokens[i] is .Op("[") && tokens[i + 1] is .Word(name) &&
+                tokens[i + 2] is .Op("]") && tokens[i + 3] is .Op(",") && !name.contains("$") {
+                normalized.push(.Word("_XLOP.$name"))
+                i += 3
+            } else {
+                normalized.push(tokens[i].clone())
+                i += 1
+            }
+        }
+        tokens = move normalized
+    }
+    let scopes: Vec<BindingScope> = []
+    for i in 0..tokens.len() {
+        if !scopes.is_empty() {
+            if tokens[i] is .Word(name) {
+                let binding = i + 1 < tokens.len() && tokens[i + 1] is .Op(",") &&
+                    declaration(scopes[scopes.len() - 1], name, i)
+                if binding || scopes.any({ scope => scope.locals.contains(name) }) {
+                    tokens[i] = .Local(name.clone())
+                }
+            } else if tokens[i] is .Call(name) && scopes.any({ scope => scope.locals.contains(name) }) {
+                tokens[i] = .LocalCall(name.clone())
+            }
+        }
+        let token = tokens[i]
+        if token is .Call(name) && canonical_tier(name) is .Some(required_tier) && tier_level(required_tier)? > level {
+            fail .CapabilityNotInstalled { required_tier: required_tier.clone(), edit_index }
+        }
+        if level < 2 { continue }
+        if token is .Call(_) | .LocalCall(_) | .Op("(") | .Op("{") {
+            if scopes.len() > FORMULA_DEPTH { fail .FormulaNestingExceeded { edit_index } }
+            let function = if token is .Call(name) { name.clone() } else { "" }
+            scopes.push(BindingScope { function, start: i + 1 })
+        } else if !scopes.is_empty() {
+            let last = scopes.len() - 1
+            if token is .Op(")") | .Op("}") {
+                scopes.truncate(last)
+            } else if token is .Op(",") {
+                bind_argument(mut scopes[last], tokens, i)
+            }
+        }
+    }
+}
+
+priv fn syntax_refusal(issue: SyntaxIssue, edit_index: Option<u64>) -> Refusal {
+    match issue {
+        .Depth => .FormulaNestingExceeded { edit_index }
+        .Limit => .LimitExceeded { edit_index }
+        .Malformed => .InvalidRequest
+    }
+}
+
+priv fn parse_entry(input: str, catalog: Vec<Sheet>, tier: str, edit_index: Option<u64>, definition: bool) -> (Plan, Kind) fails { Refusal } {
+    if input.len() > SNAPSHOT_LIMIT { fail .LimitExceeded { edit_index } }
+    let level = tier_level(tier)?
+    if !definition {
+        let value = cell_literal(input) catch { issue => fail syntax_refusal(issue, edit_index) }
+        if value is .Some(literal) { return (literal_plan(literal.clone()), .Literal) }
+    }
+    let tokens = formula_tokens(input) catch { issue => fail syntax_refusal(issue, edit_index) }
+    admit_calls(mut tokens, level, edit_index)?
+    let plan = parse_formula_tokens(tokens, catalog, level >= 2) catch {
+        SyntaxIssue.Malformed => literal_plan(.Error("#ERROR!"))
+        issue => fail syntax_refusal(issue, edit_index)
+    }
+    (plan, .Formula)
+}
+
+pub fn admit_for_tier(tier: str, input: str, edit_index: Option<u64>) fails { Refusal } {
+    let _ = parse_entry(input, [], tier, edit_index, false)?
+}
+
+pub fn admit(input: str, edit_index: Option<u64>) fails { Refusal } {
+    admit_for_tier(TIER, input, edit_index)?
+}
+
+pub fn admit_name_for_tier(tier: str, formula: str) fails { Refusal } {
+    let _ = parse_entry(formula, [], tier, .None, true)?
+}

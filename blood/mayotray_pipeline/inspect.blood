@@ -1,0 +1,106 @@
+namespace mayotray.pipeline
+
+pub fn audit(state: Snapshot) -> Vec<Finding> fails { Refusal } {
+    let _ = validate(state)?
+    let .Some(def) = state.definition else { return [Finding { code: "MissingDefinition" }] }
+    let findings = compile(def)?.findings
+    for run in state.runs {
+        if run.status == "stuck" { findings.push(Finding { code: "Stuck", run_id: run.id.clone() }) }
+        for letter in run.dead_letters {
+            findings.push(Finding { code: "DeadLetter", node_id: letter.node_id.clone(), run_id: run.id.clone() })
+        }
+        for step in run.steps {
+            if step.status == "blocked" {
+                findings.push(Finding { code: "Blocked", node_id: step.node_id.clone(), run_id: run.id.clone() })
+            }
+        }
+    }
+    findings
+}
+
+pub fn trace(state: Snapshot, target: str) -> Vec<Event> fails { Refusal } {
+    let _ = validate(state)?
+    let parts = target.split("/")
+    if !(parts.len() == 2 && parts[0] == "run" || parts.len() == 3 && parts[0] == "step") { fail .InvalidRequest }
+    let i = run_index(state, parts[1])
+    if i >= state.runs.len() { fail .UnknownRun }
+    let run = state.runs[i]
+    if parts.len() == 2 { return run.trace.clone() }
+    let events: Vec<Event> = []
+    for step in run.steps {
+        if step.node_id == parts[2] {
+            for event in run.trace {
+                if event.node_id == step.node_id { events.push(event.clone()) }
+            }
+            return events
+        }
+    }
+    fail .InvalidRequest
+}
+
+priv struct Influence { all: bool = false, keys: Set<str> = [] }
+
+priv fn influences(node: Node, incoming: Influence) -> Influence {
+    if incoming.all || incoming.keys.len() == 0 { return incoming.clone() }
+    if node.kind == "action" { return Influence { all: true } }
+    for rule in node.rules {
+        if incoming.keys.contains(rule.field) { return Influence { all: true } }
+    }
+    if node.kind != "transform" { return incoming.clone() }
+    let result = if node.keep_input { incoming.clone() } else { Influence {} }
+    for mapping in node.mappings {
+        if incoming.keys.contains(mapping.source) { let _ = result.keys.insert(mapping.key.clone()) }
+        else { let _ = result.keys.remove(mapping.key) }
+    }
+    result
+}
+
+pub fn impact(state: Snapshot, target: str) -> Impact fails { Refusal } {
+    let _ = validate(state)?
+    let .Some(def) = state.definition else { fail .InvalidDefinition }
+    let plan = compile(def)?
+    if !plan.findings.is_empty() { fail .InvalidDefinition }
+    let field = target.starts_with("field/")
+    if !field && !target.starts_with("node/") { fail .InvalidRequest }
+    let key = if field { target[6..].clone() } else { target[5..].clone() }
+    if !valid_key(key) { fail .InvalidRequest }
+    let result = Impact {}
+    let seen = false
+    let reach: Vec<Influence> = Vec.filled(def.nodes.len(), Influence {})
+    let active: Set<str> = []
+    for i in plan.order {
+        let node = def.nodes[i]
+        let source = if field { node.kind == "trigger" } else { node.id == key }
+        if source {
+            seen = true
+            if field { let _ = reach[i].keys.insert(key.clone()) } else { reach[i].all = true }
+        } else { reach[i] = influences(node, reach[i]) }
+        if !reach[i].all && reach[i].keys.len() == 0 { continue }
+        if !source {
+            result.nodes.push(node.id.clone())
+            if node.kind == "sink" || plan.outgoing[i].is_empty() { result.sinks.push(node.id.clone()) }
+        }
+        for run in state.runs {
+            if run.status != "running" || run.steps[i].status == "skipped" { continue }
+            if !field && source { let _ = active.insert(run.id.clone()) }
+            if field && !source {
+                for item in run.payload {
+                    if item.key == key { let _ = active.insert(run.id.clone()) }
+                }
+            }
+        }
+        for child in plan.outgoing[i] {
+            if reach[i].all { reach[child].all = true }
+            else {
+                let fields = reach[i].keys.clone()
+                for name in fields.items_view() { let _ = reach[child].keys.insert(name.clone()) }
+            }
+        }
+    }
+    if !seen { fail .InvalidRequest }
+    for id in active.items_view() { result.active_runs.push(id.clone()) }
+    result.active_runs.sort()
+    result.nodes.sort()
+    result.sinks.sort()
+    result
+}

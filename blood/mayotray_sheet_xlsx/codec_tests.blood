@@ -1,0 +1,182 @@
+namespace mayotray.sheet.xlsx
+
+priv fn context() -> mayotray.sheet.Ctx {
+    mayotray.sheet.Ctx { clock_ms: -1, seed: 99, time_zone: "UTC", tz_version: mayotray.sheet.TZ_VERSION }
+}
+
+priv fn sample() -> mayotray.sheet.Snapshot {
+    mayotray.sheet.Snapshot {
+        schema: mayotray.sheet.SCHEMA, engine: mayotray.sheet.ENGINE, tx: 0, calc_tx: 7, ctx: context(),
+        locale: "en", date_system: "1900", names: [], cells: [], spills: [],
+        sheets: [mayotray.sheet.Sheet { sheet_id: 19, name: "Data & <\"αβγ\"> 😀" }]
+    }
+}
+
+priv fn authored(col: u32, input: str, move value: mayotray.sheet.Value) -> mayotray.sheet.Cell {
+    mayotray.sheet.Cell {
+        sheet_id: 19, row: 1, col, input: .Some(input.clone()), anchor: .None,
+        kind: if input.starts_with("=") { .Formula } else { .Literal }, value
+    }
+}
+
+priv fn same_value(a: mayotray.sheet.Value, b: mayotray.sheet.Value) -> bool {
+    match a {
+        .Number(x) => b is .Number(y) && std.f64.to_bits(x) == std.f64.to_bits(y)
+        .Text(x) => b is .Text(y) && x == y
+        .Bool(x) => b is .Bool(y) && x == y
+        .Error(x) => b is .Error(y) && x == y
+        .Blank => b is .Blank
+    }
+}
+
+priv fn round_trip(book: mayotray.sheet.Snapshot) fails { XlsxError, mayotray.sheet.Refusal } {
+    let bytes = export_xlsx(book)?
+    let actual = import_xlsx_with_status(bytes, book.ctx)?
+    assert actual.missing_caches.is_empty()
+    assert actual.stale_caches.is_empty()
+    let copy = actual.snapshot
+    assert mayotray.sheet.validate(copy)? == book.tx
+    assert book.ctx == copy.ctx
+    assert book.schema == copy.schema && book.engine == copy.engine
+    assert book.tx == copy.tx && book.calc_tx == copy.calc_tx
+    assert book.locale == copy.locale && book.date_system == copy.date_system
+    assert book.sheets == copy.sheets && book.names == copy.names
+    assert book.spills == copy.spills
+    assert book.cells.len() == copy.cells.len()
+    for i in 0..book.cells.len() {
+        let a = book.cells[i]
+        let b = copy.cells[i]
+        assert cell_addr(a) == cell_addr(b)
+        assert a.kind == b.kind && a.anchor == b.anchor && a.input == b.input
+        assert same_value(a.value, b.value)
+    }
+    assert export_xlsx(copy)? == bytes
+}
+
+test "empty workbook and exact A1 limits" {
+    round_trip(sample())?
+    let cols: Vec<u32> = [1, 26, 27, 52, 53, 702, 703, 16384]
+    let names: Vec<str> = ["A1", "Z1", "AA1", "AZ1", "BA1", "ZZ1", "AAA1", "XFD1"]
+    for i in 0..cols.len() {
+        assert a1(1, cols[i])? == names[i]
+        assert parse_ref(1, names[i])? == address(1, 1, cols[i])?
+    }
+    assert a1(1048576, 16384)? == "XFD1048576"
+    assert parse_ref(1, "XFD1048576")? == address(1, 1048576, 16384)?
+    let bad: Vec<str> = ["", "A", "1", "a1", "XFE1", "A0", "A01", "A1048577", "ZZZZ1", "$$1", "A-1", "1A", "😀1"]
+    for s in bad { assert (try parse_ref(1, s)) is .Err(.InvalidReference) }
+}
+
+test "multi-tab XML, shared strings, forced text, formula caches and names" {
+    let book = sample()
+    book.sheets.push(mayotray.sheet.Sheet { sheet_id: 3, name: "O'Brien" })
+    book.names.push(mayotray.sheet.Name { name: "Num", formula: "='O''Brien'!$$A$$1" })
+    book.names.push(mayotray.sheet.Name { name: "Rate", formula: "=0.25" })
+    book.names.push(mayotray.sheet.Name { name: "Test", formula: "IF(1<2,\"&\",\"α\")" })
+    let first = authored(1, "  +2.500  ", .Number(2.5))
+    first.sheet_id = 3
+    book.cells.push(move first)
+    let text = "  <'\"&> αβγ 😀\r\n行\n\t  "
+    book.cells.push(authored(1, text, .Text(text.clone())))
+    book.cells.push(authored(2, "'$text", .Text(text.clone())))
+    book.cells.push(authored(3, "'=1+1", .Text("=1+1")))
+    book.cells.push(authored(4, "TRUE", .Bool(true)))
+    book.cells.push(authored(5, "false", .Bool(false)))
+    book.cells.push(authored(6, "= 1 < 2 ", .Bool(true)))
+    book.cells.push(authored(7, "= \"α\"&\"😀\" ", .Text("α😀")))
+    book.cells.push(authored(8, "=1/0", .Error("#DIV/0!")))
+    book.cells.push(authored(9, "=Num*2", .Number(5.0)))
+    book.cells.push(authored(10, "=\"\"", .Text("")))
+    book.cells.push(authored(11, "=IF(0,1,)", .Blank))
+    book.cells.push(authored(12, "'", .Text("")))
+    let signed = authored(13, "+A1", .Text(text.clone()))
+    signed.kind = .Formula
+    book.cells.push(move signed)
+    book.cells.push(authored(26, "Z", .Text("Z")))
+    book.cells.push(authored(27, "AA", .Text("AA")))
+    let last = authored(16384, "123", .Number(123.0))
+    last.row = 1048576
+    book.cells.push(move last)
+    round_trip(book)?
+    let parts = read_package(export_xlsx(book)?)?
+    let strings = read_part(parts, "xl/sharedStrings.xml", "sst", MAIN)?
+    assert required(strings, 0, "count")? == "6"
+    assert required(strings, 0, "uniqueCount")? == "5"
+    let xml_text = std.text.from_utf8(parts.data.get("xl/worksheets/sheet1.xml")?)?
+    assert xml_text.contains("<c r=\"F1\" t=\"b\"><f> 1 &lt; 2 </f><v>1</v>")
+    assert xml_text.contains("<c r=\"G1\" t=\"str\"><f> \"α\"&amp;\"😀\" </f><v>α😀</v>")
+    assert xml_text.contains("<c r=\"H1\" t=\"e\"><f>1/0</f><v>#DIV/0!</v>")
+    assert xml_text.contains("<c r=\"I1\"><f>Num*2</f><v>5</v>")
+}
+
+test "exact binary64 round trips across subnormals, signed zero, large integers and exponents" {
+    let book = sample()
+    let bits: Vec<u64> = [
+        0, 0x8000000000000000, 1, 0x8000000000000001, 0x000fffffffffffff,
+        0x0010000000000000, 0x3fefffffffffffff, 0x3ff0000000000000, 0x3ff0000000000001,
+        0x3fb999999999999a, 0x400921fb54442d18, 0x433fffffffffffff, 0x4340000000000001,
+        0x4abcdef000000000, 0x8000000000001234, 0x7fefffffffffffff, 0xffefffffffffffff
+    ]
+    for i in 0..bits.len() {
+        let n = std.f64.from_bits(bits[i])
+        book.cells.push(authored(i.to_u32() + 1, decimal(n)?, .Number(n)))
+    }
+    round_trip(book)?
+    assert decimal(std.f64.from_bits(0x8000000000000000))? == "-0"
+    assert decimal(0.1)? == "0.1"
+    assert decimal(42.0)? == "42"
+    assert decimal(std.f64.from_bits(1))? == "5e-324"
+    assert (try decimal(std.f64.from_bits(0x7ff0000000000000))) is .Err(.InvalidCell)
+    assert (try decimal(std.f64.from_bits(0x7ff8000000000000))) is .Err(.InvalidCell)
+}
+
+test "a signed finite number from every IEEE exponent bucket round trips bit-for-bit" {
+    let book = sample()
+    for exponent in 0..2047 {
+        let sign = (exponent % 2) << 63
+        let fraction = (exponent * 0x1c83_717e_b91) & 0x000f_ffff_ffff_ffff
+        let n = std.f64.from_bits(sign | (exponent << 52) | fraction)
+        book.cells.push(authored(exponent.to_u32() + 1, decimal(n)?, .Number(n)))
+    }
+    round_trip(book)?
+}
+
+test "all sheet error codes survive verbatim" {
+    let book = sample()
+    let codes: Vec<str> = [
+        "#REF!", "#NAME?", "#VALUE!", "#DIV/0!", "#N/A", "#NUM!", "#ERROR!", "#N/IMPL!",
+        "#SPILL!", "#CALC!", "#CIRC!", "#NULL!"
+    ]
+    for i in 0..codes.len() {
+        book.cells.push(authored(i.to_u32() + 1, codes[i], .Error(codes[i].clone())))
+    }
+    round_trip(book)?
+}
+
+test "SpreadsheetML escaped scalars and literal escape sequences do not alias" {
+    let book = sample()
+    let text = "😀_x0041_ \x00 \x01 _x000D_ _x005F_ α"
+    assert decode_string("_xD83D__xDE00_")? == "😀"
+    assert decode_string(encode_string(text))? == text
+    assert (try decode_string("_xD83D_")) is .Err(.InvalidXml)
+    assert (try decode_string("_xDC00_")) is .Err(.InvalidXml)
+    book.cells.push(authored(1, text, .Text(text.clone())))
+    round_trip(book)?
+}
+
+test "array anchor retains its footprint, including a blank derived child" {
+    let book = sample()
+    book.spills.push(mayotray.sheet.Spill { sheet_id: 19, row: 1, col: 1, height: 2, width: 2 })
+    book.cells.push(authored(1, "={1,2;3,4}", .Number(1.0)))
+    let anchor = address(19, 1, 1)?
+    for i in 1..4 {
+        book.cells.push(mayotray.sheet.Cell {
+            sheet_id: 19, row: 1 + i.to_u32() / 2, col: 1 + i.to_u32() % 2, input: .None,
+            kind: .Spill, anchor: .Some(anchor),
+            value: if i == 1 { .Blank } else if i == 2 { .Number(3.0) } else { .Text("child") }
+        })
+    }
+    round_trip(book)?
+    book.cells[2].anchor = .None
+    assert (try export_xlsx(book)) is .Err(.InvalidSpill)
+}

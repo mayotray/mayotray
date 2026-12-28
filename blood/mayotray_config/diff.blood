@@ -1,0 +1,101 @@
+namespace mayotray.config
+
+priv struct Report { diff: MutationDiff, keys: Vec<str>, selectors: Vec<str> }
+
+priv struct Dirty {
+    inputs: Set<str> = []
+    dependents: Set<str> = []
+    affected: Set<str> = []
+}
+
+priv fn sorted(keys: Set<str>) -> Vec<str> {
+    let result = keys.items()
+    result.sort()
+    result
+}
+
+priv fn changes(keys: Set<str>) -> Vec<mayotray.link.ChangedElement> {
+    let result: Vec<mayotray.link.ChangedElement> = []
+    for key in move sorted(keys) {
+        result.push(mayotray.link.ChangedElement { element: .Named { key, r#namespace: "mayotray.config" } })
+    }
+    result
+}
+
+priv fn collect(mut dirty: Dirty, state: Snapshot, a: Analysis, other: Snapshot, b: Analysis) {
+    for vocabulary in state.enums {
+        if !other.enums.contains(vocabulary) { let _ = dirty.inputs.insert("enum/${vocabulary.id}") }
+    }
+    for name in a.symbols.keys_view() {
+        if a.symbols.lookup(name) != b.symbols.lookup(name) { let _ = dirty.dependents.insert("member/$name") }
+    }
+    for schema in state.keys {
+        if !(b.schemas.lookup(schema.key) is .Some(i) && schema == other.keys[i]) {
+            let _ = dirty.inputs.insert("schema/${schema.key}")
+            let _ = dirty.affected.insert(schema.key.clone())
+        }
+    }
+    for row in state.assignments {
+        let path = "layer/${row.layer}/${row.key}"
+        if !(b.rows.lookup(path) is .Some(i) && row == other.assignments[i]) {
+            let _ = dirty.inputs.insert(move path)
+            let _ = dirty.affected.insert(row.key.clone())
+        }
+    }
+}
+
+priv fn references(mut dirty: Dirty, state: Snapshot) {
+    for row in state.assignments {
+        if row.value.data is .EnumRef { enum_id, member } && dirty.dependents.contains("member/$enum_id/$member") {
+            let _ = dirty.affected.insert(row.key.clone())
+        }
+    }
+    for schema in state.keys {
+        if schema.enum_id is .Some(id) && dirty.inputs.contains("enum/$id") {
+            if !state.enums.any({ v => v.id == id }) { let _ = dirty.affected.insert(schema.key.clone()) }
+            if schema.allowed_values is .Some(values) {
+                for member in values {
+                    if dirty.dependents.contains("member/$id/$member") {
+                        let _ = dirty.affected.insert(schema.key.clone())
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn effective(a: Analysis, key: str) -> Option<Effective> {
+    if a.traces.get_view(key) is .Some(t) { return t.effective.clone() }
+    .None
+}
+
+priv fn compare(before: Snapshot, a: Analysis, after: Snapshot, b: Analysis) -> Report fails { Refusal } {
+    let dirty = Dirty {}
+    if before.layers != after.layers { let _ = dirty.inputs.insert("layers") }
+    collect(mut dirty, before, a, after, b)
+    collect(mut dirty, after, b, before, a)
+    references(mut dirty, before)
+    references(mut dirty, after)
+    let keys: Set<str> = []
+    for schema in before.keys { let _ = keys.insert(schema.key.clone()) }
+    for schema in after.keys { let _ = keys.insert(schema.key.clone()) }
+    let deltas: Vec<Delta> = []
+    for key in sorted(keys) {
+        let old = effective(a, key)
+        let next = effective(b, key)
+        if old != next {
+            let _ = dirty.affected.insert(key.clone())
+            deltas.push(Delta { after: next, before: old, key: key.clone() })
+        }
+        if dirty.affected.contains(key) { let _ = dirty.dependents.insert("key/$key") }
+    }
+    if dirty.inputs.len() + dirty.dependents.len() > mayotray.link.CHANGE_LIMIT { fail .LimitExceeded }
+    let diff = MutationDiff {
+        base_tx: before.tx.clone(), changed_inputs: changes(dirty.inputs), effective: deltas,
+        recomputed_dependents: changes(dirty.dependents), tx: after.tx.clone()
+    }
+    let selectors = dirty.inputs.items()
+    for key in dirty.dependents.items_view() { selectors.push(key.clone()) }
+    selectors.sort()
+    Report { diff, keys: sorted(dirty.affected), selectors }
+}

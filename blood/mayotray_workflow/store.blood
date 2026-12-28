@@ -1,0 +1,139 @@
+namespace mayotray.workflow
+
+priv fn check_context(ctx: Context) fails { WorkflowError } {
+    let clock = std.num.parse_i64(ctx.clock_ms) catch { _ => fail .InvalidContext }
+    let seed = std.num.parse_u64(ctx.seed) catch { _ => fail .InvalidContext }
+    if "$clock" != ctx.clock_ms || "$seed" != ctx.seed || ctx.time_zone.is_empty() || ctx.tz_version.is_empty() {
+        fail .InvalidContext
+    }
+}
+
+priv fn checked(state: Snapshot) -> str fails { WorkflowError } {
+    if state.engine != ENGINE || state.schema != SCHEMA { fail .EngineMismatch }
+    let tx = std.num.parse_u64(state.tx) catch { _ => fail .InvalidSnapshot }
+    if "$tx" != state.tx { fail .InvalidSnapshot }
+    check_context(state.ctx)?
+    if state.instances.len() > 1024 || std.json.encode(state).len() > SNAPSHOT_LIMIT { fail .LimitExceeded }
+    let initial = validate_blueprint(state.blueprint)?
+    for i in 0..state.instances.len() {
+        if i > 0 && state.instances[i - 1].id >= state.instances[i].id { fail .InvalidSnapshot }
+        replay(state.blueprint, initial, state.instances[i]) catch { _ => fail .InvalidSnapshot }
+    }
+    initial
+}
+
+pub fn validate(state: Snapshot) fails { WorkflowError } { let _ = checked(state)? }
+
+pub fn init(ctx: Context, blueprint: Blueprint) -> Snapshot fails { WorkflowError } {
+    let state = Snapshot { blueprint: blueprint.clone(), ctx: ctx.clone(), engine: ENGINE, instances: [], schema: SCHEMA, tx: "0" }
+    validate(state)?
+    state
+}
+
+pub fn fork(state: Snapshot) -> Snapshot fails { WorkflowError } {
+    validate(state)?
+    let copy = state.clone()
+    copy.tx = "0"
+    copy
+}
+
+priv fn index(items: Vec<Instance>, id: str) -> u64 {
+    std.slice.partition_point<Instance>(items) { item => item.id < id }
+}
+
+priv fn locate(items: Vec<Instance>, id: str) -> u64 fails { WorkflowError } {
+    let i = index(items, id)
+    if i == items.len() || items[i].id != id { fail .UnknownInstance }
+    i
+}
+
+priv fn stage(blueprint: Blueprint, initial: str, mut items: Vec<Instance>, edit: Edit) fails { WorkflowError } {
+    match edit {
+        .Start { id, requester, at_utc } => {
+            if !valid_id(id) || !valid_id(requester) { fail .InvalidRequest }
+            if at_utc < 0 || at_utc > MAX_UTC { fail .InvalidTimestamp }
+            let i = index(items, id)
+            if i < items.len() && items[i].id == id {
+                if requester != items[i].requester || at_utc != items[i].started_utc { fail .KeyMismatch }
+                return
+            }
+            if items.len() >= 1024 { fail .LimitExceeded }
+            items.insert(i, Instance {
+                entered_utc: at_utc, id: id.clone(), log: [], requester: requester.clone(),
+                started_utc: at_utc, state: initial.clone(), status: .NotRequired
+            }) catch { _ => fail .InvalidRequest }
+        }
+        .Advance { id, event } => {
+            let i = locate(items, id)?
+            append(blueprint, mut items[i], event)?
+        }
+        .Approve { id, key, approval } => {
+            let i = locate(items, id)?
+            approve(blueprint, mut items[i], key, approval)?
+        }
+    }
+}
+
+priv fn change(scope: str, id: str) -> Change {
+    Change { element: Element { named: Named { key: id.clone(), r#namespace: "mayotray.workflow.$scope" } } }
+}
+
+priv fn commit(old: Snapshot, move next: Snapshot) -> Mutation fails { WorkflowError } {
+    if std.json.encode(next).len() > SNAPSHOT_LIMIT { fail .LimitExceeded }
+    let inputs: Vec<Change> = []
+    let derived: Vec<Change> = []
+    let ids: Vec<str> = []
+    for item in old.instances { ids.push(item.id.clone()) }
+    for item in next.instances {
+        let i = index(old.instances, item.id)
+        if i == old.instances.len() || old.instances[i].id != item.id { ids.push(item.id.clone()) }
+    }
+    ids.sort()
+    for id in ids {
+        let i = index(old.instances, id)
+        let j = index(next.instances, id)
+        let missing = i == old.instances.len() || old.instances[i].id != id ||
+            j == next.instances.len() || next.instances[j].id != id
+        if !missing && old.instances[i] == next.instances[j] { continue }
+        inputs.push(change("log", id))
+        if missing || old.instances[i].state != next.instances[j].state {
+            derived.push(change("state", id))
+        }
+        if missing || old.instances[i].status != next.instances[j].status {
+            derived.push(change("approval", id))
+        }
+    }
+    let diff = MutationDiff {
+        base_tx: old.tx.clone(), changed_inputs: inputs, recomputed_dependents: derived, tx: next.tx.clone(), v: 1
+    }
+    Mutation { diff, state: next }
+}
+
+priv fn successor(state: Snapshot, base_tx: str, ctx: Context) -> str fails { WorkflowError } {
+    if base_tx != state.tx { fail .Conflict { head_tx: state.tx.clone() } }
+    let tx = std.num.parse_u64(base_tx) catch { _ => fail .InvalidRequest }
+    if tx == std.u64.MAX { fail .LimitExceeded }
+    check_context(ctx)?
+    "${tx + 1}"
+}
+
+pub fn apply(state: Snapshot, base_tx: str, ctx: Context, edits: Vec<Edit>) -> Mutation fails { WorkflowError } {
+    if edits.len() > 1024 { fail .LimitExceeded }
+    let initial = checked(state)?
+    let next = state.clone()
+    next.tx = successor(state, base_tx, ctx)?
+    next.ctx = ctx.clone()
+    for edit in edits { stage(state.blueprint, initial, mut next.instances, edit)? }
+    commit(state, move next)?
+}
+
+pub fn transition(state: Snapshot, base_tx: str, ctx: Context, target: Snapshot) -> Mutation fails { WorkflowError } {
+    validate(state)?
+    let tx = successor(state, base_tx, ctx)?
+    validate(target)?
+    if state.blueprint != target.blueprint { fail .InvalidBlueprint }
+    let next = target.clone()
+    next.ctx = ctx.clone()
+    next.tx = tx
+    commit(state, move next)?
+}
