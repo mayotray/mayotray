@@ -119,8 +119,11 @@ History and replay use canonical native snapshots, not external file bytes. Code
 
 ## Quick Verification
 
-The `@mayotray/*` SDKs and CLI are built from this repository until they are
-published to npm. Install Node.js 24, the pnpm version pinned in
+Install the `@mayotray/*` SDKs from npm, for example with
+`pnpm add @mayotray/brain` or `npm install @mayotray/brain`. Install the CLI with
+`npm install -g @mayotray/cli`.
+
+To build from source, install Node.js 24, the pnpm version pinned in
 [`package.json`](package.json), Blood 0.0.25,
 `clang`, and `wasm-ld` (from LLVM's `lld`) before building.
 
