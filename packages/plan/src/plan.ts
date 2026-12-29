@@ -1,9 +1,9 @@
 import { canonical, EngineError, HostError, loadEngine } from "@mayotray/host";
 import type { Ctx, Row, Tx } from "@mayotray/host";
-import { comparison, diff, fields, id, schedule, snapshot, tx } from "./protocol.js";
+import { comparison, diff, edges, fields, id, schedule, snapshot, tx } from "./protocol.js";
 import { fromRows, toRows } from "./rows.js";
 import type {
-  CalendarInput, Comparison, Edit, Mutation, PlanInfo, Schedule, Snapshot, WasmSource,
+  CalendarInput, Comparison, DrivingEdge, Edit, Mutation, PlanInfo, Schedule, Snapshot, WasmSource,
 } from "./types.js";
 
 export const planWasmUrl = (() => {
@@ -67,6 +67,7 @@ export interface PlanClient {
   transition(input: TransitionInput): Mutation;
   fork(input: StateInput): { state: Snapshot };
   schedule(input: StateInput): Schedule;
+  drivingEdges(input: StateInput): DrivingEdge[];
   compare(input: CompareInput): Comparison;
   toRows(state: Snapshot): Row[];
   fromRows(rows: readonly Row[]): Snapshot;
@@ -77,12 +78,15 @@ export function createPlan({ wasm }: { wasm: WasmSource }): PlanClient {
   const { info } = engine;
   check(operations.every(op => info.capabilities.includes(op)));
 
-  function call(op: typeof operations[number], input: object): unknown {
+  function call(op: typeof operations[number], input: object, driversOnly = false): unknown {
     let reply;
     try {
       if (input === null || typeof input !== "object" || Array.isArray(input) ||
-          Object.hasOwn(input, "v") || Object.hasOwn(input, "op")) throw new PlanError("InvalidRequest");
-      reply = engine.run(Object.defineProperties({ v: 1, op }, Object.getOwnPropertyDescriptors(input)));
+          Object.hasOwn(input, "v") || Object.hasOwn(input, "op") || Object.hasOwn(input, "driversOnly")) {
+        throw new PlanError("InvalidRequest");
+      }
+      const request = driversOnly ? { v: 1, op, driversOnly } : { v: 1, op };
+      reply = engine.run(Object.defineProperties(request, Object.getOwnPropertyDescriptors(input)));
     } catch (cause) {
       if (cause instanceof EngineError || cause instanceof PlanError) throw cause;
       if (cause instanceof TypeError) throw new PlanError("InvalidRequest", {}, { cause });
@@ -121,6 +125,11 @@ export function createPlan({ wasm }: { wasm: WasmSource }): PlanClient {
     schedule(input) {
       const value = call("schedule", input);
       check(schedule(value));
+      return value;
+    },
+    drivingEdges(input) {
+      const value = call("schedule", input, true);
+      check(edges(value));
       return value;
     },
     compare(input) {

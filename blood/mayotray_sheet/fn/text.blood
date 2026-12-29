@@ -212,7 +212,8 @@ priv fn format_text(value: Value, mask: str) -> Value fails { TextError, Refusal
     let numeric = false
     let minute = false
     let at: u64 = 0
-    if n < 0.0 && index == 0 && !fmt.is_empty() { out.append("-")? }
+    let auto_sign = n < 0.0 && index == 0 && !fmt.is_empty()
+    if auto_sign { out.append("-")? }
     while at < fmt.len() {
         let code = lower.byte(at)
         if code == '"' {
@@ -226,6 +227,10 @@ priv fn format_text(value: Value, mask: str) -> Value fails { TextError, Refusal
             let x = if fmt.matches_at(end, "%") { n.abs() * 100.0 } else { n.abs() }
             if !x.is_finite() { return .Error("#NUM!") }
             let .Some(piece) = fixed_text(x, fmt[at..end])? else { return .Error("#VALUE!") }
+            if auto_sign && piece.count("0") + piece.count(".") + piece.count(",") == piece.len() {
+                out.text = out.text[1..].clone()
+                out.length -= 1
+            }
             out.append(piece)?
             at = end
         } else if !quoted && (code is 'y' | 'm' | 'd' | 'h' | 's' || lower.matches_at(at, "am/pm")) {

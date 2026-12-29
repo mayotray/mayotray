@@ -1,0 +1,57 @@
+namespace mayotray.sheet
+
+priv fn memo_eval(mut pass: RecalcPass, input: str, rows: Vec<Vec<Value>>) -> (Value, u64) fails { Refusal } {
+    let frame = sample_frame(input)?
+    let answer: Option<Value> = .None
+    let occupied: Vec<Addr> = []
+    loop {
+        match advance_in_pass(TableSet {}, mut frame, answer, [], occupied, false, BookInfo {}, mut pass)? {
+            .NeedValue(addr) => {
+                answer = .Some(rows[addr.row.to_u64() - 1][addr.col.to_u64() - 1].clone())
+            }
+            .Done(.Scalar(v)) => return (v.clone(), frame.work)
+            _ => fail .InvalidRequest
+        }
+    }
+}
+
+test "range, mask and index hits preserve scan order, errors and work charges" {
+    let pass = RecalcPass { remaining: SNAPSHOT_LIMIT }
+    let uncached = RecalcPass {}
+    let rows: Vec<Vec<Value>> = [
+        [.Text("élan"), .Number(0.1)], [.Text("ÉLAN"), .Number(0.2)],
+        [.Number(-0.0), .Number(0.3)], [.Blank, .Number(1.0)], [.Text(""), .Number(2.0)],
+        [.Bool(true), .Number(3.0)], [.Error("#DIV/0!"), .Number(4.0)], [.Text("late"), .Number(5.0)]
+    ]
+    for input in [
+        r#"=COUNTIF(A1:A8,"é*")"#, r#"=SUMIF(A1:A8,"é*",B1:B8)"#, "=COUNTIF(A1:A8,0)",
+        r#"=COUNTIF(A1:A8,"")"#, "=COUNTIF(A1:A8,TRUE)", "=COUNTIF(A1:A8,1)",
+        r#"=MATCH("Élan",A1:A8,0)"#, r#"=MATCH("é*",A1:A8,0)"#, "=MATCH(TRUE,A1:A8,0)",
+        "=MATCH(0,A1:A8,0)", "=MATCH(A4,A1:A8,0)", r#"=MATCH("",A1:A8,0)"#,
+        r#"=MATCH("late",A1:A8,0)"#, "=MATCH(9,A1:A8,0)", r#"=VLOOKUP("ÉLAN",A1:B8,2,FALSE)"#,
+        r#"=XLOOKUP("élan",A1:A8,B1:B8)"#, r#"=XLOOKUP("late",A1:A8,B1:B8,,0,-1)"#,
+        r#"=XLOOKUP("élan",A1:A8,B1:B8,,0,-1)"#, "=INDEX(B1:B8,MATCH(0,A1:A8,0))"
+    ] {
+        let (expected, baseline) = memo_eval(mut uncached, input, rows)?
+        let (actual, work) = memo_eval(mut pass, input, rows)?
+        check_scalar(input, actual, expected)
+        std.r#test.assert_eq(input, work, baseline)
+    }
+    assert pass.skipped > 0 && pass.ranges.len() == 3
+    assert pass.indexes.len() == 3 && pass.masks.len() == 5
+    assert uncached.ranges.len() == 0 && uncached.indexes.len() == 0 && uncached.masks.len() == 0
+}
+
+test "memo admission is bounded and circular reads are never shared" {
+    let rows: Vec<Vec<Value>> = [[.Number(1.0)], [.Number(2.0)]]
+    let pass = RecalcPass { remaining: 640 }
+    let (value, _) = memo_eval(mut pass, "=MATCH(2,A1:A2,0)", rows)?
+    check_scalar("budget fallback", value, .Number(2.0))
+    assert pass.remaining == 0 && pass.ranges.len() == 1 && pass.indexes.len() == 0
+    let (count, _) = memo_eval(mut pass, "=COUNTIF(A1:A2,2)", rows)?
+    check_scalar("mask fallback", count, .Number(1.0))
+    assert pass.masks.len() == 0
+    let fresh = RecalcPass { remaining: SNAPSHOT_LIMIT }
+    let _ = memo_eval(mut fresh, "=MATCH(2,A1:A2,0)", [[.Error("#CIRC!")], [.Number(2.0)]])?
+    assert fresh.ranges.len() == 0 && fresh.indexes.len() == 0
+}

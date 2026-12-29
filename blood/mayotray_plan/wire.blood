@@ -16,7 +16,7 @@ priv enum Request {
     Apply { v: u32, state: Snapshot, base_tx: str, ctx: Context, edits: Vec<Edit> }
     Transition { v: u32, state: Snapshot, base_tx: str, ctx: Context, target: Snapshot }
     Fork { v: u32, state: Snapshot }
-    Schedule { v: u32, state: Snapshot }
+    Schedule { v: u32, state: Snapshot, drivers_only: bool = false }
     Compare { v: u32, state: Snapshot, baseline: Snapshot }
 }
 
@@ -80,7 +80,7 @@ priv fn route(input: [u8]) -> str fails { PlanError, std.json.Bad } {
         .Apply { state, base_tx, ctx, edits, .. } => success(apply(state, base_tx, ctx, edits)?)
         .Transition { state, base_tx, ctx, target, .. } => success(transition(state, base_tx, ctx, target)?)
         .Fork { state, .. } => success(State { state: fork(state)? })
-        .Schedule { state, .. } => success(schedule(state)?)
+        .Schedule { state, drivers_only, .. } => if drivers_only { success(driving_edges(state)?) } else { success(schedule(state)?) }
         .Compare { baseline, state, .. } => success(compare(baseline, state)?)
     }
 }

@@ -1,0 +1,101 @@
+namespace mayotray.sheet
+
+pub struct RecalcPass {
+    priv remaining: u64 = 0
+    priv skipped: u64 = 0
+    priv ranges: Map<Mention, RangeScan> = []
+    priv masks: Map<MaskKey, Vec<MaskStep>> = []
+    priv indexes: Map<IndexKey, ExactIndex> = []
+}
+
+priv struct RangeScan {
+    values: Vec<Value>
+    text_bytes: u64
+}
+
+priv fn remember_range(mut pass: RecalcPass, rect: Mention, values: Vec<Value>) {
+    let cost = 512 + 64 * values.len()
+    if values.len() < 2 || cost > pass.remaining || pass.ranges.contains(rect) { return }
+    let text_bytes: u64 = 0
+    for value in values {
+        if value is .Error("#CIRC!") { return }
+        if value is .Text(text) { text_bytes += text.len() }
+    }
+    cost += 2 * text_bytes
+    if cost > pass.remaining { return }
+    pass.remaining -= cost
+    pass.ranges.insert(rect, RangeScan { values: values.clone(), text_bytes })
+}
+
+@derive(Eq, Hash)
+priv enum ScalarKey { Blank, Number(u64), Flag(bool), Text(str) }
+
+priv fn scalar_key(value: Value, fold: bool) -> ScalarKey {
+    match value {
+        .Text(s) => .Text(if fold { std.text.upper(s) } else { s.clone() })
+        .Number(n) => .Number(if n == 0.0 { 0 } else { n.to_bits() })
+        .Bool(b) => .Flag(b)
+        _ => .Blank
+    }
+}
+
+@derive(Eq, Hash)
+priv struct MaskKey { rect: Mention, criterion: ScalarKey }
+
+@derive(Copy)
+priv struct MaskStep { include: bool, work: u32 }
+
+@derive(Copy, Eq, Hash)
+priv struct IndexKey { rect: Mention, columns: bool, reverse: bool }
+
+priv struct ExactIndex {
+    positions: Map<ScalarKey, u64> = []
+    error: Option<u64> = .None
+}
+
+priv fn index_first(mut index: ExactIndex, move key: ScalarKey, pos: u64) {
+    if !index.positions.contains(key) { index.positions.insert(move key, pos) }
+}
+
+priv fn build_index(keys: Arg, count: u64, plan: Lookup) -> ExactIndex {
+    let index = ExactIndex {}
+    for step in 0..count {
+        let pos = if plan.search < 0 { count - step - 1 } else { step }
+        let i = table_offset(keys, plan.columns, pos, 0)
+        if keys.values[i] is .Error(_) {
+            index.error = .Some(pos)
+            break
+        }
+        let key = scalar_key(keys.values[i], true)
+        if key is .Blank {
+            index_first(mut index, .Number(0), pos)
+            index_first(mut index, .Text(""), pos)
+        } else if key is .Number(0) | .Text("") {
+            index_first(mut index, .Blank, pos)
+        }
+        index_first(mut index, move key, pos)
+    }
+    index
+}
+
+priv fn indexed_position(
+    mut pass: RecalcPass, keys: Arg, key: Value, count: u64, plan: Lookup, mut work: u64
+) -> Option<Result<Option<u64>, Value>> fails { Refusal } {
+    let .Some(rect) = keys.reference else { return .None }
+    let id = IndexKey { rect, columns: plan.columns, reverse: plan.search < 0 }
+    if !pass.indexes.contains(id) {
+        let .Some(scan) = pass.ranges.get_view(rect) else { return .None }
+        let cost = 512 + 256 * count + 4 * scan.text_bytes
+        if cost > pass.remaining { return .None }
+        pass.remaining -= cost
+        pass.indexes.insert(id, build_index(keys, count, plan))
+    }
+    let .Some(index) = pass.indexes.get_view(id) else { return .None }
+    let found = index.positions.lookup(scalar_key(key, true))
+    let stop = if found.is_some() { found } else { index.error }
+    if stop is .Some(pos) {
+        charge(mut work, if id.reverse { count - pos } else { pos + 1 })?
+        if found.is_none() { return .Some(.Err(keys.values[table_offset(keys, plan.columns, pos, 0)].clone())) }
+    } else { charge(mut work, count)? }
+    .Some(.Ok(found))
+}

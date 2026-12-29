@@ -7,12 +7,13 @@ import full from "./tier3_full.wasm";
 import buildBytes from "./tier3_full.bin";
 import buildManifest from "./build-manifest.txt";
 import { address, context, equal, expectReject, number, set, source, total, twice } from "./sheet-vectors.mjs";
+import { assertRpcSurface } from "./rpc-surface.mjs";
 
 export class Supervisor extends DurableObject {
   renders = 0;
-  documents = this.facets("SheetDocument");
+  documents = this.#facets("SheetDocument");
 
-  facets(className) {
+  #facets(className) {
     return facetDocuments({
       facets: this.ctx.facets,
       loader: this.env.LOADER,
@@ -27,14 +28,14 @@ export class Supervisor extends DurableObject {
   }
 
   invoke(scope, doc, method, args) {
-    return routeDocument({ scope, doc }, ({ scope, doc }) => this.name(scope, doc), this.documents,
+    return routeDocument({ scope, doc }, ({ scope, doc }) => this.#name(scope, doc), this.documents,
       stub => ["identity", "info", "inject", "activity"].includes(method)
         ? stub[method](...args)
         : stub[method](doc, ...args));
   }
-  name(scope, doc) { return JSON.stringify([scope, doc]); }
+  #name(scope, doc) { return JSON.stringify([scope, doc]); }
   async evict(scope, doc) {
-    const name = this.name(scope, doc);
+    const name = this.#name(scope, doc);
     const stale = this.documents.getByName(name);
     const before = await stale.identity();
     this.ctx.facets.abort(name, new Error("sheet facet eviction"));
@@ -42,14 +43,14 @@ export class Supervisor extends DurableObject {
     return before;
   }
   runSuite(storageSupervisor) {
-    return this.facets("AdapterSuiteRunner").getByName("adapter-suite-runner").run(storageSupervisor);
+    return this.#facets("AdapterSuiteRunner").getByName("adapter-suite-runner").run(storageSupervisor);
   }
   runPinnedRetention(storageSupervisor) {
-    return this.facets("AdapterSuiteRunner").getByName("pinned-retention-runner")
+    return this.#facets("AdapterSuiteRunner").getByName("pinned-retention-runner")
       .runPinnedRetention(storageSupervisor, JSON.parse(buildManifest).sha256, buildBytes);
   }
   async exportXlsx(scope, doc) {
-    const stub = this.documents.getByName(this.name(scope, doc));
+    const stub = this.documents.getByName(this.#name(scope, doc));
     const { tx, digest } = await stub.head(doc);
     return readThroughExport(this.env.EXPORTS, { doc, tx, digest, format: "xlsx" }, async () => {
       const { revision, state } = await stub.snapshot(doc, tx);
@@ -101,6 +102,20 @@ async function lostReply(wb, supervisor) {
   equal((await wb("range", "1", "2")).map(entry => entry.revision.tx), ["2"]);
   equal(await wb("cells", row), { tx: "2", rows: [[3, 6, 9].map(number)] });
 }
+
+export const packagedRpcSurface = {
+  async test(_, env) {
+    assertRpcSurface(Supervisor, ["invoke", "evict", "runSuite", "runPinnedRetention", "exportXlsx", "exportCount"]);
+    const supervisor = env.SUPERVISOR.getByName("rpc-surface");
+    equal(await supervisor.exportCount(), 0);
+    equal(await supervisor.invoke("rpc", source, "head", []), null);
+    await expectReject(supervisor.facets("SheetDocument"), 'does not implement the method "facets"');
+    for (const method of ["workbook", "inspect", "trace"]) {
+      await expectReject(supervisor.invoke("rpc", source, method, []), `does not implement the method "${method}"`);
+    }
+    await expectReject(env.XLSX.trace(), 'does not implement the method "trace"');
+  },
+};
 
 export const packagedAdapterSuite = {
   test: (_, env) => env.SUPERVISOR.getByName("adapter-runner")

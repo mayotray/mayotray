@@ -100,6 +100,31 @@ console.log(result.makespan, result.finishMs);
 For real plans, pin complete TZif bytes and their `tzVersion`. The engine does
 not consult the machine’s time zone database.
 
+### Which predecessors set the date?
+
+`plan.drivingEdges({ state })` returns every dependency whose source endpoint
+plus signed lag and target delay equals the target endpoint, in working hours.
+The result includes ties and noncritical tasks, ordered by `(to, from, kind)`.
+For the first example:
+
+```js
+console.log(plan.drivingEdges({ state: baseline }));
+// [{ from: "build", kind: "FS", to: "launch" }]
+```
+
+An edge can be tight even if its endpoints have different timestamps. On a
+normal Monday–Friday calendar a Friday 17:00 finish and the following Monday
+09:00 milestone tie at hour 8. `plan.schedule({ state }).criticalEdges`
+includes all tight edges between tasks with zero total float. Neither list
+picks a single winner when a task constraint also binds.
+
+`makespan` and `finishMs` take the maximum early finish across **all** tasks,
+in working hours and epoch milliseconds respectively. A long `SS` or `SF`
+predecessor can outlast its successors. A milestone at Monday opening moves
+the project finish past Friday close without adding work hours. `freeFloat`
+holds successors at their early times and cannot exceed `totalFloat` or
+`makespan - earlyFinish.hour`. With no successors it equals `totalFloat`.
+
 ### A cycle gives you something to fix
 
 If `a` waits for `c`, `b` waits for `a`, and `c` waits for `b`, the kit
@@ -156,7 +181,8 @@ console.log((await durable.schedule({ at: "0" })).makespan); // 0
 
 `apply` and `revertTo` require a `requestId` and `baseTx`. Use the same
 request ID and the same input when recovering a lost receipt.
-`snapshot({ at })` returns `{ revision, state }`; `compare({ baseline, at })`
+`snapshot({ at })` returns `{ revision, state }`; `drivingEdges({ at })`
+reports the active links at that revision. `compare({ baseline, at })`
 compares to that revision (or the current head if `at` is omitted). A revert
 restores inputs at a **new** revision. `changesSince({ tx })` includes named
 task, resource, and project diffs so a host can decide what to refresh; it

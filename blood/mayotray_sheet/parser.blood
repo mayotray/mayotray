@@ -8,6 +8,7 @@ priv struct ParsedOperand {
     index: u32
     depth: u32
     endpoint: Option<Endpoint> = .None
+    areas: u64 = 1
 }
 
 priv struct PendingOp {
@@ -55,7 +56,9 @@ priv fn push_pending(mut state: ParseState, move pending: PendingOp) fails { Syn
 }
 
 priv fn pop_operand(mut state: ParseState) -> ParsedOperand fails { SyntaxIssue } {
-    state.operands.pop() catch { NotFound {} => fail .Malformed }
+    let operand = state.operands.pop() catch { NotFound {} => fail .Malformed }
+    if operand.areas > 1 { fail .Malformed }
+    operand
 }
 
 priv fn apply_prefix(mut state: ParseState, op: str) fails { SyntaxIssue } {
@@ -99,6 +102,20 @@ priv fn reduce_operators(mut state: ParseState, priority: u8) fails { SyntaxIssu
     }
 }
 
+priv fn finish_group(mut state: ParseState, base: u64) fails { SyntaxIssue } {
+    let areas = state.operands.len() - base
+    if areas == 0 { fail .Malformed }
+    for i in base..state.operands.len() {
+        let child = state.operands[i]
+        if child.depth >= FORMULA_DEPTH { fail .Depth }
+        if areas > 1 && !(state.nodes[child.index] is .Reference(_) | .Unary { op: ":", .. }) {
+            fail .Malformed
+        }
+        state.operands[i].depth += 1
+    }
+    state.operands[state.operands.len() - 1].areas = areas
+}
+
 priv fn finish_argument(mut state: ParseState, close: bool, empty: bool) fails { SyntaxIssue } {
     if !empty { reduce_operators(mut state, 1)? }
     if state.operators.is_empty() { fail .Malformed }
@@ -107,11 +124,11 @@ priv fn finish_argument(mut state: ParseState, close: bool, empty: bool) fails {
     let base = state.operators[top].base
     if base > state.operands.len() { fail .Malformed }
     if state.operators[top].op.is_empty() && state.operators[top].callee.is_none() {
-        if !close || empty || state.operands.len() != base + 1 { fail .Malformed }
-        state.operators.truncate(top)
-        let child = pop_operand(mut state)?
-        if child.depth >= FORMULA_DEPTH { fail .Depth }
-        state.operands.push(ParsedOperand { depth: child.depth + 1, ..child })
+        if empty { fail .Malformed }
+        if close {
+            state.operators.truncate(top)
+            finish_group(mut state, base)?
+        }
         return
     }
     if empty && (!close || state.operands.len() > base) {
@@ -121,12 +138,21 @@ priv fn finish_argument(mut state: ParseState, close: bool, empty: bool) fails {
     let call = state.operators.pop() catch { NotFound {} => fail .Malformed }
     let depth: u32 = 1
     let args: Vec<u32> = []
+    let union_size: u64 = 0
     for i in base..state.operands.len() {
         let item = state.operands[i]
+        if item.areas > 1 { union_size = item.areas }
         depth = std.num.max(depth, item.depth + 1)
         args.push(item.index)
     }
     state.operands.truncate(base)
+    if union_size > 1 {
+        if union_size == args.len() && call.op is "AREAS" | "ISREF" {
+            let value = if call.op == "AREAS" { Value.Number(union_size.to_f64()) } else { Value.Bool(true) }
+            return push_operand(mut state, .Literal(value), depth, .None)?
+        }
+        if !(call.op is "SUM" | "AVERAGE" | "MIN" | "MAX" | "COUNT" | "COUNTA") { fail .Malformed }
+    }
     if call.callee is .Some(callee) {
         depth = std.num.max(depth, callee.depth + 1)
         push_operand(mut state, .Invoke { callee: callee.index, args }, depth, .None)?

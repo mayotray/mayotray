@@ -74,16 +74,17 @@ priv fn address_function(args: Vec<Arg>) -> Value {
     if args.len() < 2 || args.len() > 5 { return .Error("#ERROR!") }
     let numbers: Vec<u32> = [1, 1, 1]
     for i in 0..std.num.min(3, args.len()) {
+        if i == 2 && omitted_arg(args[i]) { continue }
         let v = to_number(finance_scalar(args[i]))
         let .Number(n) = v else { return v }
         if n < 1.0 || n >= 2147483648.0 { return .Error("#VALUE!") }
         numbers[i] = n.to_u32()
     }
     if numbers[2] > 4 { return .Error("#VALUE!") }
-    let style = if args.len() > 3 { to_bool(finance_scalar(args[3])) } else { Value.Bool(true) }
+    let style = if args.len() > 3 && !omitted_arg(args[3]) { to_bool(finance_scalar(args[3])) } else { Value.Bool(true) }
     let .Bool(a1) = style else { return style }
     let address = address_text(numbers[0], numbers[1], numbers[2], a1)
-    if args.len() < 5 { return address }
+    if args.len() < 5 || omitted_arg(args[4]) { return address }
     let prefix = to_text(finance_scalar(args[4]))
     let .Text(sheet) = prefix else { return prefix }
     let .Text(text) = address else { return address }
@@ -139,6 +140,7 @@ priv fn offset_function(args: Vec<Arg>) -> Arg {
     let .Some(rect) = args[0].reference else { return reference_error(args[0]) }
     let parts: Vec<i64> = [0, 0, args[0].height.to_i64(), args[0].width.to_i64()]
     for i in 1..args.len() {
+        if i >= 3 && omitted_arg(args[i]) { continue }
         let v = to_number(finance_scalar(args[i]))
         let .Number(n) = v else { return scalar_arg(v) }
         if n.abs() > 2147483647.0 { return scalar_arg(.Error("#REF!")) }

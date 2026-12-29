@@ -15,6 +15,8 @@ import brain from "./mayotray_brain.wasm";
 
 export class StoredDocument extends Fixture {
   brainProbe() { return createWasmBrainPort(brain).window({ after: "0", through: "2" }); }
+  evict() { this.ctx.abort("standalone test eviction"); }
+  inspect(query, ...bindings) { return this.ctx.storage.sql.exec(query, ...bindings).toArray(); }
 }
 `;
 
@@ -26,7 +28,9 @@ import { facetDocuments, routeDocument, routedStorage } from "cloudflare-host";
 import dynamicClass from "./facet.txt";
 import brain from "./mayotray_brain.wasm";
 
-export { StoredDocument } from "object-fixture";
+import { StoredDocument } from "object-fixture";
+import { assertRpcSurface, storageMethods } from "./workerd/rpc-surface.mjs";
+export { StoredDocument };
 
 function equal(actual, expected) {
   const value = canonical(JSON.parse(JSON.stringify(actual)));
@@ -73,6 +77,13 @@ export class Supervisor extends DurableObject {
     return this.ctx.storage.sql.exec("SELECT name FROM sqlite_schema WHERE name = ?", "head").toArray();
   }
 }
+
+export const sqliteRpcSurface = {
+  test() {
+    assertRpcSurface(StoredDocument, [...storageMethods, "brainProbe", "evict", "inspect"]);
+    assertRpcSurface(Supervisor, ["invoke", "restart", "parentTables"]);
+  },
+};
 
 const source = '["tenant","sheet","source","incarnation-1"]';
 
@@ -307,7 +318,7 @@ it("passes the portable durability suite and physical SQLite checks in workerd",
       { cwd: dir, env: { ...process.env, PWD: dir }, timeout: 60_000 },
     );
     const output = stdout + stderr;
-    for (const name of ["standaloneSuite", "facetSuite", "facetRouting", "chunkAndRollback", "exactTxOrdering"]) {
+    for (const name of ["sqliteRpcSurface", "standaloneSuite", "facetSuite", "facetRouting", "chunkAndRollback", "exactTxOrdering"]) {
       expect(output).toMatch(new RegExp(`PASS.*${name}`));
     }
   } finally {

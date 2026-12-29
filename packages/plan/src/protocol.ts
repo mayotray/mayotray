@@ -1,6 +1,6 @@
 import type { Ctx } from "@mayotray/host";
 import type {
-  Calendar, Change, Comparison, MutationDiff, Resource, Schedule, Snapshot, Task,
+  Calendar, Change, Comparison, DrivingEdge, MutationDiff, Resource, Schedule, Snapshot, Task,
 } from "./types.js";
 
 export const engineId = "mayotray.plan/1";
@@ -124,11 +124,15 @@ function timing(value: unknown): boolean {
     instant(value.lateFinish) && hour(value.freeFloat) && hour(value.totalFloat) && typeof value.isCritical === "boolean";
 }
 
+export function edges(value: unknown): value is DrivingEdge[] {
+  return list(value, edge => fields(edge, ["from", "kind", "to"]) &&
+    id(edge.from) && dependencyKind(edge.kind) && id(edge.to));
+}
+
 export function schedule(value: unknown): value is Schedule {
   return fields(value, ["conflicts", "criticalEdges", "criticalTasks", "finishMs", "makespan", "tasks"]) &&
     hour(value.makespan) && millis(value.finishMs) && list(value.tasks, timing) && list(value.criticalTasks, id) &&
-    list(value.criticalEdges, edge => fields(edge, ["from", "kind", "to"]) &&
-      id(edge.from) && dependencyKind(edge.kind) && id(edge.to)) &&
+    edges(value.criticalEdges) &&
     list(value.conflicts, overload => fields(overload, ["resource", "capacity", "units", "startMs", "endMs"]) &&
       id(overload.resource) && integer(overload.capacity, 1, 0xffff_ffff) &&
       integer(overload.units, overload.capacity + 1, 2048 * 0xffff_ffff) && millis(overload.startMs) && millis(overload.endMs));

@@ -22,7 +22,7 @@ impl FunctionSet for FullSet {
         FinanceSet {}.collect(mut acc, v, referenced, array)
     }
 
-    fn apply_call(set: FullSet, name: str, args: Vec<Arg>, mut frame: EvalFrame, book: BookInfo) -> Arg fails { Refusal } {
+    fn apply_call(set: FullSet, name: str, args: Vec<Arg>, mut frame: EvalFrame, book: BookInfo, mut pass: RecalcPass) -> Arg fails { Refusal } {
         match name {
             "RAND" | "RANDBETWEEN" | "RANDARRAY" | "NOW" | "TODAY" =>
                 volatile_function(name, args, frame.ctx, frame.addr, frame.calc_tx, mut frame.draw, mut frame.work, mut frame.elements)?
@@ -38,7 +38,7 @@ impl FunctionSet for FullSet {
                 _ => "v"
             }))
             "INFO" => workbook_info(args, frame.ctx, book.sheets.len(), mut frame.elements)?
-            _ => set.call(name, args, mut frame.work, mut frame.elements)?
+            _ => set.call(name, args, mut frame.work, mut frame.elements, mut pass)?
         }
     }
 
@@ -47,9 +47,9 @@ impl FunctionSet for FullSet {
         full_function(name, args, mut work, mut elements)?
     }
 
-    fn call(set: FullSet, name: str, args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    fn call(set: FullSet, name: str, args: Vec<Arg>, mut work: u64, mut elements: u64, mut pass: RecalcPass) -> Arg fails { Refusal } {
         if canonical_tier(name) != .Some("tier3_full") {
-            return FinanceSet {}.call(name, args, mut work, mut elements)?
+            return FinanceSet {}.call(name, args, mut work, mut elements, mut pass)?
         }
         if args.any({ arg => arg.ranged }) && (is_predicate(name) || map_datetime(name) ||
             map_strings(name) || map_math(name) || map_engineering(name) || map_distribution(name) || map_stats(name)) {

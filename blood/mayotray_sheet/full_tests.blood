@@ -1,5 +1,20 @@
 namespace mayotray.sheet
 
+test "reference unions are one argument and need no cell reads for shape queries" {
+    expect_higher("=AREAS((A1:A2,B1,C1:C3))", .Number(3.0))?
+    expect_higher("=AREAS((A1:A2,B1),C1)", .Error("#ERROR!"))?
+    expect_higher("=ISREF((A1,B1))", .Bool(true))?
+}
+
+test "reference options distinguish omitted positions from zeros" {
+    expect_higher(r#"=ADDRESS(1,2,,,"Tab")"#, .Text(r"Tab!$B$1"))?
+    expect_higher("=ADDRESS(1,2,,FALSE)", .Text("R1C2"))?
+    expect_higher("=ADDRESS(1,2,,,)", .Text(r"$B$1"))?
+    expect_higher("=ADDRESS(1,2,0)", .Error("#VALUE!"))?
+    expect_higher("=ROWS(OFFSET(A1:A3,0,0,,1))", .Number(3.0))?
+    expect_higher("=COLUMNS(OFFSET(A1:B2,0,0,1,))", .Number(2.0))?
+}
+
 test "full tier resolves addresses without reading reference bases" {
     expect_higher("=ROW(OFFSET(A1,3,2))", .Number(4.0))?
     expect_higher("=COLUMNS(OFFSET(B3:D3,-1,0))", .Number(3.0))?

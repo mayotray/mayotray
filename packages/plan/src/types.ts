@@ -84,7 +84,8 @@ export type Overload = {
   startMs: string;
   endMs: string;
 };
-export type CriticalEdge = { from: string; kind: DependencyKind; to: string };
+export type DrivingEdge = { from: string; kind: DependencyKind; to: string };
+export type CriticalEdge = DrivingEdge;
 export type Schedule = {
   conflicts: Overload[];
   criticalEdges: CriticalEdge[];

@@ -171,12 +171,12 @@ priv fn apply_binary(op: str, left: Arg, right: Arg, snap: bool, mut frame: Eval
 
 priv trait FunctionSet {
     fn scalar(set: Self, name: str, args: Vec<Arg>, mut work: u64) -> Arg from {} fails { Refusal }
-    fn call(set: Self, name: str, args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg from {} fails { Refusal }
+    fn call(set: Self, name: str, args: Vec<Arg>, mut work: u64, mut elements: u64, mut pass: RecalcPass) -> Arg from {} fails { Refusal }
     fn schedule(set: Self, mut frame: EvalFrame, name: str, args: Vec<u32>) fails { Refusal }
     fn extra(set: Self, mut frame: EvalFrame, action: FinanceAction) fails { Refusal }
     fn collect(set: Self, mut acc: Accumulator, v: Value, referenced: bool, array: bool)
-    fn apply_call(set: Self, name: str, args: Vec<Arg>, mut frame: EvalFrame, _book: BookInfo) -> Arg from {} fails { Refusal } {
-        set.call(name, args, mut frame.work, mut frame.elements)?
+    fn apply_call(set: Self, name: str, args: Vec<Arg>, mut frame: EvalFrame, _book: BookInfo, mut pass: RecalcPass) -> Arg from {} fails { Refusal } {
+        set.call(name, args, mut frame.work, mut frame.elements, mut pass)?
     }
 }
 
@@ -200,7 +200,7 @@ impl FunctionSet for CalcSet {
         calc_function(name, args)
     }
 
-    fn call(set: CalcSet, name: str, args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    fn call(set: CalcSet, name: str, args: Vec<Arg>, mut work: u64, mut elements: u64, mut _pass: RecalcPass) -> Arg fails { Refusal } {
         if name != "ROUND" { return scalar_arg(.Error("#NAME?")) }
         map_scalars(set, name, args, mut work, mut elements)?
     }
@@ -264,16 +264,16 @@ impl FunctionSet for TableSet {
         }
     }
 
-    fn call(set: TableSet, name: str, args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+    fn call(set: TableSet, name: str, args: Vec<Arg>, mut work: u64, mut elements: u64, mut pass: RecalcPass) -> Arg fails { Refusal } {
         if name == "INDEX" && !args.is_empty() && args[0].reference is .Some(rect) {
             return index_reference(args, rect.first)
         }
         match name {
             "AND" | "OR" => logical_function(name, args)
             "SUMIF" | "COUNTIF" | "AVERAGEIF" | "SUMIFS" | "COUNTIFS" | "AVERAGEIFS" =>
-                criteria_function(name, args, mut work)?
+                criteria_function(name, args, mut work, mut pass)?
             "XLOOKUP" | "INDEX" | "MATCH" | "VLOOKUP" | "HLOOKUP" =>
-                lookup_function(name, args, mut work, mut elements)?
+                lookup_function(name, args, mut work, mut elements, mut pass)?
             "FILTER" | "SORT" | "UNIQUE" => array_function(name, args, mut work, mut elements)?
             "CONCAT" | "CONCATENATE" => text_function(name, args, mut work)?
             _ => map_scalars(set, name, args, mut work, mut elements)?
@@ -395,17 +395,23 @@ priv fn pop_arg(mut frame: EvalFrame) -> Arg fails { Refusal } {
     frame.data.pop() catch { _ => fail .InvalidRequest }
 }
 
-priv fn start_read<F: FunctionSet>(set: F, mut frame: EvalFrame, aggregate: bool) fails { Refusal } {
+priv fn start_read<F: FunctionSet>(set: F, mut frame: EvalFrame, aggregate: bool, mut pass: RecalcPass) fails { Refusal } {
     if frame.data.is_empty() { fail .InvalidRequest }
     let last = frame.data.len() - 1
     if frame.data[last].values.is_empty() {
         let .Some(rect) = frame.data[last].reference else { fail .InvalidRequest }
-        frame.reading = .Some(ReadCursor { rect, aggregate })
         if aggregate {
             frame.data.truncate(last)
         } else if frame.data[last].ranged {
             reserve_elements(mut frame.elements, frame.data[last].height * frame.data[last].width)?
+            if pass.ranges.get_view(rect) is .Some(scan) {
+                charge(mut frame.work, scan.values.len() + scan.text_bytes)?
+                frame.data[last].values = scan.values.clone()
+                pass.skipped += scan.values.len()
+                return
+            }
         }
+        frame.reading = .Some(ReadCursor { rect, aggregate })
     } else if aggregate {
         let arg = pop_arg(mut frame)?
         let i = frame.folds.len() - 1
@@ -502,7 +508,7 @@ priv fn select_mask(mut frame: EvalFrame, yes: bool, no: bool, catch_errors: boo
     frame.data.push(move mask)
 }
 
-priv fn step_action<F: FunctionSet>(set: F, mut frame: EvalFrame, task: Action, spills: Vec<Spill>, book: BookInfo) fails { Refusal } {
+priv fn step_action<F: FunctionSet>(set: F, mut frame: EvalFrame, task: Action, spills: Vec<Spill>, book: BookInfo, mut pass: RecalcPass) fails { Refusal } {
     match task {
         .Visit(id) => visit_node(set, mut frame, id)?
         .Finance(action) => set.extra(mut frame, action)?
@@ -510,7 +516,7 @@ priv fn step_action<F: FunctionSet>(set: F, mut frame: EvalFrame, task: Action, 
             let name = frame.names.pop() catch { _ => fail .InvalidRequest }
             let _ = frame.active_names.remove(name)
         }
-        .Resolve => start_read(set, mut frame, false)?
+        .Resolve => start_read(set, mut frame, false, mut pass)?
         .Unary(op) => {
             let arg = pop_arg(mut frame)?
             let result = apply_unary(op, move arg, frame.addr, spills, mut frame.work)?
@@ -552,7 +558,7 @@ priv fn step_action<F: FunctionSet>(set: F, mut frame: EvalFrame, task: Action, 
                 frame.tasks.push(.Visit(id))
             }
         }
-        .Collect => start_read(set, mut frame, true)?
+        .Collect => start_read(set, mut frame, true, mut pass)?
         .Reduce => {
             let acc = frame.folds.pop() catch { _ => fail .InvalidRequest }
             frame.data.push(scalar_arg(aggregate_result(acc)))
@@ -561,7 +567,7 @@ priv fn step_action<F: FunctionSet>(set: F, mut frame: EvalFrame, task: Action, 
             let args = Vec.with_capacity<Arg>(count)
             for _ in 0..count { args.push(pop_arg(mut frame)?) }
             args.reverse()
-            let result = set.apply_call(name, args, mut frame, book)?
+            let result = set.apply_call(name, args, mut frame, book, mut pass)?
             for v in result.values { check_text(v)? }
             frame.data.push(move result)
         }
@@ -579,6 +585,14 @@ priv fn step_action<F: FunctionSet>(set: F, mut frame: EvalFrame, task: Action, 
 }
 
 priv fn advance_eval<F: FunctionSet>(set: F, mut frame: EvalFrame, answer: Option<Value>, spills: Vec<Spill>, occupied: [Addr], sparse: bool, book: BookInfo) -> Step fails { Refusal } {
+    let pass = RecalcPass {}
+    advance_in_pass(set, mut frame, answer, spills, occupied, sparse, book, mut pass)?
+}
+
+priv fn advance_in_pass<F: FunctionSet>(
+    set: F, mut frame: EvalFrame, answer: Option<Value>, spills: Vec<Spill>, occupied: [Addr], sparse: bool,
+    book: BookInfo, mut pass: RecalcPass
+) -> Step fails { Refusal } {
     if answer is .Some(v) { resume_read(set, mut frame, v)? }
     else if frame.reading.is_some() { fail .InvalidRequest }
     loop {
@@ -588,11 +602,14 @@ priv fn advance_eval<F: FunctionSet>(set: F, mut frame: EvalFrame, answer: Optio
                 frame.reading = .Some(read)
                 return .NeedValue(point)
             }
+            if !cursor.aggregate && cursor.rect.first != cursor.rect.last {
+                remember_range(mut pass, cursor.rect, frame.data[frame.data.len() - 1].values)
+            }
             frame.reading = .None
         }
         let .Some(task) = frame.tasks.try_pop() else { break }
         charge(mut frame.work, 1)?
-        step_action(set, mut frame, task, spills, book)?
+        step_action(set, mut frame, task, spills, book, mut pass)?
     }
     if frame.data.len() != 1 { fail .InvalidRequest }
     let result = pop_arg(mut frame)?

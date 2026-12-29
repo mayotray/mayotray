@@ -111,6 +111,25 @@ describe("check:fast", () => {
 });
 
 describe("cross-wave guardrails", () => {
+  it("checks the RPC prototype through imports and inheritance, not fields or unrelated classes", () => {
+    const f = fixture();
+    const base = `${calc}/test/base.ts`;
+    const child = `${calc}/test/child.ts`;
+    f.write(base, `import { DurableObject as ObjectBase } from "cloudflare:workers";
+export class Base extends ObjectBase<Env> {
+  private async internal() {}
+  private static factory() {}
+  private field = () => {};
+  #trace() {}
+}`);
+    f.write(child, `import { Base as Parent } from "./base.js";
+class Child extends Parent { private get hidden() { return 1; } }
+class Other { private internal() {} }
+class Worker extends WorkerEntrypoint { trace() {} }`);
+    expect(f.check().filter(hit => hit.rule.startsWith("cloudflare-rpc-")).map(hit => [hit.path, hit.line, hit.rule]))
+      .toEqual([[base, 3, "cloudflare-rpc-private"], [child, 2, "cloudflare-rpc-private"], [child, 4, "cloudflare-rpc-reserved"]]);
+  });
+
   it("requires a runtime SDK or Blood dependency for each declared composition", () => {
     const f = fixture();
     f.update(manifest, data => { data.kind = "composed"; data.composes = ["mayotray.doc"]; });

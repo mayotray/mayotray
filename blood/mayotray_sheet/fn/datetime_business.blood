@@ -74,7 +74,7 @@ priv fn datetime_business(name: str, args: Vec<Arg>, a: i64, b: i64, mut work: u
                           mut elements: u64) -> Value fails { Refusal } {
     let intl = name.ends_with(".INTL")
     let weekend = [false, false, false, false, false, true, true]
-    if intl && args.len() >= 3 && !datetime_omitted(args[2]) {
+    if intl && args.len() >= 3 && !omitted_arg(args[2]) {
         match datetime_weekend(args[2]) {
             .Ok(mask) => weekend = mask
             .Err(e) => return e.clone()
@@ -84,7 +84,7 @@ priv fn datetime_business(name: str, args: Vec<Arg>, a: i64, b: i64, mut work: u
     for off in weekend { if !off { weekly += 1 } }
     let holidays = Set.new<i64>()
     let index: u64 = if intl { 3 } else { 2 }
-    if args.len() > index && !datetime_omitted(args[index]) {
+    if args.len() > index && !omitted_arg(args[index]) {
         charge(mut work, args[index].values.len())?
         for v in args[index].values {
             if v is .Blank && args[index].ranged && args[index].reference.is_some() { continue }

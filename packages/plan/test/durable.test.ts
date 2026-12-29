@@ -68,6 +68,8 @@ it("reopens a real Brain, replays the receipt, compares actuals, forks and rever
   expect(await reopened.schedule()).toMatchObject({
     conflicts: [{ resource: "crew", capacity: 100, units: 120, endMs: String(Date.parse("2026-03-06T17:00Z")) }],
   });
+  expect(await reopened.drivingEdges({ at: "1" })).toEqual([{ from: "b", kind: "FS", to: "release" }]);
+  expect(await reopened.drivingEdges()).toEqual([{ from: "a", kind: "FS", to: "release" }]);
 
   const fork = await reopened.fork({ requestId: "fork", at: "1", target: "what-if" });
   expect(parseCanonical(fork)).toMatchObject({ value: { sourceTx: "1", tx: "0" } });

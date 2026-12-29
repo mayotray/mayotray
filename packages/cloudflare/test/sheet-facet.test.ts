@@ -47,7 +47,7 @@ it("runs the packaged Sheet, strict retention and lazy XLSX caching in workerd",
       { cwd: dir, env: { ...process.env, PWD: dir }, timeout: 60_000 },
     );
     const output = stdout + stderr;
-    for (const name of ["packagedAdapterSuite", "packagedPinnedRetention", "packagedLostReplyAndXlsx", "packagedSpillAndCycle", "packagedLatency"]) {
+    for (const name of ["packagedRpcSurface", "packagedAdapterSuite", "packagedPinnedRetention", "packagedLostReplyAndXlsx", "packagedSpillAndCycle", "packagedLatency"]) {
       expect(output).toMatch(new RegExp(`PASS.*${name}`));
     }
     const timing = output.match(/sheet Facet snapshot ms p50\/p95 \(n=30\): cold [\d.]+\/[\d.]+, warm [\d.]+\/[\d.]+/);
