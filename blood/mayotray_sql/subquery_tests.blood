@@ -82,8 +82,8 @@ test "invalid subquery shapes, hidden aliases and leaked CTEs fail before scanni
         assert (try query(state, sql)) is .Err(.InvalidQuery)
         assert (try explain(state, sql)) is .Err(.InvalidQuery)
     }
-    assert (try query(state, "${std.text.repeat("SELECT EXISTS (", 20)}SELECT 1${std.text.repeat(")", 20)}")) is .Err(.LimitExceeded)
-    assert (try query(state, "${std.text.repeat("SELECT * FROM (", 20)}SELECT 1${std.text.repeat(")", 20)}")) is .Err(.LimitExceeded)
+    assert (try query(state, "${std.text.repeat("SELECT EXISTS (", 20)}SELECT 1${std.text.repeat(")", 20)}")) is .Err(.Bound { reason: "subqueryDepth", observed: 5, limit: 4 })
+    assert (try query(state, "${std.text.repeat("SELECT * FROM (", 20)}SELECT 1${std.text.repeat(")", 20)}")) is .Err(.Bound { reason: "subqueryDepth", observed: 5, limit: 4 })
 }
 
 test "materialized views track dependencies inside derived and predicate subqueries" {

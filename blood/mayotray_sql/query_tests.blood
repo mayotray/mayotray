@@ -64,6 +64,6 @@ test "lexing handles comments, Unicode and escaped strings with bounded nesting"
     for bad in ["SELECT 'err", "SELECT /*", "SELECT \"", "SELECT €", "SELECT 1e+", "SELECT ("] {
         assert (try query(init(), bad)) is .Err(.InvalidQuery)
     }
-    assert (try query(init(), "SELECT ${std.text.repeat("(", 64)}1")) is .Err(.LimitExceeded)
-    assert (try query(init(), "SELECT ${std.text.repeat("1+", 64)}1")) is .Err(.LimitExceeded)
+    assert (try query(init(), "SELECT ${std.text.repeat("(", 64)}1")) is .Err(.Bound { reason: "expressionDepth", observed: 33, limit: 32 })
+    assert (try query(init(), "SELECT ${std.text.repeat("1+", 64)}1")) is .Err(.Bound { reason: "expressionDepth", observed: 33, limit: 32 })
 }

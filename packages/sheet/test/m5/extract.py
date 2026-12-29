@@ -800,7 +800,7 @@ def emit(result, check):
 def main():
     assert __debug__, "verification requires Python assertions"
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ref", type=Path, default=Path("~/.cache/mayotray/ref-chiselkit-sheet").expanduser())
+    parser.add_argument("--ref", type=Path, default=Path("~/.cache/mayotray/ref-sheet").expanduser())
     parser.add_argument("--check", action="store_true", help="regenerate and verify byte-for-byte")
     args = parser.parse_args()
     verify(args.ref.resolve())

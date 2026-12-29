@@ -1,5 +1,7 @@
-import { canonical, HostError, loadEngine } from "@mayotray/host";
+import { canonical, loadEngine } from "@mayotray/host";
 import type { Ctx, EngineInfo, Kit, Tx } from "@mayotray/host";
+import { DiagramError, recordRefusals, simpleRefusals } from "./errors.js";
+import type { DiagramErrorCode } from "./errors.js";
 import { check, fields, mutationDiff, snapshot, tx } from "./protocol.js";
 import { fromRows, toRows } from "./rows.js";
 import type { DiagramDiff, DiagramEdit, DiagramState, Mutation, WasmSource } from "./types.js";
@@ -18,19 +20,6 @@ export interface DiagramKit extends Kit<DiagramState, DiagramEdit, DiagramDiff, 
   apply(input: ApplyInput): Mutation;
   preview(input: ApplyInput): Mutation;
   validateDiff(diff: unknown, baseTx?: Tx, tx?: Tx): diff is DiagramDiff;
-}
-
-const simpleRefusals = [
-  "InvalidRequest", "InvalidContext", "UnsupportedVersion", "EngineMismatch", "InvalidSnapshot", "LimitExceeded",
-] as const;
-const recordRefusals = ["NotFound", "DuplicateId", "InvalidEdit", "Collision", "NoRoute", "NoSpace"] as const;
-export type DiagramErrorCode = typeof simpleRefusals[number] | typeof recordRefusals[number] | "Conflict";
-
-export class DiagramError extends HostError {
-  constructor(override readonly code: DiagramErrorCode, details: Record<string, unknown> = {}, options?: ErrorOptions) {
-    super(code, details, options);
-    this.name = "DiagramError";
-  }
 }
 
 function refusal(code: string, details: Record<string, unknown>): DiagramError {

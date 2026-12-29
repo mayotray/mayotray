@@ -36,3 +36,24 @@ it("refuses malformed, unsupported and noncanonical documents without poisoning 
   }
   expect(pdf.render(report)).toEqual(before);
 });
+
+it("renders sheet snapshots from any pinned time zone and refuses unknown ones", () => {
+  const pdf = createPdf({ wasm: loadPdfWasm() });
+  const book = timeZone => ({
+    kind: "sheet",
+    snapshot: {
+      schema: 1, engine: "mayotray.sheet/1", tx: "0", calcTx: "0", locale: "en", dateSystem: "1900",
+      ctx: { clockMs: "1710052200000", seed: "1", timeZone, tzVersion: "2026e" },
+      sheets: [{ sheetId: 1, name: "Sheet1" }], names: [], spills: [],
+      cells: [{ sheetId: 1, row: 1, col: 1, kind: "literal", input: "Total", anchor: null, value: ["text", "Total"] }],
+    },
+  });
+  const utc = pdf.render(book("UTC"));
+  for (const timeZone of ["America/Chicago", "+05:30"]) {
+    expect(pdf.inspect(book(timeZone))).toEqual({ pages: utc.pages, bytes: utc.bytes.length });
+    expect(pdf.render(book(timeZone))).toEqual(utc);
+  }
+  for (const timeZone of ["America/Unknown", "+25:00"]) {
+    expect(() => pdf.render(book(timeZone))).toThrowError(expect.objectContaining({ code: "InvalidSnapshot" }));
+  }
+});

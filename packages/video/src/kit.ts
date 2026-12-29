@@ -162,8 +162,15 @@ export function createVideo({ wasm }: { wasm: WasmSource }): VideoKit {
 }
 
 export async function renderCacheKey(value: Plan): Promise<string> {
-  const bytes = new TextEncoder().encode(canonical(value));
+  let text;
+  try {
+    text = canonical(value);
+  } catch (error) {
+    if (error instanceof TypeError) throw new VideoError("InvalidRequest", {}, { cause: error });
+    throw error;
+  }
   if (!plan(value)) throw new VideoError("InvalidRequest");
+  const bytes = new TextEncoder().encode(text);
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
   return `sha256:${Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("")}`;
 }

@@ -105,3 +105,14 @@ test "empty ledger reports no accounts and still validates the snapshot" {
     book.engine = "invalid"
     assert (try ledger_blocks(book)) is .Err(.InvalidSnapshot)
 }
+
+test "sheet accepts snapshots from every pinned zone and refuses unknown ones" {
+    let raw = financial_book([.Set { sheet_id: 1, row: 1, col: 1, input: "Total" }])?
+    let pages = sheet_blocks(raw)?.len()
+    for zone in ["America/Chicago", "+05:30"] {
+        assert sheet_blocks(raw.replace("UTC", zone))?.len() == pages
+    }
+    for zone in ["America/Unknown", "+25:00", ""] {
+        assert (try sheet_blocks(raw.replace("UTC", zone))) is .Err(.InvalidSnapshot)
+    }
+}

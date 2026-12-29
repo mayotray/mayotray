@@ -119,7 +119,7 @@ priv fn cell_value(raw: str) -> mayotray.sheet.Value fails { Invalid, std.json.B
 }
 
 priv fn from_wire(move wire: WireSnapshot) -> mayotray.sheet.Snapshot fails { Invalid, std.json.Bad } {
-    let ctx = wire.ctx.decode() catch { _ => fail .Context }
+    let ctx = wire.ctx.decode_stored() catch { _ => fail .Context }
     let cells: Vec<mayotray.sheet.Cell> = []
     for cell in wire.cells {
         cells.push(mayotray.sheet.Cell {
@@ -159,7 +159,7 @@ priv fn route(input: [u8]) -> str fails { Invalid, std.Malformed, std.json.Bad, 
         }
         .Import { v, xlsx_base64, ctx } => {
             if v != mayotray.abi.VERSION { fail .Version }
-            let context = ctx.decode() catch { _ => fail .Context }
+            let context = ctx.decode_stored() catch { _ => fail .Context }
             let bytes = std.enc.base64_decode_vec_with(xlsx_base64, .Standard, .Strict)?
             let imported = mayotray.sheet.xlsx.import_xlsx_with_status(bytes, context)?
             let state = std.json.encode(mayotray.sheet.json_state(imported.snapshot))

@@ -126,7 +126,7 @@ priv fn scalar_strftime(fmt: str, dt: std.time.DateTime) -> Cell fails { Refusal
     let at: u64 = 0
     while at < fmt.len() {
         let next = std.text.find_byte_in(fmt, at, fmt.len(), '%')
-        if next - at > CELL_TEXT_LIMIT - out.len() { fail .LimitExceeded }
+        bound("cellTextBytes", out.len() + next - at, CELL_TEXT_LIMIT)?
         out.push(fmt[at..next])
         if next == fmt.len() { break }
         if next + 1 == fmt.len() { return .Blank }
@@ -166,7 +166,7 @@ priv fn scalar_strftime(fmt: str, dt: std.time.DateTime) -> Cell fails { Refusal
             'P' => out.push(if dt.time.hour < 12 { "am" } else { "pm" })
             _ => return .Blank
         }
-        if out.len() > CELL_TEXT_LIMIT { fail .LimitExceeded }
+        bound("cellTextBytes", out.len(), CELL_TEXT_LIMIT)?
     }
     .Text { value: out }
 }

@@ -1,6 +1,11 @@
+import { createDiagram } from "@mayotray/diagram";
 import type { DiagramState } from "@mayotray/diagram";
-import { fromMermaid, toMermaid, toSvg } from "@mayotray/diagram/codecs";
+import { DiagramError, fromMermaid, toMermaid, toSvg } from "@mayotray/diagram/codecs";
+import { loadDiagramWasm } from "@mayotray/diagram/node";
 import { expect, it } from "vitest";
+
+const refused = expect.objectContaining({ name: "DiagramError", code: "InvalidRequest" });
+const tooLarge = expect.objectContaining({ name: "DiagramError", code: "LimitExceeded" });
 
 const empty: DiagramState = {
   engine: "mayotray.diagram/1", schema: 1, tx: "0",
@@ -186,15 +191,15 @@ it("bounds UTF-8 bytes, lines and decoded labels independently", () => {
     expect(fromMermaid(text)).toEqual([{ op: "addNode", node }]);
   }
   for (const label of ["x".repeat(129), "測".repeat(43), "🙂".repeat(33), "\ud800", "\u0000", "\u0085", "\u2028", "\ufffe"]) {
-    expect(() => fromMermaid(`graph TD\nA["${label}"]`)).toThrow(SyntaxError);
+    expect(() => fromMermaid(`graph TD\nA["${label}"]`)).toThrow(refused);
     expect(() => toSvg({ ...empty, nodes: [{ ...scene.nodes[0]!, label }] })).toThrow(TypeError);
   }
   const lines = "flowchart TD\n" + "%%\n".repeat(4095);
   expect(fromMermaid(lines)).toEqual([]);
-  expect(() => fromMermaid(lines + "A")).toThrow(RangeError);
+  expect(() => fromMermaid(lines + "A")).toThrow(tooLarge);
   const bytes = "graph LR\n%% " + "é".repeat(262138);
   expect(fromMermaid(bytes)).toEqual([]);
-  expect(() => fromMermaid(bytes + "a")).toThrow(RangeError);
+  expect(() => fromMermaid(bytes + "a")).toThrow(tooLarge);
 });
 
 it("rejects unsupported syntax, ambiguous identity and malformed references without partial edits", () => {
@@ -209,15 +214,15 @@ it("rejects unsupported syntax, ambiguous identity and malformed references with
     'subgraph g_b ["B"]\nn_a["A"]\nend', "%% entity n_b x", "%% entity n_a x\n%% entity n_a y",
     "%%{init: {}}", 'click n_a "url"', "a[Alias clash]", "b([Broken]", "b{Broken)", "b -->|empty", "b -->|| c",
   ]) {
-    expect(() => fromMermaid(header + suffix), suffix).toThrow(SyntaxError);
+    expect(() => fromMermaid(header + suffix), suffix).toThrow(refused);
   }
   expect(fromMermaid(header + "n_a --> n_a")).toMatchObject([{ node: { nodeId: "a" } }, { edge: { from: "a", to: "a" } }]);
   expect(fromMermaid("flowchart TD")).toEqual([]);
   for (const text of ["flowchart XX", "---\ntitle: unfinished\ngraph LR", "erDiagram", "%% only comments"]) {
-    expect(() => fromMermaid(text)).toThrow(SyntaxError);
+    expect(() => fromMermaid(text)).toThrow(refused);
   }
-  expect(() => fromMermaid(header + "\n".repeat(4096))).toThrow(RangeError);
-  expect(() => fromMermaid(header + " ".repeat(512 * 1024))).toThrow(RangeError);
+  expect(() => fromMermaid(header + "\n".repeat(4096))).toThrow(tooLarge);
+  expect(() => fromMermaid(header + " ".repeat(512 * 1024))).toThrow(tooLarge);
 });
 
 it("bounds all three row kinds without truncating the largest supported graph", () => {
@@ -226,7 +231,74 @@ it("bounds all three row kinds without truncating the largest supported graph", 
   const edges = Array.from({ length: 256 }, (_, i) => `n_0 e_${i}@--> n_1`);
   const text = ["flowchart LR", ...groups, ...nodes.slice(32), ...edges].join("\n");
   expect(fromMermaid(text)).toHaveLength(416);
-  expect(() => fromMermaid(`${text}\nn_128["A"]`)).toThrow(SyntaxError);
-  expect(() => fromMermaid(`${text}\nn_0 e_256@--> n_1`)).toThrow(SyntaxError);
-  expect(() => fromMermaid(text.replace('n_32["A"]', 'subgraph g_32 ["G"]\nn_32["A"]\nend'))).toThrow(SyntaxError);
+  expect(() => fromMermaid(`${text}\nn_128["A"]`)).toThrow(refused);
+  expect(() => fromMermaid(`${text}\nn_0 e_256@--> n_1`)).toThrow(refused);
+  expect(() => fromMermaid(text.replace('n_32["A"]', 'subgraph g_32 ["G"]\nn_32["A"]\nend'))).toThrow(refused);
+});
+
+it("keeps hand-written n_, e_ and g_ IDs literal and decodes them only in exported documents", () => {
+  const ids = (text: string) => fromMermaid(text).map(edit =>
+    edit.op === "addNode" ? edit.node.nodeId : edit.op === "connect" ? edit.edge : edit.op === "group" ? edit.group.groupId : edit);
+  expect(ids("flowchart LR\n  n_user[Alice]\n  user[Bob]\n  n_user --> user\n")).toEqual([
+    "n_user", "user", { edgeId: "e1", from: "n_user", to: "user", label: "", entityId: null },
+  ]);
+  expect(ids("flowchart LR\n  n_foo_bar[Hello]\n")).toEqual(["n_foo_bar"]);
+  expect(ids('flowchart LR\n  n_foo_bar["Hello"]\n  n_foo["Hi"]\n')).toEqual(["n_foo", "n_foo_bar"]);
+  expect(ids('flowchart LR\n  n_user["Alice"] --> n_db["Data"]\n')).toMatchObject(["n_db", "n_user", { from: "n_user", to: "n_db" }]);
+  expect(ids("flowchart LR\n  n_a --> n_b\n")).toMatchObject(["n_a", "n_b", { from: "n_a", to: "n_b" }]);
+  expect(ids("graph LR\nsubgraph g_my_team\n  a\nend\na e_main_path@--> b\n")).toMatchObject(["a", "b", { edgeId: "e_main_path" }, "g_my_team"]);
+  const diagram = createDiagram({ wasm: loadDiagramWasm() });
+  const base = diagram.init({ ctx: empty.ctx }).state;
+  const names = ["n_user", "user", "n_foo_bar", "n_n_95user", "a:b"];
+  const { state } = diagram.apply({
+    state: base, baseTx: base.tx, ctx: empty.ctx,
+    edits: names.map(nodeId => ({ op: "addNode", node: { nodeId, label: "[(x)]", entityId: null } })),
+  });
+  expect(ids(toMermaid(state))).toEqual([...names].sort());
+  expect(ids(`---\ntitle: Edited\n---\n${toMermaid(state).replace("LR", "TD")}  extra[New]\n`)).toEqual([...names, "extra"].sort());
+});
+
+it("refuses every lossy import in strict mode and returns all losses in partial mode", () => {
+  const lossless = 'flowchart LR\n  A["Draft"] --> B[Publish]';
+  expect(fromMermaid(lossless, { mode: "strict" })).toEqual(fromMermaid(lossless));
+  expect(fromMermaid(lossless, { mode: "partial" })).toEqual({ edits: fromMermaid(lossless), losses: [] });
+  expect(fromMermaid(toMermaid(scene), { mode: "strict" })).toEqual(fromMermaid(toMermaid(scene)));
+  for (const [text, code, detail] of [
+    ["---\ntitle: Hidden\n---\nflowchart LR\nA", "IgnoredFrontmatter", "YAML"],
+    ["%%{init: {}}%%\nflowchart LR\nA", "IgnoredDirective", "%%{...}%%"],
+    ["flowchart TB\nA", "NormalizedDirection", "TB"],
+    ["flowchart LR\nA\nstyle A fill:#f9f", "IgnoredStyle", "style"],
+    ["flowchart LR\nA:::accent", "IgnoredStyle", ":::"],
+    ["flowchart LR\nA((Alice))", "FlattenedShape", "(())"],
+    ["flowchart LR\nA[(DB)]", "FlattenedShape", "[()]"],
+    ["flowchart LR\nA[/Input/]", "FlattenedShape", "[//]"],
+    ["flowchart LR\nA@{ shape: diam }", "FlattenedShape", "diam"],
+  ] as const) {
+    const { edits, losses } = fromMermaid(text, { mode: "partial" });
+    expect(losses, text).toMatchObject([{ code, detail }]);
+    expect(edits).toEqual(fromMermaid(text));
+    expect(() => fromMermaid(text, { mode: "strict" }), text).toThrow(expect.objectContaining({
+      name: "DiagramError", code: "InvalidRequest", details: { losses },
+    }));
+  }
+  expect(fromMermaid("flowchart LR\nA[(DB)]\nB[/Input/]")).toMatchObject([{ node: { label: "DB" } }, { node: { label: "Input" } }]);
+});
+
+it("reports import failures as typed errors that name the line or limit", () => {
+  const failure = (text: unknown, options?: object) => {
+    try { fromMermaid(text as string, options as never); } catch (error) { return error; }
+  };
+  const syntax = failure("flowchart LR\nA -->");
+  expect(syntax).toBeInstanceOf(DiagramError);
+  expect(syntax).toMatchObject({ code: "InvalidRequest", details: { line: 2 }, cause: expect.any(SyntaxError) });
+  expect(failure("flowchart LR\n" + "\n".repeat(4096))).toMatchObject({
+    code: "LimitExceeded", details: { reason: "lines", observed: 4097, limit: 4096 },
+  });
+  expect(failure("x".repeat(524289))).toMatchObject({
+    code: "LimitExceeded", details: { reason: "bytes", observed: 524289, limit: 524288 },
+  });
+  for (const error of [failure(undefined), failure("graph LR", { mode: "lenient" }), failure("graph LR\nA\u0000")]) {
+    expect(error).toBeInstanceOf(DiagramError);
+    expect(error).toMatchObject({ code: "InvalidRequest" });
+  }
 });

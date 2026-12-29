@@ -33,14 +33,14 @@ const refusals = ["InvalidRequest", "InvalidSnapshot", "Unsupported", "LimitExce
 export type PdfErrorCode = typeof refusals[number];
 
 export class PdfError extends HostError {
-  constructor(override readonly code: PdfErrorCode, options?: ErrorOptions, details: Record<string, unknown> = {}) {
+  constructor(override readonly code: PdfErrorCode, details: Record<string, unknown> = {}, options?: ErrorOptions) {
     super(code, details, options);
     this.name = "PdfError";
   }
 }
 
 function bound(reason: string, observed: number, limit: number) {
-  if (observed > limit) throw new PdfError("LimitExceeded", undefined, { reason, observed, limit });
+  if (observed > limit) throw new PdfError("LimitExceeded", { reason, observed, limit });
 }
 
 function request(op: "inspect" | "render", source: Document) {
@@ -117,13 +117,13 @@ export function createPdf({ wasm }: PdfOptions) {
     try {
       reply = engine.run(request(op, document));
     } catch (cause) {
-      if (cause instanceof TypeError) throw new PdfError("InvalidRequest", { cause });
+      if (cause instanceof TypeError) throw new PdfError("InvalidRequest", {}, { cause });
       throw cause;
     }
     if (!reply.ok) {
       const code = refusals.find(candidate => candidate === reply.code);
       check(code && validDetails(code, reply.details));
-      throw new PdfError(code, undefined, reply.details);
+      throw new PdfError(code, reply.details);
     }
     const { value } = reply;
     summary(value, op === "render");

@@ -1,3 +1,4 @@
+import { DiagramError } from "./errors.js";
 import { label as validLabel } from "./labels.js";
 import type { DiagramEdit, DiagramState, EdgeSpec, GroupSpec, Node, NodeSpec } from "./types.js";
 
@@ -35,12 +36,24 @@ export function encodeMermaid({ nodes, edges, groups }: DiagramState): string {
   return lines.join("\n") + "\n";
 }
 
-function invalid(line: number): never {
-  throw new SyntaxError(`Invalid or unsupported Mermaid at line ${line}`);
+function unescape(label: string): string {
+  return label.replace(/#(\d{2,3});/g, (_, code) => String.fromCharCode(Number(code)));
 }
 
-function readId(token: string, prefix: string, line: number): string {
-  const encoded = token.startsWith(prefix);
+function exported(lines: readonly string[]): boolean {
+  const header = lines.findIndex(line => /^\s*(?:flowchart|graph)\s/.test(line));
+  const first = lines.slice(header + 1)
+    .find(line => !/^\s*(?:$|%%|(?:subgraph|classDef|class|style|linkStyle)\s)/.test(line));
+  const label = first?.match(/^\s*n_(?:[A-Za-z0-9]|_\d\d)+\["([^"]+)"\](?!\s*(?:--|[\w.:-]+@))/)?.[1];
+  return label !== undefined && quote(unescape(label)) === label;
+}
+
+function invalid(line: number): never {
+  const cause = new SyntaxError(`Invalid or unsupported Mermaid at line ${line}`);
+  throw new DiagramError("InvalidRequest", { line }, { cause });
+}
+
+function readId(token: string, encoded: boolean, line: number): string {
   const id = encoded ? token.slice(2).replace(/_(\d\d)/g, (_, code) => String.fromCharCode(Number(code))) : token;
   if (!/^[A-Za-z0-9_.:-]{1,64}$/.test(id) || encoded && encodedId(id) !== token.slice(2)) invalid(line);
   return id;
@@ -51,7 +64,7 @@ function readLabel(text: string, canonical: boolean, line: number): string {
   if (quoted && (!text.endsWith('"') || text.length < 2)) invalid(line);
   const token = quoted ? text.slice(1, -1) : text.trim();
   if (token.includes('"')) invalid(line);
-  const value = token.replace(/#(\d{2,3});/g, (_, code) => String.fromCharCode(Number(code)));
+  const value = unescape(token);
   if (!validLabel(value) || canonical && quoted && quote(value) !== token) invalid(line);
   return value;
 }
@@ -65,19 +78,25 @@ export type MermaidImportReport = { edits: DiagramEdit[]; losses: MermaidLoss[] 
 
 const shapes = new Map([["([", "])"], ["((", "))"], ["(", ")"], ["[", "]"], ["{", "}"]]);
 
-export function fromMermaid(text: string): DiagramEdit[];
-export function fromMermaid(text: string, options: { report: true }): MermaidImportReport;
-export function fromMermaid(text: string, options?: { report: true }): DiagramEdit[] | MermaidImportReport {
-  if (typeof text !== "string") throw new TypeError("Expected Mermaid text");
+export function fromMermaid(text: string, options?: { mode: "strict" }): DiagramEdit[];
+export function fromMermaid(text: string, options: { mode: "partial" } | { report: true }): MermaidImportReport;
+export function fromMermaid(
+  text: string, options: { mode?: "strict" | "partial"; report?: true } = {},
+): DiagramEdit[] | MermaidImportReport {
+  const { mode, report } = options;
+  if (typeof text !== "string" || mode !== undefined && mode !== "strict" && mode !== "partial") {
+    throw new DiagramError("InvalidRequest");
+  }
   const maxBytes = 512 * 1024;
-  if (text.length > maxBytes || new TextEncoder().encode(text).length > maxBytes) {
-    throw new RangeError("Mermaid input too large");
-  }
+  const bytes = text.length > maxBytes ? text.length : new TextEncoder().encode(text).length;
+  if (bytes > maxBytes) throw new DiagramError("LimitExceeded", { reason: "bytes", observed: bytes, limit: maxBytes });
   if (!text.isWellFormed() || /\r(?!\n)|(?![\t\r\n])\p{Cc}|[\u2028\u2029\ufffe\uffff]/u.test(text)) {
-    throw new SyntaxError("Expected UTF-8 with LF or CRLF");
+    throw new DiagramError("InvalidRequest", {}, { cause: new SyntaxError("Expected UTF-8 with LF or CRLF") });
   }
-  const lines = text.replace(/\r?\n$/, "").split(/\r?\n/, 4097);
-  if (lines.length > 4096) throw new RangeError("Too many Mermaid lines");
+  const lines = text.replace(/\r?\n$/, "").split(/\r?\n/);
+  if (lines.length > 4096) throw new DiagramError("LimitExceeded", { reason: "lines", observed: lines.length, limit: 4096 });
+  const aliases = exported(lines);
+  const encoded = (token: string, prefix: string) => aliases && token.startsWith(prefix);
 
   const nodes = new Map<string, { token: string; node: NodeSpec; declared: boolean }>();
   const edges = new Map<string, EdgeSpec>();
@@ -94,7 +113,8 @@ export function fromMermaid(text: string, options?: { report: true }): DiagramEd
   function endpoint() {
     const token = rest.match(/^(?:[A-Za-z0-9_.]|:(?!::)|-(?!-)){1,194}/)?.[0];
     if (!token || token === "end" || groupAliases.has(token)) invalid(line);
-    const nodeId = readId(token, "n_", line);
+    const alias = encoded(token, "n_");
+    const nodeId = readId(token, alias, line);
     rest = rest.slice(token.length).trimStart();
     const open = rest.match(/^\(\[|^\(\(|^[([{]/)?.[0];
     let label: string | undefined;
@@ -103,9 +123,12 @@ export function fromMermaid(text: string, options?: { report: true }): DiagramEd
       rest = rest.slice(open.length);
       const end = rest.startsWith('"') ? rest.indexOf('"', 1) + 1 : rest.indexOf(close);
       if (end <= 0 || !rest.startsWith(close, end)) invalid(line);
-      label = readLabel(rest.slice(0, end), token.startsWith("n_"), line);
+      const body = rest.slice(0, end);
+      const nested = open === "[" ? body.match(/^(?:\(([^()]+)\)|[\\/](.+)[\\/])$/) : null;
+      label = readLabel(nested?.[1] ?? nested?.[2] ?? body, alias, line);
       rest = rest.slice(end + close.length).trimStart();
-      if (open !== "[") losses.push({ code: "FlattenedShape", line, detail: open + close });
+      if (nested) losses.push({ code: "FlattenedShape", line, detail: `[${body[0]}${body.at(-1)}]` });
+      else if (open !== "[") losses.push({ code: "FlattenedShape", line, detail: open + close });
     }
     const shape = rest.match(/^@\{\s*shape:\s*(rect|diam|round|stadium|circle)\s*\}/);
     if (shape) {
@@ -126,7 +149,7 @@ export function fromMermaid(text: string, options?: { report: true }): DiagramEd
       }
       return existing;
     }
-    if (nodes.size >= 128 || token.startsWith("n_") && label === undefined) invalid(line);
+    if (nodes.size >= 128 || alias && label === undefined) invalid(line);
     const node: NodeSpec = { nodeId, label: label ?? nodeId, entityId: null };
     const row = { token, node, declared: label !== undefined };
     nodes.set(nodeId, row);
@@ -176,12 +199,12 @@ export function fromMermaid(text: string, options?: { report: true }): DiagramEd
     }
     const group = item.match(/^subgraph\s+([\w.:-]{1,194})(?:\s*\[(.*)\])?$/);
     if (group) {
-      const groupId = readId(group[1]!, "g_", line);
+      const groupId = readId(group[1]!, encoded(group[1]!, "g_"), line);
       if (members || groups.has(groupId) || groups.size >= 32) invalid(line);
       if ([...nodes.values()].some(row => row.token === group[1])) invalid(line);
       groupAliases.add(group[1]!);
       members = [];
-      const label = group[2] === undefined ? groupId : readLabel(group[2], group[1]!.startsWith("g_"), line);
+      const label = group[2] === undefined ? groupId : readLabel(group[2], encoded(group[1]!, "g_"), line);
       groups.set(groupId, { groupId, label, nodeIds: members });
       continue;
     }
@@ -195,7 +218,7 @@ export function fromMermaid(text: string, options?: { report: true }): DiagramEd
       const name = rest.match(/^([\w.:-]{1,194})@/);
       alias = name?.[1] ?? "";
       if (name) rest = rest.slice(name[0].length);
-      const edgeId = alias ? readId(alias, "e_", line) : "";
+      const edgeId = alias ? readId(alias, encoded(alias, "e_"), line) : "";
       if (edges.has(edgeId)) invalid(line);
       let label = "";
       if (rest.startsWith("-->")) {
@@ -203,7 +226,7 @@ export function fromMermaid(text: string, options?: { report: true }): DiagramEd
         if (rest.startsWith("|")) {
           const end = rest.indexOf("|", 1);
           if (end < 0) invalid(line);
-          label = readLabel(rest.slice(1, end), alias.startsWith("e_"), line);
+          label = readLabel(rest.slice(1, end), encoded(alias, "e_"), line);
           rest = rest.slice(end + 1).trimStart();
         }
       } else {
@@ -226,6 +249,7 @@ export function fromMermaid(text: string, options?: { report: true }): DiagramEd
     }
   }
   if (members || !header) invalid(line || 1);
+  if (mode === "strict" && losses.length) throw new DiagramError("InvalidRequest", { losses });
   let next = 1;
   for (const edge of unnamed) {
     while (edges.has(`e${next}`)) next++;
@@ -236,5 +260,5 @@ export function fromMermaid(text: string, options?: { report: true }): DiagramEd
   for (const id of [...nodes.keys()].sort()) edits.push({ op: "addNode", node: nodes.get(id)!.node });
   for (const id of [...edges.keys()].sort()) edits.push({ op: "connect", edge: edges.get(id)! });
   for (const id of [...groups.keys()].sort()) edits.push({ op: "group", group: groups.get(id)! });
-  return options?.report ? { edits, losses } : edits;
+  return report || mode === "partial" ? { edits, losses } : edits;
 }

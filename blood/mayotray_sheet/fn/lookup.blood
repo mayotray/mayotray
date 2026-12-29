@@ -51,16 +51,30 @@ priv fn binary_lookup(keys: Arg, key: Value, count: u64, plan: Lookup, mut work:
         if order is .Less || (plan.last_equal && order is .Equal) { lo = mid + 1 }
         else { hi = mid }
     }
+    let exact = false
     if !plan.last_equal && lo < count {
         charge(mut work, 1)?
         let i = table_offset(keys, plan.columns, lo, 0)
-        if value_cmp(keys.values[i], key) is .Equal { return .Ok(.Some(lo)) }
+        exact = value_cmp(keys.values[i], key) is .Equal
     }
-    if plan.mode == 0 { return .Ok(.None) }
-    if (plan.mode < 0) != descending {
-        return if lo > 0 { .Ok(.Some(lo - 1)) } else { .Ok(.None) }
+    if !exact {
+        if plan.mode == 0 { return .Ok(.None) }
+        if (plan.mode < 0) != descending {
+            if lo == 0 { return .Ok(.None) }
+            lo -= 1
+        } else if lo == count { return .Ok(.None) }
     }
-    if lo < count { .Ok(.Some(lo)) } else { .Ok(.None) }
+    if plan.last_equal { return .Ok(.Some(lo)) }
+    let found = keys.values[table_offset(keys, plan.columns, lo, 0)]
+    hi = if descending { count } else { lo }
+    if !descending { lo = 0 }
+    while lo < hi {
+        charge(mut work, 1)?
+        let mid = lo + (hi - lo) / 2
+        let smaller = value_cmp(keys.values[table_offset(keys, plan.columns, mid, 0)], found) is .Less
+        if smaller != descending { lo = mid + 1 } else { hi = mid }
+    }
+    .Ok(.Some(if descending { lo - 1 } else { lo }))
 }
 
 priv fn lookup_position(source: Arg, key: Value, plan: Lookup, mut work: u64, mut pass: RecalcPass) -> Result<Option<u64>, Value> fails { Refusal } {

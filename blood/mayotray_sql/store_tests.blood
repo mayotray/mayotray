@@ -159,5 +159,58 @@ test "SQL wire round-trips materialized rows and refuses stale or malformed requ
     assert dispatch(r#"{"op":"init","v":1,"ctx":{"clockMs":"-0","seed":"0","timeZone":"UTC","tzVersion":"2026e"}}"#) == refusal("InvalidContext")
     let exhausted = init()
     exhausted.tx = "${std.u64.MAX}"
-    assert (try { apply(exhausted, std.u64.MAX, [])? }) is .Err(.LimitExceeded)
+    assert (try { apply(exhausted, std.u64.MAX, [])? }) is .Err(.Bound { reason: "txBits", observed: 65, limit: 64 })
+}
+
+test "forged view rows are never returned by a query or saved by a mutation" {
+    let state = store_fixture()?
+    let other: Vec<Edit> = [.Upsert { table: "other", row: store_row("a", "1") }]
+    for name in ["downstream", "upstream"] {
+        let forged = state.clone()
+        let .Some(i) = store_find(forged.sql_views, name, view_name) else { fail Refusal.InvalidRequest }
+        forged.sql_views[i].rows[0] = store_row("", "999999").values
+        assert (try validate(forged)) is .Err(.InvalidRequest)
+        assert (try query(forged, "SELECT n FROM $name")) is .Err(.InvalidRequest)
+        assert (try query(forged, "SELECT 1 WHERE EXISTS (SELECT 1 FROM $name)")) is .Err(.InvalidRequest)
+        assert (try apply(forged, 1, other)) is .Err(.InvalidRequest)
+        assert (try apply(forged, 1, [.SaveView { name: name.clone(), sql: state.sql_views[i].sql.clone() }])) is .Err(.InvalidRequest)
+        assert (try transition(state, 1, forged)) is .Err(.InvalidRequest)
+        assert query(forged, "SELECT n FROM stock")?.rows.len() == 2
+        let edits: Vec<Edit> = [.Upsert { table: "stock", row: store_row("b", "9") }]
+        assert std.json.encode(apply(forged, 1, edits)?) == std.json.encode(apply(state, 1, edits)?)
+        assert std.json.encode(transition(forged, 1, state)?) == std.json.encode(transition(state, 1, state)?)
+    }
+    let upstream = state.clone()
+    upstream.sql_views[2].rows[0] = store_row("", "999999").values
+    assert (try query(upstream, "SELECT n FROM downstream")) is .Err(.InvalidRequest)
+    assert query(state, "SELECT n FROM downstream")?.rows == [[integer_cell(1)], [integer_cell(2)]]
+}
+
+priv fn limit_reply(reason: str, observed: u64, limit: u64) -> str {
+    diagnostic("LimitExceeded", reason, observed, limit)
+}
+
+test "frame limits report the exceeded bound instead of the frame size" {
+    let state = std.json.encode(init())
+    let end = "}"
+    let query = r#"{"v":1,"op":"query","sql":"SELECT 1","state":"#
+    let blanks = std.text.repeat(r#"{"kind":"blank"},"#, 512)
+    let blank = r#"{"kind":"blank"}"#
+    assert dispatch("$query$state,\"params\":[$blanks$blank]$end") == limit_reply("parameters", 513, 512)
+    let long = std.text.repeat("x", 65537)
+    let text = r#"{"kind":"text","value":"#
+    assert dispatch("$query$state,\"params\":[$text\"$long\"}]$end") == limit_reply("stringBytes", 65537, 65536)
+    let validate = r#"{"v":1,"op":"validate","state":"#
+    let views = r#""sql_views":["#
+    let empties = "${std.text.repeat("{},", 32)}{}"
+    assert dispatch("$validate${state.replace(views, "$views$empties")}$end") == limit_reply("views", 33, 32)
+    let nested = "${std.text.repeat(r#"{"a":"#, 40)}1${std.text.repeat("}", 40)}"
+    assert dispatch("$validate$nested$end") == limit_reply("frameDepth", 33, 32)
+    let row = "[${std.text.repeat("0,", 63)}0],"
+    let rows = "${std.text.repeat(row, 7700)}[]"
+    let wide = "{\"rows\":[$rows]}"
+    assert dispatch("$validate${state.replace(views, "$views$wide")}$end") == limit_reply("frameNodes", 500001, 500000)
+    assert dispatch(std.text.repeat(" ", mayotray.abi.FRAME_LIMIT + 1)) == limit_reply("frameBytes", 8388609, 8388608)
+    let unknown = std.text.repeat("[1],", 513)
+    assert dispatch("$query$state,\"params\":[$unknown{\"other\":[1]}]$end") == refusal("InvalidRequest")
 }

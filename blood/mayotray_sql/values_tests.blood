@@ -63,7 +63,7 @@ test "SQL predicates observe three-valued logic and blank identity" {
     assert binary("||", .Text { value: "x" }, .Blank)? is .Blank
     assert binary("||", numeric("-0.0")?, numeric("1e-5")?)? == .Text { value: "0.01.0e-05" }
     let full: Cell = .Text { value: std.text.repeat("a", CELL_TEXT_LIMIT) }
-    assert (try binary("||", full, no)) is .Err(.LimitExceeded)
+    assert (try binary("||", full, no)) is .Err(.Bound { reason: "cellTextBytes", observed: 65537, limit: 65536 })
 }
 
 test "numeric ordering distinguishes adjacent exact values and binary rounding collisions" {

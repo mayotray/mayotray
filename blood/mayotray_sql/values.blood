@@ -5,7 +5,7 @@ priv const CELL_TEXT_LIMIT: u64 = 65536
 priv fn check_cell(c: Cell) fails { Refusal } {
     match c {
         .Blank | .Bool { .. } => {}
-        .Text { value } => if value.len() > CELL_TEXT_LIMIT { fail .LimitExceeded }
+        .Text { value } => bound("cellTextBytes", value.len(), CELL_TEXT_LIMIT)?
         .ErrorCode { value } => {
             if value.is_empty() || value.len() > 128 || value.starts_with(" ") || value.ends_with(" ") {
                 fail .InvalidRequest
@@ -272,7 +272,7 @@ priv fn binary(op: str, a: Cell, b: Cell) -> Cell fails { Refusal } {
         "||" => {
             let value = concat_text(a)?
             let suffix = concat_text(b)?
-            if value.len() + suffix.len() > CELL_TEXT_LIMIT { fail .LimitExceeded }
+            bound("cellTextBytes", value.len() + suffix.len(), CELL_TEXT_LIMIT)?
             value.push(suffix)
             .Text { value }
         }

@@ -56,8 +56,8 @@ test "malformed predicate and scalar syntax fails even before evaluation" {
 test "pattern retries and predicate nesting consume bounded work" {
     let budget = Budget { work: 20 }
     assert (try like_matches("aaaaaaaaaaaaaaaaaa", "%aaaaab", .None, mut budget)) is .Err(.Bound { reason: "work", .. })
-    assert (try query(init(), "SELECT ${std.text.repeat("1 IN (", 40)}1")) is .Err(.LimitExceeded)
-    assert (try query(init(), "SELECT ${std.text.repeat("CASE ", 40)}1")) is .Err(.LimitExceeded)
+    assert (try query(init(), "SELECT ${std.text.repeat("1 IN (", 40)}1")) is .Err(.Bound { reason: "expressionDepth", observed: 33, limit: 32 })
+    assert (try query(init(), "SELECT ${std.text.repeat("CASE ", 40)}1")) is .Err(.Bound { reason: "expressionDepth", observed: 33, limit: 32 })
 }
 
 test "nested expressions read split rows at a column offset without crossing boundaries" {

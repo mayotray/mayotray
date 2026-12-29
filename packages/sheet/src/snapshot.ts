@@ -35,12 +35,14 @@ function revision(value: unknown): value is string {
   return typeof value === "string" && /^(0|[1-9][0-9]{0,19})$/.test(value) && BigInt(value) <= 0xffffffffffffffffn;
 }
 
+export const timeZone = /^(?:[A-Za-z0-9_+.-]+(?:\/[A-Za-z0-9_+.-]+)*|[+−-]\d\d(?::?\d\d)?)$/;
+
 function context(value: unknown): boolean {
   if (!fields(value, "clockMs", "seed", "timeZone", "tzVersion") ||
       typeof value.clockMs !== "string" || !/^(0|-?[1-9][0-9]{0,18})$/.test(value.clockMs)) return false;
   const clock = BigInt(value.clockMs);
   return BigInt.asIntN(64, clock) === clock && revision(value.seed) && BigInt(value.seed) < (1n << 63n) &&
-    value.timeZone === "UTC" && value.tzVersion === "2026e";
+    typeof value.timeZone === "string" && timeZone.test(value.timeZone) && value.tzVersion === "2026e";
 }
 
 export function snapshot(value: unknown): value is Snapshot {

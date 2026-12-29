@@ -4,6 +4,7 @@ import { snapshot } from "./protocol.js";
 import { renderSvg } from "./svg.js";
 import type { DiagramState } from "./types.js";
 
+export { DiagramError, type DiagramErrorCode } from "./errors.js";
 export { fromMermaid, type MermaidImportReport, type MermaidLoss } from "./mermaid.js";
 
 function checkRows(state: DiagramState): void {

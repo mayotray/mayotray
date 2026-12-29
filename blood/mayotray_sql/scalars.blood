@@ -18,7 +18,7 @@ priv fn scalar_concat(args: Vec<Cell>) -> str fails { Refusal } {
     for arg in args {
         if arg is .Blank { continue }
         let value = concat_text(arg)?
-        if value.len() > CELL_TEXT_LIMIT - out.len() { fail .LimitExceeded }
+        bound("cellTextBytes", out.len() + value.len(), CELL_TEXT_LIMIT)?
         out.push(value)
     }
     out
@@ -29,7 +29,7 @@ priv fn scalar_replace(s: str, pattern: str, replacement: str, mut budget: Budge
     charge(mut budget, (s.len() - pattern.len() + 1) * pattern.len() / 8)?
     if replacement.len() > pattern.len() {
         let growth = s.count(pattern) * (replacement.len() - pattern.len())
-        if growth > CELL_TEXT_LIMIT - s.len() { fail .LimitExceeded }
+        bound("cellTextBytes", s.len() + growth, CELL_TEXT_LIMIT)?
     }
     s.replace(pattern, replacement)
 }
@@ -93,7 +93,7 @@ priv fn scalar(name: str, args: Vec<Cell>, mut budget: Budget) -> Cell fails { R
         match arg {
             .Blank if name != "concat" => return .Blank
             .Text { value } => {
-                if value.len() > CELL_TEXT_LIMIT { fail .LimitExceeded }
+                bound("cellTextBytes", value.len(), CELL_TEXT_LIMIT)?
                 charge(mut budget, value.len() / 8, value.len())?
             }
             .I64Decimal { value } if value.len() > 20 => fail .InvalidRequest
@@ -112,7 +112,7 @@ priv fn scalar(name: str, args: Vec<Cell>, mut budget: Budget) -> Cell fails { R
         _ => scalar_string(name, args, mut budget)?
     }
     if result is .Text { value } {
-        if value.len() > CELL_TEXT_LIMIT { fail .LimitExceeded }
+        bound("cellTextBytes", value.len(), CELL_TEXT_LIMIT)?
         charge(mut budget, value.len() / 8, value.len())?
     }
     result

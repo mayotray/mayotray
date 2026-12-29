@@ -7,7 +7,7 @@ runtime reads the system timezone database. To regenerate on Ubuntu 24.04
 at `d82a8a791e327e404055edc72307a8a3f981c4e6`:
 
 ```sh
-python3 blood/mayotray_sheet/zone-data/generate.py /path/to/chiselkit-sheet
+python3 blood/mayotray_sheet/zone-data/generate.py /path/to/ref-sheet
 blood test blood/mayotray_sheet/volatile_tests.blood
 ```
 

@@ -40,6 +40,8 @@ pub fn next(mut frame: EvalFrame, answer: Option<Value>) -> Step fails { Refusal
 priv struct Linked { tier: str }
 
 impl CellEvaluator<CompiledPlan, EvalFrame> for Linked {
+    fn admits_zone(_e: Linked, name: str) -> bool { installed_zone(name) }
+
     fn compile_cell(
         e: Linked, input: str, _addr: Addr, sheets: Vec<Sheet>, names: Vec<Name>
     ) -> CellProgram<CompiledPlan> fails { Refusal } {
@@ -79,6 +81,29 @@ impl CellEvaluator<CompiledPlan, EvalFrame> for Linked {
     ) -> Step fails { Refusal } {
         advance_in_pass(installed_functions(), mut frame, answer, spills, occupied, true, book, mut pass)?
     }
+}
+
+priv struct Stored { tier: str }
+
+impl CellEvaluator<u32, u32> for Stored {
+    fn compile_cell(
+        e: Stored, input: str, _addr: Addr, sheets: Vec<Sheet>, names: Vec<Name>
+    ) -> CellProgram<u32> fails { Refusal } {
+        let source = compile_formula(input, sheets, names, e.tier)?
+        CellProgram { kind: source.kind, mentions: [], plan: 0 }
+    }
+
+    fn start_cell(_e: Stored, move _plan: u32, _addr: Addr, _ctx: Ctx, _calc_tx: u64) -> u32 { 0 }
+
+    fn step_cell(
+        _e: Stored, mut _frame: u32, _answer: Option<Value>, _spills: Vec<Spill>, _occupied: Vec<Addr>
+    ) -> Step fails { Refusal } {
+        fail .NotImplemented
+    }
+}
+
+pub fn validate_stored(state: Snapshot, tier: str = "tier3_full") -> u64 fails { Refusal } {
+    store_validate(Stored { tier: tier.clone() }, state)?
 }
 
 pub fn init(names: Vec<Name>, ctx: Ctx) -> Snapshot fails { Refusal } {
@@ -123,11 +148,19 @@ test "the public continuation retains names and local references" {
 pub struct JsonContext { clock_ms: str, seed: str, time_zone: str, tz_version: str }
 
 pub fn JsonContext.decode(wire: JsonContext) -> Ctx fails { Refusal } {
+    wire.checked(installed_zone(wire.time_zone))?
+}
+
+pub fn JsonContext.decode_stored(wire: JsonContext) -> Ctx fails { Refusal } {
+    wire.checked(known_zone(wire.time_zone))?
+}
+
+priv fn JsonContext.checked(wire: JsonContext, admitted: bool) -> Ctx fails { Refusal } {
     let clock_ms = std.num.parse_i64(wire.clock_ms) catch { _ => fail .InvalidContext }
     let seed = std.num.parse_u64(wire.seed) catch { _ => fail .InvalidContext }
     if "$clock_ms" != wire.clock_ms || "$seed" != wire.seed { fail .InvalidContext }
     let ctx = Ctx { clock_ms, seed, time_zone: wire.time_zone.clone(), tz_version: wire.tz_version.clone() }
-    check_book_context(ctx)?
+    check_book_context(ctx, admitted)?
     ctx
 }
 

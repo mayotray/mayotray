@@ -17,8 +17,8 @@ priv fn in_grid(addr: Addr, height: u32, width: u32) -> bool {
         addr.col.to_u64() + width.to_u64() <= 16385
 }
 
-priv fn check_book_context(ctx: Ctx) fails { Refusal } {
-    if !installed_zone(ctx.time_zone) || ctx.tz_version != TZ_VERSION || ctx.seed > std.i64.MAX.to_u64() {
+priv fn check_book_context(ctx: Ctx, admitted: bool) fails { Refusal } {
+    if !admitted || ctx.tz_version != TZ_VERSION || ctx.seed > std.i64.MAX.to_u64() {
         fail .InvalidContext
     }
 }
@@ -83,7 +83,7 @@ priv fn check_definitions<E: CellEvaluator<P, S>, P, S>(e: E, sheets: Vec<Sheet>
 }
 
 pub fn store_init<E: CellEvaluator<P, S>, P, S>(e: E, names: Vec<Name>, ctx: Ctx) -> Snapshot fails { Refusal } {
-    check_book_context(ctx)?
+    check_book_context(ctx, e.admits_zone(ctx.time_zone))?
     let tabs: Vec<Sheet> = [Sheet { sheet_id: 1, name: "Sheet1" }]
     let definitions = names.clone()
     definitions.sort_by { a, b => std.text.cmp(a.name, b.name) }
@@ -156,7 +156,7 @@ priv fn open_sources<E: CellEvaluator<P, S>, P, S>(e: E, state: Snapshot) -> Map
     if state.engine != ENGINE { fail .EngineMismatch }
     if state.locale != "en" || state.date_system != "1900" ||
         (state.tx != 0 && state.tx != state.calc_tx) { fail .InvalidRequest }
-    check_book_context(state.ctx)?
+    check_book_context(state.ctx, e.admits_zone(state.ctx.time_zone))?
     let _ = snapshot_size(state)?
     let tabs = tab_index(state.sheets)?
     check_definitions(e, state.sheets, state.names)?
@@ -279,7 +279,7 @@ priv fn stage_edit<E: CellEvaluator<P, S>, P, S>(
 priv fn apply_batch<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S: std.Storable>(
     e: E, state: Snapshot, base_tx: u64, ctx: Ctx, edits: Vec<Edit>, full: bool
 ) -> Mutation fails { Refusal } {
-    let tx = successor(state, base_tx, ctx)?
+    let tx = successor(state, base_tx, ctx, e.admits_zone(ctx.time_zone))?
     if edits.len() > EDIT_LIMIT { fail .LimitExceeded { edit_index: .None } }
     let sources = open_sources(e, state)?
     let old: Option<Dependencies> = if full || may_spill(sources) { .None } else { (try dependencies(sources)).ok() }

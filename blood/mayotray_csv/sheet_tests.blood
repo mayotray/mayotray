@@ -87,3 +87,16 @@ test "sheet validates a higher-tier spill without evaluating or trusting the for
     assert grid.losses[3].code == "FormulaCache"
     assert (try export_sheet(raw.replace(r#""width":2"#, r#""width":4294967295"#), "", true)).is_err()
 }
+
+test "sheet reads and writes snapshots from every pinned zone and refuses unknown ones" {
+    for zone in ["America/Chicago", "+05:30"] {
+        let raw = import_sheet([["a", "b"]], SHEET_CTX.replace("UTC", zone), "Data")?
+        assert sheet_snapshot(raw)?.ctx.time_zone == zone
+        assert export_sheet(raw, "", false)?.rows == [["a", "b"]]
+        assert (try export_sheet(raw.replace(zone, "America/Unknown"), "", false)) is .Err(Error { code: "InvalidContext", .. })
+    }
+    for zone in ["America/Unknown", "+25:00", ""] {
+        let refused = try import_sheet([["a"]], SHEET_CTX.replace("UTC", zone), "Data")
+        assert refused is .Err(Error { code: "InvalidContext", .. })
+    }
+}

@@ -154,7 +154,7 @@ priv fn parse_query(mut p: Parser, kind: str, name: str, move columns: Vec<str>)
 }
 
 priv fn nested_query(mut p: Parser, kind: str, name: str, move columns: Vec<str>) -> u64 fails { Refusal } {
-    if p.level >= 4 { fail .LimitExceeded }
+    bound("subqueryDepth", p.level + 1, 4)?
     p.level += 1
     let id = statement(mut p, kind, name, move columns)?
     expect(mut p, ")")?
