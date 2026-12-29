@@ -121,3 +121,19 @@ it("publishes precise Link changes for state and staged approval selectors", () 
   }).deliveries;
   expect(deliveries.map(d => d.link.target.doc).sort()).toEqual(["doc", "facts", "ledger", "table"]);
 });
+
+it("accepts only the canonical UTC context, on requests and in supplied snapshots", () => {
+  const refused = expect.objectContaining({ code: "InvalidContext" });
+  const state = init();
+  expect(() => kit.init({ ctx: { ...ctx, seed: "9223372036854775807" }, blueprint })).not.toThrow();
+  for (const change of [
+    { seed: "9223372036854775808" }, { seed: "18446744073709551615" }, { seed: "01" }, { timeZone: "Mars/Olympus" },
+    { timeZone: "America/Chicago" }, { timeZone: "utc" }, { timeZone: "" }, { tzVersion: "9999z" }, { tzVersion: "" },
+  ]) {
+    const invalid = { ...ctx, ...change };
+    expect(() => kit.init({ ctx: invalid, blueprint }), JSON.stringify(change)).toThrowError(refused);
+    expect(() => kit.apply({ state, ctx: invalid, baseTx: "0", edits: [...submit] })).toThrowError(refused);
+    expect(() => kit.transition({ state, ctx: invalid, baseTx: "0", target: state })).toThrowError(refused);
+    expect(() => kit.validate({ state: { ...state, ctx: invalid } })).toThrowError(refused);
+  }
+});

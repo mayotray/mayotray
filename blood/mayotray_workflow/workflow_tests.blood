@@ -141,3 +141,25 @@ test "wire rejects duplicate keys, unknown fields, malformed and fractional inpu
     assert dispatch(r#"{"op":"info","v":1.2}"#) == refusal
     assert dispatch(r#"{"op":"info","v":1,"extra":"\ud800"}"#) == refusal
 }
+
+test "contexts require canonical integers, a signed-range seed, UTC and the pinned zone data" {
+    let edge = context()
+    edge.seed = "9223372036854775807"
+    edge.clock_ms = "-1"
+    let state = init(edge, purchase())?
+    let invalid = [
+        Context { clock_ms: "0", seed: "9223372036854775808", time_zone: "UTC", tz_version: "2026e" },
+        Context { clock_ms: "0", seed: "18446744073709551615", time_zone: "UTC", tz_version: "2026e" },
+        Context { clock_ms: "-0", seed: "1", time_zone: "UTC", tz_version: "2026e" },
+        Context { clock_ms: "0", seed: "1", time_zone: "Mars/Olympus", tz_version: "2026e" },
+        Context { clock_ms: "0", seed: "1", time_zone: "America/Chicago", tz_version: "2026e" },
+        Context { clock_ms: "0", seed: "1", time_zone: "UTC", tz_version: "9999z" }
+    ]
+    for ctx in invalid {
+        assert (try init(ctx, purchase())).err() is .Some(.InvalidContext)
+        assert (try apply(state, "0", ctx, [])).err() is .Some(.InvalidContext)
+        let stored = state.clone()
+        stored.ctx = ctx.clone()
+        assert (try validate(stored)).err() is .Some(.InvalidContext)
+    }
+}
