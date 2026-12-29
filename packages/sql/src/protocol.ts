@@ -26,10 +26,17 @@ function nonempty(value: unknown): value is string {
 }
 
 function identifier(value: unknown): value is string {
-  return text(value) && /^[a-z_][a-z0-9_]{0,63}$/.test(value);
+  return text(value) && /^[A-Za-z_][A-Za-z0-9_ -]{0,63}$/.test(value) && !value.endsWith(" ");
 }
 
 const encoder = new TextEncoder();
+const fold = (value: string) => value.replace(/[A-Z]/g, c => c.toLowerCase());
+
+function columnName(value: unknown): value is string {
+  return nonempty(value) && !value.startsWith(" ") && !value.endsWith(" ") &&
+    !/[\u0000-\u001f\u007f]/.test(value) && encoder.encode(value).length <= 64;
+}
+
 export function rowId(value: unknown): value is string {
   if (!nonempty(value) || value.length > 128 || value.endsWith(" ")) return false;
   const bytes = encoder.encode(value);
@@ -83,7 +90,7 @@ function cell(value: unknown): value is Cell {
 
 const columnKinds = { i64: "i64Decimal", decimal: "decimal", f64: "floatBits", text: "text", bool: "bool" } as const;
 function column(value: unknown): value is Column {
-  return fields(value, "name", "type") && identifier(value.name) && text(value.type) &&
+  return fields(value, "name", "type") && columnName(value.name) && text(value.type) &&
     (value.type === "any" || Object.hasOwn(columnKinds, value.type));
 }
 
@@ -99,7 +106,7 @@ function table(value: unknown): value is Table {
   if (!fields(value, "name", "columns", "rows") || !identifier(value.name)) return false;
   const { columns, rows } = value;
   return list(columns, column) && columns.length > 0 && columns.length <= 64 &&
-    new Set(columns.map(c => c.name)).size === columns.length &&
+    new Set(columns.map(c => fold(c.name))).size === columns.length &&
     list(rows, row) && ordered(rows, r => r.id) &&
     rows.every(({ values }) => values.length === columns.length && values.every((c, i) => accepts(columns[i]!.type, c)));
 }
@@ -120,6 +127,7 @@ function view(value: unknown): value is MaterializedView {
 }
 
 function validDependencies(tables: Table[], views: MaterializedView[]): boolean {
+  if (new Set([...tables, ...views].map(t => fold(t.name))).size !== tables.length + views.length) return false;
   const available = new Set(tables.map(t => t.name));
   const pending = new Map<string, number>();
   const consumers = new Map<string, string[]>();
@@ -154,9 +162,9 @@ export function snapshot(value: unknown): value is Snapshot {
   const { sql_tables, sql_views, ...meta } = value;
   return metadata(meta) && list(sql_tables, table) && sql_tables.length <= 64 && ordered(sql_tables, t => t.name) &&
     list(sql_views, view) && sql_views.length <= 32 && ordered(sql_views, v => v.name) &&
-    sql_views.every(v => v.rows.length <= 8192 && v.columns.length <= 64) &&
-    sql_tables.reduce((sum, t) => sum + t.rows.length, 0) <= 8192 &&
-    [...sql_tables, ...sql_views].reduce((sum, t) => sum + t.rows.length * t.columns.length, 0) <= 32768 &&
+    sql_views.every(v => v.rows.length <= 16384 && v.columns.length <= 64) &&
+    sql_tables.reduce((sum, t) => sum + t.rows.length, 0) <= 16384 &&
+    [...sql_tables, ...sql_views].reduce((sum, t) => sum + t.rows.length * t.columns.length, 0) <= 131072 &&
     validDependencies(sql_tables, sql_views);
 }
 

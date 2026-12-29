@@ -21,8 +21,8 @@ priv enum Request {
     Fork { v: u32, state: Snapshot }
     Apply { v: u32, state: Snapshot, base_tx: str, ctx: Context, edits: Vec<Edit> }
     Transition { v: u32, state: Snapshot, base_tx: str, ctx: Context, target: Snapshot }
-    Query { v: u32, state: Snapshot, sql: str }
-    Explain { v: u32, state: Snapshot, sql: str }
+    Query { v: u32, state: Snapshot, sql: str, params: Option<Vec<Cell>> }
+    Explain { v: u32, state: Snapshot, sql: str, params: Option<Vec<Cell>> }
 }
 
 @derive(std.Json)
@@ -36,7 +36,12 @@ priv struct Success<T> { ok: bool, v: u32, value: T }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct Details { @std.Json(omit_empty) head_tx: Option<str> = .None }
+priv struct Details {
+    @std.Json(omit_empty) head_tx: Option<str> = .None
+    @std.Json(omit_empty) limit: Option<u64> = .None
+    @std.Json(omit_empty) observed: Option<u64> = .None
+    @std.Json(omit_empty) reason: Option<str> = .None
+}
 
 @derive(std.Json)
 priv struct Failure { code: str, details: Details, ok: bool, v: u32 }
@@ -45,9 +50,14 @@ priv fn refusal(code: str, move details: Details = Details {}) -> str {
     std.json.encode(Failure { code: code.clone(), details, ok: false, v: mayotray.abi.VERSION })
 }
 
+priv fn diagnostic(code: str, reason: str, observed: u64, limit: u64) -> str {
+    refusal(code, Details { reason: .Some(reason.clone()), observed: .Some(observed), limit: .Some(limit) })
+}
+
 priv fn reply<T: std.Json>(move value: T) -> str {
     let response = Success { ok: true, v: mayotray.abi.VERSION, value }
-    if stored_size(response) > mayotray.abi.FRAME_LIMIT { return refusal("LimitExceeded") }
+    let bytes = stored_size(response)
+    if bytes > mayotray.abi.FRAME_LIMIT { return diagnostic("LimitExceeded", "replyBytes", bytes, mayotray.abi.FRAME_LIMIT) }
     std.json.encode(response)
 }
 
@@ -73,8 +83,22 @@ priv fn route(move request: Request) -> str fails { Refusal } {
             check_context(ctx)?
             reply(transition(state, store_tx(base_tx)?, target)?)
         }
-        .Query { state, sql, .. } => reply(query(state, sql)?)
-        .Explain { state, sql, .. } => reply(explain(state, sql)?)
+        .Query { state, sql, params, .. } => {
+            let program = read_program(state, sql, params ?? [], true)?
+            let result = run_program(state, move program, false) catch {
+                Refusal.InvalidQuery => return diagnostic("InvalidQuery", "bindingOrEvaluation", sql.len(), 16384)
+                _ => ?
+            }
+            reply(result)
+        }
+        .Explain { state, sql, params, .. } => {
+            let program = read_program(state, sql, params ?? [], true)?
+            let result = explain_program(state, move program) catch {
+                Refusal.InvalidQuery => return diagnostic("InvalidQuery", "binding", sql.len(), 16384)
+                _ => ?
+            }
+            reply(result)
+        }
     }
 }
 
@@ -84,7 +108,8 @@ priv fn array_limit(key: str, depth: u64) -> u64 {
         "sql_views" => STORE_VIEWS
         "edits" => STORE_EDITS
         "columns" | "values" => STORE_COLUMNS
-        "rows" => STORE_ROWS
+        "rows" => STORE_ROWS + 1
+        "params" => 512
         "dependencies" => STORE_TABLES + STORE_VIEWS
         "" if depth == 5 => STORE_COLUMNS
         _ => 0
@@ -98,7 +123,7 @@ priv fn frame_kind(_key: str, _depth: u64, kind: std.json.Kind) -> Option<mayotr
 
 priv fn handle(input: [u8]) -> str fails { Refusal, std.json.Bad } {
     mayotray.abi.preflight(input, mayotray.abi.Limits {
-        max_fields: 8, max_string: 65536, object_frame: false, snapshot: .Frame, max_snapshot: STORE_BYTES,
+        max_fields: 8, max_string: 65536, object_frame: false,
         array_limit, check_kind: .Some(frame_kind)
     }) catch {
         mayotray.abi.FrameError.LimitExceeded { .. } => fail .LimitExceeded
@@ -111,15 +136,17 @@ priv fn handle(input: [u8]) -> str fails { Refusal, std.json.Bad } {
 pub fn dispatch(input: [u8]) -> str {
     let frame = handle(input) catch {
         std.json.Bad { .. } | Refusal.InvalidRequest => refusal("InvalidRequest")
-        Refusal.InvalidQuery => refusal("InvalidQuery")
+        Refusal.InvalidQuery => diagnostic("InvalidQuery", "invalidStatement", input.len(), mayotray.abi.FRAME_LIMIT)
+        Refusal.Statement { reason, observed, limit } => diagnostic("InvalidQuery", reason, observed, limit)
         Refusal.UnsupportedVersion => refusal("UnsupportedVersion")
         Refusal.InvalidContext => refusal("InvalidContext")
         Refusal.EngineMismatch => refusal("EngineMismatch")
         Refusal.Conflict { head_tx } => refusal("Conflict", Details { head_tx: .Some(head_tx) })
-        Refusal.LimitExceeded => refusal("LimitExceeded")
+        Refusal.LimitExceeded => diagnostic("LimitExceeded", "frameComplexity", input.len(), mayotray.abi.FRAME_LIMIT)
+        Refusal.Bound { reason, observed, limit } => diagnostic("LimitExceeded", reason, observed, limit)
         Refusal.Overflow => refusal("Overflow")
         Refusal.DependencyCycle => refusal("DependencyCycle")
     }
-    if frame.len() > mayotray.abi.FRAME_LIMIT { return refusal("LimitExceeded") }
+    if frame.len() > mayotray.abi.FRAME_LIMIT { return diagnostic("LimitExceeded", "replyBytes", frame.len(), mayotray.abi.FRAME_LIMIT) }
     frame
 }

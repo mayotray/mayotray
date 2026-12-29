@@ -7,7 +7,8 @@ test "case is lazy and exact decimals do not route through floats" {
     assert result.rows == [[Cell.Decimal { value: "2.50" }]]
     assert (try query(init(), "SELECT DECIMAL '1.25' * 0.5")) is .Err(.InvalidQuery)
     assert (try query(init(), "SELECT 9223372036854775807 + 1")) is .Err(.Overflow)
-    assert (try query(init(), "SELECT DECIMAL '1.0' / 3")) is .Err(.Overflow)
+    assert query(init(), "SELECT DECIMAL '1.0' / 3")?.rows == [[Cell.Decimal { value: "0.3333333333333333333333333333" }]]
+    assert (try query(init(), "SELECT DECIMAL '79228162514264337593543950335' / DECIMAL '0.1'")) is .Err(.Overflow)
 }
 
 test "bind columns and reject illegal phases even on empty input" {

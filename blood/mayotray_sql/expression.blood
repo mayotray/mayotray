@@ -21,13 +21,30 @@ priv struct Expr {
     window: Window = Window {}
     depth: u64 = 1
     column: u64 = ABSENT
+    level: u64 = 0
+    query: u64 = ABSENT
+    probes: Vec<Probe> = []
 }
 
 priv struct Parser {
     sql: str
     words: Vec<Token>
+    params: Vec<Cell> = []
+    used: u64 = 0
     at: u64 = 0
     nodes: Vec<Expr> = []
+    queries: Vec<Query> = []
+    visible: Vec<u64> = []
+    level: u64 = 0
+    expressions: u64 = 0
+}
+
+priv fn parameter(mut p: Parser) -> Cell fails { Refusal } {
+    if p.used >= p.params.len() {
+        fail .Statement { reason: "parameterCount", observed: p.params.len(), limit: p.used + 1 }
+    }
+    p.used += 1
+    p.params[p.used - 1].clone()
 }
 
 priv fn peek(p: Parser) -> view str from { p } { p.words[p.at].text }
@@ -55,7 +72,8 @@ priv fn identifier(mut p: Parser) -> str fails { Refusal } {
         let quoted = word[1..word.len() - 1].clone()
         return quoted.replace("\"\"", "\"")
     }
-    word
+    let token = p.words[p.at - 1]
+    p.sql[token.start..token.end].clone()
 }
 
 priv fn emit(mut p: Parser, move node: Expr) -> u64 fails { Refusal } {
@@ -64,6 +82,7 @@ priv fn emit(mut p: Parser, move node: Expr) -> u64 fails { Refusal } {
     }
     if node.depth > 32 || p.nodes.len() >= 512 { fail .LimitExceeded }
     let id = p.nodes.len()
+    node.level = p.level
     p.nodes.push(move node)
     id
 }
@@ -72,7 +91,7 @@ priv fn priority(op: str) -> u64 {
     match op {
         "or" => 1
         "and" => 2
-        "=" | "==" | "!=" | "<>" | "is" => 4
+        "=" | "==" | "!=" | "<>" | "is" | "not" | "in" | "between" | "like" | "ilike" => 4
         "<" | ">" | "<=" | ">=" => 5
         "+" | "-" => 6
         "*" | "/" | "%" => 7
@@ -82,17 +101,34 @@ priv fn priority(op: str) -> u64 {
 }
 
 priv fn expression(mut p: Parser, min: u64 = 1, depth: u64 = 0) -> u64 fails { Refusal } {
-    if depth >= 32 { fail .LimitExceeded }
+    if depth >= 32 || p.expressions >= 32 { fail .LimitExceeded }
+    p.expressions += 1
     let left = primary(mut p, depth + 1)?
     while priority(peek(p)) >= min {
+        let negated = eat(mut p, "not")
         let op = peek(p).to_owned()
+        if op == "in" || op == "between" || op == "like" || op == "ilike" {
+            p.at += 1
+            left = predicate_expr(mut p, left, op, depth + 1)?
+            if negated { left = emit(mut p, Expr { op: "unary", name: "not", args: [left] })? }
+            continue
+        }
+        if negated { fail .InvalidQuery }
         p.at += 1
         let right = priority(op) + 1
-        if op == "is" && eat(mut p, "not") { op = "is not" }
+        if op == "is" {
+            let unequal = eat(mut p, "not")
+            if eat(mut p, "distinct") {
+                expect(mut p, "from")?
+                unequal = !unequal
+            }
+            if unequal { op = "is not" }
+        }
         if op == "==" { op = "=" }
         let rhs = expression(mut p, right, depth + 1)?
         left = emit(mut p, Expr { op: "binary", name: op, args: [left, rhs] })?
     }
+    p.expressions -= 1
     left
 }
 
@@ -153,17 +189,34 @@ priv fn over(mut p: Parser, depth: u64) -> Window fails { Refusal } {
     w
 }
 
+priv fn name_literal(mut p: Parser) -> u64 fails { Refusal } {
+    let value = std.text.ascii_lower_str(identifier(mut p)?)
+    emit(mut p, Expr { op: "literal", literal: .Text { value } })?
+}
+
 priv fn call_expr(mut p: Parser, name: str, depth: u64) -> u64 fails { Refusal } {
-    let distinct = eat(mut p, "distinct")
+    let distinct = false
     let args: Vec<u64> = []
-    if !eat(mut p, ")") {
-        if name == "count" && !distinct && eat(mut p, "*") {
-            args.push(emit(mut p, Expr { op: "literal", literal: .I64Decimal { value: "1" } })?)
-        } else {
-            args = expression_list(mut p, depth)?
+    if name == "cast" {
+        args.push(expression(mut p, 1, depth)?)
+        expect(mut p, "as")?
+        args.push(name_literal(mut p)?)
+        if p.nodes[args[1]].literal is .Text { value } && !scalar_cast_type(value) { fail .InvalidQuery }
+    } else if name == "extract" {
+        args.push(name_literal(mut p)?)
+        expect(mut p, "from")?
+        args.push(expression(mut p, 1, depth)?)
+    } else {
+        distinct = eat(mut p, "distinct")
+        if peek(p) != ")" {
+            if name == "count" && !distinct && eat(mut p, "*") {
+                args.push(emit(mut p, Expr { op: "literal", literal: .I64Decimal { value: "1" } })?)
+            } else {
+                args = expression_list(mut p, depth)?
+            }
         }
-        expect(mut p, ")")?
     }
+    expect(mut p, ")")?
     let n = args.len()
     let op = match name {
         "sum" | "count" | "avg" | "min" | "max" if n == 1 => "aggregate"
@@ -172,6 +225,7 @@ priv fn call_expr(mut p: Parser, name: str, depth: u64) -> u64 fails { Refusal }
         "coalesce" if n >= 2 => "coalesce"
         "ifnull" if n == 2 => "coalesce"
         "nullif" if n == 2 => "nullif"
+        _ if scalar_arity(name, n) => "scalar"
         _ => fail .InvalidQuery
     }
     let window = Window {}
@@ -187,22 +241,34 @@ priv fn call_expr(mut p: Parser, name: str, depth: u64) -> u64 fails { Refusal }
 priv fn primary(mut p: Parser, depth: u64) -> u64 fails { Refusal } {
     let s = peek(p).to_owned()
     if s.is_empty() { fail .InvalidQuery }
+    if eat(mut p, "?") {
+        let literal = parameter(mut p)?
+        return emit(mut p, Expr { op: "literal", name: "?", literal })?
+    }
     if eat(mut p, "(") {
+        if peek(p) is "select" | "with" { return nested_expr(mut p, "scalar", ABSENT)? }
         let id = expression(mut p, 1, depth)?
         expect(mut p, ")")?
         return id
     }
+    if eat(mut p, "exists") {
+        expect(mut p, "(")?
+        if !(peek(p) is "select" | "with") { fail .InvalidQuery }
+        return subquery_expr(mut p, ABSENT)?
+    }
     if eat(mut p, "case") {
         let args: Vec<u64> = []
+        let simple = peek(p) != "when"
+        if simple { args.push(expression(mut p, 1, depth)?) }
+        if peek(p) != "when" { fail .InvalidQuery }
         while eat(mut p, "when") {
             args.push(expression(mut p, 1, depth)?)
             expect(mut p, "then")?
             args.push(expression(mut p, 1, depth)?)
         }
-        if args.is_empty() { fail .InvalidQuery }
         if eat(mut p, "else") { args.push(expression(mut p, 1, depth)?) }
         expect(mut p, "end")?
-        return emit(mut p, Expr { op: "case", args })?
+        return emit(mut p, Expr { op: if simple { "simple case" } else { "case" }, args })?
     }
     if s == "not" || s == "-" || s == "+" {
         p.at += 1
@@ -216,17 +282,22 @@ priv fn primary(mut p: Parser, depth: u64) -> u64 fails { Refusal } {
         return emit(mut p, Expr { op: "unary", name: s, args: [arg] })?
     }
     if eat(mut p, "*") { return emit(mut p, Expr { op: "star" })? }
-    if s == "decimal" && p.words[p.at + 1].text.starts_with("'") {
+    if (s == "decimal" || s == "date") && p.words[p.at + 1].text.starts_with("'") {
         p.at += 1
         let quoted = peek(p).to_owned()
         p.at += 1
-        let literal = Cell.Decimal { value: quoted[1..quoted.len() - 1].clone() }
+        let value = quoted[1..quoted.len() - 1].clone()
+        if s == "date" {
+            let _ = std.time.parse_date(value) ?? fail .InvalidQuery
+            return emit(mut p, Expr { op: "literal", literal: .Text { value } })?
+        }
+        let literal = Cell.Decimal { value }
         check_cell(literal) catch { _ => fail .InvalidQuery }
         return emit(mut p, Expr { op: "literal", literal })?
     }
     if is_name(s) && s != "null" && s != "true" && s != "false" {
         let name = identifier(mut p)?
-        if eat(mut p, "(") { return call_expr(mut p, name, depth)? }
+        if eat(mut p, "(") { return call_expr(mut p, std.text.ascii_lower_str(name), depth)? }
         if eat(mut p, ".") {
             if eat(mut p, "*") { return emit(mut p, Expr { op: "star", qualifier: name })? }
             let field = identifier(mut p)?

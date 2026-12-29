@@ -1,0 +1,183 @@
+namespace mayotray.sql
+
+priv fn iso_datetime(s: str) -> Option<std.time.DateTime> {
+    if s.len() > 64 || !s.is_ascii() { return .None }
+    if s.len() == 8 || s.len() == 10 {
+        let day = if s.len() == 8 { "${s[0..4]}-${s[4..6]}-${s[6..8]}" } else { s.clone() }
+        let date = (try std.time.parse_date(day)).ok()?
+        let time = std.time.TimeOfDay { hour: 0, minute: 0, second: 0, nano: 0 }
+        return .Some(std.time.DateTime { date, time })
+    }
+    if s.len() < 16 || !(s.byte(10) == 'T' || s.byte(10) == 't' || s.byte(10) == ' ') { return .None }
+    let date = (try std.time.parse_date(s[0..10])).ok()?
+    let clock = "2000-01-02T${s[11..16]}"
+    let at: u64 = 16
+    if at < s.len() && s.byte(at) == ':' {
+        at += 3
+        if at > s.len() { return .None }
+        if at < s.len() && s.byte(at) == '.' {
+            at += 1
+            while at < s.len() && std.text.is_ascii_digit(s.byte(at)) { at += 1 }
+        }
+        clock.push(s[16..at])
+    } else {
+        clock.push(":00")
+    }
+    let zone = s[at..s.len()].trim_view()
+    if zone.is_empty() || zone == "Z" || zone == "z" { clock.push("Z") }
+    else if zone.len() == 6 && (zone.starts_with("-") || zone.starts_with("+")) {
+        if std.text.cmp(zone[1..3], "14") is .Greater { return .None }
+        clock.push(zone)
+    } else { return .None }
+    let shifted = std.time.utc((try std.time.parse_rfc3339(clock)).ok()?)
+    let utc = std.time.add_days_checked(date, shifted.date.day.to_i64() - 2)?
+    if utc.year < 0 || utc.year > 9999 { return .None }
+    .Some(std.time.DateTime { date: utc, time: shifted.time })
+}
+
+priv fn scalar_datetime(c: Cell) -> Option<std.time.DateTime> {
+    match c {
+        .Text { value } | .I64Decimal { value } => iso_datetime(value)
+        _ => .None
+    }
+}
+
+priv fn scalar_date_value(c: Cell) -> Cell {
+    let .Some(dt) = scalar_datetime(c) else { return .Blank }
+    .Text { value: std.time.format_date(dt.date) }
+}
+
+priv fn iso_weekday(d: std.time.Date) -> i64 {
+    match std.time.weekday(d) {
+        .Mon => 1
+        .Tue => 2
+        .Wed => 3
+        .Thu => 4
+        .Fri => 5
+        .Sat => 6
+        .Sun => 7
+    }
+}
+
+priv fn ordinal_day(d: std.time.Date) -> i64 {
+    let jan = std.time.Date { year: d.year, month: 1, day: 1 }
+    std.time.days_from_civil(d) - std.time.days_from_civil(jan) + 1
+}
+
+priv fn week_thursday(d: std.time.Date) -> std.time.Date {
+    std.time.add_days(d, 4 - iso_weekday(d))
+}
+
+priv fn iso_week(d: std.time.Date) -> i64 {
+    (ordinal_day(week_thursday(d)) - 1) / 7 + 1
+}
+
+priv fn epoch_seconds(dt: std.time.DateTime) -> i64 {
+    std.time.days_from_civil(dt.date) * 86400 + dt.time.hour.to_i64() * 3600 +
+        dt.time.minute.to_i64() * 60 + dt.time.second.to_i64()
+}
+
+priv fn date_part(part: str, dt: std.time.DateTime) -> i64 fails { Refusal } {
+    match part {
+        "year" => dt.date.year.to_i64()
+        "quarter" => (dt.date.month.to_i64() - 1) / 3 + 1
+        "month" => dt.date.month.to_i64()
+        "day" => dt.date.day.to_i64()
+        "hour" => dt.time.hour.to_i64()
+        "minute" => dt.time.minute.to_i64()
+        "second" => dt.time.second.to_i64()
+        "week" => iso_week(dt.date)
+        "isoyear" => week_thursday(dt.date).year.to_i64()
+        "dow" => iso_weekday(dt.date) % 7
+        "isodow" => iso_weekday(dt.date)
+        "doy" => ordinal_day(dt.date)
+        "epoch" => epoch_seconds(dt)
+        _ => fail .InvalidQuery
+    }
+}
+
+priv fn date_bucket(unit: str, dt: std.time.DateTime) -> Cell fails { Refusal } {
+    let date = dt.date
+    match unit {
+        "year" | "quarter" | "month" => {
+            date.day = std.time.Day(1)
+            if unit == "year" { date.month = std.time.Month(1) }
+            if unit == "quarter" { date.month = std.time.Month((date.month - 1) / 3 * 3 + 1) }
+        }
+        "week" => {
+            date = std.time.add_days(date, 1 - iso_weekday(date))
+            if date.year < 0 { return .Blank }
+        }
+        "day" => {}
+        "hour" | "minute" | "second" => {
+            let time = dt.time
+            if unit == "hour" { time.minute = std.time.Minute(0) }
+            if unit != "second" { time.second = std.time.Second(0) }
+            time.nano = std.time.Nano(0)
+            return .Text { value: std.time.format_datetime_utc(std.time.DateTime { date, time }) }
+        }
+        _ => fail .InvalidQuery
+    }
+    .Text { value: std.time.format_date(date) }
+}
+
+priv fn scalar_strftime(fmt: str, dt: std.time.DateTime) -> Cell fails { Refusal } {
+    let out = ""
+    let at: u64 = 0
+    while at < fmt.len() {
+        let next = std.text.find_byte_in(fmt, at, fmt.len(), '%')
+        if next - at > CELL_TEXT_LIMIT - out.len() { fail .LimitExceeded }
+        out.push(fmt[at..next])
+        if next == fmt.len() { break }
+        if next + 1 == fmt.len() { return .Blank }
+        let code = fmt.byte(next + 1)
+        at = next + 2
+        match code {
+            'Y' | 'y' | 'm' | 'd' | 'e' | 'H' | 'M' | 'S' | 'a' | 'A' | 'b' | 'B' | 'F' | 'T' | '%' => {
+                std.time.push_civil(mut out, dt, fmt[next..at])
+            }
+            'R' => std.time.push_civil(mut out, dt, "%H:%M")
+            's' => out.push_i64(epoch_seconds(dt))
+            'f' => {
+                std.time.push_civil(mut out, dt, "%S.")
+                let ms = std.num.min(999, (dt.time.nano.to_u64() + 500000) / 1000000)
+                out.push_u64_pad_start(ms, 3, std.text.Char(48))
+            }
+            'w' => out.push_i64(iso_weekday(dt.date) % 7)
+            'u' => out.push_i64(iso_weekday(dt.date))
+            'j' => out.push_u64_pad_start(ordinal_day(dt.date).to_u64(), 3, std.text.Char(48))
+            'U' | 'W' => {
+                let dow = if code == 'U' { iso_weekday(dt.date) % 7 } else { iso_weekday(dt.date) - 1 }
+                let week = (ordinal_day(dt.date) + 6 - dow) / 7
+                out.push_u64_pad_start(week.to_u64(), 2, std.text.Char(48))
+            }
+            'V' => out.push_u64_pad_start(iso_week(dt.date).to_u64(), 2, std.text.Char(48))
+            'G' | 'g' => {
+                let thursday = std.time.DateTime { date: week_thursday(dt.date), time: dt.time }
+                std.time.push_civil(mut out, thursday, if code == 'G' { "%Y" } else { "%y" })
+            }
+            'k' => out.push_u64_pad_start(dt.time.hour.to_u64(), 2, std.text.Char(32))
+            'I' | 'l' => {
+                let hour = (dt.time.hour.to_u64() + 11) % 12 + 1
+                let pad = if code == 'I' { std.text.Char(48) } else { std.text.Char(32) }
+                out.push_u64_pad_start(hour, 2, pad)
+            }
+            'p' => out.push(if dt.time.hour < 12 { "AM" } else { "PM" })
+            'P' => out.push(if dt.time.hour < 12 { "am" } else { "pm" })
+            _ => return .Blank
+        }
+        if out.len() > CELL_TEXT_LIMIT { fail .LimitExceeded }
+    }
+    .Text { value: out }
+}
+
+priv fn scalar_date(name: str, args: Vec<Cell>) -> Cell fails { Refusal } {
+    if name == "date" { return scalar_date_value(args[0]) }
+    let .Some(dt) = scalar_datetime(args[args.len() - 1]) else { return .Blank }
+    if args.len() == 1 { return integer_cell(date_part(name, dt)?) }
+    let .Text { value } = args[0] else { fail .InvalidQuery }
+    if name == "strftime" { return scalar_strftime(value, dt)? }
+    let part = std.text.ascii_lower_str(value)
+    if name == "date_trunc" { return date_bucket(part, dt)? }
+    integer_cell(date_part(part, dt)?)
+}

@@ -37,7 +37,7 @@ function explain(fields) {
   const { kit, state } = setup();
   const input = request(state, fields);
   const sql = input.sql ?? state.sql_views.find(view => view.name === input.name).sql;
-  const { tx, dependencies, steps } = kit.explain({ state, sql });
+  const { tx, dependencies, steps } = kit.explain({ state, sql, params: input.params ?? [] });
   return { input, output: { tx, dependencies, steps: steps.slice(input.skip, input.skip + input.limit) } };
 }
 
@@ -73,9 +73,12 @@ export const fixtures = {
   },
   "mayotray.sql.query": () => {
     const { kit, state } = setup();
-    const input = request(state, { sql: select, skip: 1 });
-    const { tx, columns, rows } = kit.query({ state, sql: input.sql });
-    return [{ input, output: { columns, ...page(tx, rows, input) } }];
+    return [{ sql: select, skip: 1 }, { sql: `${select} WHERE cents >= ?`, params: [{ kind: "i64Decimal", value: "1" }] }]
+      .map(fields => {
+        const input = request(state, fields);
+        const { tx, columns, rows } = kit.query({ state, sql: input.sql, params: input.params ?? [] });
+        return { input, output: { columns, ...page(tx, rows, input) } };
+      });
   },
-  "mayotray.sql.explain": () => [explain({ sql: select })],
+  "mayotray.sql.explain": () => [explain({ sql: select }), explain({ sql: "SELECT ?", params: [{ kind: "blank" }] })],
 };

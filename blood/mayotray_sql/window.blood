@@ -45,7 +45,8 @@ priv fn compute_window(nodes: Vec<Expr>, id: u64, data: Data, mut budget: Budget
         }
         let dense: u64 = 0
         let first = start
-        let frame: Vec<Cell> = []
+        let frame = Aggregate {}
+        let next = start
         let result: Cell = .Blank
         while first < end {
             dense += 1
@@ -65,12 +66,14 @@ priv fn compute_window(nodes: Vec<Expr>, id: u64, data: Data, mut budget: Budget
                             "all" => end
                             _ => after
                         }
-                        if frame.len() < until - start {
-                            for j in start + frame.len()..until {
-                                frame.push(evaluate(nodes, node.args[0], data, indices[j], mut budget)?)
+                        if next < until {
+                            charge(mut budget, until - next)?
+                            for j in next..until {
+                                let cell = evaluate(nodes, node.args[0], data, indices[j], mut budget)?
+                                include_value(mut frame, node.name, cell)?
                             }
-                            charge(mut budget, frame.len())?
-                            result = aggregate(node.name, frame)?
+                            next = until
+                            result = aggregate_result(frame, node.name)?
                         }
                         charge(mut budget, 0, size(result))?
                         result.clone()

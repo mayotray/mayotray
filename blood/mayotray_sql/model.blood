@@ -93,7 +93,13 @@ pub enum Refusal {
     InvalidContext
     EngineMismatch
     LimitExceeded
+    Bound { reason: str, observed: u64, limit: u64 }
+    Statement { reason: str, observed: u64, limit: u64 }
     Overflow
     DependencyCycle
     Conflict { head_tx: str }
+}
+
+priv fn bound(reason: str, observed: u64, limit: u64) fails { Refusal } {
+    if observed > limit { fail .Bound { reason: reason.clone(), observed, limit } }
 }

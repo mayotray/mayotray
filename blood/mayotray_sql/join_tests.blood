@@ -1,0 +1,40 @@
+namespace mayotray.sql
+
+test "hash join preserves left-major order, duplicate matches and SQL nulls" {
+    let inputs = "WITH a(k,v) AS (SELECT 1,0 UNION ALL SELECT NULL,1 UNION ALL SELECT 1,2), b(k,v) AS (SELECT 1,8 UNION ALL SELECT 1,7 UNION ALL SELECT NULL,9)"
+    let sql = "$inputs SELECT a.v,b.v FROM a FULL OUTER JOIN b ON a.k=b.k"
+    assert query(init(), sql)?.rows == [
+        [integer_cell(0), integer_cell(8)], [integer_cell(0), integer_cell(7)],
+        [integer_cell(1), .Blank], [integer_cell(2), integer_cell(8)],
+        [integer_cell(2), integer_cell(7)], [.Blank, integer_cell(9)]
+    ]
+    let unmatched = "$inputs SELECT a.v FROM a LEFT JOIN b ON b.k=a.k AND b.v=8 WHERE b.v IS NULL"
+    assert query(init(), unmatched)?.rows == [[integer_cell(1)]]
+    let residual = "$inputs SELECT a.v,b.v FROM a RIGHT OUTER JOIN b ON b.k=a.k AND a.v+b.v=9 WHERE b.v=7"
+    assert query(init(), residual)?.rows == [[integer_cell(2), integer_cell(7)]]
+}
+
+test "join keys share numeric equivalence but never trust rounded hash buckets" {
+    let inputs = "WITH a(k) AS (SELECT 0 UNION ALL SELECT 1 UNION ALL SELECT 9007199254740993), b(k) AS (SELECT -0.0 UNION ALL SELECT DECIMAL '1.00' UNION ALL SELECT 9007199254740992.0 UNION ALL SELECT '1')"
+    assert query(init(), "$inputs SELECT a.k FROM a JOIN b ON a.k=b.k")?.rows == [[integer_cell(0)], [integer_cell(1)]]
+    let composite = "WITH a(k,v) AS (SELECT 1,'x' UNION ALL SELECT 1,'y'), b(k,v) AS (SELECT 1,'x' UNION ALL SELECT 2,'y')"
+    assert query(init(), "$composite SELECT a.v FROM a JOIN b ON a.k=b.k AND b.v=a.v")?.rows == [[Cell.Text { value: "x" }]]
+}
+
+test "outer join null extension retains the other input width on empty scans" {
+    let state = store_fixture()?
+    let sql = "SELECT a.n,b.n FROM other a FULL JOIN stock b ON b.n=a.n WHERE a.n IS NULL"
+    assert query(state, sql)?.rows == [[Cell.Blank, integer_cell(1)], [.Blank, integer_cell(2)]]
+    let flipped = "SELECT a.n,b.n FROM stock a LEFT JOIN other b ON b.n=a.n WHERE b.n IS NULL AND a.n=2"
+    assert query(state, flipped)?.rows == [[integer_cell(2), .Blank]]
+}
+
+test "view refresh never evaluates the replaced input or unrelated cached expressions" {
+    let saved = apply(store_fixture()?, 1, [.SaveView { name: "counted", sql: "SELECT n + 1 AS x FROM stock" }])?.state
+    saved.sql_tables[1].rows[0] = store_row("a/1", "9223372036854775807")
+    assert (try validate(saved)) is .Err(.Overflow)
+    assert query(saved, "SELECT count(*) FROM other")?.rows == [[integer_cell(0)]]
+    let mutation = apply(saved, 2, [.Upsert { table: "stock", row: store_row("a/1", "10") }])?
+    assert validate(mutation.state)? == 3
+    assert query(mutation.state, "SELECT x FROM counted")?.rows == [[integer_cell(11)], [integer_cell(3)]]
+}

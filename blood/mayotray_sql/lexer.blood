@@ -7,7 +7,7 @@ priv fn letter(b: u8) -> bool {
 }
 
 priv fn tokens(sql: str) -> Vec<Token> fails { Refusal } {
-    if sql.len() > 16384 { fail .LimitExceeded }
+    bound("sqlBytes", sql.len(), 16384)?
     let result: Vec<Token> = []
     let at: u64 = 0
     while at < sql.len() {
@@ -56,13 +56,13 @@ priv fn tokens(sql: str) -> Vec<Token> fails { Refusal } {
                         if c == '=' && b != '|' || b == '<' && c == '>' || b == '|' && c == '|' { at += 1 }
                     }
                 }
-                '(' | ')' | ',' | '.' | ';' | '+' | '-' | '*' | '/' | '%' => {}
+                '(' | ')' | ',' | '.' | ';' | '+' | '-' | '*' | '/' | '%' | '?' => {}
                 _ => fail .InvalidQuery
             }
         }
-        if result.len() >= 1024 { fail .LimitExceeded }
+        bound("tokens", result.len() + 1, 1024)?
         let text = sql[start..at].clone()
-        if b != '\'' { text = std.text.ascii_lower_str(text) }
+        if b != '\'' && b != '"' { text = std.text.ascii_lower_str(text) }
         result.push(Token { text, start, end: at })
     }
     result.push(Token { text: "", start: at, end: at })

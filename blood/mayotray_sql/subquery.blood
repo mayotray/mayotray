@@ -1,0 +1,227 @@
+namespace mayotray.sql
+
+priv struct Prepared {
+    query: Query
+    bindings: Vec<Binding> = []
+    inputs: Vec<Vec<Vec<Cell>>> = []
+    captures: u64 = 0
+    probe_work: u64 = 0
+    probe_bytes: u64 = 0
+}
+
+priv struct Probe {
+    plan: Prepared
+    width: u64
+    key: u64 = ABSENT
+    values: Vec<Cell> = []
+    matched: bool = false
+    scalar: Cell = .Blank
+}
+
+priv fn bind_outer(mut node: Expr, mut b: Binding) fails { Refusal } {
+    let qualified = !node.qualifier.is_empty()
+    if qualified {
+        for field in b.fields { if same_name(field.qualifier, node.qualifier) { fail .InvalidQuery } }
+    }
+    let level: u64 = 0
+    for i in 0..b.outer.len() {
+        let field = b.outer[i]
+        if level != 0 && field.level != level { break }
+        if qualified && !same_name(field.qualifier, node.qualifier) { continue }
+        if qualified { level = field.level }
+        if !same_name(field.name, node.name) { continue }
+        if node.column != ABSENT { fail .InvalidQuery }
+        level = field.level
+        node.column = i
+    }
+    if node.column == ABSENT { fail .InvalidQuery }
+    node.op = "outer"
+    b.captures = std.num.max(b.captures, level)
+}
+
+priv fn inherit_fields(mut b: Binding, fields: Vec<Field>, mut budget: Budget) fails { Refusal } {
+    for field in fields {
+        charge(mut budget, 1, 64 + field.name.len() + field.qualifier.len())?
+        b.outer.push(Field { name: field.name.clone(), qualifier: field.qualifier.clone(), level: field.level + 1 })
+    }
+}
+
+priv fn prepare_query(state: Snapshot, ctes: Vec<Relation>, queries: Vec<Query>, mut nodes: Vec<Expr>, query: Query, scope: Binding, schema_only: bool, mut budget: Budget) -> Prepared fails { Refusal } {
+    let plan = Prepared { query: query.clone() }
+    for part in mut plan.query.branches {
+        let b = Binding {}
+        inherit_fields(mut b, scope.fields, mut budget)?
+        inherit_fields(mut b, scope.outer, mut budget)?
+        let rows = prepare_select(state, ctes, queries, mut nodes, mut part, mut b, schema_only, mut budget)?
+        if (query.kind is "in" | "scalar") && b.outputs.len() != 1 { fail .InvalidQuery }
+        if !plan.bindings.is_empty() && b.outputs.len() != plan.bindings[0].outputs.len() { fail .InvalidQuery }
+        plan.captures = std.num.max(plan.captures, b.captures)
+        plan.probe_work += 1 + b.outputs.len() * (1 + query.order.len()) + b.windows.len()
+        for field in b.outputs { plan.probe_bytes += 48 + field.label.len() }
+        b.fields.clear()
+        b.outer.clear()
+        plan.inputs.push(move rows)
+        plan.bindings.push(move b)
+    }
+    if !query.order.is_empty() && (query.kind is "in" | "exists" | "scalar") {
+        let schema = Relation {}
+        for field in plan.bindings[0].outputs { schema.columns.push(field.label.clone()) }
+        order_set(mut schema, query.order, nodes, mut budget)?
+    }
+    plan
+}
+
+priv fn run_query(nodes: Vec<Expr>, plan: Prepared, move inputs: Vec<Vec<Vec<Cell>>>, outer: Vec<Cell>, schema_only: bool, mut budget: Budget) -> Relation fails { Refusal } {
+    let query = plan.query
+    let result = Relation {}
+    let scalar = query.kind == "scalar" && query.branches.len() == 1 && (!query.branches[0].distinct || query.offset == 0)
+    if query.limit == 0 && (query.kind is "in" | "exists" | "scalar") { return result }
+    for i in 0..query.branches.len() {
+        let part = query.branches[i]
+        let b = plan.bindings[i]
+        if schema_only {
+            if i == 0 { for field in b.outputs { result.columns.push(field.label.clone()) } }
+            continue
+        }
+        let existence = query.kind == "exists" && query.branches.len() == 1 && (!part.distinct || query.offset == 0)
+        charge(mut budget, 1 + outer.len(), row_size(outer))?
+        let data = Data { rows: std.mem.take(mut inputs[i]), outer: outer.clone() }
+        let branch = project(nodes, b, part, mut data, mut budget, existence, if scalar { query.offset } else { ABSENT })?
+        if part.combine.is_empty() {
+            result = move branch
+        } else {
+            result.rows = combine(std.mem.take(mut result.rows), branch.rows, part.combine)?
+        }
+    }
+    if !query.order.is_empty() { order_set(mut result, query.order, nodes, mut budget)? }
+    let start = if scalar { 0 } else { std.num.min(query.offset, result.rows.len()) }
+    let count = std.num.min(query.limit, result.rows.len() - start)
+    bound("resultCells", count * result.columns.len(), 131072)?
+    let rows: Vec<Vec<Cell>> = []
+    for i in start..start + count { rows.push(std.mem.take(mut result.rows[i])) }
+    Relation { columns: result.columns, rows }
+}
+
+priv fn index_exists(nodes: Vec<Expr>, mut probe: Probe, mut budget: Budget) fails { Refusal } {
+    let query = probe.plan.query
+    if query.kind != "exists" || query.branches.len() != 1 || query.limit == 0 || query.offset != 0 { return }
+    let predicate = query.branches[0].predicate
+    if predicate == ABSENT || probe.plan.bindings[0].grouped { return }
+    let condition = nodes[predicate]
+    if condition.op != "binary" || condition.name != "=" { return }
+    for side in 0..2 {
+        let key = nodes[condition.args[side]]
+        let column = nodes[condition.args[1 - side]]
+        if key.op != "outer" || column.op != "column" { continue }
+        probe.key = key.column
+        for row in probe.plan.inputs[0] {
+            if column.column >= row.len() { fail .InvalidQuery }
+            charge(mut budget, 1, size(row[column.column]))?
+            probe.values.push(row[column.column].clone())
+        }
+        probe.plan.inputs.clear()
+        break
+    }
+}
+
+priv fn prepare_subqueries(state: Snapshot, ctes: Vec<Relation>, queries: Vec<Query>, mut nodes: Vec<Expr>, mut b: Binding, schema_only: bool, mut budget: Budget) fails { Refusal } {
+    let pending = std.mem.take(mut b.subqueries)
+    for id in pending {
+        let query = queries[nodes[id].query]
+        let plan = prepare_query(state, ctes, queries, mut nodes, query, b, schema_only, mut budget)?
+        if plan.captures != 0 { b.captures = std.num.max(b.captures, plan.captures - 1) }
+        if schema_only { continue }
+        let probe = Probe { plan, width: b.fields.len() }
+        if probe.plan.captures == 0 {
+            let inputs = std.mem.take(mut probe.plan.inputs)
+            let result = run_query(nodes, probe.plan, move inputs, [], false, mut budget)?
+            probe.matched = !result.rows.is_empty()
+            if query.kind == "in" {
+                for row in mut result.rows { probe.values.push(std.mem.replace(mut row[0], .Blank)) }
+            } else if query.kind == "scalar" && probe.matched {
+                probe.scalar = std.mem.replace(mut result.rows[0][0], .Blank)
+            }
+        } else {
+            index_exists(nodes, mut probe, mut budget)?
+        }
+        for value in probe.values { charge(mut budget, 15 + size(value) / 4)? }
+        probe.values.sort_by(compare)
+        nodes[id].probes.push(move probe)
+    }
+}
+
+priv fn membership(value: Cell, values: Vec<Cell>, mut budget: Budget) -> Cell fails { Refusal } {
+    if values.is_empty() { return predicate_cell(false) }
+    if value is .Blank { return .Blank }
+    let low: u64 = 0
+    let high = values.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        charge(mut budget, 1 + std.num.min(size(value), size(values[mid])) / 64)?
+        match compare(values[mid], value) {
+            .Equal => return predicate_cell(true)
+            .Less => low = mid + 1
+            .Greater => high = mid
+        }
+    }
+    if values[0] is .Blank { .Blank } else { predicate_cell(false) }
+}
+
+priv fn capture(column: u64, width: u64, data: Data, row: Vec<Cell>, right: Vec<Cell>, offset: u64, mut budget: Budget) -> Cell fails { Refusal } {
+    if column >= width {
+        if column - width >= data.outer.len() { fail .InvalidQuery }
+        charge(mut budget, 1, size(data.outer[column - width]))?
+        return data.outer[column - width].clone()
+    }
+    if column < offset { fail .InvalidQuery }
+    let index = column - offset
+    if index < row.len() {
+        charge(mut budget, 1, size(row[index]))?
+        return row[index].clone()
+    }
+    if row.is_empty() && right.is_empty() { return .Blank }
+    let second = index - row.len()
+    if second >= right.len() { fail .InvalidQuery }
+    charge(mut budget, 1, size(right[second]))?
+    right[second].clone()
+}
+
+priv fn probe_subquery(nodes: Vec<Expr>, node: Expr, data: Data, group: u64, row: Vec<Cell>, mut budget: Budget, right: Vec<Cell>, offset: u64) -> Cell fails { Refusal } {
+    if node.probes.is_empty() { fail .InvalidQuery }
+    let probe = node.probes[0]
+    if probe.key != ABSENT {
+        let value = capture(probe.key, probe.width, data, row, right, offset, mut budget)?
+        return predicate_cell(truth(membership(value, probe.values, mut budget)?)?)
+    }
+    let kind = probe.plan.query.kind
+    let value = if kind == "in" { eval(nodes, node.args[0], data, group, row, mut budget, right, offset)? } else { Cell.Blank }
+    if probe.plan.captures == 0 {
+        if kind == "exists" { return predicate_cell(probe.matched) }
+        if kind == "scalar" {
+            charge(mut budget, 0, size(probe.scalar))?
+            return probe.scalar.clone()
+        }
+        return membership(value, probe.values, mut budget)?
+    }
+    charge(mut budget, probe.plan.probe_work, probe.plan.probe_bytes)?
+    let outer: Vec<Cell> = []
+    for i in 0..probe.width + data.outer.len() {
+        outer.push(capture(i, probe.width, data, row, right, offset, mut budget)?)
+    }
+    let inputs: Vec<Vec<Vec<Cell>>> = []
+    for rows in probe.plan.inputs { inputs.push(copy_rows(rows, mut budget)?) }
+    let result = run_query(nodes, probe.plan, move inputs, outer, false, mut budget)?
+    if kind == "exists" { return predicate_cell(!result.rows.is_empty()) }
+    if kind == "scalar" {
+        if result.rows.is_empty() { return .Blank }
+        return std.mem.replace(mut result.rows[0][0], .Blank)
+    }
+    let missing = false
+    for item in result.rows {
+        charge(mut budget, 1)?
+        if value is .Blank || item[0] is .Blank {
+            missing = true
+        } else if compare(value, item[0]) is .Equal { return predicate_cell(true) }
+    }
+    if missing { .Blank } else { predicate_cell(false) }
+}

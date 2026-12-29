@@ -1,0 +1,77 @@
+namespace mayotray.sql
+
+test "membership gives a match priority over null and treats empty lists as empty sets" {
+    let sql = "SELECT 2 IN (NULL, 1 + 1), 2 NOT IN (1, NULL), 2 IN (NULL, 3), NULL NOT IN (2), NULL IN (), NULL NOT IN (), 2 NOT IN (1, 3), 2 IN (2, 9223372036854775807 + 1)"
+    assert query(init(), sql)?.rows == [[integer_cell(1), .Blank, .Blank, .Blank, integer_cell(0), integer_cell(1), integer_cell(1), integer_cell(1)]]
+    let state = store_fixture()?
+    assert query(state, "SELECT n FROM stock WHERE n NOT IN (2, NULL)")?.rows.is_empty()
+    assert query(state, "SELECT n FROM stock WHERE n IN (NULL, 1)")?.rows == [[integer_cell(1)]]
+}
+
+test "inclusive ranges respect precedence and three-valued conjunction" {
+    let sql = "SELECT 1 + 1 BETWEEN 2 AND 2, 3 NOT BETWEEN 1 AND 1 + 2, 1 BETWEEN 2 AND NULL, 1 NOT BETWEEN NULL AND 0, 2 BETWEEN NULL AND 3, NULL BETWEEN 1 AND 2, NOT 2 BETWEEN 1 AND 3 OR 0, 2 BETWEEN 0 AND 3 AND 0"
+    assert query(init(), sql)?.rows == [[integer_cell(1), integer_cell(0), integer_cell(0), integer_cell(1), .Blank, .Blank, integer_cell(0), integer_cell(0)]]
+}
+
+test "distinct from is null safe and uses exact numeric comparisons" {
+    let sql = "SELECT NULL IS DISTINCT FROM NULL, NULL IS DISTINCT FROM 1, NULL IS NOT DISTINCT FROM NULL, 1 IS NOT DISTINCT FROM NULL, DECIMAL '1.0' IS NOT DISTINCT FROM 1, 9007199254740993 IS DISTINCT FROM 9007199254740992.0"
+    assert query(init(), sql)?.rows == [[integer_cell(0), integer_cell(1), integer_cell(1), integer_cell(0), integer_cell(1), integer_cell(1)]]
+}
+
+test "patterns match code points, fold ASCII only and escape literal wildcards" {
+    let sql = "SELECT 'A🍊_b' LIKE 'a_!_B' ESCAPE '!', '100%' ILIKE '%0ø%' ESCAPE 'ø', 'ab' NOT LIKE '%A', 'ABC' NOT ILIKE 'a%', 'É' LIKE 'é', '🍊' LIKE '__', '🍊' LIKE '_', '' LIKE '%%', 'abcdaBc' LIKE '%abc', 42 LIKE '4_', 'a' LIKE 'a!' ESCAPE '!'"
+    assert query(init(), sql)?.rows == [[integer_cell(1), integer_cell(1), integer_cell(1), integer_cell(0), integer_cell(0), integer_cell(0), integer_cell(1), integer_cell(1), integer_cell(1), integer_cell(1), integer_cell(0)]]
+    assert query(init(), "SELECT NULL NOT LIKE '%', 'a' LIKE NULL, 'b' ILIKE '%' ESCAPE NULL")?.rows == [[Cell.Blank, .Blank, .Blank]]
+    for bad in ["", "ab", "ø!"] {
+        assert (try query(init(), "SELECT 'a' LIKE 'a' ESCAPE '$bad'")) is .Err(.InvalidQuery)
+    }
+}
+
+test "simple case compares the base once and evaluates only the selected result" {
+    let sql = "SELECT CASE NULL WHEN NULL THEN 1 ELSE 2 END, CASE 'b' WHEN 'a' THEN 9223372036854775807 + 1 WHEN 'b' THEN 3 ELSE 0 END, CASE 4 WHEN 5 THEN 1 END, CASE DECIMAL '2.0' WHEN 2 THEN 7 END"
+    assert query(init(), sql)?.rows == [[integer_cell(2), integer_cell(3), .Blank, integer_cell(7)]]
+    let grouped = "SELECT CASE count(*) WHEN 2 THEN 10 END FROM stock HAVING sum(n) IN (1, 3)"
+    assert query(store_fixture()?, grouped)?.rows == [[integer_cell(10)]]
+}
+
+test "date literals validate the calendar and cast and extract bind scalar arguments" {
+    let sql = "SELECT DATE '2024-02-29', DATE '2024-02-29' BETWEEN DATE '2024-01-01' AND DATE '2024-03-01', CAST(1 + 2 AS TEXT), EXTRACT(YEAR FROM DATE '2024-02-29'), LOWER('AbC')"
+    assert query(init(), sql)?.rows == [[Cell.Text { value: "2024-02-29" }, integer_cell(1), .Text { value: "3" }, integer_cell(2024), .Text { value: "abc" }]]
+    for bad in ["2023-02-29", "2000-00-01", "2024-2-01", "2024-02-29T00:00:00", "🌗", ""] {
+        assert (try explain(init(), "SELECT DATE '$bad'")) is .Err(.InvalidQuery)
+    }
+}
+
+test "malformed predicate and scalar syntax fails even before evaluation" {
+    for bad in [
+        "1 IN", "1 IN (1,)", "1 NOT", "1 NOT = 2", "1 NOT IN (", "1 BETWEEN 2", "1 BETWEEN 2 AND",
+        "1 LIKE", "'a' ILIKE 'a' ESCAPE", "1 IS DISTINCT 2", "1 IS NOT DISTINCT FROM", "EXISTS (1)",
+        "CASE 1 ELSE 2 END", "CASE 1 WHEN 1 END", "CAST(1, TEXT)", "CAST(1 AS)", "EXTRACT(YEAR, 1)",
+        "EXTRACT(FROM 1)", "LOWER(1, 2)", "LOWER(DISTINCT 1)", "LOWER(1) OVER ()", "1 IN (missing)"
+    ] {
+        assert (try explain(init(), "SELECT $bad")) is .Err(.InvalidQuery)
+    }
+}
+
+test "pattern retries and predicate nesting consume bounded work" {
+    let budget = Budget { work: 20 }
+    assert (try like_matches("aaaaaaaaaaaaaaaaaa", "%aaaaab", .None, mut budget)) is .Err(.Bound { reason: "work", .. })
+    assert (try query(init(), "SELECT ${std.text.repeat("1 IN (", 40)}1")) is .Err(.LimitExceeded)
+    assert (try query(init(), "SELECT ${std.text.repeat("CASE ", 40)}1")) is .Err(.LimitExceeded)
+}
+
+test "nested expressions read split rows at a column offset without crossing boundaries" {
+    let sql = "SELECT CASE COALESCE(b, a) WHEN 3 THEN NULLIF(b + a, 0) NOT IN (1, 2) ELSE 0 END"
+    let program = parse(sql)?
+    let id = program.queries[0].branches[0].fields[0].expr
+    for node in mut program.nodes {
+        if node.op == "column" { node.column = if node.name == "a" { 4 } else { 5 } }
+    }
+    let budget = Budget {}
+    let left: Vec<Cell> = [integer_cell(1)]
+    let right: Vec<Cell> = [integer_cell(3)]
+    assert eval(program.nodes, id, Data {}, ABSENT, left, mut budget, right, 4)? == integer_cell(1)
+    assert eval(program.nodes, id, Data {}, ABSENT, [], mut budget, [], 4)? == integer_cell(0)
+    assert (try eval(program.nodes, id, Data {}, ABSENT, left, mut budget, right, 3)) is .Err(.InvalidQuery)
+    assert (try eval(program.nodes, id, Data {}, ABSENT, left, mut budget, right, 6)) is .Err(.InvalidQuery)
+}

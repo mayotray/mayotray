@@ -99,7 +99,11 @@ test "restoration and read paths distrust supplied view dependencies, columns, a
 
 test "base table definitions, IDs, types, shape and canonical order are checked" {
     let state = apply(init(), 0, [.PutTable { table: store_table("_a1", [store_row("r", "1")]) }])?.state
-    for name in ["", "Capital", "1abc", "qé", "a.b"] {
+    let upper = apply(state, 1, [.PutTable { table: store_table("Capital", [store_row("a", "2")]) }])?.state
+    assert upper.sql_tables[0].name == "Capital"
+    assert query(upper, "SELECT n FROM capital")?.rows == [[integer_cell(2)]]
+    assert (try apply(upper, 2, [.PutTable { table: store_table("capital", []) }])) is .Err(.InvalidRequest)
+    for name in ["", "Capital/", "1abc", "qé", "a.b"] {
         assert (try { apply(state, 1, [.PutTable { table: store_table(name, []) }])? }).is_err()
     }
     let bad = store_table("_a1", [])
@@ -115,7 +119,8 @@ test "base table definitions, IDs, types, shape and canonical order are checked"
     unsorted.sql_tables[0].rows.push(store_row("a", "1"))
     assert (try { validate(unsorted)? }).is_err()
     let large = store_table("items", Vec.filled(STORE_ROWS + 1, store_row("a", "1")))
-    assert (try { apply(state, 1, [.PutTable { table: large.clone() }])? }) is .Err(.LimitExceeded)
+    let rejected = try { apply(state, 1, [.PutTable { table: large.clone() }])? }
+    assert rejected is .Err(.Bound { reason: "sourceRows", observed: 16385, limit: 16384 })
 }
 
 test "typed rows preserve lossless tags and storage accounting matches canonical JSON" {

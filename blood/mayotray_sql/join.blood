@@ -1,0 +1,132 @@
+namespace mayotray.sql
+
+priv struct JoinColumns { left: Vec<u64> = [], right: Vec<u64> = [] }
+
+priv fn equi_columns(nodes: Vec<Expr>, id: u64, split: u64, mut keys: JoinColumns) {
+    if id == ABSENT || nodes[id].op != "binary" { return }
+    let node = nodes[id]
+    if node.name == "and" {
+        for arg in node.args { equi_columns(nodes, arg, split, mut keys) }
+    } else if node.name == "=" {
+        let a = nodes[node.args[0]]
+        let b = nodes[node.args[1]]
+        if a.op != "column" || b.op != "column" { return }
+        let left = std.num.min(a.column, b.column)
+        let right = std.num.max(a.column, b.column)
+        if left < split && right >= split {
+            keys.left.push(left)
+            keys.right.push(right - split)
+        }
+    }
+}
+
+@derive(Eq, Hash)
+priv enum JoinPart { Number(u64), Text(str), Error(str) }
+
+priv fn join_key(row: Vec<Cell>, columns: Vec<u64>, mut budget: Budget) -> Option<Vec<JoinPart>> fails { Refusal } {
+    let key: Vec<JoinPart> = []
+    for index in columns {
+        if index >= row.len() { fail .InvalidQuery }
+        let cell = row[index]
+        charge(mut budget, 1, size(cell))?
+        match cell {
+            .Blank => return .None
+            .Text { value } => key.push(.Text(value.clone()))
+            .ErrorCode { value } => key.push(.Error(value.clone()))
+            _ => {
+                let n = if cell is .FloatBits { value } { decode_float(value) } else { finite_number(cell)? }
+                key.push(.Number(if n == 0.0 { 0 } else { n.to_bits() }))
+            }
+        }
+    }
+    .Some(move key)
+}
+
+priv fn append_pair(mut rows: Vec<Vec<Cell>>, a: Vec<Cell>, b: Vec<Cell>, mut budget: Budget) fails { Refusal } {
+    bound("joinRows", rows.len() + 1, RESULT_LIMIT)?
+    charge(mut budget, a.len() + b.len(), row_size(a) + row_size(b))?
+    let row = Vec.with_capacity<Cell>(a.len() + b.len())
+    for cell in a { row.push(cell.clone()) }
+    for cell in b { row.push(cell.clone()) }
+    rows.push(move row)
+}
+
+priv fn join_rows(nodes: Vec<Expr>, left: Vec<Vec<Cell>>, right: Relation, source: Source, split: u64, mut budget: Budget) -> Vec<Vec<Cell>> fails { Refusal } {
+    let keys = JoinColumns {}
+    equi_columns(nodes, source.on, split, mut keys)
+    if keys.left.is_empty() { bound("joinPairs", left.len() * right.rows.len(), 250000)? }
+    let index: Map<Vec<JoinPart>, Vec<u64>> = []
+    for j in 0..right.rows.len() {
+        if join_key(right.rows[j], keys.right, mut budget)? is .Some(key) { index.push_entry(key, j) }
+    }
+    let output: Vec<Vec<Cell>> = []
+    let empty = Data {}
+    let matched = Vec.filled(right.rows.len(), false)
+    let nulls: Vec<Cell> = Vec.filled(right.columns.len(), .Blank)
+    for a in left {
+        let found = false
+        if join_key(a, keys.left, mut budget)? is .Some(key) && index.get_view(key) is .Some(candidates) {
+            for j in candidates {
+                let b = right.rows[j]
+                if source.on != ABSENT && !truth(eval(nodes, source.on, empty, ABSENT, a, mut budget, b)?)? { continue }
+                append_pair(mut output, a, b, mut budget)?
+                found = true
+                matched[j] = true
+            }
+        }
+        if !found && (source.join is "left" | "full") { append_pair(mut output, a, nulls, mut budget)? }
+    }
+    if source.join is "right" | "full" {
+        let blanks: Vec<Cell> = Vec.filled(split, .Blank)
+        for j in 0..matched.len() {
+            if !matched[j] { append_pair(mut output, blanks, right.rows[j], mut budget)? }
+        }
+    }
+    output
+}
+
+priv fn local_filter(nodes: Vec<Expr>, id: u64, start: u64, end: u64, mut used: bool) -> bool {
+    let node = nodes[id]
+    if node.op is "outer" | "subquery" { return false }
+    if node.op == "column" {
+        used = true
+        return node.column >= start && node.column < end
+    }
+    for arg in node.args {
+        if !local_filter(nodes, arg, start, end, mut used) { return false }
+    }
+    true
+}
+
+priv fn nullable_source(sources: Vec<Source>, i: u64) -> bool {
+    if sources[i].join is "left" | "full" { return true }
+    for j in i + 1..sources.len() {
+        if sources[j].join is "right" | "full" { return true }
+    }
+    false
+}
+
+priv fn push_filter(mut nodes: Vec<Expr>, id: u64, sources: Vec<Source>, offsets: Vec<u64>, mut inputs: Vec<Relation>, mut budget: Budget) -> u64 fails { Refusal } {
+    if nodes[id].op == "binary" && nodes[id].name == "and" {
+        let args = nodes[id].args.clone()
+        let a = push_filter(mut nodes, args[0], sources, offsets, mut inputs, mut budget)?
+        let b = push_filter(mut nodes, args[1], sources, offsets, mut inputs, mut budget)?
+        if a == ABSENT { return b }
+        if b == ABSENT { return a }
+        nodes[id].args = [a, b]
+        return id
+    }
+    for i in 0..inputs.len() {
+        let used = false
+        if nullable_source(sources, i) || !local_filter(nodes, id, offsets[i], offsets[i] + inputs[i].columns.len(), mut used) || !used { continue }
+        let empty = Data {}
+        let rows = std.mem.take(mut inputs[i].rows)
+        for row in move rows {
+            if truth(eval(nodes, id, empty, ABSENT, row, mut budget, [], offsets[i])?)? {
+                inputs[i].rows.push(move row)
+            }
+        }
+        return ABSENT
+    }
+    id
+}
