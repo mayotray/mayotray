@@ -67,9 +67,14 @@ const bounds = shape<Bounds>({ x: integer, y: integer, width: integer, height: i
 const flow = shape<Flow>({ bounds, columns: integer, gapEmu: integer });
 const layoutSlot = shape<LayoutSlot>({ id, column: integer, minHeightEmu: integer });
 const slotChange = shape<SlotChange>({ slideId: id, slotId: id, authored: bool, before: bounds, after: bounds }, ["before", "after"]);
-export const overflow = shape<LayoutOverflow>({
+const overflowShape = shape<LayoutOverflow>({
   slideId: id, slotId: id, axis: oneOf("width", "height"), neededEmu: integer, availableEmu: integer, deficitEmu: integer,
 });
+export function overflow(value: unknown): value is LayoutOverflow {
+  return overflowShape(value) && value.availableEmu >= 0 && value.deficitEmu > 0 &&
+    value.neededEmu - value.availableEmu === value.deficitEmu;
+}
+export const overflows = array(overflow);
 const token = shape<Token>({ key: id, kind: oneOf("color", "font", "size"), value: text });
 const master = shape<Master>({ id, name: text, background: text });
 const placeholder = shape<Placeholder>({ id, bounds });

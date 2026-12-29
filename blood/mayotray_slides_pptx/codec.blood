@@ -3,15 +3,14 @@ namespace mayotray.slides.pptx
 priv const SNAPSHOT_PART: str = "ppt/mayotray.json"
 
 pub fn export_pptx(state: mayotray.slides.Snapshot, partial: bool = false) -> ExportResult fails { PptxError, mayotray.slides.Refusal } {
-    mayotray.slides.publication(state)?
-    write_parts(state, partial)?
+    let legacy = mayotray.slides.publication_layout(state)?
+    write_parts(state, partial, legacy)?
 }
 
 priv fn native_snapshot(bytes: [u8]) -> mayotray.slides.Snapshot fails { PptxError } {
     if bytes.len() > 2097152 { fail .LimitExceeded }
     mayotray.slides.check_frame(bytes, false) catch { _ => fail .InvalidPresentation }
     let state = std.json.decode_bytes<mayotray.slides.Snapshot>(bytes) catch { _ => fail .InvalidPresentation }
-    mayotray.slides.publication(state) catch { _ => fail .InvalidPresentation }
     state
 }
 
@@ -29,11 +28,15 @@ priv fn matches(original: Map<str, Vec<u8>>, generated: [u8]) -> bool fails { Pp
 pub fn import_pptx(bytes: [u8], partial: bool = false) -> ImportResult fails { PptxError } {
     let parts = open_parts(bytes)?
     if parts.get_view(SNAPSHOT_PART) is .Some(data) {
-        if (try native_snapshot(data.view_of())) is .Ok(snapshot) {
-            let generated = write_parts(snapshot, true)?
-            if matches(parts, generated.bytes)? {
-                if !partial && !generated.losses.is_empty() { fail .Unsupported }
-                return ImportResult { snapshot, losses: generated.losses }
+        if (try native_snapshot(data.view_of())) is .Ok(snapshot) &&
+            (try mayotray.slides.publication_layout(snapshot)) is .Ok(legacy) {
+            for mode in [legacy, true] {
+                let generated = write_parts(snapshot, true, mode)?
+                if matches(parts, generated.bytes)? {
+                    if !partial && !generated.losses.is_empty() { fail .Unsupported }
+                    return ImportResult { snapshot, losses: generated.losses }
+                }
+                if mode || !mayotray.slides.matches_legacy_flow(snapshot) { break }
             }
         }
         if !partial { fail .Unsupported }

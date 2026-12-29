@@ -214,15 +214,35 @@ priv fn validate_structure(state: Snapshot) -> u64 fails { Refusal } {
     tx
 }
 
-pub fn validate(state: Snapshot) -> u64 fails { Refusal } {
-    let tx = validate_structure(state)?
-    let bytes: u64 = 0
+priv fn validate_layout(state: Snapshot, legacy: bool) fails { Refusal } {
+    let pass = LayoutPass { legacy }
     for slide in state.slides {
         if slide.flow is .Some(flow) {
-            for placement in solve(state, slide, flow, mut bytes)? {
+            for placement in solve(state, slide, flow, mut pass)? {
                 if slide.elements[placement.index].bounds != placement.bounds { fail .InvalidRequest }
             }
         }
     }
-    tx
+}
+
+@derive(Copy)
+priv struct Checked { tx: u64, legacy: bool }
+
+priv fn checked(state: Snapshot) -> Checked fails { Refusal } {
+    let tx = validate_structure(state)?
+    validate_layout(state, false) catch {
+        reason => {
+            if (try validate_layout(state, true)).is_err() { fail reason }
+            return Checked { tx, legacy: true }
+        }
+    }
+    Checked { tx, legacy: false }
+}
+
+pub fn validate(state: Snapshot) -> u64 fails { Refusal } {
+    checked(state)?.tx
+}
+
+pub fn matches_legacy_flow(state: Snapshot) -> bool {
+    has_flow(state) && (try validate_structure(state)).is_ok() && (try validate_layout(state, true)).is_ok()
 }

@@ -8,6 +8,17 @@ priv fn read_table(doc: mayotray.ooxml.Document, frame: u64, mut policy: ImportP
         return .None
     }
     let table = need(doc, data, "a:tbl")?
+    if child(doc, table, "a:tblPr")? is .Some(props) {
+        let styled = false
+        if child(doc, props, "a:tableStyleId")? is .Some(style) {
+            let id = doc.nodes[style].text.trim()
+            styled = !id.is_empty() && id != "{00000000-0000-0000-0000-000000000000}"
+        }
+        for key in ["firstRow", "bandRow", "firstCol", "lastRow", "lastCol", "bandCol"] {
+            if flag(doc, props, key, false)? { styled = true }
+        }
+        if styled { dropped(mut policy, "TableStyle", "${doc.path}#$props", "Kept cell grid without table styling")? }
+    }
     let columns = children(doc, need(doc, table, "a:tblGrid")?, "a:gridCol").len()
     let rows: Vec<Vec<mayotray.link.Scalar>> = []
     if columns == 0 { fail .InvalidPresentation }
@@ -18,7 +29,9 @@ priv fn read_table(doc: mayotray.ooxml.Document, frame: u64, mut policy: ImportP
         let cells = children(doc, tr, "a:tc")
         if cells.len() != columns { fail .InvalidPresentation }
         for tc in cells {
-            let value = plain_text(doc, need(doc, tc, "a:txBody")?, mut policy)?
+            let value = if child(doc, tc, "a:txBody")? is .Some(body) {
+                plain_text(doc, body, mut policy)?
+            } else { "" }
             if value.is_empty() { row.push(.Blank) } else { row.push(.Text { value }) }
         }
         rows.push(move row)
@@ -68,13 +81,16 @@ priv fn read_shape(doc: mayotray.ooxml.Document, i: u64, layout: LayoutInfo, mut
     let key = if ph is .Some(n) { place_id(doc, n)? } else { "" }
     let style = layout.styles.lookup(key) ?? layout.default_style.clone()
     let explicit = shape_bounds(doc, i)?
-    let placeholder_id = if explicit.is_none() || explicit == layout.bounds.lookup(key) { key.clone() } else { "" }
+    let placeholder_id = if layout.bounds.contains(key) { key.clone() } else { "" }
     let bounds = if explicit is .Some(box) { box }
         else if layout.bounds.lookup(key) is .Some(inherited) { inherited }
         else {
             dropped(mut policy, "MissingGeometry", "${doc.path}#$i", "Shape has no explicit or inherited geometry")?
             return
         }
+    if !key.is_empty() && placeholder_id.is_empty() {
+        dropped(mut policy, "MissingPlaceholder", "${doc.path}#$i", "Preserved explicit bounds without layout placeholder $key")?
+    }
     let id = "${slide.id}:e${slide.elements.len() + 1}"
     if doc.nodes[i].name == "p:graphicFrame" {
         if read_table(doc, i, mut policy)? is .Some(content) {
@@ -89,7 +105,7 @@ priv fn read_shape(doc: mayotray.ooxml.Document, i: u64, layout: LayoutInfo, mut
         if child(doc, nv, "p:cNvSpPr")? is .Some(meta) { is_box = flag(doc, meta, "txBox", false)? }
     }
     let preset = if child(doc, props, "a:prstGeom")? is .Some(geom) { required(doc, geom, "prst")? } else { "" }
-    let text_only = is_box || preset.is_empty() && body.is_some()
+    let text_only = is_box || preset.is_empty() && (body.is_some() || ph.is_some())
     let drawn = false
     if !text_only {
         if preset_shape(doc, props, preset, mut policy)? is .Some(shape) {
@@ -111,6 +127,10 @@ priv fn read_shape(doc: mayotray.ooxml.Document, i: u64, layout: LayoutInfo, mut
         let text_id = if drawn { "$id:text" } else { id.clone() }
         slide.elements.push(mayotray.slides.Element {
             id: text_id, bounds, content, placeholder: placeholder_id, allow_overlap: drawn
+        })
+    } else if text_only && ph.is_some() {
+        slide.elements.push(mayotray.slides.Element {
+            id, bounds, content: .TextBox { runs: [], text_align: style.align }, placeholder: placeholder_id
         })
     }
 }

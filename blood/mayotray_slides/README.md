@@ -32,4 +32,7 @@ and solves once per batch. A successful semantic mutation includes
 displaced neighbors. `undo` reconstructs the prior detached snapshot,
 whereas a forward commit advances the transaction. `.LayoutOverflow`
 reports the slot, axis and exact EMU deficit without publishing a partial
-candidate. Text extents are deterministic estimates, not installed font metrics.
+candidate. `preview(state, edits)` instead returns a projected `diff`, `audit`
+and `overflows` (largest deficit per slot and axis) without exposing a
+committable state. Fixed and wrapped text share integer glyph advances,
+weight, ink padding and descent estimates; they do not read installed fonts.

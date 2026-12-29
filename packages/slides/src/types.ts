@@ -105,6 +105,7 @@ export type MutationDiff = {
 };
 export type Mutation = { state: Snapshot; diff: MutationDiff; inverseEdits?: readonly Edit[] };
 export type Preview = { diff: MutationDiff; audit: Finding[]; state?: Snapshot; inverseEdits?: readonly Edit[] };
+export type DiagnosticPreview = { diff: MutationDiff; audit: Finding[]; overflows: LayoutOverflow[] };
 export type SlotMutation = Mutation & { inverseEdits: readonly Edit[] };
 export type SlotPreview = SlotMutation & { audit: Finding[] };
 export type Finding = { code: string; detail: string; location: string };

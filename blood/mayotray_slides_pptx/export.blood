@@ -22,6 +22,7 @@ priv const WRITE_TREE: str = """
 
 priv struct PptxWriter {
     archive: zip.Archive
+    legacy: bool = false
     total: u64 = 0
     types: str = WRITE_TYPES
     partial: bool
@@ -89,8 +90,8 @@ priv fn write_metadata(mut writer: PptxWriter, title: str) fails { PptxError } {
     write_part(mut writer, "docProps/core.xml", out, "application/vnd.openxmlformats-package.core-properties+xml")?
 }
 
-priv fn write_parts(state: mayotray.slides.Snapshot, partial: bool) -> ExportResult fails { PptxError } {
-    let writer = PptxWriter { archive: zip.Archive.new(), partial }
+priv fn write_parts(state: mayotray.slides.Snapshot, partial: bool, legacy: bool = false) -> ExportResult fails { PptxError } {
+    let writer = PptxWriter { archive: zip.Archive.new(), partial, legacy }
     let deck = state.deck.clone()
     let blank = deck.masters.is_empty()
     let notes = false

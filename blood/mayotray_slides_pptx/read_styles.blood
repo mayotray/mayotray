@@ -164,8 +164,14 @@ priv fn plain_text(doc: mayotray.ooxml.Document, body: u64, mut policy: ImportPo
     let text = ""
     for i in body + 1..doc.nodes[body].after {
         let node = doc.nodes[i]
-        if (node.name is "a:rPr" | "a:defRPr") && (node.attrs.contains("b") || node.attrs.contains("i") ||
-            node.attrs.contains("sz") || node.after != i + 1) || node.name == "a:pPr" && node.attrs.contains("algn") {
+        let formatted = node.name == "a:pPr" && node.attrs.contains("algn")
+        if node.name is "a:rPr" | "a:defRPr" {
+            formatted = flag(doc, i, "b", false)? || flag(doc, i, "i", false)? || node.attrs.contains("sz")
+            for j in children(doc, i, "") {
+                if !empty_metadata(doc, j, node.name) { formatted = true }
+            }
+        }
+        if formatted {
             dropped(mut policy, "PlainText", "${doc.path}#$i", "Flattened formatting in notes or table cell")?
             break
         }

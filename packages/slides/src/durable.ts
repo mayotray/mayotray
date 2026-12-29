@@ -4,12 +4,13 @@ import { SlidesError } from "./engine.js";
 import { engineId, mutationDiff, tx } from "./protocol.js";
 import { fromRows, toRows } from "./rows.js";
 import { createSlides } from "./slides.js";
-import type { Edit, MutationDiff, SlidesOptions, SlidesSelectorKey, Snapshot } from "./types.js";
+import type { DiagnosticPreview, Edit, MutationDiff, Preview, SlidesOptions, SlidesSelectorKey, Snapshot } from "./types.js";
 
 type HostOptions = DurableHostOptions<Snapshot, Edit, MutationDiff, never>;
 export type DurableKitOptions = Omit<HostOptions, "kit" | "engine" | "tier" | "build"> & { build?: string };
 export type DurableSlidesOptions = SlidesOptions & { store: DurableKitOptions };
 type Read = { at?: Tx };
+type Draft = Read & { ctx: Ctx; edits: readonly Edit[] };
 
 export function createSlidesKit(options: SlidesOptions) {
   const slides = createSlides(options);
@@ -30,6 +31,12 @@ export function createDurableSlides({ wasm, store }: DurableSlidesOptions) {
   const { build = "@mayotray/slides@0.1.0", ...config } = store;
   const host = createDurableHost<Snapshot, Edit, MutationDiff, never>({ ...config, engine: engineId, tier: "full", build, kit });
   const stateAt = async (input: Read) => (await host.read(input)).state;
+  function preview(input: Draft & { diagnostics: true }): Promise<DiagnosticPreview>;
+  function preview(input: Draft): Promise<Preview>;
+  async function preview(input: Draft & { diagnostics?: true }): Promise<Preview | DiagnosticPreview> {
+    const draft = { state: await stateAt(input), ctx: input.ctx, edits: input.edits };
+    return input.diagnostics === undefined ? kit.preview(draft) : kit.preview({ ...draft, diagnostics: input.diagnostics });
+  }
   return {
     ...host,
     kit,
@@ -58,9 +65,7 @@ export function createDurableSlides({ wasm, store }: DurableSlidesOptions) {
     async impact(input: Read & { target: SlidesSelectorKey }) {
       return kit.impact({ state: await stateAt(input), target: input.target });
     },
-    async preview(input: Read & { ctx: Ctx; edits: readonly Edit[] }) {
-      return kit.preview({ state: await stateAt(input), ctx: input.ctx, edits: input.edits });
-    },
+    preview,
   };
 }
 

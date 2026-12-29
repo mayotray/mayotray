@@ -67,14 +67,17 @@ test "audit catches duplicate draft ids in every scope, including deck-wide elem
 test "audit estimates mixed-size lines in code points and caps quadratic overlap reports" {
     let state = init()
     let text = audit_tile("text")
-    text.bounds.width = 120
-    text.bounds.height = 220
+    text.bounds.width = 134
+    text.bounds.height = 240
     text.content = .TextBox { text_align: .Left, runs: [
         Run { text: "é", size: "100" }, Run { text: "π\nΔ", size: "100" }
     ] }
     state.slides = [Slide { id: "s", elements: [text] }]
     assert audit(state)?.is_empty()
-    state.slides[0].elements[0].bounds.height = 219
+    state.slides[0].elements[0].bounds.width = 133
+    assert audit(state)?[0].code == "text_overflow"
+    state.slides[0].elements[0].bounds.width = 134
+    state.slides[0].elements[0].bounds.height = 239
     assert audit(state)?[0].code == "text_overflow"
     state.slides[0].elements = []
     for i in 0..130 { state.slides[0].elements.push(audit_tile("tile$i")) }

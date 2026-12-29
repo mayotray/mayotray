@@ -17,8 +17,25 @@ priv fn read_slide(doc: mayotray.ooxml.Document, id: str, layout: LayoutInfo, mu
     slide
 }
 
+priv fn bind_overrides(mut slide: mayotray.slides.Slide, layout: LayoutInfo, mut deck: mayotray.slides.Deck) fails { PptxError } {
+    for template in mut deck.layouts {
+        if template.id != layout.id { continue }
+        for element in mut slide.elements {
+            let .Some(original) = layout.bounds.lookup(element.placeholder) else { continue }
+            if original == element.bounds { continue }
+            if template.placeholders.len() >= mayotray.slides.MAX_ELEMENTS { fail .LimitExceeded }
+            element.placeholder = "${element.placeholder}:${element.id}"
+            template.placeholders.push(mayotray.slides.Placeholder {
+                id: element.placeholder.clone(), bounds: element.bounds
+            })
+        }
+        return
+    }
+    fail .InvalidPresentation
+}
+
 priv fn read_slides(parts: Map<str, Vec<u8>>, index: mayotray.ooxml.PackageIndex, main: mayotray.ooxml.Document, layouts: Map<str, LayoutInfo>,
-    mut policy: ImportPolicy) -> Vec<mayotray.slides.Slide> fails { PptxError } {
+    mut deck: mayotray.slides.Deck, mut policy: ImportPolicy) -> Vec<mayotray.slides.Slide> fails { PptxError } {
     let paths = references(index, main, "p:sldId", "slide")?
     if paths.len() > mayotray.slides.MAX_SLIDES { fail .LimitExceeded }
     let slides: Vec<mayotray.slides.Slide> = []
@@ -32,7 +49,9 @@ priv fn read_slides(parts: Map<str, Vec<u8>>, index: mayotray.ooxml.PackageIndex
         let id = "slide${slides.len() + 1}"
         let slide = if related(index, path, "slideLayout")? is .Some(target) {
             let .Some(layout) = layouts.get_view(target) else { fail .InvalidPresentation }
-            read_slide(doc, id, layout, mut policy)?
+            let result = read_slide(doc, id, layout, mut policy)?
+            bind_overrides(mut result, layout, mut deck)?
+            result
         } else { read_slide(doc, id, LayoutInfo {}, mut policy)? }
         if related(index, path, "notesSlide")? is .Some(note_path) {
             if !notes.insert(note_path.clone()) { fail .InvalidPresentation }
@@ -73,7 +92,7 @@ priv fn import_parts(parts: Map<str, Vec<u8>>, partial: bool) -> ImportResult fa
         if child(props, 0, "dc:title")? is .Some(title) { snapshot.deck.title = props.nodes[title].text.clone() }
     }
     let layouts = read_templates(parts, index, main, mut snapshot.deck, mut policy)?
-    snapshot.slides = read_slides(parts, index, main, layouts, mut policy)?
+    snapshot.slides = read_slides(parts, index, main, layouts, mut snapshot.deck, mut policy)?
     let _ = mayotray.slides.validate(snapshot) catch {
         mayotray.slides.Refusal.LimitExceeded => fail .LimitExceeded
         _ => fail .InvalidPresentation

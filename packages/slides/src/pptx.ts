@@ -14,6 +14,32 @@ export type PptxOptions = { partial?: boolean };
 export type PptxImportResult = { snapshot: Snapshot; losses: Finding[] };
 export type PptxExportResult = { bytes: Uint8Array<ArrayBuffer>; losses: Finding[] };
 
+function category(code: string) {
+  switch (code) {
+    case "UnsupportedPart": case "OrphanPart": case "UnsupportedRelationship": case "ExternalRelationship":
+    case "StaleSnapshot": return "package";
+    case "TableStyle": case "TableStyles": case "TableMerge": return "tables";
+    case "MasterArtwork": case "LayoutArtwork": case "UnlistedTemplate": case "MultipleThemes":
+    case "MissingLayout": case "MissingMaster": case "MissingPlaceholder": return "templates";
+    case "Artwork": case "NotesArtwork": case "UnsupportedShape": case "UnsupportedGraphic":
+    case "AssetSlot": case "PieSeries": case "UnlistedSlide": case "MissingGeometry": return "content";
+    case "UnsupportedColor": case "UnsupportedBackground": case "TextBoxPaint": case "TransparentFill":
+    case "PlainText": case "Alignment": case "MissingToken": case "FontSize": case "StrokeWidth":
+    case "NegativeExtent": case "SlideSize": return "formatting";
+    default: return "markup";
+  }
+}
+
+export function summarizeLosses(losses: readonly Finding[]) {
+  const categories = { package: 0, tables: 0, templates: 0, content: 0, formatting: 0, markup: 0 };
+  const codes = new Map<string, number>();
+  for (const { code } of losses) {
+    categories[category(code)]++;
+    codes.set(code, (codes.get(code) ?? 0) + 1);
+  }
+  return { total: losses.length, categories, byCode: Object.fromEntries(codes) };
+}
+
 export class PptxError extends HostError {
   constructor(override readonly code: PptxErrorCode, override readonly details: SlidesErrorDetails = {}, options?: ErrorOptions) {
     super(code, details, options);
@@ -60,6 +86,7 @@ export function createPptxCodec(options: SlidesOptions) {
   const { info, call } = openEngine(options, "mayotray.slides.pptx", ["import", "export"], PptxError, refusals);
   return {
     info,
+    summarizeLosses,
     import(bytes: Uint8Array | ArrayBuffer, options?: PptxOptions): PptxImportResult {
       const partial = allowPartial(options);
       const value = call("import", { pptxBase64: encode(bytes), partial });

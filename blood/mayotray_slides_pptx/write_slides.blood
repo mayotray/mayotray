@@ -159,7 +159,7 @@ priv fn write_slide(mut writer: PptxWriter, state: mayotray.slides.Snapshot, dec
                 match element.content {
                     .TextBox { runs, text_align } => {
                         if element.slot.is_some() {
-                            let wrapped = mayotray.slides.wrapped_runs(state, runs, box.width) catch { _ => fail .InvalidPresentation }
+                            let wrapped = mayotray.slides.wrapped_runs(state, runs, box.width, writer.legacy) catch { _ => fail .InvalidPresentation }
                             write_runs(mut out, mut writer, state, wrapped, text_align, element.id)?
                         } else { write_runs(mut out, mut writer, state, runs, text_align, element.id)? }
                     }
@@ -170,7 +170,7 @@ priv fn write_slide(mut writer: PptxWriter, state: mayotray.slides.Snapshot, dec
                         let .Some(value) = mayotray.slides.slot_value(state, slot_key) else { fail .InvalidPresentation }
                         let text = mayotray.slides.scalar_text(value)
                         if element.slot.is_some() && element.content is .LinkSlot { .. } {
-                            let wrapped = mayotray.slides.wrapped_runs(state, [mayotray.slides.Run { text }], box.width) catch {
+                            let wrapped = mayotray.slides.wrapped_runs(state, [mayotray.slides.Run { text }], box.width, writer.legacy) catch {
                                 _ => fail .InvalidPresentation
                             }
                             write_runs(mut out, mut writer, state, wrapped, .Left, element.id)?

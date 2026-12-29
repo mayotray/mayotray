@@ -1,8 +1,8 @@
 import type { Ctx, Tx } from "@mayotray/host";
 import { openEngine, SlidesError } from "./engine.js";
-import { check, explanation, fields, findings, inverseEdits, kitId, mutationDiff, snapshot, strings, tx } from "./protocol.js";
+import { check, explanation, fields, findings, inverseEdits, kitId, mutationDiff, overflows, snapshot, strings, tx } from "./protocol.js";
 import type {
-  Edit, Explanation, Finding, Mutation, MutationDiff, Preview, SlidesOptions, SlidesSelectorKey, SlotEdit,
+  DiagnosticPreview, Edit, Explanation, Finding, Mutation, MutationDiff, Preview, SlidesOptions, SlidesSelectorKey, SlotEdit,
   SlotMutation, SlotPreview, Snapshot,
 } from "./types.js";
 
@@ -19,7 +19,7 @@ const capabilities = [
 ] as const;
 
 export function createSlides(options: SlidesOptions) {
-  const { info, call } = openEngine<typeof kitId, typeof capabilities[number] | "undo">(options, kitId, capabilities, SlidesError);
+  const { info, call } = openEngine<typeof kitId, typeof capabilities[number] | "undo" | "preview">(options, kitId, capabilities, SlidesError);
 
   function genesis(op: "init" | "fork", input: { ctx: Ctx } | StateInput) {
     const value = call(op, input);
@@ -61,9 +61,18 @@ export function createSlides(options: SlidesOptions) {
     return mutate("apply", input);
   }
 
+  function preview(input: Draft & { diagnostics: true }): DiagnosticPreview;
   function preview(input: Draft<SlotEdit>): SlotPreview;
   function preview(input: Draft): Preview;
-  function preview(input: Draft): Preview {
+  function preview(input: Draft & { diagnostics?: true }): Preview | DiagnosticPreview {
+    if (fields(input, "state", "ctx", "edits", "diagnostics") &&
+        Object.getOwnPropertyDescriptor(input, "diagnostics")?.value === true) {
+      if (!info().capabilities.includes("preview")) throw new SlidesError("UnsupportedVersion");
+      const value = call("preview", { state: input.state, ctx: input.ctx, edits: input.edits });
+      check(fields(value, "audit", "diff", "overflows") && findings(value.audit) && overflows(value.overflows) &&
+        mutationDiff(value.diff) && value.diff.baseTx === input.state.tx && BigInt(value.diff.tx) === BigInt(input.state.tx) + 1n);
+      return { diff: value.diff, audit: value.audit, overflows: value.overflows };
+    }
     if (!fields(input, "state", "ctx", "edits") || !input.state) throw new SlidesError("InvalidRequest");
     const result = apply({ ...input, baseTx: input.state.tx });
     const auditResult = audit({ state: result.state });

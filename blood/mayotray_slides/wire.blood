@@ -20,6 +20,7 @@ priv enum Request {
     Validate { v: u32, state: Snapshot }
     Fork { v: u32, state: Snapshot }
     Apply { v: u32, state: Snapshot, base_tx: str, ctx: Context, edits: Vec<Edit> }
+    Preview { v: u32, state: Snapshot, ctx: Context, edits: Vec<Edit> }
     Undo { v: u32, state: Snapshot, edits: Vec<Edit> }
     Transition { v: u32, state: Snapshot, base_tx: str, ctx: Context, target: Snapshot }
     DiffRevisions { v: u32, before: Snapshot, after: Snapshot }
@@ -78,7 +79,7 @@ priv fn route(input: [u8]) -> str fails { Refusal } {
         .Info { .. } => success_frame(mayotray.abi.Info {
             kit: "mayotray.slides", schema: SCHEMA, capabilities: [
                 "apply", "audit", "diffRevisions", "fork", "impact", "init",
-                "renderDeckSvg", "renderSlideSvg", "trace", "transition", "undo", "validate"
+                "preview", "renderDeckSvg", "renderSlideSvg", "trace", "transition", "undo", "validate"
             ]
         })
         .Init { ctx, .. } => {
@@ -93,6 +94,10 @@ priv fn route(input: [u8]) -> str fails { Refusal } {
         .Apply { state, base_tx, ctx, edits, .. } => {
             check_context(ctx)?
             applied_frame(apply(state, unsigned(base_tx)?, edits)?)?
+        }
+        .Preview { state, ctx, edits, .. } => {
+            check_context(ctx)?
+            success_frame(preview(state, edits)?)
         }
         .Undo { state, edits, .. } => success_frame(Genesis { state: undo(state, edits)? })
         .Transition { state, base_tx, ctx, target, .. } => {

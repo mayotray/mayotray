@@ -62,11 +62,21 @@ export const fixtures = {
   "mayotray.slides.impact": () => explain("impact", "slide/cover"),
   "mayotray.slides.preview": () => {
     const { sdk, state } = setup();
-    return [offCanvas, { id: "appendix", notes: "Discuss next quarter." }].map(slide => {
+    const examples = [offCanvas, { id: "appendix", notes: "Discuss next quarter." }].map(slide => {
       const input = request(state, { ctx, edits: [{ op: "setSlide", slide }] });
       const candidate = apply(sdk, state, input.edits);
       return { input, output: { tx: candidate.state.tx, diff: candidate.diff, audit: audit(sdk, candidate.state, input) } };
     });
+    const draft = apply(sdk, state, [{ op: "setSlide", slide: {
+      id: "cover", flow: { bounds }, elements: [{ ...headline, slot: { id: "title" } }],
+    } }]);
+    const edits = [{ op: "setSlot", slideId: "cover", slotId: "title", content: {
+      kind: "text_box", textAlign: "left", runs: [{ text: "W".repeat(40) }],
+    } }];
+    const input = request(draft.state, { ctx, edits, diagnostics: true });
+    const { diff, audit: findings, overflows } = sdk.preview({ state: draft.state, ctx, edits, diagnostics: true });
+    const auditResult = { tx: diff.tx, clean: !findings.length, ...measure(findings, input, "findings") };
+    return [...examples, { input, output: { tx: diff.tx, diff, audit: auditResult, overflows } }];
   },
   "mayotray.slides.renderSlideSvg": () => {
     const { sdk, state } = setup();

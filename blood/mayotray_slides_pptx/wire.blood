@@ -33,8 +33,8 @@ priv fn route(input: [u8]) -> str fails { mayotray.slides.Refusal } {
             kit: "mayotray.slides.pptx", schema: mayotray.slides.SCHEMA, capabilities: ["export", "import"]
         })
         .Export { snapshot, partial, .. } => {
-            mayotray.slides.publication(snapshot)?
-            let result = write_parts(snapshot, partial ?? false) catch { e => return codec_error(e) }
+            let legacy = mayotray.slides.publication_layout(snapshot)?
+            let result = write_parts(snapshot, partial ?? false, legacy) catch { e => return codec_error(e) }
             if std.enc.base64_encoded_len(result.bytes.len(), .Standard) >= mayotray.abi.FRAME_LIMIT { fail .LimitExceeded }
             mayotray.slides.success_frame(Exported {
                 losses: result.losses, pptx_base64: std.enc.base64_str(result.bytes, .Standard)

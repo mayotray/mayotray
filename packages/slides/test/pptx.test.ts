@@ -1,7 +1,7 @@
 import { EngineError } from "@mayotray/host";
 import { createSlides } from "@mayotray/slides";
 import { loadSlidesWasm } from "@mayotray/slides/node";
-import { createPptxCodec, PptxError } from "@mayotray/slides/pptx";
+import { createPptxCodec, PptxError, summarizeLosses } from "@mayotray/slides/pptx";
 import { loadSlidesPptxWasm } from "@mayotray/slides/pptx/node";
 import { expect, it } from "vitest";
 import { cover, ctx } from "./publication.js";
@@ -38,7 +38,20 @@ it("requires explicit partial mode and reports each missing layout", () => {
   }
   const result = codec.export(state, { partial: true });
   expect(result.losses).toContainEqual({ code: "MissingLayout", location: cover.id, detail: expect.any(String) });
+  expect(codec.summarizeLosses(result.losses)).toMatchObject({ categories: { templates: 1 }, byCode: { MissingLayout: 1 } });
   expect(codec.export(state, { partial: true })).toEqual(result);
+});
+
+it("summarizes losses by category without losing the per-location evidence", () => {
+  const losses = ["TableStyle", "TableMerge", "MasterArtwork", "UnsupportedRelationship", "Artwork", "Artwork",
+    "TextBoxPaint", "UnsupportedMarkup", "NewCode"].map((code, i) => ({ code, location: `part#${i}`, detail: "detail" }));
+  const before = structuredClone(losses);
+  expect(summarizeLosses(losses)).toEqual({
+    total: 9, categories: { package: 1, tables: 2, templates: 1, content: 2, formatting: 1, markup: 2 },
+    byCode: { TableStyle: 1, TableMerge: 1, MasterArtwork: 1, UnsupportedRelationship: 1, Artwork: 2,
+      TextBoxPaint: 1, UnsupportedMarkup: 1, NewCode: 1 },
+  });
+  expect(losses).toEqual(before);
 });
 
 it("never interprets malformed options, oversized inputs or a truncated archive as partial success", () => {

@@ -21,6 +21,7 @@ import { createWorkflow, workflowWasmUrl } from "@mayotray/workflow";
 import { history } from "./history.mjs";
 import { records } from "./records.mjs";
 import { planning } from "./planning.mjs";
+import { inventory } from "./inventory.mjs";
 import { policy } from "./policy.mjs";
 import { measured } from "./measured.mjs";
 import { emulate } from "./emulate.mjs";
@@ -124,7 +125,7 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
     captures++;
   }
   try {
-    const suite = { history, records, planning, measured, emulate, pipeline, policy, slides, sql, video, config, csv }[group];
+    const suite = { history, records, planning, inventory, measured, emulate, pipeline, policy, slides, sql, video, config, csv }[group];
     if (suite) await suite(run, save, check);
     if (group === "inputs") {
       check(["inspect", join(dir, "absent")], "", 1, { summary: "I/O ENOENT" });
@@ -487,4 +488,4 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
 }
 
 export const groups = ["inputs", "sheet", "walk", "ledger", "calendar", "workflow", "doc", "diagram", "graph", "proof",
-  "records", "planning", "history", "measured", "emulate", "pipeline", "policy", "slides", "sql", "video", "config", "csv", "pdf"];
+  "records", "planning", "inventory", "history", "measured", "emulate", "pipeline", "policy", "slides", "sql", "video", "config", "csv", "pdf"];
