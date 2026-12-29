@@ -44,6 +44,18 @@ it("rejects missing capabilities, unexpected keys, invalid sizes and malformed b
   }
 });
 
+it("keeps error details and causes in the same argument positions as HostError", () => {
+  const cause = new TypeError("bad");
+  const error = new PdfError("InvalidRequest", { reason: "test" }, { cause });
+  expect(error).toMatchObject({ name: "PdfError", code: "InvalidRequest", details: { reason: "test" }, cause });
+  expect(new PdfError("Unsupported").details).toEqual({});
+  const { pdf } = fixture({ v: 1, ok: true, value: summary });
+  const huge = { ...document, fonts: Array(9).fill({ name: "A", bytes: "" }) };
+  expect(() => pdf.inspect(huge)).toThrow(expect.objectContaining({
+    code: "LimitExceeded", details: { reason: "fonts", observed: 9, limit: 8 },
+  }));
+});
+
 it("distinguishes declared domain refusals from malformed engine replies", () => {
   for (const code of ["InvalidRequest", "InvalidSnapshot", "Unsupported", "LimitExceeded", "UnsupportedVersion"]) {
     const { pdf } = fixture({ v: 1, ok: false, code, details: {} });
