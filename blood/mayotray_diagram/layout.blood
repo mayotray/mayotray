@@ -1,0 +1,212 @@
+namespace mayotray.diagram
+
+priv const COLUMN_GAP: i64 = 208
+priv const ROW_PITCH: i64 = 144
+
+priv fn layers(state: Snapshot) -> Vec<u64> fails { Refusal } {
+    let count = state.nodes.len()
+    let successors: Vec<Vec<u64>> = []
+    for _ in state.nodes { successors.push([]) }
+    let pending: Vec<u64> = Vec.filled(count, 0)
+    for edge in state.edges {
+        let from = require_node(state, edge.from)?
+        let to = require_node(state, edge.to)?
+        if from != to {
+            successors[from].push(to)
+            pending[to] += 1
+        }
+    }
+    let rank: Vec<u64> = Vec.filled(count, 0)
+    for _ in 0..count {
+        let chosen: u64 = 0
+        for i in 1..count {
+            if pending[i] < pending[chosen] { chosen = i }
+        }
+        pending[chosen] = std.u64.MAX
+        for to in successors[chosen] {
+            if pending[to] == std.u64.MAX { continue }
+            pending[to] -= 1
+            rank[to] = std.num.max(rank[to], rank[chosen] + 1)
+        }
+    }
+    rank
+}
+
+priv fn layered_boxes(mut state: Snapshot) fails { Refusal } {
+    let rank = layers(state)?
+    let count = state.nodes.len()
+    let widths: Vec<i64> = Vec.filled(count, 0)
+    let gaps: Vec<i64> = Vec.filled(count, COLUMN_GAP)
+    let owners: Vec<u64> = Vec.filled(count, state.groups.len())
+    for i in 0..count {
+        let box = node_box(state.nodes[i].label, Point { x: 0, y: 0 })
+        state.nodes[i].box = box
+        widths[rank[i]] = std.num.max(widths[rank[i]], box.width)
+    }
+    for edge in state.edges {
+        let layer = rank[require_node(state, edge.from)?]
+        gaps[layer] = std.num.max(gaps[layer], edge.label.len().to_i64() * 8 + 200)
+    }
+    for g in 0..state.groups.len() {
+        let group = state.groups[g]
+        for id in group.node_ids {
+            let i = require_node(state, id)?
+            owners[i] = g
+            widths[rank[i]] = std.num.max(widths[rank[i]], group.label.len().to_i64() * 8 + 32)
+        }
+    }
+    let left: i64 = 48
+    let heights: Vec<i64> = Vec.filled(count, 0)
+    let tallest: i64 = 0
+    for col in 0..count {
+        for i in 0..count {
+            if rank[i] == col {
+                state.nodes[i].box.x = left + (widths[col] - state.nodes[i].box.width) / 2
+                heights[col] += ROW_PITCH
+            }
+        }
+        tallest = std.num.max(tallest, heights[col])
+        left += widths[col] + gaps[col]
+    }
+    let floors: Vec<i64> = Vec.filled(count, 80)
+    for g in 0..=state.groups.len() {
+        let rows: Vec<i64> = Vec.filled(count, 0)
+        let first = count
+        let last: u64 = 0
+        let height: i64 = 0
+        for i in 0..count {
+            if owners[i] != g { continue }
+            let col = rank[i]
+            rows[col] += ROW_PITCH
+            height = std.num.max(height, rows[col])
+            first = std.num.min(first, col)
+            last = std.num.max(last, col)
+        }
+        if height == 0 { continue }
+        let top = 80 + (tallest - height) / 2
+        for col in first..=last { top = std.num.max(top, floors[col]) }
+        for col in first..=last {
+            let y = if g == state.groups.len() {
+                std.num.max(floors[col], 80 + (tallest - rows[col]) / 2)
+            } else { top + (height - rows[col]) / 2 }
+            for i in 0..count {
+                if owners[i] == g && rank[i] == col {
+                    state.nodes[i].box.y = y
+                    y += ROW_PITCH
+                }
+            }
+            floors[col] = top + height + 32
+        }
+    }
+}
+
+priv fn placed_box(state: Snapshot, id: str) -> Option<Rect> {
+    for node in state.nodes {
+        if node.node_id == id && node.box.width > 0 { return .Some(node.box) }
+    }
+    .None
+}
+
+priv fn anchor(state: Snapshot, hints: Vec<Hint>, id: str, width: i64) -> Point {
+    let source: Option<Rect> = .None
+    let target: Option<Rect> = .None
+    let before: i64 = 0
+    for hint in hints {
+        if hint.node_id == id {
+            source = placed_box(state, hint.from)
+            target = placed_box(state, hint.to)
+        }
+    }
+    for edge in state.edges {
+        if edge.to == id && source.is_none() { source = placed_box(state, edge.from) }
+        if edge.from == id && target.is_none() { target = placed_box(state, edge.to) }
+        if edge.to == id && !edge.label.is_empty() { before = std.num.max(before, edge.label.len().to_i64() * 8 + 48) }
+    }
+    if source is .Some(a) && target is .Some(b) {
+        let x = if mid_x(a) < mid_x(b) { (right(a) + b.x - width) / 2 } else { (right(b) + a.x - width) / 2 }
+        if a.y == b.y && right(a) + before + width + 40 <= b.x { x = std.num.max(x, right(a) + before) }
+        return Point { x, y: (a.y + b.y) / 2 }
+    }
+    if source is .Some(a) { return Point { x: right(a) + COLUMN_GAP, y: a.y } }
+    if target is .Some(b) { return Point { x: b.x - COLUMN_GAP - width, y: b.y } }
+    for group in state.groups {
+        if !group.node_ids.contains(id) { continue }
+        for member in group.node_ids {
+            if placed_box(state, member) is .Some(a) { return Point { x: a.x, y: a.y + ROW_PITCH } }
+        }
+    }
+    let at = Point { x: 48, y: 80 }
+    for node in state.nodes {
+        if node.box.width > 0 && node.box.y + ROW_PITCH > at.y {
+            at = Point { x: node.box.x, y: node.box.y + ROW_PITCH }
+        }
+    }
+    at
+}
+
+priv fn vacant(state: Snapshot, id: str, r: Rect) -> bool {
+    if !fits_canvas(r) { return false }
+    for node in state.nodes {
+        if node.box.width > 0 && near(r, node.box, 24) { return false }
+    }
+    for group in state.groups {
+        if group.box.width > 0 && !group.node_ids.contains(id) && near(r, group.box, 12) { return false }
+    }
+    for edge in state.edges {
+        if edge.points.is_empty() { continue }
+        if edge.label_box is .Some(label) && near(r, label, 8) { return false }
+        for i in 1..edge.points.len() {
+            if near(r, span(edge.points[i - 1], edge.points[i]), 12) { return false }
+        }
+    }
+    true
+}
+
+priv fn place_local(state: Snapshot, hints: Vec<Hint>, node: Node) -> Rect fails { Refusal } {
+    let r = node_box(node.label, Point { x: 0, y: 0 })
+    let at = anchor(state, hints, node.node_id, r.width)
+    let dx: Vec<i64> = [0, 1, -1, 2, -2]
+    let dy: Vec<i64> = [0, 1, -1, 2, -2, 3, -3, 4, -4]
+    for x in dx {
+        for y in dy {
+            r.x = at.x + x * (r.width + 48)
+            r.y = at.y + y * 88
+            if vacant(state, node.node_id, r) { return r }
+        }
+    }
+    fail .NoSpace { id: node.node_id.clone() }
+}
+
+priv fn check_pins(state: Snapshot) fails { Refusal } {
+    for node in state.nodes {
+        if node.box.width != 0 && !fits_canvas(node.box) { fail .Collision { id: node.node_id.clone() } }
+    }
+    for group in state.groups {
+        if group.box.width != 0 && !fits_canvas(group.box) { fail .Collision { id: group.group_id.clone() } }
+    }
+    for edge in state.edges {
+        if edge.points.len() > ROUTE_LIMIT { fail .Collision { id: edge.edge_id.clone() } }
+        for p in edge.points {
+            if !on_canvas(p) { fail .Collision { id: edge.edge_id.clone() } }
+        }
+        if edge.label_box is .Some(r) && !fits_canvas(r) { fail .Collision { id: edge.edge_id.clone() } }
+    }
+}
+
+priv fn layout(mut state: Snapshot, full: bool, hints: Vec<Hint>) fails { Refusal } {
+    if full {
+        layered_boxes(mut state)?
+        for edge in mut state.edges {
+            edge.points.clear()
+            edge.label_box = .None
+        }
+    } else {
+        check_pins(state)?
+        for i in 0..state.nodes.len() {
+            if state.nodes[i].box.width == 0 { state.nodes[i].box = place_local(state, hints, state.nodes[i])? }
+        }
+    }
+    for i in 0..state.groups.len() { state.groups[i].box = group_box(state, state.groups[i])? }
+    route_edges(mut state)?
+    validate_geometry(state)?
+}

@@ -1,0 +1,98 @@
+namespace mayotray.diagram
+
+priv fn changes<T: Eq + Clone>(before: Vec<T>, after: Vec<T>, key_of: T -> view str) -> Vec<Change<T>> {
+    let result: Vec<Change<T>> = []
+    let a: u64 = 0
+    let b: u64 = 0
+    while a < before.len() || b < after.len() {
+        let order: Ordering = if a == before.len() { .Greater } else if b == after.len() { .Less }
+            else { std.text.cmp(key_of(before[a]), key_of(after[b])) }
+        match order {
+            .Less => {
+                result.push(Change { after: .None, before: .Some(before[a].clone()), id: key_of(before[a]).to_owned() })
+                a += 1
+            }
+            .Greater => {
+                result.push(Change { after: .Some(after[b].clone()), before: .None, id: key_of(after[b]).to_owned() })
+                b += 1
+            }
+            .Equal => {
+                if before[a] != after[b] {
+                    result.push(Change {
+                        after: .Some(after[b].clone()), before: .Some(before[a].clone()), id: key_of(before[a]).to_owned()
+                    })
+                }
+                a += 1
+                b += 1
+            }
+        }
+    }
+    result
+}
+
+priv fn invalidation(scope: str, id: str) -> Invalidation {
+    Invalidation { element: Element { named: Named { key: id.clone(), r#namespace: scope.clone() } } }
+}
+
+priv fn reverse_changes<T: Clone>(rows: Vec<Change<T>>) -> Vec<Change<T>> {
+    let inverse: Vec<Change<T>> = []
+    for row in rows {
+        inverse.push(Change { after: row.before.clone(), before: row.after.clone(), id: row.id.clone() })
+    }
+    inverse
+}
+
+priv fn restore_rows<T: Eq + Clone>(rows: Vec<T>, delta: Vec<Change<T>>, key_of: T -> view str) -> Vec<T> fails { Refusal } {
+    let result: Vec<T> = []
+    let i: u64 = 0
+    for j in 0..delta.len() {
+        let change = delta[j]
+        let id = change.id.clone()
+        check_id(id)?
+        if j > 0 && !(std.text.cmp(delta[j - 1].id, id) is .Less) { fail .InvalidEdit { id } }
+        while i < rows.len() && std.text.cmp(key_of(rows[i]), id) is .Less {
+            result.push(rows[i].clone())
+            i += 1
+        }
+        let found = i < rows.len() && key_of(rows[i]) == id
+        if change.before is .Some(expected) {
+            if !found || rows[i] != expected { fail .InvalidEdit { id } }
+            i += 1
+        } else if found || change.after.is_none() { fail .InvalidEdit { id } }
+        if change.after is .Some(row) {
+            if key_of(row) != id { fail .InvalidEdit { id } }
+            result.push(row.clone())
+        }
+    }
+    while i < rows.len() {
+        result.push(rows[i].clone())
+        i += 1
+    }
+    result
+}
+
+pub fn inverse_edits(diff: MutationDiff) -> Vec<Edit> {
+    let edits: Vec<Edit> = []
+    for row in diff.inverse {
+        edits.push(.Restore { edges: row.edges.clone(), groups: row.groups.clone(), nodes: row.nodes.clone() })
+    }
+    edits
+}
+
+priv fn mutation(before: Snapshot, move state: Snapshot) -> Mutation {
+    let nodes = changes(before.nodes, state.nodes, node_key)
+    let edges = changes(before.edges, state.edges, edge_key)
+    let groups = changes(before.groups, state.groups, group_key)
+    let changed_inputs: Vec<Invalidation> = []
+    for node in nodes { changed_inputs.push(invalidation("mayotray.diagram.node", node.id)) }
+    for edge in edges { changed_inputs.push(invalidation("mayotray.diagram.edge", edge.id)) }
+    for group in groups { changed_inputs.push(invalidation("mayotray.diagram.group", group.id)) }
+    let inverse: Vec<Restore> = [Restore {
+        nodes: reverse_changes(nodes), edges: reverse_changes(edges), groups: reverse_changes(groups)
+    }]
+    let diff = MutationDiff {
+        base_tx: before.tx.clone(), changed_inputs, edges, groups, inverse, nodes,
+        recomputed_dependents: [], tx: state.tx.clone(), v: 1
+    }
+    Mutation { diff, state }
+}

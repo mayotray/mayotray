@@ -13,6 +13,7 @@ const catalog = {
   calendar: ["calendar"],
   cloudflare: ["sheet_xlsx"],
   config: ["mayotray_config"],
+  diagram: ["diagram"],
   doc: ["mayotray_doc", "mayotray_doc_docx"],
   emulate: ["mayotray_emulate"],
   facts: ["facts"],

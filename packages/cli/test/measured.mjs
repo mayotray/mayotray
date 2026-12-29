@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { canonical, compileBuild, encodeSortableKey, MemoryStorage, restoreSlice } from "@mayotray/host";
+import { canonical, compileBuild, encodeSortableKey, MemoryStorage, restoreSlice, UseLog } from "@mayotray/host";
 import { createBrain } from "@mayotray/brain";
 import { loadBrainWasm } from "@mayotray/brain/node";
 import { createWorkbook } from "@mayotray/sheet";
@@ -26,6 +26,7 @@ const edits = {
   slides: { op: "setDeck", deck: { title: "Quarterly" }, slides: [{ id: "summary" }] },
   calendar: { op: "createCalendar", calendar: { id: "standup", name: "Standup" } },
   config: { op: "setKey", schema: { key: "features.export", type: "bool", flag: true } },
+  diagram: { op: "addNode", node: { nodeId: "request", label: "Request" } },
   graph: { op: "addNode", node: { id: "news", kind: "source" } },
   table: { op: "createTable", name: "team", columns: [{ name: "member", kind: ["text"], required: true }] },
   facts: assertFact(fact("member", "Ada")),
@@ -37,6 +38,8 @@ const edits = {
 
 const stringKey = value => encodeSortableKey([{ kind: "str", value }]);
 const next = {
+  diagram: ["node", canonical(["review"]), { op: "addNode", node: { nodeId: "review", label: "Review" },
+    at: { x: 4096, y: 4096 } }],
   doc: ["node", stringKey("appendix"), { ...edits.doc, nodes: [...edits.doc.nodes,
     { id: "appendix", kind: "section", title: "Appendix", blocks: [] }] }],
   inventory: ["event", encodeSortableKey([{ kind: "int", value: "1" }]), { ...edits.inventory, id: "another" }],
@@ -55,6 +58,7 @@ const loadSdk = {
   slides: () => import("@mayotray/slides"),
   calendar: () => import("@mayotray/calendar"),
   config: () => import("@mayotray/config"),
+  diagram: () => import("@mayotray/diagram"),
   graph: () => import("@mayotray/graph"),
   table: () => import("@mayotray/table"),
   facts: () => import("@mayotray/facts"),
@@ -87,6 +91,18 @@ export async function measured(run, save) {
     const bounds = { start, end };
     const pins = ["--pins", save(`${name}.pins`, bounds)];
     assert.equal(run(["verify", "-", ...pins], slice).digest, end.stateDigest);
+    if (name === "diagram") {
+      assert.equal(run(["log", "-", ...pins], slice).counts.commits, 3);
+      assert.equal(run(["replay", "-", ...pins], slice).items[0].assurance, "exact");
+      const { id, use } = await new UseLog().publish({ report: "review", inputPins: [end] },
+        () => ({ output: "published", builds: [end.buildDigest], checks: {} }));
+      const report = run(["lineage", "-", "--target", name], { uses: [{ id, use }] });
+      assert.deepEqual(report.items.find(item => item.kind === "input").pin, end);
+      for (const verb of ["trace", "impact", "audit"]) {
+        const target = verb === "audit" ? [] : ["--target", "request"];
+        assert.equal(run([verb, "-", ...target, "--at", "1", ...pins], slice).digest, middle.stateDigest);
+      }
+    }
     const restored = run(["replay", "-", "--restore", ...pins], slice);
     assert.equal(restored.severity, "warning");
     assert.deepEqual(restored.items, [{ grade: "restore", assurance: "degraded", doc: name, revision: await host.head() }]);

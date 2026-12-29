@@ -14,6 +14,10 @@ export const durableFixtures = {
       { op: "set", assignment: { layer: "org", key: "reports.enabled", value: { kind: "bool", value: true } } },
     ],
   },
+  diagram: {
+    open: options("createDurableDiagram"),
+    edits: () => [{ op: "addNode", node: { nodeId: "start", label: "Start" } }],
+  },
   doc: {
     wasm: "mayotray_doc.wasm",
     open: options("createDurableDoc"),

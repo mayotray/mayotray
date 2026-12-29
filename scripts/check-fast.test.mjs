@@ -80,6 +80,14 @@ function hasRule(gate, rule, path, line) {
 }
 
 describe("check:fast", () => {
+  it("keeps device text measurement and clock deadlines out of diagram rendering", () => {
+    const f = fixture();
+    const path = "packages/diagram/src/render.ts";
+    f.write("packages/diagram/package.json", { ...JSON.parse(f.read(manifest)), name: "@mayotray/diagram" });
+    f.write(path, "export const width = c => c['measureText']('x');\nexport const t = Date.now();\n");
+    expect(f.check().filter(hit => hit.rule === "sdk-diagram-ambient").map(hit => hit.line)).toEqual([1, 2]);
+  });
+
   it("passes the clean repository and never requires generated output in a minimal clean workspace", () => {
     expect(checkFast().map(formatDiagnostic)).toEqual([]);
     expect(fixture().check().map(formatDiagnostic)).toEqual([]);

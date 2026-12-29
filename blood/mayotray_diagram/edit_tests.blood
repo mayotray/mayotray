@@ -1,0 +1,56 @@
+namespace mayotray.diagram
+
+priv fn test_context() -> Context {
+    Context { clock_ms: "0", seed: "1", time_zone: "UTC", tz_version: "2026e" }
+}
+
+priv fn test_node(id: str) -> Edit {
+    .AddNode { node: NodeSpec { node_id: id.clone(), label: "Review", entity_id: .Some("source") }, at: .None }
+}
+
+test "diagram stages a batch on a copy and guards sparse undo against a stale row" {
+    let ctx = test_context()
+    let empty = init(ctx)?
+    let state = apply(empty, "0", ctx, [test_node("b"), test_node("a")])?.state
+    assert state.nodes[0].node_id == "a"
+    assert state.nodes[0].entity_id == state.nodes[1].entity_id
+    let bytes = std.json.encode(state)
+    assert (try apply(state, "1", ctx, [test_node("c"), test_node("b")])).err() is .Some(.DuplicateId { id: "b" })
+    assert (try apply(state, "0", ctx, [])).err() is .Some(.Conflict { head_tx: "1" })
+    let removed = apply(state, "1", ctx, [.RemoveNode { node_id: "a" }])?
+    assert removed.diff.nodes.len() == 1 && removed.diff.nodes[0].after.is_none()
+    assert (try apply(state, "1", ctx, inverse_edits(removed.diff))).err() is .Some(.InvalidEdit { id: "a" })
+    let restored = apply(removed.state, "2", ctx, inverse_edits(removed.diff))?
+    assert restored.state.tx == "3" && restored.state.nodes == state.nodes
+    assert bytes == std.json.encode(state)
+}
+
+test "diagram splits a grouped edge with stable references and restores the measured scene" {
+    let ctx = test_context()
+    let state = apply(init(ctx)?, "0", ctx, [
+        test_node("a"), test_node("b"),
+        .Connect { edge: EdgeSpec { edge_id: "ab", entity_id: .Some("line"), from: "a", to: "b" } },
+        .Group { group: GroupSpec { group_id: "g", label: "Team", node_ids: ["b", "a"] } }
+    ])?.state
+    let split = apply(state, "1", ctx, [
+        .SplitEdge { edge_id: "ab", node: NodeSpec { node_id: "z", label: "Check" }, new_edge_id: "zb" }
+    ])?
+    assert split.state.groups[0].node_ids == ["a", "b", "z"]
+    assert split.state.edges[0].entity_id is .Some("line")
+    assert split.diff.nodes.len() == 1 && split.diff.edges.len() == 2
+    let undo = apply(split.state, "2", ctx, inverse_edits(split.diff))?
+    assert undo.state.nodes == state.nodes && undo.state.edges == state.edges && undo.state.groups == state.groups
+    assert fork(undo.state)? == fork(state)?
+}
+
+test "diagram refuses invalid contexts, malformed edits, unknown fields and unsupported frames" {
+    let ctx = test_context()
+    let state = init(ctx)?
+    assert (try apply(state, "0", ctx, [test_node("a/b")])).is_err()
+    assert (try apply(state, "0", ctx, [.RemoveNode { node_id: "x" }])).err() is .Some(.NotFound { id: "x" })
+    ctx.seed = "-1"
+    assert (try init(ctx)).err() is .Some(.InvalidContext)
+    assert dispatch(r#"{"op":"info","v":1,"unknown":true}"#).contains("InvalidRequest")
+    assert dispatch(r#"{"op":"info","v":2}"#).contains("UnsupportedVersion")
+    assert dispatch(r#"{"op":"info","v":1,"v":1}"#).contains("InvalidRequest")
+}

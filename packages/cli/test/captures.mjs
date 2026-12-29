@@ -9,6 +9,7 @@ import { canonical, compileBuild, MemoryStorage, UseLog } from "@mayotray/host";
 import { createWorkbook } from "@mayotray/sheet";
 import { createXlsxCodec, xlsxWasmUrl } from "@mayotray/sheet/xlsx";
 import { calendarEvent, createCalendar, calendarWasmUrl, localDateTime } from "@mayotray/calendar";
+import { createDiagram, diagramWasmUrl } from "@mayotray/diagram";
 import { createDoc, docWasmUrl } from "@mayotray/doc";
 import { createDocxCodec } from "@mayotray/doc/docx";
 import { loadDocxWasm } from "@mayotray/doc/docx/node";
@@ -380,6 +381,38 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
       check(["audit", "-"], state, 2, { summary: "ErrorValueBlocked", counts: { total: 1 },
         items: [{ errorCode: "#DIV/0!", location: { nodeId: "s", blockId: "p", slotKey: "net" } }] });
     }
+    if (group === "diagram") {
+      const kit = createDiagram({ wasm: load(diagramWasmUrl) });
+      const state = mutate(kit, [
+        ...["a", "b", "c"].map((nodeId, i) => ({ op: "addNode", node: { nodeId, label: nodeId },
+          at: { x: 100 + 400 * i, y: 100 } })),
+        ...["ab", "bc"].map(edgeId => ({ op: "connect", edge: { edgeId, from: edgeId[0], to: edgeId[1] } })),
+      ]);
+      const page = run(["inspect", "-", "--kind", "diagram", "--skip", "3", "--limit", "1"], state);
+      assert.deepEqual(page.counts, { nodes: 3, edges: 2, groups: 0, total: 5 });
+      assert.deepEqual(page.items, [{ kind: "edge", edge: state.edges[0] }]);
+      assert.equal(page.omitted, 4);
+      assert.equal(run(["audit", "-"], state).digest, hash(state));
+      run(["audit", "-"], { ...state, edges: state.edges.toReversed() }, 2);
+      const keys = report => report.items.map(item => item[item.kind][`${item.kind}Id`]);
+      assert.deepEqual(keys(run(["trace", "-", "--target", "node/c"], state)), ["a", "b", "c", "ab", "bc"]);
+      assert.deepEqual(keys(run(["impact", "-", "--target", "a"], state)), ["b", "c", "ab", "bc"]);
+      assert.deepEqual(keys(run(["impact", "-", "--target", "edge/ab"], state)), ["b", "c", "bc"]);
+      run(["trace", "-", "--target", "edge/"], state, 1);
+      assert.equal(run(["impact", "-", "--target", "missing"], state, 2).summary, "NotFound");
+      const edit = { op: "disconnect", edgeId: "bc" };
+      const report = run(["preview", save("diagram", state), "--set", canonical(edit)], "");
+      const next = kit.apply({ state, baseTx: state.tx, ctx, edits: [edit] });
+      assert.deepEqual(report.diff, next.diff);
+      assert.equal(report.digest, hash(state));
+      assert.equal(report.audit.digest, hash(next.state));
+      assert.equal(report.audit.counts.edges, 1);
+      const grouped = mutate(kit, [
+        ...["a", "b"].map(nodeId => ({ op: "addNode", node: { nodeId, label: nodeId } })),
+        { op: "group", group: { groupId: "pair", label: "Pair", nodeIds: ["a", "b"] } },
+      ]);
+      assert.deepEqual(keys(run(["trace", "-", "--target", "group/pair"], grouped)), ["a", "b", "pair"]);
+    }
     if (group === "graph") {
       const kit = createGraph({ wasm: load(graphWasmUrl) });
       const state = mutate(kit, [...["a", "b", "c"].map(id => ({ op: "addNode", node: { id, kind: "asset" } })),
@@ -452,5 +485,5 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
   }
 }
 
-export const groups = ["inputs", "sheet", "walk", "ledger", "calendar", "workflow", "doc", "graph", "proof",
+export const groups = ["inputs", "sheet", "walk", "ledger", "calendar", "workflow", "doc", "diagram", "graph", "proof",
   "records", "planning", "history", "measured", "emulate", "pipeline", "policy", "slides", "sql", "config", "csv", "pdf"];

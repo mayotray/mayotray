@@ -1,0 +1,173 @@
+namespace mayotray.diagram
+
+priv const ROUTE_WORK: u64 = 12000000
+
+priv struct Search {
+    from: u64
+    to: u64
+    width: i64
+    points: Vec<Point> = []
+    label_box: Option<Rect> = .None
+    budget: u64
+}
+
+priv fn transpose(r: Rect) -> Rect {
+    Rect { x: r.y, y: r.x, width: r.height, height: r.width }
+}
+
+priv fn try_path(board: Obstacles, mut search: Search, vertical: bool, move points: Vec<Point>) -> bool {
+    let cost = points.len() * (board.blocks.len() + board.lines.len() + 1)
+    if cost > search.budget {
+        search.budget = 0
+        return false
+    }
+    search.budget -= cost
+    if vertical {
+        for i in 0..points.len() { points[i] = Point { x: points[i].y, y: points[i].x } }
+    }
+    if !path_clear(board, search.from, search.to, points) { return false }
+    if search.width == 0 {
+        search.points = move points
+        return true
+    }
+    for horizontal in [true, false] {
+        for i in 1..points.len() {
+            let line = span(points[i - 1], points[i])
+            if horizontal != (line.height == 0) { continue }
+            for flip in [false, true] {
+                let label = adjacent_label(line, search.width, flip)
+                if label_clear(board, points, label) {
+                    search.label_box = .Some(label)
+                    search.points = move points
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn facing(board: Obstacles, mut search: Search, vertical: bool, a: Rect, b: Rect, offset: i64) -> bool {
+    let forward = mid_x(a) <= mid_x(b)
+    let x = if forward { right(a) } else { a.x }
+    let end_x = if forward { b.x } else { right(b) }
+    let delta = if mid_y(b) >= mid_y(a) { offset } else { -offset }
+    let p = Point { x, y: mid_y(a) + delta }
+    let q = Point { x: end_x, y: mid_y(b) + if mid_y(a) == mid_y(b) { delta } else { -delta } }
+    if (forward && x + 16 <= end_x) || (!forward && x - 16 >= end_x) {
+        if p.y == q.y {
+            if try_path(board, mut search, vertical, [p, q]) { return true }
+        } else {
+            let mid = (x + end_x) / 2
+            let shifts: Vec<i64> = [0, -24, 24, -48, 48]
+            for shift in shifts {
+                let lane = mid + shift
+                if lane < std.num.min(x, end_x) + 16 || lane > std.num.max(x, end_x) - 16 { continue }
+                if try_path(board, mut search, vertical, [p, Point { x: lane, y: p.y },
+                    Point { x: lane, y: q.y }, q]) { return true }
+            }
+        }
+    }
+    let end_y = if mid_y(b) > p.y { b.y } else { bottom(b) }
+    let corner = Point { x: mid_x(b) + offset, y: p.y }
+    try_path(board, mut search, vertical, [p, corner, Point { x: corner.x, y: end_y }])
+}
+
+priv fn detour(board: Obstacles, mut search: Search, vertical: bool, a: Rect, b: Rect,
+    offset: i64, clearance: i64) -> bool {
+    for positive in [true, false] {
+        let lane = if positive { std.num.max(right(a), right(b)) + clearance } else { std.num.min(a.x, b.x) - clearance }
+        let p = Point { x: if positive { right(a) } else { a.x }, y: mid_y(a) + offset }
+        let q = Point { x: if positive { right(b) } else { b.x }, y: mid_y(b) + offset }
+        if search.from == search.to {
+            let y = bottom(a) + clearance
+            if try_path(board, mut search, vertical, [p, Point { x: lane, y: p.y }, Point { x: lane, y },
+                Point { x: mid_x(a) + offset, y }, Point { x: mid_x(a) + offset, y: bottom(a) }]) { return true }
+        } else if p.y != q.y {
+            if try_path(board, mut search, vertical, [p, Point { x: lane, y: p.y },
+                Point { x: lane, y: q.y }, q]) { return true }
+        }
+        let direction: i64 = if mid_y(a) < mid_y(b) { 1 } else { -1 }
+        let start = Point { x: mid_x(a) + offset, y: if direction > 0 { bottom(a) } else { a.y } }
+        let end = Point { x: mid_x(b) + offset, y: if direction > 0 { b.y } else { bottom(b) } }
+        if (end.y - start.y) * direction >= 80 {
+            let distance = 32 + offset
+            let y1 = start.y + direction * distance
+            let y2 = end.y - direction * distance
+            if try_path(board, mut search, vertical, [start, Point { x: start.x, y: y1 }, Point { x: lane, y: y1 },
+                Point { x: lane, y: y2 }, Point { x: end.x, y: y2 }, end]) { return true }
+        }
+    }
+    false
+}
+
+priv fn around_headers(board: Obstacles, mut search: Search, a: Rect, b: Rect) -> bool {
+    let reverse = a.y > b.y
+    let upper = if reverse { b } else { a }
+    let lower = if reverse { a } else { b }
+    let offsets: Vec<i64> = [0, 16, -16]
+    for frame in board.frames {
+        if frame.y < bottom(upper) || frame.y + 32 > lower.y { continue }
+        for offset in offsets {
+            let start = Point { x: mid_x(upper) + offset, y: bottom(upper) }
+            let end = Point { x: mid_x(lower) + offset, y: lower.y }
+            let y1 = start.y + 40 + offset
+            let y2 = end.y - 16
+            for right_side in [false, true] {
+                let x = if right_side { right(frame) + 40 + offset } else { frame.x - 40 - offset }
+                let points: Vec<Point> = [start, Point { x: start.x, y: y1 }, Point { x, y: y1 },
+                    Point { x, y: y2 }, Point { x: end.x, y: y2 }, end]
+                if reverse { points.reverse() }
+                if try_path(board, mut search, false, move points) { return true }
+                if search.budget == 0 { return false }
+            }
+        }
+    }
+    false
+}
+
+priv fn find_path(board: Obstacles, mut search: Search) -> bool {
+    let a = board.blocks[search.from]
+    let b = board.blocks[search.to]
+    let offsets: Vec<i64> = if mid_y(a) != mid_y(b) { [16, 0, -16] } else { [0, 16, -16] }
+    if search.from != search.to {
+        for offset in offsets {
+            if facing(board, mut search, false, a, b, offset) { return true }
+        }
+        let vertical_offsets: Vec<i64> = if mid_x(a) != mid_x(b) { [16, 0, -16] } else { [0, 16, -16] }
+        for offset in vertical_offsets {
+            if facing(board, mut search, true, transpose(a), transpose(b), offset) { return true }
+        }
+    }
+    let clearances: Vec<i64> = [40, 64, 96, 144, 208, 288, 416, 608]
+    for clearance in clearances {
+        for offset in offsets {
+            if search.budget == 0 { return false }
+            if detour(board, mut search, true, transpose(a), transpose(b), offset, clearance) ||
+                detour(board, mut search, false, a, b, offset, clearance) { return true }
+        }
+    }
+    around_headers(board, mut search, a, b)
+}
+
+priv fn route_edges(mut state: Snapshot) fails { Refusal } {
+    let board = checked_obstacles(state)?
+    for edge in state.edges {
+        if !edge.points.is_empty() {
+            check_route(state, board, edge)?
+            occupy(mut board, edge)
+        }
+    }
+    let budget = ROUTE_WORK
+    for i in 0..state.edges.len() {
+        let edge = state.edges[i]
+        if !edge.points.is_empty() { continue }
+        let width = if edge.label.is_empty() { 0 } else { edge.label.len().to_i64() * 8 + 16 }
+        let search = Search { from: require_node(state, edge.from)?, to: require_node(state, edge.to)?, width, budget }
+        if !find_path(board, mut search) { fail .NoRoute { id: edge.edge_id.clone() } }
+        budget = search.budget
+        state.edges[i].points = move search.points
+        state.edges[i].label_box = search.label_box
+        occupy(mut board, state.edges[i])
+    }
+}

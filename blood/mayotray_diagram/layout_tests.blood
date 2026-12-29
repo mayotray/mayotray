@@ -1,0 +1,139 @@
+namespace mayotray.diagram
+
+priv fn geometry_empty() -> Rect { Rect { x: 0, y: 0, width: 0, height: 0 } }
+
+priv fn geometry_node(id: str) -> Node {
+    Node { node_id: id.clone(), label: id.clone(), entity_id: .None, box: geometry_empty() }
+}
+
+priv fn geometry_edge(id: str, from: str, to: str, label: str = "") -> Edge {
+    Edge { edge_id: id.clone(), from: from.clone(), to: to.clone(), label: label.clone(),
+        entity_id: .None, label_box: .None, points: [] }
+}
+
+priv fn geometry_scene(ids: Vec<str>, move edges: Vec<Edge>) -> Snapshot {
+    let nodes: Vec<Node> = []
+    for id in ids { nodes.push(geometry_node(id)) }
+    let ctx = Context { clock_ms: "0", seed: "1", time_zone: "UTC", tz_version: "2026e" }
+    Snapshot { ctx, edges, engine: ENGINE, groups: [], nodes, schema: SCHEMA, tx: "0" }
+}
+
+test "branch split keeps every prior box and every unrelated route and caption" {
+    let scene = geometry_scene(["a", "b", "c", "d", "e"], [
+        geometry_edge("ab", "a", "b", "approved"), geometry_edge("ac", "a", "c", "review"),
+        geometry_edge("bd", "b", "d"), geometry_edge("cd", "c", "d"), geometry_edge("de", "d", "e", "done")
+    ])
+    scene.groups.push(Group { box: geometry_empty(), group_id: "g", label: "Completion", node_ids: ["d", "e"] })
+    layout(mut scene, true, [])?
+    let before = scene.clone()
+    layout(mut scene, true, [])?
+    assert scene == before
+    scene.nodes.push(geometry_node("f"))
+    scene.edges[0] = geometry_edge("ab", "a", "f", "approved")
+    scene.edges.push(geometry_edge("fb", "f", "b"))
+    layout(mut scene, false, [Hint { node_id: "f", from: "a", to: "b" }])?
+    assert scene.nodes.slice(0, 5) == before.nodes
+    assert scene.edges.slice(1, 5) == before.edges.slice(1, 5)
+    assert scene.groups == before.groups
+    assert scene.nodes[5].box.x > scene.nodes[0].box.x && scene.nodes[5].box.x < scene.nodes[1].box.x
+}
+
+test "layer gap fits an insertion inside a pinned group" {
+    let scene = geometry_scene(["a", "b"], [geometry_edge("ab", "a", "b", "approved")])
+    scene.groups.push(Group { box: geometry_empty(), group_id: "g", label: "Processing", node_ids: ["a", "b"] })
+    layout(mut scene, true, [])?
+    let bounds = scene.groups[0].box
+    scene.nodes.push(geometry_node("c"))
+    scene.groups[0].node_ids.push("c")
+    scene.edges[0] = geometry_edge("ab", "a", "c", "approved")
+    scene.edges.push(geometry_edge("cb", "c", "b"))
+    layout(mut scene, false, [Hint { node_id: "c", from: "a", to: "b" }])?
+    assert scene.groups[0].box == bounds
+    assert scene.nodes[0].box.y == scene.nodes[2].box.y
+    assert scene.edges[0].points.len() == 2 && scene.edges[1].points.len() == 2
+}
+
+test "parallel edges, reverse edge and loop use independent ports" {
+    let scene = geometry_scene(["a", "b"], [
+        geometry_edge("a1", "a", "b", "go"), geometry_edge("a2", "a", "b", "again"),
+        geometry_edge("b1", "b", "a"), geometry_edge("loop", "a", "a")
+    ])
+    layout(mut scene, true, [])?
+    assert scene.edges[0].points != scene.edges[1].points
+    assert scene.edges[3].points.len() >= 5
+    scene.edges[1].points = scene.edges[0].points.clone()
+    assert (try validate_geometry(scene)).err() is .Some(.Collision { id: "a2" })
+}
+
+test "geometry rejects forged bounds, labels, diagonal strokes and short exit lanes" {
+    let scene = geometry_scene(["a", "b"], [geometry_edge("ab", "a", "b", "arrives")])
+    layout(mut scene, true, [])?
+    let valid = scene.clone()
+    scene.nodes[0].box.width = std.i64.MAX
+    assert (try validate_geometry(scene)).is_err()
+    scene = valid.clone()
+    scene.edges[0].points[0].x = std.i64.MIN
+    assert (try validate_geometry(scene)).is_err()
+    scene = valid.clone()
+    scene.edges[0].points[1].y += 1
+    assert (try validate_geometry(scene)).is_err()
+    scene = valid.clone()
+    scene.edges[0].label_box = .Some(scene.nodes[1].box)
+    assert (try validate_geometry(scene)).is_err()
+    scene = valid.clone()
+    scene.edges[0].points = Vec.filled(17, scene.edges[0].points[0])
+    assert (try validate_geometry(scene)).is_err()
+    scene = valid
+    scene.nodes[1].box.x = right(scene.nodes[0].box) + 12
+    scene.edges[0].points[1].x = scene.nodes[1].box.x
+    scene.edges[0].label = ""
+    scene.edges[0].label_box = .None
+    assert (try validate_geometry(scene)).is_err()
+}
+
+test "new routes honor fixed nodes, avoid obstacles and reject colliding additions" {
+    let scene = geometry_scene(["a", "b", "c"], [geometry_edge("ac", "a", "c")])
+    for i in 0..3 {
+        scene.nodes[i].box = node_box("a", Point { x: i.to_i64() * 180, y: 0 })
+    }
+    layout(mut scene, false, [])?
+    assert scene.edges[0].points.len() >= 4
+    let fixed = scene.edges[0].clone()
+    scene.nodes.push(geometry_node("d"))
+    layout(mut scene, false, [])?
+    assert scene.edges[0] == fixed
+    scene.nodes[3].box = scene.nodes[1].box
+    assert (try layout(mut scene, false, [])).err() is .Some(.Collision { id: "d" })
+}
+
+test "a completely boxed terminal refuses by edge ID rather than crossing the barrier" {
+    let scene = geometry_scene(["a", "b", "c", "d", "e", "f"], [geometry_edge("af", "a", "f")])
+    let positions = [Point { x: 0, y: 0 }, Point { x: -124, y: 0 }, Point { x: 124, y: 0 },
+        Point { x: 0, y: -68 }, Point { x: 0, y: 68 }, Point { x: 320, y: 0 }]
+    for i in 0..scene.nodes.len() { scene.nodes[i].box = node_box("a", positions[i]) }
+    assert (try layout(mut scene, false, [])).err() is .Some(.NoRoute { id: "af" })
+}
+
+test "stacked group headers are solid barriers even to a straight vertical connection" {
+    let scene = geometry_scene(["a", "b", "c", "d"], [geometry_edge("ab", "a", "b")])
+    scene.nodes[0].box = node_box("a", Point { x: 0, y: 0 })
+    scene.nodes[1].box = node_box("b", Point { x: 0, y: 176 })
+    scene.nodes[2].box = node_box("c", Point { x: -800, y: 176 })
+    scene.nodes[3].box = node_box("d", Point { x: 800, y: 176 })
+    scene.groups.push(Group { box: geometry_empty(), group_id: "g", label: "Wide lane", node_ids: ["b", "c", "d"] })
+    layout(mut scene, false, [])?
+    assert scene.edges[0].points.len() >= 4
+    scene.edges[0].points = [Point { x: 56, y: 56 }, Point { x: 56, y: 176 }]
+    assert (try validate_geometry(scene)).err() is .Some(.Collision { id: "ab" })
+}
+
+test "maximum length chain fits the routing budget without recursive traversal" {
+    let scene = geometry_scene([], [])
+    for i in 0..MAX_NODES {
+        scene.nodes.push(geometry_node("${100 + i}"))
+        if i > 0 { scene.edges.push(geometry_edge("e${100 + i}", "${99 + i}", "${100 + i}", "next")) }
+    }
+    layout(mut scene, true, [])?
+    assert scene.edges.len() == MAX_NODES - 1
+    for edge in scene.edges { assert edge.points.len() == 2 && edge.label_box.is_some() }
+}
