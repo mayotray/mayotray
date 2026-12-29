@@ -182,10 +182,12 @@ it("does not salvage unsupported, invalid or over-limit XLSX input or output", (
   const { codec, sheetState } = codecSetup();
   const malformed = Uint8Array.of(0x50, 0x4b, 3, 4);
   const oversized = new Uint8Array(6 * 1024 * 1024);
-  const unsupported = [externalXlsx({ date1904: true }), externalXlsx({ formulaType: "shared" })];
+  const unsupported = [externalXlsx({ date1904: true }), externalXlsx({ formulaType: "dataTable" })];
+  const missingSharedIndex = externalXlsx({ formulaType: "shared" });
   for (const options of [{}, { partial: true }]) {
     expect(() => codec.import(malformed, sheetCtx, options)).toThrow(new XlsxRefusal("InvalidZip"));
     expect(() => codec.import(oversized, sheetCtx, options)).toThrow(new XlsxRefusal("LimitExceeded"));
+    expect(() => codec.import(missingSharedIndex, sheetCtx, options)).toThrow(new XlsxRefusal("InvalidCell"));
     expect(() => codec.export({ ...sheetState, sheets: [] }, options)).toThrow(new XlsxRefusal("InvalidSheet"));
     for (const bytes of unsupported) {
       expect(() => codec.import(bytes, sheetCtx, options)).toThrow(new XlsxRefusal("Unsupported"));

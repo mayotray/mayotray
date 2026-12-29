@@ -1,0 +1,175 @@
+namespace mayotray.sheet.xlsx
+
+@derive(Copy)
+priv struct FormulaPoint {
+    start: u64
+    split: u64
+    end: u64
+    col: u32
+    row: u32
+}
+
+priv fn at_byte(s: str, at: u64, b: u8) -> bool {
+    at < s.len() && s.byte(at) == b
+}
+
+priv fn after_space(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        let ch = std.text.decode_char(s, i)
+        if !std.text.is_whitespace(ch.c) { break }
+        i += ch.len
+    }
+    i
+}
+
+priv fn word_end(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 128 {
+            let ch = std.text.decode_char(s, i)
+            if std.text.is_whitespace(ch.c) { break }
+            i += ch.len
+        } else if std.text.is_ascii_alnum(b) || b is '_' | '.' | '$' | '\\' {
+            i += 1
+        } else { break }
+    }
+    i
+}
+
+priv fn quoted_end(s: str, start: u64) -> u64 {
+    let quote = s.byte(start)
+    let i = start + 1
+    while i < s.len() {
+        let b = s.byte(i)
+        i += 1
+        if b == quote {
+            if !at_byte(s, i, quote) { break }
+            i += 1
+        }
+    }
+    i
+}
+
+priv fn bracket_end(s: str, start: u64) -> u64 {
+    let depth: u64 = 1
+    let i = start + 1
+    while i < s.len() && depth > 0 {
+        let b = s.byte(i)
+        i += 1
+        if b == '[' { depth += 1 }
+        if b == ']' { depth -= 1 }
+        if b == '\'' && i < s.len() { i += 1 }
+    }
+    i
+}
+
+priv fn formula_point(s: str, start: u64, end: u64) -> Option<FormulaPoint> {
+    if start == end { return .None }
+    let i = start
+    if s.byte(i) == '$' { i += 1 }
+    let col: u32 = 0
+    while i < end && std.text.is_ascii_alpha(s.byte(i)) {
+        col = col * 26 + (std.text.ascii_upper(s.byte(i)) - 'A').to_u32() + 1
+        if col > MAX_COLS { return .None }
+        i += 1
+    }
+    let split = if col == 0 { start } else { i }
+    if col > 0 && i < end && s.byte(i) == '$' {
+        i += 1
+        if i == end { return .None }
+    }
+    let digits = i
+    let row: u32 = 0
+    while i < end {
+        let b = s.byte(i)
+        if !std.text.is_ascii_digit(b) { return .None }
+        row = row * 10 + (b - '0').to_u32()
+        if row > MAX_ROWS { return .None }
+        i += 1
+    }
+    if row == 0 && (digits != end || col == 0) { return .None }
+    .Some(FormulaPoint { start, split, end, col, row })
+}
+
+priv fn append_point(mut out: str, s: str, point: FormulaPoint, rows: u32, cols: u32) -> bool {
+    if point.col != 0 && cols != 0 && s.byte(point.start) != '$' {
+        if point.col + cols > MAX_COLS { return false }
+        out.push(column_letters(point.col + cols))
+    } else {
+        out.push(s[point.start..point.split])
+    }
+    if point.row != 0 && rows != 0 && s.byte(point.split) != '$' {
+        if point.row + rows > MAX_ROWS { return false }
+        std.text.push_u64(mut out, (point.row + rows).to_u64())
+    } else {
+        out.push(s[point.split..point.end])
+    }
+    true
+}
+
+priv fn shift_formula(s: str, rows: u32, cols: u32) -> str {
+    let out = ""
+    let copied: u64 = 0
+    let i: u64 = 0
+    let qualified: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b is '"' | '\'' {
+            i = quoted_end(s, i)
+            continue
+        }
+        if b == '[' {
+            i = bracket_end(s, i)
+            continue
+        }
+        if b == '!' {
+            i = after_space(s, i + 1)
+            qualified = i
+            continue
+        }
+        let start = i
+        i = word_end(s, start)
+        if i == start {
+            i += std.text.scalar_len(b)
+            continue
+        }
+        let .Some(first) = formula_point(s, start, i) else { continue }
+        let next = after_space(s, i)
+        if next < s.len() && s.byte(next) is '!' | '(' | '[' { continue }
+        let last: Option<FormulaPoint> = .None
+        if at_byte(s, next, ':') {
+            let right = after_space(s, next + 1)
+            let end = if at_byte(s, right, '\'') { quoted_end(s, right) } else { word_end(s, right) }
+            let after = after_space(s, end)
+            if at_byte(s, after, '!') {
+                if start != qualified {
+                    i = end
+                    continue
+                }
+                right = after_space(s, after + 1)
+                end = word_end(s, right)
+                after = after_space(s, end)
+            }
+            if !at_byte(s, after, '(') && !at_byte(s, after, '[') &&
+                formula_point(s, right, end) is .Some(second) &&
+                (first.row == 0) == (second.row == 0) && (first.col == 0) == (second.col == 0) {
+                last = .Some(second)
+                i = end
+            }
+        }
+        if last.is_none() && (first.row == 0 || first.col == 0) { continue }
+        out.push(s[copied..start])
+        let shifted = ""
+        let valid = append_point(mut shifted, s, first, rows, cols)
+        if valid && last is .Some(second) {
+            shifted.push(s[first.end..second.start])
+            valid = append_point(mut shifted, s, second, rows, cols)
+        }
+        if valid { out.push(shifted) } else { out.push("#REF!") }
+        copied = i
+    }
+    out.push(s[copied..s.len()])
+    out
+}
