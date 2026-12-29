@@ -11,8 +11,9 @@ priv fn facet_at(facets: Vec<Facet>, name: str) -> Option<view Facet> {
 }
 
 priv fn check_filter(predicate: Filter, depth: u64, mut nodes: u64) fails { Refusal } {
-    if depth > MAX_FILTER_DEPTH || nodes >= MAX_FILTER_NODES { fail .LimitExceeded }
+    check_limit("filterDepth", depth, MAX_FILTER_DEPTH)?
     nodes += 1
+    check_limit("filterNodes", nodes, MAX_FILTER_NODES)?
     match predicate {
         .Eq { name, value } => {
             check_key(name)?
@@ -20,7 +21,7 @@ priv fn check_filter(predicate: Filter, depth: u64, mut nodes: u64) fails { Refu
         }
         .In { name, values } => {
             check_key(name)?
-            if values.len() > MAX_FILTER_NODES { fail .LimitExceeded }
+            check_limit("filterValues", values.len(), MAX_FILTER_NODES)?
             for value in values { let _ = check_value(value)? }
         }
         .Range { name, min, max } => {

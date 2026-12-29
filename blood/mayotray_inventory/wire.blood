@@ -26,7 +26,7 @@ pub fn describe() -> mayotray.abi.Info {
     mayotray.abi.Info {
         kit: "mayotray.inventory", schema: SCHEMA,
         capabilities: [
-            "apply", "checkReorders", "explode", "fork", "init", "stock", "validate"
+            "apply", "checkReorders", "checkpoint", "explode", "fork", "init", "stock", "validate"
         ]
     }
 }
@@ -51,6 +51,7 @@ priv enum Request {
     Validate { v: u32, state: Snapshot }
     Fork { v: u32, state: Snapshot }
     Apply { v: u32, state: Snapshot, base_tx: str, ctx: Context, edits: Vec<Edit> }
+    Checkpoint { v: u32, state: Snapshot, base_tx: str, ctx: Context, archive: Option<Archive> }
     Transition { v: u32, state: Snapshot, base_tx: str, ctx: Context, target: Snapshot }
     Stock { v: u32, state: Snapshot, sku: str, location: str }
     Explode { v: u32, state: Snapshot, sku: str, location: str, units: Exact }
@@ -93,6 +94,10 @@ priv fn route(move request: Request, mut details: Details) -> str fails { Refusa
             check_context(ctx)?
             reply(apply(state, unsigned(base_tx)?, edits, mut details)?)
         }
+        .Checkpoint { state, base_tx, ctx, archive, .. } => {
+            check_context(ctx)?
+            reply(checkpoint(state, unsigned(base_tx)?, mut details, archive)?)
+        }
         .Transition { .. } => fail .AppendOnly
         .Stock { state, sku, location, .. } => reply(stock(state, sku, location)?)
         .Explode { state, sku, location, units, .. } => reply(explode(state, sku, location, units)?)
@@ -105,12 +110,14 @@ priv fn array_limit(key: str, _depth: u64) -> u64 {
         "edits" => MAX_EDITS
         "events" => MAX_EVENTS
         "components" => MAX_COMPONENTS
+        "balances" | "currencies" | "eventIds" | "lots" | "policies" | "recipes" |
+        "reservations" | "retiredSerials" => mayotray.abi.MAX_NODES
         _ => 0
     }
 }
 
 priv fn frame_kind(key: str, _depth: u64, kind: std.json.Kind) -> Option<mayotray.abi.FrameError> {
-    if (key is "op" | "action" | "method") && !(kind is .Str) { return .Some(.InvalidRequest) }
+    if (key is "op" | "action" | "method" | "archive") && !(kind is .Str) { return .Some(.InvalidRequest) }
     if (key is "clockMs" | "seed") && !(kind is .Str) { return .Some(.InvalidContext) }
     if kind is .Bool && key != "allowBackorder" { return .Some(.InvalidRequest) }
     if kind is .Null && !(key is "expiresUtc" | "serial" | "allowBackorder" | "reservationId") { return .Some(.InvalidRequest) }
@@ -119,7 +126,7 @@ priv fn frame_kind(key: str, _depth: u64, kind: std.json.Kind) -> Option<mayotra
 
 priv fn decode(input: [u8]) -> Request fails { Refusal, std.json.Bad } {
     mayotray.abi.preflight(input, mayotray.abi.Limits {
-        max_depth: 12, max_string: 128,
+        max_depth: 12, max_string: 128, snapshot: .RootObjects, max_snapshot: SNAPSHOT_LIMIT,
         array_limit, check_kind: .Some(frame_kind)
     }) catch {
         mayotray.abi.FrameError.LimitExceeded { .. } => fail .LimitExceeded

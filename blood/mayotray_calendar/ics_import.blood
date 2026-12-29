@@ -1,0 +1,341 @@
+namespace mayotray.calendar
+
+@derive(Eq, Show)
+pub struct IcsImport { pub losses: Vec<IcsLoss>, pub snapshot: Snapshot }
+
+priv struct IcsEntry {
+    at: u64
+    event: Event
+    recurrence: Option<IcsTime> = .None
+    seen: Set<str> = Set.new()
+}
+
+priv fn ics_json_property<T: std.Json>(line: IcsLine) -> T fails { CalendarError } {
+    let text = ics_scalar(line)?
+    let error = ics_error(line.at, "InvalidEvent", "Invalid ${line.name} JSON")
+    mayotray.abi.preflight(text, mayotray.abi.Limits {
+        max_depth: 4, max_nodes: 64, max_fields: 16, array_limit, decoded_keys: true,
+        numbers: .Canonical { min: std.i32.MIN.to_i64(), max: std.i32.MAX.to_i64() }
+    }) catch { _ => fail error }
+    std.json.decode<T>(text) catch { _ => fail error }
+}
+
+priv fn ics_plain(line: IcsLine, kind: str) fails { CalendarError } {
+    if !line.params.is_empty() && std.text.ascii_upper_str(line.params) != ";VALUE=$kind" {
+        fail ics_error(line.at, "UnsupportedParameter", "Unsupported ${line.name} parameter")
+    }
+}
+
+priv fn ics_read_fields(block: IcsBlock, calendar_id: str, floating: str, mut report: IcsReport)
+    -> (IcsEntry, Option<IcsTime>, Option<IcsDuration>) fails { CalendarError } {
+    let entry = IcsEntry {
+        at: block.at, event: Event {
+            id: "", calendar_id: calendar_id.clone(), start: local_from_seconds(0)?, zone: "UTC",
+            policy: .First, busy: true, duration_ms: 0, rrule: .None, rdates: [], exdates: [], overrides: []
+        }
+    }
+    let end: Option<IcsTime> = .None
+    let duration: Option<IcsDuration> = .None
+    for line in block.fields {
+        let at = line.at
+        if line.name.is_empty() { fail ics_error(at, "InvalidLine", "Malformed event content line") }
+        if !(line.name is "UID" | "DTSTART" | "DTEND" | "DTSTAMP" | "DURATION" | "STATUS" | "TRANSP" |
+            "RECURRENCE-ID" | "SUMMARY" | "DESCRIPTION" | "LOCATION" | "CATEGORIES" | "RRULE" | "RDATE" |
+            "EXDATE" | "X-MAYOTRAY-CALENDAR" | "X-MAYOTRAY-POLICY" | "X-MAYOTRAY-GAP" | "X-MAYOTRAY-STATE" |
+            "X-MAYOTRAY-SOLAR" | "CLASS" | "SEQUENCE") {
+            ics_unknown(mut report, line)?
+            continue
+        }
+        if !entry.seen.insert(line.name.clone()) && !(line.name is "CATEGORIES" | "RDATE" | "EXDATE") {
+            fail ics_error(at, "InvalidEvent", "Duplicate ${line.name}")
+        }
+        match line.name {
+            "UID" => {
+                entry.event.id = ics_scalar(line)?
+                if !store_text(entry.event.id, 128) { fail ics_error(at, "InvalidEvent", "Invalid UID") }
+            }
+            "DTSTART" | "DTEND" | "RECURRENCE-ID" => {
+                let time = ics_read_time(line.value, ics_params(line)?, at, floating, mut report)?
+                if line.name == "DTSTART" {
+                    entry.event.start = time.local
+                    entry.event.all_day = time.all_day
+                    entry.event.zone = time.zone
+                } else if line.name == "DTEND" { end = .Some(move time) }
+                else { entry.recurrence = .Some(move time) }
+            }
+            "DTSTAMP" => {
+                ics_plain(line, "DATE-TIME")?
+                if !line.value.ends_with("Z") { fail ics_error(at, "InvalidDate", "DTSTAMP must be UTC") }
+                let _ = ics_civil(line.value[0..line.value.len() - 1], false, at)?
+            }
+            "DURATION" => {
+                ics_plain(line, "DURATION")?
+                duration = .Some(ics_duration(line.value, at)?)
+            }
+            "SUMMARY" | "DESCRIPTION" | "LOCATION" => {
+                ics_plain(line, "TEXT") catch { error => ics_recover(mut report, move error)? }
+                let items = ics_unescape(line.value, at)?
+                match line.name {
+                    "SUMMARY" => { entry.event.title = items[0].clone() }
+                    "DESCRIPTION" => { entry.event.description = items[0].clone() }
+                    _ => { entry.event.location = items[0].clone() }
+                }
+            }
+            "CATEGORIES" => {
+                ics_plain(line, "TEXT")?
+                for category in move ics_unescape(line.value, at, true)? {
+                    if entry.event.categories.len() >= 16 { fail .LimitExceeded }
+                    let clean = category.trim()
+                    if !store_text(clean, 128) { fail ics_error(at, "InvalidEvent", "Invalid category") }
+                    if clean != category { ics_recover(mut report, ics_error(at, "InvalidText", "Trimmed category whitespace"))? }
+                    entry.event.categories.push(move clean)
+                }
+            }
+            "RRULE" => {
+                ics_plain(line, "RECUR")?
+                entry.event.rrule = .Some(line.value.clone())
+            }
+            "RDATE" | "EXDATE" => {}
+            "STATUS" => match std.text.ascii_upper_str(ics_scalar(line)?) {
+                "CONFIRMED" => {}
+                "TENTATIVE" => { entry.event.tentative = true }
+                "CANCELLED" => { entry.event.cancelled = true }
+                _ => fail ics_error(at, "InvalidEvent", "Invalid STATUS")
+            }
+            "TRANSP" => {
+                entry.event.busy = match std.text.ascii_upper_str(ics_scalar(line)?) {
+                    "TRANSPARENT" => false
+                    "OPAQUE" => true
+                    _ => fail ics_error(at, "InvalidEvent", "Invalid TRANSP")
+                }
+            }
+            "CLASS" => if std.text.ascii_upper_str(ics_scalar(line)?) != "PUBLIC" { ics_unknown(mut report, line)? }
+            "SEQUENCE" => {
+                ics_plain(line, "INTEGER")?
+                if line.value != "0" { ics_unknown(mut report, line)? }
+            }
+            "X-MAYOTRAY-CALENDAR" => {
+                entry.event.calendar_id = ics_scalar(line)?
+                if !store_text(entry.event.calendar_id, 128) { fail ics_error(at, "InvalidEvent", "Invalid calendar ID") }
+            }
+            "X-MAYOTRAY-GAP" => {
+                entry.event.gap = match ics_scalar(line)? {
+                    "SHIFT" => .Shift
+                    "SKIP" => .Skip
+                    _ => fail ics_error(at, "InvalidEvent", "Invalid gap policy")
+                }
+            }
+            "X-MAYOTRAY-POLICY" => {
+                entry.event.policy = match ics_scalar(line)? {
+                    "FIRST" => .First
+                    "SECOND" => .Second
+                    "REJECT" => .Reject
+                    _ => fail ics_error(at, "InvalidEvent", "Invalid local policy")
+                }
+            }
+            "X-MAYOTRAY-STATE" => {
+                let assertion = ics_json_property<StateAssertion>(line)?
+                check_assertion(assertion) catch { _ => fail ics_error(at, "InvalidEvent", "Invalid assertion") }
+                let keys = std.slice.to_vec(assertion.set.keys_view())
+                keys.sort()
+                let set = Map.new<str, str>()
+                for key in keys {
+                    let value = assertion.set.get(key) catch { _ => fail .InvalidRequest }
+                    set.insert(key.clone(), move value)
+                }
+                entry.event.state = .Some(StateAssertion { priority: assertion.priority, set })
+            }
+            "X-MAYOTRAY-SOLAR" => { entry.event.solar = .Some(ics_json_property<Solar>(line)?) }
+            _ => fail .InvalidRequest
+        }
+    }
+    if entry.event.id.is_empty() { fail ics_error(block.at, "InvalidEvent", "Missing UID") }
+    if !entry.seen.contains("DTSTART") && !(entry.event.cancelled && entry.recurrence.is_some() &&
+        duration.is_none() && end.is_none()) {
+        fail ics_error(block.at, "InvalidEvent", "Missing DTSTART")
+    }
+    if entry.recurrence.is_some() && (entry.event.rrule.is_some() || entry.seen.contains("RDATE") ||
+        entry.seen.contains("EXDATE") || entry.event.solar.is_some()) {
+        fail ics_error(block.at, "InvalidOverride", "A detached occurrence cannot define a series")
+    }
+    (move entry, move end, duration)
+}
+
+priv fn ics_nominal(time: IcsTime, event: Event, zone: TimeZone, at: u64) -> LocalDateTime fails { CalendarError } {
+    let mismatch = ics_error(at, "InvalidDate", "Incompatible value type or zone for series")
+    if time.all_day != event.all_day { fail mismatch }
+    if time.zone == event.zone { return time.local }
+    if time.zone != "UTC" { fail mismatch }
+    let ms = local_millis(time.local)?
+    let local = local_at(zone, ms)?
+    if resolve_local(zone, local, event.policy)? != ms { fail mismatch }
+    local
+}
+
+priv fn ics_series(block: IcsBlock, mut event: Event, zone: TimeZone, floating: str, mut report: IcsReport)
+    fails { CalendarError } {
+    for line in block.fields {
+        if line.name == "RRULE" {
+            event.rrule = .Some(ics_rule_text(line.value, event.all_day, line.at)?)
+        }
+        if !(line.name is "RDATE" | "EXDATE") { continue }
+        let params = ics_params(line)?
+        for value in line.value.split(",") {
+            let time = ics_read_time(value, params, line.at, floating, mut report)?
+            let local = ics_nominal(time, event, zone, line.at)?
+            if line.name == "RDATE" {
+                if event.rdates.len() >= DATE_LIST_LIMIT { fail .LimitExceeded }
+                if event.solar.is_none() { let _ = resolve_scheduled(zone, local, event.policy, event.gap)? }
+                event.rdates.push(local)
+            } else {
+                if event.exdates.len() >= DATE_LIST_LIMIT { fail .LimitExceeded }
+                event.exdates.push(local)
+            }
+        }
+    }
+    event.rdates.sort()
+    event.exdates.sort()
+}
+
+priv fn ics_finish_entry(mut entry: IcsEntry, block: IcsBlock, zone: TimeZone, end: Option<IcsTime>,
+    duration: Option<IcsDuration>, floating: str, mut report: IcsReport) fails { CalendarError } {
+    if entry.recurrence.is_some() && duration.is_none() && end.is_none() { return }
+    if entry.event.rrule.is_some() || entry.seen.contains("RDATE") || entry.seen.contains("EXDATE") {
+        ics_series(block, mut entry.event, zone, floating, mut report)?
+    }
+    let elapsed = ics_elapsed(entry.event, zone, end, duration, entry.at)?
+    if elapsed < 1 || elapsed > MAX_DURATION_MS {
+        fail ics_error(entry.at, "InvalidDuration", "Duration must be positive and within the calendar limit")
+    }
+    entry.event.duration_ms = elapsed
+}
+
+priv fn ics_entry(block: IcsBlock, calendar_id: str, floating: str, mut state: Snapshot,
+    mut registry: IcsRegistry, mut report: IcsReport) -> IcsEntry fails { CalendarError } {
+    let (entry, end, duration) = ics_read_fields(block, calendar_id, floating, mut report)?
+    let id = entry.event.zone.clone()
+    ics_register(mut state, mut registry, id, entry.at)?
+    if builtin_zone(id) is .Some(zone) {
+        ics_finish_entry(mut entry, block, zone, end, duration, floating, mut report)?
+    } else {
+        ics_finish_entry(mut entry, block, parsed_zone(state, registry.parsed, id)?, end, duration, floating, mut report)?
+    }
+    entry
+}
+
+priv fn ics_override(entry: IcsEntry, master: Event, zone: TimeZone, mut work: u64, mut report: IcsReport)
+    -> Override fails { CalendarError } {
+    let .Some(time) = entry.recurrence else { fail .InvalidRequest }
+    let id = ics_nominal(time, master, zone, entry.at)?
+    let rule = master.rrule.clone().map { move text => parse_rrule(text)? }
+    if has_override(master.overrides, id) || has_local_date(master.exdates, id) ||
+        !includes_recurrence(master, rule, zone, id, mut work)? {
+        fail ics_error(entry.at, "InvalidOverride", "Duplicate, excluded or unknown RECURRENCE-ID")
+    }
+    let e = entry.event
+    if entry.seen.contains("SUMMARY") && e.title != master.title ||
+        entry.seen.contains("DESCRIPTION") && e.description != master.description ||
+        entry.seen.contains("LOCATION") && e.location != master.location ||
+        entry.seen.contains("CATEGORIES") && e.categories != master.categories ||
+        entry.seen.contains("X-MAYOTRAY-CALENDAR") && e.calendar_id != master.calendar_id ||
+        entry.seen.contains("X-MAYOTRAY-GAP") && e.gap != master.gap ||
+        entry.seen.contains("X-MAYOTRAY-POLICY") && e.policy != master.policy ||
+        entry.seen.contains("TRANSP") && e.busy != master.busy ||
+        entry.seen.contains("STATUS") && !e.cancelled && e.tentative != master.tentative {
+        ics_recover(mut report, ics_error(entry.at, "OverrideMetadata", "Used series metadata for detached occurrence"))?
+    }
+    let instance = Override { recurrence_id: id, replacement: .None, state: e.state.clone() }
+    if !e.cancelled {
+        let start = ics_nominal(IcsTime { local: e.start, zone: e.zone.clone(), all_day: e.all_day }, master, zone, entry.at)?
+        let duration_ms = if e.duration_ms == 0 { master.duration_ms } else { e.duration_ms }
+        instance.replacement = .Some(Replacement { start, duration_ms })
+    }
+    check_override_start(zone, master, instance)?
+    instance
+}
+
+priv fn ics_add_entry(mut state: Snapshot, parsed: Vec<TimeZone>, move entry: IcsEntry,
+    mut work: u64, mut report: IcsReport) fails { CalendarError } {
+    let n = state.events.len()
+    let existing = n != 0 && state.events[n - 1].id == entry.event.id
+    if entry.recurrence.is_some() {
+        if !existing { fail ics_error(entry.at, "InvalidOverride", "No master for RECURRENCE-ID") }
+        let master = state.events[n - 1]
+        let instance = if builtin_zone(master.zone) is .Some(zone) {
+            ics_override(entry, master, zone, mut work, mut report)?
+        } else {
+            ics_override(entry, master, parsed_zone(state, parsed, master.zone)?, mut work, mut report)?
+        }
+        let i = std.slice.partition_point<Override>(master.overrides) { row => row.recurrence_id < instance.recurrence_id }
+        put_catalog_row(mut state.events[n - 1].overrides, i, false, EXCEPTION_LIMIT, move instance)?
+    } else {
+        if existing { fail ics_error(entry.at, "DuplicateUid", "Dropped duplicate master event") }
+        if n >= EVENT_LIMIT { fail .LimitExceeded }
+        let id = entry.event.calendar_id
+        let i = calendar_index(state.calendars, id)
+        let create = i == state.calendars.len() || state.calendars[i].id != id
+        if create {
+            put_catalog_row(mut state.calendars, i, false, CALENDAR_LIMIT, Calendar { id: id.clone(), name: id.clone() })?
+        }
+        check_event_record(state, parsed, entry.event) catch {
+            error => {
+                if create { let _ = state.calendars.try_remove(i) }
+                fail error
+            }
+        }
+        state.events.push(entry.event)
+    }
+}
+
+priv fn ics_event_error(mut report: IcsReport, at: u64, move error: CalendarError) fails { CalendarError } {
+    if error is .LimitExceeded | .InvalidIcs { .. } { ics_recover(mut report, move error)? }
+    else { ics_recover(mut report, ics_error(at, "InvalidEvent", "Dropped VEVENT: ${edit_reason(error)}"))? }
+}
+
+pub fn import_ics(text: str, ctx: Context, partial: bool = false, calendar_id: str = "import",
+    move zones: Vec<ZoneRecord> = []) -> IcsImport fails { CalendarError } {
+    if !store_text(calendar_id, 128) { fail .InvalidRequest }
+    check_calendar_context(ctx)?
+    let report = IcsReport { partial }
+    let document = ics_document(text, mut report)?
+    let state = Snapshot {
+        calendars: [], ctx: ctx.clone(), engine: ENGINE, events: [], holiday_sets: [], schema: SCHEMA, tx: 0, zones
+    }
+    if !document.name.is_empty() { state.calendars.push(Calendar { id: calendar_id.clone(), name: document.name.clone() }) }
+    if state.zones.len() > ZONE_LIMIT { fail .LimitExceeded }
+    state.zones.sort_by { a, b => std.text.cmp(a.id, b.id) }
+    let registry = IcsRegistry {}
+    for i in 0..state.zones.len() {
+        if i > 0 && state.zones[i - 1].id == state.zones[i].id { fail .InvalidZone }
+        registry.parsed.push(open_zone_record(state.zones[i])?)
+    }
+    ics_register(mut state, mut registry, ctx.time_zone, 1)?
+    ics_read_zones(document.zones, mut state, mut registry, mut report)?
+    let floating = if document.floating.is_empty() { ctx.time_zone.clone() } else { document.floating.clone() }
+    let entries: Vec<IcsEntry> = []
+    for block in document.events {
+        let entry = ics_entry(block, calendar_id, floating, mut state, mut registry, mut report) catch {
+            error => {
+                ics_event_error(mut report, block.at, move error)?
+                continue
+            }
+        }
+        entries.push(move entry)
+    }
+    entries.sort_by { a, b =>
+        std.text.cmp(a.event.id, b.event.id).then(Ord.cmp(a.recurrence.is_some(), b.recurrence.is_some()))
+            .then(Ord.cmp(a.at, b.at))
+    }
+    let work = MAX_QUERY_WORK
+    for entry in move entries {
+        let at = entry.at
+        ics_add_entry(mut state, registry.parsed, move entry, mut work, mut report) catch {
+            error => ics_event_error(mut report, at, move error)?
+        }
+    }
+    validate(state)?
+    report.losses.sort_by { a, b =>
+        Ord.cmp(a.location.len(), b.location.len()).then(std.text.cmp(a.location, b.location))
+    }
+    IcsImport { snapshot: move state, losses: report.losses }
+}

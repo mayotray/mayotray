@@ -94,3 +94,30 @@ it("preserves decimal revisions and context, and rejects graph numbers that cann
   expect(restored.state).toEqual({ ...state, tx: "9007199254740994" });
   expect(graph.fork({ state: next.state }).state).toEqual({ ...next.state, tx: "0" });
 });
+
+it("keeps full package identifiers through edits, path queries and row round trips", () => {
+  const from = "pkg:maven/org.example/".padEnd(250, "a") + "@1.0.0";
+  const edge = "é".repeat(128);
+  const { state, diff } = apply(init(), addNode(from), addNode("target"), addEdge(edge, from, "target"));
+  expect(graph.fromRows(graph.toRows(state))).toEqual(state);
+  expect(diff.edges[0]?.id).toBe(edge);
+  expect(graph.shortestPath({ state, from, to: "target" })?.path).toEqual({ nodes: [from, "target"], edges: [edge] });
+  for (const edit of [addNode(from + "x"), addEdge(edge + "x", from, "target")]) {
+    expect(() => apply(state, edit)).toThrowError(expect.objectContaining({
+      code: "LimitExceeded", details: { reason: "identifierBytes", observed: 257, limit: 256 },
+    }));
+  }
+});
+
+it("reports the first complete path over budget and distinguishes requested depth", () => {
+  const nodes = Array.from({ length: 155 }, (_, i) => addNode(String(i)));
+  const edges = Array.from({ length: 154 }, (_, i) => addEdge(`e${i}`, String(i), String(i + 1)));
+  const { state } = apply(init(), ...nodes, ...edges);
+  const query = { state, nodeIds: ["0"] };
+  const limitError = (reason: string, observed: number, limit: number) =>
+    expect.objectContaining({ code: "LimitExceeded", details: { reason, observed, limit } });
+  expect(() => graph.blastRadius({ ...query, maxDepth: 1025 })).toThrowError(limitError("maxDepth", 1025, 1024));
+  expect(() => graph.blastRadius(query)).toThrowError(limitError("pathItems", 24024, 24000));
+  expect(() => graph.upstreamLineage({ state, nodeIds: ["153"] })).toThrowError(limitError("pathItems", 24022, 24000));
+  expect(graph.blastRadius({ ...query, maxDepth: 153 })).toHaveLength(153);
+});

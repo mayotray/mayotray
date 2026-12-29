@@ -10,8 +10,9 @@ priv fn unsigned(text: str) -> u64 fails { Refusal } {
     n
 }
 
-priv fn event_id(edit: Edit) -> view str {
+priv fn event_id(edit: Edit) -> view str fails { Refusal } {
     match edit {
+        .Checkpoint { .. } => fail .InvalidRequest
         .Receive { id, .. } | .Transfer { id, .. } | .Adjust { id, .. } |
         .Reserve { id, .. } | .Release { id, .. } | .Ship { id, .. } |
         .SetRecipe { id, .. } | .SetReorder { id, .. } => id
@@ -31,8 +32,9 @@ priv fn invalidate(mut effects: Effects, bin: Bin) {
 }
 
 priv fn stage(mut book: Book, edit: Edit, mut details: Details, mut effects: Effects) fails { Refusal } {
-    let _ = effects.inputs.insert("event/${event_id(edit)}")
+    let _ = effects.inputs.insert("event/${event_id(edit)?}")
     match edit {
+        .Checkpoint { .. } => fail .InvalidRequest
         .Receive { currency, expires_utc, id, location, quantity, serial, sku, unit_cost } => {
             let i = bin_index(mut book, sku, location)?
             receive(mut book, i, Lot {
@@ -102,12 +104,14 @@ priv fn open_state(state: Snapshot) -> Book fails { Refusal } {
     if state.events.len() > MAX_EVENTS { fail .LimitExceeded }
     let book = Book {}
     let details = Details {}
+    if state.opening is .Some(opening) { restore(mut book, opening)? }
+    if book.sealed + state.events.len() > std.u64.MAX - book.archived_events { fail .LimitExceeded }
     for i in 0..state.events.len() {
         let edit = state.events[i]
-        let id = event_id(edit)
+        let id = event_id(edit)?
         identify(id)?
         if book.ids.contains(id) { fail .IdMismatch }
-        book.ids.insert(id.to_owned(), i)
+        book.ids.insert(id.to_owned(), book.sealed + i)
         let ignored = Effects {}
         stage(mut book, edit, mut details, mut ignored)?
     }
@@ -120,7 +124,9 @@ pub fn validate(state: Snapshot) fails { Refusal } {
 
 pub fn fork(state: Snapshot) -> Snapshot fails { Refusal } {
     validate(state)?
-    Snapshot { engine: ENGINE, events: state.events.clone(), schema: SCHEMA, tx: "0" }
+    let next = state.clone()
+    next.tx = "0"
+    next
 }
 
 priv fn changes(keys: Set<str>) -> Vec<Change> {
@@ -133,35 +139,67 @@ priv fn changes(keys: Set<str>) -> Vec<Change> {
     list
 }
 
-pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>, mut details: Details) -> Mutation fails { Refusal } {
-    details = Details {}
-    if edits.len() > MAX_EDITS { fail .LimitExceeded }
+priv fn begin(state: Snapshot, base_tx: u64, mut details: Details) -> Book fails { Refusal } {
     let book = open_state(state)?
     if state.tx != "$base_tx" {
         details.head_tx = .Some(state.tx.clone())
         fail .Conflict
     }
     if base_tx == std.u64.MAX { fail .LimitExceeded }
-    let next = state.clone()
-    let effects = Effects {}
-    for i in 0..edits.len() {
-        details.edit_index = .Some(i)
-        let id = event_id(edits[i])
-        identify(id)?
-        if book.ids.lookup(id) is .Some(offset) {
-            if next.events[offset] != edits[i] { fail .IdMismatch }
-            continue
-        }
-        if next.events.len() >= MAX_EVENTS { fail .LimitExceeded }
-        stage(mut book, edits[i], mut details, mut effects)?
-        book.ids.insert(id.to_owned(), next.events.len())
-        next.events.push(edits[i].clone())
-    }
+    book
+}
+
+priv fn finish(move next: Snapshot, base_tx: u64, move effects: Effects) -> Mutation fails { Refusal } {
     next.tx = "${base_tx + 1}"
+    let empty: [u8; 0] = []
+    let size: u64 = 0
+    std.Json.to_json(next, mut empty, mut size)
+    if size > SNAPSHOT_LIMIT { fail .LimitExceeded }
     let diff = MutationDiff {
-        base_tx: state.tx.clone(), changed_inputs: changes(effects.inputs),
+        base_tx: "$base_tx", changed_inputs: changes(effects.inputs),
         recomputed_dependents: changes(effects.dependents), shipments: effects.shipments,
         tx: next.tx.clone(), v: mayotray.abi.VERSION
     }
     Mutation { diff, state: next }
+}
+
+pub fn checkpoint(state: Snapshot, base_tx: u64, mut details: Details, archive: Option<Archive> = .None) -> Mutation fails { Refusal } {
+    details = Details {}
+    let book = begin(state, base_tx, mut details)?
+    if state.events.is_empty() && (state.opening.is_none() || archive.is_none()) {
+        return finish(state.clone(), base_tx, Effects {})?
+    }
+    if !state.events.is_empty() { book.checkpoints += 1 }
+    let next = init()
+    next.opening = .Some(close_book(book, archive)?)
+    let effects = Effects {}
+    if next.opening != state.opening { let _ = effects.inputs.insert("opening") }
+    finish(move next, base_tx, move effects)?
+}
+
+pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>, mut details: Details) -> Mutation fails { Refusal } {
+    details = Details {}
+    if edits.len() > MAX_EDITS { fail .LimitExceeded }
+    if edits.len() == 1 && edits[0] is .Checkpoint { archive } {
+        return checkpoint(state, base_tx, mut details, archive)?
+    }
+    let book = begin(state, base_tx, mut details)?
+    let next = state.clone()
+    let effects = Effects {}
+    for i in 0..edits.len() {
+        details.edit_index = .Some(i)
+        let id = event_id(edits[i])?
+        identify(id)?
+        if book.ids.lookup(id) is .Some(offset) {
+            if offset < book.sealed || next.events[offset - book.sealed] != edits[i] { fail .IdMismatch }
+            continue
+        }
+        if next.events.len() >= MAX_EVENTS || book.ids.len() >= std.u64.MAX - book.archived_events {
+            fail .LimitExceeded
+        }
+        stage(mut book, edits[i], mut details, mut effects)?
+        book.ids.insert(id.to_owned(), book.sealed + next.events.len())
+        next.events.push(edits[i].clone())
+    }
+    finish(move next, base_tx, move effects)?
 }

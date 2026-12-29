@@ -167,10 +167,86 @@ const preview = calendar.dryRunProposal({ state: teamState, edits, startMs, endM
 - Limits: 31 days, 10,000 grid candidates, 64 participants, 64 rooms, up to 20 results (default three, non-overlapping unless `distinct: false`). At least one required person. A booking uses UTC even in repeated hours; it creates one busy event per person and chosen room (`meetingId:calendarId`), tentative for optional people. Existing IDs are refused.
 - `dryRunProposal` applies edits on a detached fork. `proposalDelta({ state, target, startMs, endMs })` lists added/resolved pairs and hard/soft counts; an overlap involving a tentative event is soft. Only the given window is inspected. The durable version below uses `branchAt` / `withEdits` instead of writing a fork. Proposing never reserves a room.
 
+### Import an iCalendar feed
+
+The optional browser-clean `@mayotray/calendar/ics` boundary converts UTF-8
+bytes to a **detached revision-zero snapshot**. It never merges a feed into
+live history. Use the existing Calendar kit and explicit `ctx` from above:
+
+```ts
+import { importIcs, exportIcs } from "@mayotray/calendar/ics";
+
+const feed = new TextEncoder().encode([
+  "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//example.org//Office closures//EN",
+  "BEGIN:VEVENT", "UID:closed-2027@example.org", "DTSTAMP:20270101T000000Z",
+  "DTSTART;VALUE=DATE:20270315", "DTEND;VALUE=DATE:20270317",
+  "SUMMARY:Office closed", "LOCATION:Main office", "END:VEVENT", "END:VCALENDAR", "",
+].join("\r\n"));
+const { snapshot, losses } = importIcs(calendar, { bytes: feed, ctx, calendarId: "office" });
+calendar.validate({ state: snapshot }); // { tx: "0" }
+console.log(snapshot.events[0].durationMs, losses); // "172800000", []
+const artifact = exportIcs(calendar, { state: snapshot });
+const roundTrip = importIcs(calendar, { bytes: artifact.bytes, ctx });
+```
+
+The guest parses exactly one `VCALENDAR` (version 2.0, Gregorian, absent
+method or `PUBLISH`), CRLF or LF lines, space/tab folding, escaped TEXT and
+quoted `TZID` parameters. `calendar.importIcs({ text, ctx, calendarId?, zones?,
+partial? })` accepts decoded text and returns the same `{ snapshot, losses }`.
+No caller clock, locale, or zone is inferred from the machine.
+
+- Each `VEVENT` requires a unique master `UID` (up to 128 UTF-8 bytes)
+  and a valid `DTSTART`. The default calendar ID is `import`;
+  `X-WR-CALNAME` names it, and `X-MAYOTRAY-CALENDAR` preserves an exported
+  event's calendar ID. `SUMMARY`, `DESCRIPTION` and `LOCATION` map to
+  `title`, `description` and `location` (512, 32,768 and 1,024 bytes).
+  `CATEGORIES`, `TRANSP`, confirmed/tentative/cancelled `STATUS`, and the
+  exported state, solar, gap and fold extensions are supported. A cancelled
+  master is retained but does not expand or assert state. Treat imported
+  assertions as untrusted data, not permission to take an action.
+- `VALUE=DATE` uses an exclusive `DTEND`, default one day. The native
+  `allDay` flag preserves date semantics on rule export. Expansion places
+  these days at UTC midnight, not the viewer's midnight. Timed events need
+  a positive `DURATION` or an exclusive `DTEND` in the start zone or UTC.
+  Civil days/weeks and elapsed hours/minutes/seconds are distinct across
+  DST. A recurring civil-day duration in a variable-offset zone is refused
+  rather than silently converted to fixed elapsed time.
+- UTC `Z`, `±HH:MM`, explicit `zones` (native `Zone[]`) and exact IANA
+  names are supported. Caller pins take precedence; otherwise a named zone
+  is materialized into the snapshot from the embedded public-domain IANA
+  [2026f](https://data.iana.org/time-zones/releases/tzdata2026f.tar.gz)
+  data, including backward links. `ctx.tzVersion` remains a caller label.
+  No external lookup or platform-specific alias matching occurs. A single
+  fixed `STANDARD` can define a custom ID. Other `VTIMEZONE` declarations
+  are checked against registered transition offsets and, for recurring
+  changes, paired annual month/weekday rules. Arbitrary transition programs
+  are not compiled. Unknown or conflicting zones never default to UTC.
+- The native RRULE subset below applies; date-only `UNTIL` is inclusive.
+  Repeated and comma-separated `RDATE`/`EXDATE` are sorted. Detached
+  `RECURRENCE-ID` moves or cancellations can precede their master. The
+  guest verifies original instance membership. Distinct override metadata,
+  `RANGE=THISANDFUTURE` and period-valued dates are not representable.
+  Export expresses cancellations as exclusions. `PRODID` and `DTSTAMP`
+  describe the exchange, not the native event; export regenerates them.
+
+Strict import refuses unsupported features or invalid records with
+`CalendarError("InvalidIcs")` and `details.loss`. Opt in to `partial: true`
+to review `{ code, location, detail }[]` before accepting anything.
+`/lines/7` means physical line 7, counting from one before unfolding.
+Partial mode drops unsupported properties (including `ATTENDEE`, `CREATED`
+and `LAST-MODIFIED`) or entire unsupported components such as `VALARM` and
+`VTODO`, skips invalid events or overrides, and reports each loss.
+It binds floating times to `X-WR-TIMEZONE` or `ctx.timeZone` with a loss;
+it does not invent a duration or downgrade a broken rule to a one-off.
+Invalid UTF-8, unmatched component boundaries, unsupported calendar scales
+or scheduling methods and exhausted budgets still refuse. Bounds: 2 MiB
+input and native snapshot each, 65,536 bytes per unfolded line, 131,072
+physical lines, depth 8, 8,192 event components including overrides,
+4,096 master events, 64 zones, 1,024 overrides per event and 8,192 losses.
+
 ### Export for rules or display
 
-The optional browser-clean `@mayotray/calendar/ics` boundary exports UTF-8
-iCalendar bytes. Use it with the existing Calendar kit:
+Use the same optional boundary to export iCalendar bytes:
 
 ```ts
 import { exportIcs } from "@mayotray/calendar/ics";
@@ -198,12 +274,12 @@ snapshot), and `detail`. The default refuses known losses with `LossyExport`;
 use `partial: true` only when that projection is acceptable. Malformed input,
 subsecond dates or durations that the export cannot represent, and limits
 (including a 366-day window) still refuse. This exports events, not a backup
-of calendar or holiday catalogs; there is no `.ics` import.
+of calendar or holiday catalogs.
 
 `calendar.exportIcs({ state, window? })` retains its string output and legacy
-policy for compatibility. `@mayotray/calendar/ics/tools.json` describes the
-optional boundary for hosts: resolve the native source, call the new
-`exportIcs`, store bytes separately, and page only the reported losses.
+policy for compatibility. `@mayotray/calendar/ics/tools.json` describes both
+directions for hosts: store bytes and snapshots separately and page only
+the reported losses.
 
 ## Durable revisions
 
@@ -230,6 +306,13 @@ console.log((await durable.snapshot()).revision.tx); // "1"
 Here `calendarBytes` and `ctx` are supplied as in the first example. `brainModule` is a separately loaded Brain-capable Wasm module, e.g. the compiled `@mayotray/brain/wasm/mayotray_brain.wasm`; the calendar guest does not contain Brain. `MemoryStorage` is for previews and tests. Supply a persistent `StorageAdapter` and application authorization for production. Reopening with the same adapter/doc restores state; reuse the original `requestId` **with the same intent** to retrieve the same canonical JSON receipt. `read`/`snapshot` and domain queries accept `at` for historical reads. `undo` and `revertTo` publish a new forward revision; `fork` starts a new document at revision `"0"`. `changesSince` shows tagged calendar, event, holiday-set, and zone changes.
 
 On a durable team calendar, `const { revision, proposals } = await team.proposeSlots(request)` pins the basis. Pass the chosen `edits`, `startMs`, `endMs`, `at: revision.tx` and explicit `ctx` to `team.dryRunProposal`. Inspect `delta` and `continuation`, then use the **same** edits and context with `team.apply({ requestId, baseTx: revision.tx, edits, ctx })` only once authorized. A stale base fails instead of silently rebasing. A preview is not a permission to commit.
+
+`await durable.importIcs({ text, at, calendarId, partial })` returns
+`{ revision, snapshot, losses }` using that revision's context and zone
+pins, without writing. After review, commit only approved native edits
+(`registerZone`, `createCalendar`, `upsertEvent`) with `baseTx: revision.tx`.
+Resolve UID collisions before applying; an upsert can replace an existing
+event. Do not put the original feed bytes in the journal.
 
 For strict history, pass `compileBuild(calendarBytes)` from `@mayotray/host` as the Wasm input to `createDurableCalendar`. Its options forward `requireBuild`, `archive`, and `resolveKit`. Use `durable.reexecute(slice, { start, end })` with trusted commit pins for replay without live writes.
 

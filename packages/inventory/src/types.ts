@@ -18,11 +18,32 @@ export type Edit = { id: string } & (
   | { action: "setReorder"; policy: Policy }
 );
 
+export type CheckpointOptions = { archive?: "eventIds" | "eventIdsAndSerials" };
+export type Command = Edit | ({ action: "checkpoint" } & CheckpointOptions);
+export type OpeningLot = Omit<Lot, "quantity" | "currency"> & {
+  sku: string;
+  balances: readonly { location: string; quantity: I64 }[];
+};
+export type Opening = {
+  archivedEventCount: string;
+  archivedSerialCount: string;
+  checkpointCount: string;
+  currencies: readonly { currency: string; sku: string }[];
+  eventCount: string;
+  eventIds: readonly string[];
+  lots: readonly OpeningLot[];
+  policies: readonly Policy[];
+  recipes: readonly { sku: string; components: readonly Component[] }[];
+  reservations: readonly (StockKey & { id: string; quantity: I64 })[];
+  retiredSerials: readonly string[];
+};
+
 export type Snapshot = {
   engine: "mayotray.inventory/1";
   schema: 1;
   tx: Tx;
   events: readonly Edit[];
+  opening?: Opening;
 };
 export type StateInput = { state: Snapshot };
 export type MutationInput = StateInput & { baseTx: Tx; ctx: Ctx };

@@ -1,0 +1,235 @@
+namespace mayotray.calendar
+
+pub const ICS_BYTE_LIMIT: u64 = 2097152
+pub const ICS_LOSS_LIMIT: u64 = 8192
+priv const ICS_LINE_LIMIT: u64 = 65536
+priv const ICS_PHYSICAL_LIMIT: u64 = 131072
+
+@derive(Eq, Show, std.Json)
+pub struct IcsLoss { pub code: str, pub detail: str, pub location: str }
+
+priv struct IcsReport { partial: bool, losses: Vec<IcsLoss> = [] }
+
+priv fn ics_error(at: u64, code: str, detail: str) -> CalendarError {
+    .InvalidIcs { loss: IcsLoss { code: code.clone(), detail: detail.clone(), location: "/lines/$at" } }
+}
+
+priv fn ics_recover(mut report: IcsReport, move error: CalendarError) fails { CalendarError } {
+    if !report.partial { fail error }
+    let .InvalidIcs { loss } = error else { fail error }
+    if report.losses.len() >= ICS_LOSS_LIMIT { fail .LimitExceeded }
+    report.losses.push(loss.clone())
+}
+
+@derive(Copy)
+priv struct IcsReader { pos: u64 = 0, line: u64 = 0 }
+priv struct IcsLine { at: u64, name: str, params: str = "", value: str = "" }
+priv struct IcsBlock { at: u64, fields: Vec<IcsLine> = [] }
+priv struct IcsDocument {
+    events: Vec<IcsBlock> = []
+    zones: Vec<IcsBlock> = []
+    name: str = ""
+    floating: str = ""
+}
+
+priv fn ics_unfold(text: str, mut reader: IcsReader) -> str fails { CalendarError } {
+    let out = ""
+    while reader.pos < text.len() {
+        reader.line += 1
+        if reader.line > ICS_PHYSICAL_LIMIT { fail .LimitExceeded }
+        let end = text.find_from("\n", reader.pos) ?? text.len()
+        let last = if end < text.len() && end > reader.pos && text.byte(end - 1) == '\r' { end - 1 } else { end }
+        if last - reader.pos + out.len() > ICS_LINE_LIMIT { fail .LimitExceeded }
+        out.push(text[reader.pos..last])
+        reader.pos = end + 1
+        if reader.pos >= text.len() || !(text.byte(reader.pos) is ' ' | '\t') { break }
+        if out.is_empty() { fail ics_error(reader.line + 1, "InvalidLine", "Orphan continuation") }
+        reader.pos += 1
+    }
+    out
+}
+
+priv fn ics_token(text: str) -> bool {
+    if text.is_empty() || text.len() > 64 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !tz_alpha(c) && !tz_digit(c) && c != '-' { return false }
+    }
+    true
+}
+
+priv fn ics_content(raw: str, at: u64) -> IcsLine fails { CalendarError } {
+    let quoted = false
+    let end = raw.len()
+    let sep = raw.len()
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c < 32 && c != '\t' || c == 127 { fail ics_error(at, "InvalidLine", "Control character") }
+        if sep != raw.len() { continue }
+        if c == '"' { quoted = !quoted }
+        if !quoted && c == ';' && end == raw.len() { end = i }
+        if !quoted && c == ':' { sep = i }
+    }
+    end = std.num.min(end, sep)
+    if sep == raw.len() || !ics_token(raw[0..end]) {
+        fail ics_error(at, "InvalidLine", "Expected property name and colon")
+    }
+    IcsLine {
+        at, name: std.text.ascii_upper_str(raw[0..end].clone()), params: raw[end..sep].clone(),
+        value: raw[sep + 1..raw.len()].clone()
+    }
+}
+
+priv fn ics_unescape(value: str, at: u64, list: bool = false) -> Vec<str> fails { CalendarError } {
+    let items: Vec<str> = []
+    let item = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < value.len() {
+        let c = value.byte(i)
+        if c == '\\' {
+            item.push(value[from..i])
+            i += 1
+            if i == value.len() { fail ics_error(at, "InvalidText", "Incomplete TEXT escape") }
+            match value.byte(i) {
+                'n' | 'N' => item.push("\n")
+                '\\' | ',' | ';' => item.push(value[i..i + 1])
+                _ => fail ics_error(at, "InvalidText", "Invalid TEXT escape")
+            }
+            from = i + 1
+        } else if list && c == ',' {
+            if items.len() >= 16 { fail .LimitExceeded }
+            item.push(value[from..i])
+            items.push(move item)
+            item = ""
+            from = i + 1
+        }
+        i += 1
+    }
+    item.push(value[from..value.len()])
+    items.push(move item)
+    items
+}
+
+priv fn ics_scalar(line: IcsLine) -> str fails { CalendarError } {
+    if !line.params.is_empty() && std.text.ascii_upper_str(line.params) != ";VALUE=TEXT" {
+        fail ics_error(line.at, "UnsupportedParameter", "Unsupported ${line.name} parameter")
+    }
+    let items = ics_unescape(line.value, line.at)?
+    items[0].clone()
+}
+
+priv fn ics_unknown(mut report: IcsReport, line: IcsLine) fails { CalendarError } {
+    ics_recover(mut report, ics_error(line.at, "UnsupportedProperty", "Dropped ${line.name}"))?
+}
+
+priv fn ics_document(text: str, mut report: IcsReport) -> IcsDocument fails { CalendarError } {
+    if text.len() > ICS_BYTE_LIMIT { fail .LimitExceeded }
+    let reader = IcsReader {}
+    if text.starts_with("\u{feff}") {
+        ics_recover(mut report, ics_error(1, "Utf8Bom", "Removed UTF-8 BOM"))?
+        reader.pos = 3
+    }
+    let stack: Vec<str> = []
+    let skip: u64 = 0
+    let document = IcsDocument {}
+    let block = IcsBlock { at: 1 }
+    let seen = Set.new<str>()
+    let ended = false
+    while reader.pos < text.len() {
+        let at = reader.line + 1
+        let raw = ics_unfold(text, mut reader)?
+        if raw.is_empty() { continue }
+        let line = ics_content(raw, at) catch {
+            error => {
+                if stack.len() != 2 || stack[1] != "VEVENT" { fail error }
+                block.fields.push(IcsLine { at, name: "" })
+                continue
+            }
+        }
+        let depth = stack.len()
+        if line.name == "BEGIN" || line.name == "END" {
+            if !line.params.is_empty() || !ics_token(line.value) {
+                fail ics_error(at, "InvalidComponent", "Malformed component boundary")
+            }
+            let kind = std.text.ascii_upper_str(line.value)
+            if line.name == "BEGIN" {
+                if depth >= 8 { fail .LimitExceeded }
+                if ended || (depth == 0) != (kind == "VCALENDAR") {
+                    fail ics_error(at, "InvalidComponent", "Expected one VCALENDAR")
+                }
+                if depth == 1 && (kind == "VEVENT" || kind == "VTIMEZONE") {
+                    block = IcsBlock { at }
+                } else if depth == 2 && stack[1] == "VTIMEZONE" && (kind == "STANDARD" || kind == "DAYLIGHT") {
+                    line.value = kind.clone()
+                    block.fields.push(move line)
+                } else if depth != 0 && skip == 0 {
+                    ics_recover(mut report, ics_error(at, "UnsupportedComponent", "Dropped $kind component"))?
+                    skip = depth + 1
+                }
+                stack.push(move kind)
+            } else {
+                if depth == 0 || stack[depth - 1] != kind {
+                    fail ics_error(at, "InvalidComponent", "Unmatched END:$kind")
+                }
+                if skip != 0 {
+                    if skip == depth { skip = 0 }
+                } else if depth == 1 {
+                    ended = true
+                } else if depth == 2 {
+                    if kind == "VEVENT" {
+                        if document.events.len() >= EVENT_LIMIT * 2 { fail .LimitExceeded }
+                        document.events.push(move block)
+                    } else {
+                        if document.zones.len() >= ZONE_LIMIT { fail .LimitExceeded }
+                        document.zones.push(move block)
+                    }
+                    block = IcsBlock { at }
+                } else {
+                    block.fields.push(move line)
+                }
+                let _ = stack.pop() catch { _ => fail .InvalidRequest }
+            }
+        } else if depth == 0 {
+            fail ics_error(at, "InvalidComponent", "Property outside VCALENDAR")
+        } else if depth == 1 {
+            if !(line.name is "VERSION" | "PRODID" | "METHOD" | "CALSCALE" | "X-WR-CALNAME" | "X-WR-TIMEZONE") {
+                ics_unknown(mut report, line)?
+                continue
+            }
+            if !seen.insert(line.name.clone()) {
+                if line.name == "X-WR-CALNAME" {
+                    ics_recover(mut report, ics_error(at, "InvalidComponent", "Dropped duplicate X-WR-CALNAME"))?
+                    continue
+                }
+                fail ics_error(at, "InvalidComponent", "Duplicate ${line.name}")
+            }
+            let value = if line.name == "X-WR-CALNAME" {
+                ics_plain(line, "TEXT") catch { error => ics_recover(mut report, move error)? }
+                ics_unescape(line.value, at)?[0].clone()
+            } else { ics_scalar(line)? }
+            let upper = std.text.ascii_upper_str(value)
+            match line.name {
+                "VERSION" => if value != "2.0" { fail ics_error(at, "InvalidComponent", "Expected VERSION:2.0") }
+                "CALSCALE" => if upper != "GREGORIAN" { fail ics_error(at, "InvalidComponent", "Unsupported CALSCALE") }
+                "METHOD" => if upper != "PUBLISH" { fail ics_error(at, "InvalidComponent", "Unsupported scheduling METHOD") }
+                "X-WR-CALNAME" => {
+                    if !store_text(value, 512) { fail ics_error(at, "InvalidText", "Invalid calendar name") }
+                    document.name = move value
+                }
+                "X-WR-TIMEZONE" => {
+                    if !store_text(value, 128) { fail ics_error(at, "InvalidZone", "Invalid calendar timezone") }
+                    document.floating = move value
+                }
+                _ => if value.is_empty() { fail ics_error(at, "InvalidText", "Empty PRODID") }
+            }
+        } else if skip == 0 {
+            block.fields.push(move line)
+        }
+    }
+    if !ended { fail ics_error(reader.line + 1, "InvalidComponent", "Missing END:VCALENDAR") }
+    if !seen.contains("VERSION") {
+        ics_recover(mut report, ics_error(1, "InvalidComponent", "Missing VERSION; read as iCalendar 2.0"))?
+    }
+    document
+}

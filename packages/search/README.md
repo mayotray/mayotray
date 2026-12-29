@@ -57,7 +57,35 @@ The browser/worker root has no filesystem or network calls. Serve `@mayotray/sea
 - `limit` and `offset` default to `20` and `0`. `total` and facet counts reflect the matched, filtered set **before** paging. Facets sort by UTF-8 name, with an empty list when a requested name has no buckets. Buckets sort by tag (`string`, `keyword`, `i64`, `bool`) and then by UTF-8 text, signed integer, or `false`/`true`, respectively.
 - Highlights refer to the original text, in title/body/tags order and token order within each field. Exact matches highlight the whole token; prefix matches highlight the longest matching source prefix. `byteStart`/`byteEnd` are UTF-8 offsets; `charStart`/`charEnd` count Unicode scalars. Both are half-open. Use `Array.from(fieldText).slice(charStart, charEnd).join("")` to extract a scalar span in JavaScript; do not pass scalar offsets to `String.prototype.slice` or insert raw text as HTML.
 - The canonical `mayotray.search/1` snapshot has schema 1, a decimal-string transaction, a normalized and sorted config stop list, and documents/facets in strict UTF-8 key order. The mutation diff emits `mayotray.search` selectors `config` and `document/<id>` for changed inputs. Keep the snapshot returned by the engine, rather than serializing a custom index or reimplementing its ranking in JavaScript.
-- Stateless refusals surface as `SearchError`; `Conflict` includes `details.headTx`. An invalid engine reply is an `EngineError`. Durable calls can also fail for host authorization, history, or storage reasons.
+- Stateless refusals surface as `SearchError`; `Conflict` includes `details.headTx`. `LimitExceeded` identifies the binding budget in `details`, for example `{ reason: "sourceBytes", observed: 1572865, limit: 1572864 }`. Streaming checks report the first disallowed count. The SDK also accepts older engines' empty limit details. An invalid engine reply is an `EngineError`. Durable calls can also fail for host authorization, history, or storage reasons.
+
+### Page highlights and extract a bounded snippet
+
+`highlightOffset` skips matches **within each hit**, starting at zero. `maxHighlightsPerDoc` defaults to 32; `maxHighlights` defaults to 1,024 across the returned hit page. Hits consume the page budget in rank order. Exhaustion leaves later hits in place with empty highlight lists. Either cap can be zero to request scores and counts alone. These controls do not affect matching, scoring, `total`, or facets.
+
+`hit.highlightsOmitted` counts matching spans outside the returned window, including the skipped prefix; `result.highlightsOmitted` sums that count over the returned hits only. The fields are absent when zero, so complete results retain their original v1 shape. Setting both caps to 16,384 reproduces the previous full spans for pages that fit the old limit.
+
+To fetch more matches for a specific hit, keep the same snapshot and query, set `offset` to its zero-based rank and `limit` to 1, then advance `highlightOffset` by the number of spans received. For durable queries, pin `at` to the first result's `tx`. For example, using the snapshot above:
+
+```ts
+const spec = { text: "mar", mode: "prefix", offset: 0, limit: 1, maxHighlightsPerDoc: 8 } as const;
+let highlightOffset = 0;
+for (;;) {
+  const [hit] = search.query({ state, query: { ...spec, highlightOffset } }).hits;
+  if (!hit?.highlights.length) break;
+  const doc = state.search_documents.find(item => item.id === hit.id)!;
+  for (const span of hit.highlights) {
+    const start = Math.max(0, span.charStart - 20);
+    const snippet = Array.from(doc[span.field]).slice(start, start + 80).join("");
+    console.log(snippet);
+  }
+  const count = hit.highlights.length + (hit.highlightsOmitted ?? 0);
+  highlightOffset += hit.highlights.length;
+  if (highlightOffset >= count) break;
+}
+```
+
+The engine returns offsets, not duplicate source text. The example limits each plain-text snippet to 80 Unicode scalars.
 
 ### Ranking and limits (schema 1)
 
@@ -72,13 +100,14 @@ contribution = floor(idfMicro × 22 × tf × sumLen / (10 × tf × sumLen + 3 ×
 
 | Input or output | Limit |
 | --- | --- |
-| Snapshot and edits | 4,096 documents or edits; 1 MiB aggregate raw document bytes, 3 MiB encoded snapshot |
+| Snapshot and edits | 4,096 documents or edits; 1.5 MiB aggregate raw document bytes, 3 MiB encoded snapshot |
 | Document and facets | 8,192 bytes across document ID, text and facet names/values; 128 bytes for an ID or facet name (no ASCII controls); 512 bytes for a textual facet value; 16 facets per document, 32,768 per snapshot |
 | Query | 1,024 bytes and 16 lexical tokens; 16 distinct requested facet names; 8 nested filter levels, 64 filter nodes, and 64 values in `in` |
 | Config | 128 stop words, up to 128 bytes each, normalized and deduplicated |
-| Results | `limit` from 0 to 100; at most 16,384 returned highlights |
+| Results | `limit` from 0 to 100; `offset` and `highlightOffset` are unsigned 32-bit integers; `maxHighlightsPerDoc` and `maxHighlights` each accept 0 to 16,384 |
+| ABI | 8 MiB per frame, 500,000 input JSON nodes, depth 32 |
 
-Text limits count UTF-8 bytes. The durable host can impose additional limits.
+Text limits count UTF-8 bytes. Source bytes include IDs, title/body/tags, facet names and raw facet values (decimal text for `i64`, one byte for `bool`). Escaping and metadata count toward `snapshotBytes`, not `sourceBytes`; either can bind first. The durable host can impose additional limits.
 
 ## Durable history and source projections
 
@@ -93,7 +122,7 @@ The host stores metadata, configuration, and one row per document. It does not s
 `@mayotray/search/tools.json` is a data-only JSON export. Reading it does not load the SDK, Wasm, or any runtime dependency. The host resolves and authorizes a snapshot or history selector before calling the existing SDK. The descriptor names are not SDK methods.
 
 - `inspect` reads index counts and bounded document summaries from the snapshot. `audit` calls `search.validate` and checks optional supplied queries with `search.query` at a native hit limit of zero. A valid query with zero matches is not a finding.
-- `query` and `trace` use top-level `skip` and `limit`. For windows larger than the native 100-hit ceiling, issue successive `search.query` calls against the same snapshot. The `query` report keeps native hits and facet buckets and applies the same `skip`/`limit` separately to each facet's bucket list. A `trace` result of `notInWindow` makes no claim about other pages or per-term score attribution.
+- `query` and `trace` use top-level `skip` and `limit`. For windows larger than the native 100-hit ceiling, issue successive `search.query` calls against the same snapshot. `maxHighlights` applies per native call; sum `highlightsOmitted` across those calls for the report. The `query` report keeps native hits and facet buckets and applies the same `skip`/`limit` separately to each facet's bucket list. A `trace` result of `notInWindow` makes no claim about other pages or per-term score attribution.
 - `impact` compares the supplied queries before and after a detached `search.apply` of the selected configuration or document edit. Native query `limit`/`offset` select the hit window for each comparison; the outer `limit`/`skip` page the change rows. Hit ranks are zero-based, and a null hit means not present in that window. Facet changes count the full matched set for each supplied query.
 - `preview` calls `search.apply` with the source snapshot's `tx` as `baseTx` and the supplied context. It returns the full native `MutationDiff` and the same audit projection on the proposed state without persisting anything.
 

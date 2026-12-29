@@ -44,7 +44,7 @@ function refusal(code: string, details: Record<string, unknown>): PlanError {
   }
   if (code === "CycleDetected") {
     check(fields(details, ["witness"]) && Array.isArray(details.witness) && details.witness.length >= 2 &&
-      details.witness.length <= 513 && details.witness.every(id) && details.witness[0] === details.witness.at(-1));
+      details.witness.length <= 1025 && details.witness.every(id) && details.witness[0] === details.witness.at(-1));
     return new PlanError(code, { witness: details.witness });
   }
   const simple = simpleRefusals.find(candidate => candidate === code);

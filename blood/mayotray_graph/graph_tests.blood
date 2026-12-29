@@ -108,3 +108,15 @@ test "wire preflight rejects duplicates, unknown fields, and lone surrogates" {
     assert dispatch(r#"{"op":"info","v":1,"extra":0}"#) == invalid
     assert dispatch(r#"{"op":"info","v":2}"#) == r#"{"code":"UnsupportedVersion","details":{},"ok":false,"v":1}"#
 }
+
+test "graph IDs use UTF-8 byte limits without widening kinds and keys" {
+    let ctx = context()
+    let id = std.text.repeat("é", 128)
+    let mutation = apply(init(ctx)?, 0, ctx, [add_node(id), add_node("b"), add_edge(id, id, "b")])?
+    let .Some(path) = shortest_path(mutation.state, id, "b")? else { assert false; return }
+    assert path.path.nodes[0] == id && path.path.edges[0] == id
+    assert (try apply(mutation.state, 1, ctx, [add_node("${id}x")])) is
+        .Err(.LimitExceeded { reason: "identifierBytes", observed: 257, limit: 256 })
+    assert (try apply(mutation.state, 1, ctx, [add_node("c", id)])) is
+        .Err(.LimitExceeded { reason: "identifierBytes", observed: 256, limit: 96 })
+}

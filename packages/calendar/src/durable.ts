@@ -8,7 +8,7 @@ import type { ProposeSlotsQuery } from "./proposals.js";
 import { compareId } from "./rows.js";
 import type {
   BusinessDaysQuery, Calendar, CalendarEvent, Change, CompletionQuery, ConflictQuery, Edit, ExportIcsQuery,
-  FreeBusyQuery, HolidaySet, Interval, MutationDiff, Snapshot, SolarTimesQuery, TraceQuery, Tx, WasmSource, Zone,
+  FreeBusyQuery, HolidaySet, ImportIcsQuery, Interval, MutationDiff, Snapshot, SolarTimesQuery, TraceQuery, Tx, WasmSource, Zone,
 } from "./types.js";
 
 export type CalendarJournalChange =
@@ -138,6 +138,10 @@ function openDurableCalendar(wasm: WasmSource, options: DurableKitOptions) {
     },
     async exportIcs({ at, ...query }: At<ExportIcsQuery> = {}) {
       return kit.exportIcs({ ...query, state: (await readAt(at)).state });
+    },
+    async importIcs({ at, ...query }: At<Omit<ImportIcsQuery, "ctx" | "zones">>) {
+      const { state, revision } = await readAt(at);
+      return { ...kit.importIcs({ ...query, ctx: state.ctx, zones: state.zones }), revision };
     },
     async proposeSlots({ at, ...query }: At<ProposeSlotsQuery>) {
       const { revision, state } = await readAt(at);

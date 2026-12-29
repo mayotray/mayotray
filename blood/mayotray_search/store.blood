@@ -19,7 +19,7 @@ priv fn signed(text: str) -> i64 fails { Refusal } {
 
 priv fn check_key(text: str) fails { Refusal } {
     if text.is_empty() { fail .InvalidRequest }
-    if text.len() > 128 { fail .LimitExceeded }
+    check_limit("keyBytes", text.len(), 128)?
     for i in 0..text.len() {
         let byte = text.byte(i)
         if byte < 32 || byte == 127 { fail .InvalidRequest }
@@ -33,7 +33,7 @@ priv fn check_weights(weights: Weights) fails { Refusal } {
 
 priv fn normalized_config(config: Config) -> Config fails { Refusal } {
     check_weights(config.weights)?
-    if config.stop_words.len() > MAX_STOP_WORDS { fail .LimitExceeded }
+    check_limit("stopWords", config.stop_words.len(), MAX_STOP_WORDS)?
     let stop_words: Vec<str> = []
     for word in config.stop_words { stop_words.push(normalize_stop_word(word)?) }
     stop_words.sort()
@@ -51,7 +51,7 @@ priv fn normalized_config(config: Config) -> Config fails { Refusal } {
 priv fn check_value(facet: FacetValue) -> u64 fails { Refusal } {
     match facet {
         .String { value } | .Keyword { value } => {
-            if value.len() > 512 { fail .LimitExceeded }
+            check_limit("facetValueBytes", value.len(), 512)?
             value.len()
         }
         .I64 { value } => {
@@ -66,7 +66,7 @@ priv fn compare_facets(left: Facet, right: Facet) -> Ordering { std.text.cmp(lef
 
 priv fn check_document(document: Document) -> u64 fails { Refusal } {
     check_key(document.id)?
-    if document.facets.len() > MAX_FACETS { fail .LimitExceeded }
+    check_limit("facets", document.facets.len(), MAX_FACETS)?
     let bytes = document.id.len() + document.title.len() + document.body.len() + document.tags.len()
     let previous = ""
     for facet in document.facets {
@@ -75,8 +75,15 @@ priv fn check_document(document: Document) -> u64 fails { Refusal } {
         previous = facet.name.clone()
         bytes += facet.name.len() + check_value(facet.value)?
     }
-    if bytes > MAX_DOCUMENT_BYTES { fail .LimitExceeded }
+    check_limit("documentBytes", bytes, MAX_DOCUMENT_BYTES)?
     bytes
+}
+
+priv fn check_snapshot_size(state: Snapshot) fails { Refusal } {
+    let empty: [u8; 0] = []
+    let size: u64 = 0
+    std.Json.to_json(state, mut empty, mut size)
+    check_limit("snapshotBytes", size, MAX_SNAPSHOT_BYTES)?
 }
 
 pub fn validate(state: Snapshot) -> u64 fails { Refusal } {
@@ -84,18 +91,19 @@ pub fn validate(state: Snapshot) -> u64 fails { Refusal } {
     if state.schema != SCHEMA { fail .UnsupportedVersion }
     let tx = unsigned(state.tx)?
     if state.search_config != normalized_config(state.search_config)? { fail .InvalidRequest }
-    if state.search_documents.len() > MAX_DOCUMENTS { fail .LimitExceeded }
+    check_limit("documents", state.search_documents.len(), MAX_DOCUMENTS)?
     let previous = ""
     let total: u64 = 0
     let entries: u64 = 0
     for document in state.search_documents {
         total += check_document(document)?
         entries += document.facets.len()
-        if total > MAX_SOURCE_BYTES || entries > MAX_FACET_ENTRIES { fail .LimitExceeded }
         if !(std.text.cmp(previous, document.id) is .Less) { fail .InvalidRequest }
         previous = document.id.clone()
     }
-    if std.json.encode(state).len() > MAX_SNAPSHOT_BYTES { fail .LimitExceeded }
+    check_limit("sourceBytes", total, MAX_SOURCE_BYTES)?
+    check_limit("facetEntries", entries, MAX_FACET_ENTRIES)?
+    check_snapshot_size(state)?
     tx
 }
 
@@ -152,13 +160,13 @@ priv fn difference(before: Snapshot, after: Snapshot) -> MutationDiff {
 
 priv fn next_revision(state: Snapshot, base_tx: u64) -> str fails { Refusal } {
     if validate(state)? != base_tx { fail .Conflict { head_tx: state.tx.clone() } }
-    if base_tx == std.u64.MAX { fail .LimitExceeded }
+    if base_tx == std.u64.MAX { fail .LimitExceeded { reason: "txIncrement", observed: 1, limit: 0 } }
     "${base_tx + 1}"
 }
 
 pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Mutation fails { Refusal } {
     let tx = next_revision(state, base_tx)?
-    if edits.len() > MAX_EDITS { fail .LimitExceeded }
+    check_limit("edits", edits.len(), MAX_EDITS)?
     let next = state.clone()
     for edit in edits {
         match edit {
@@ -170,7 +178,7 @@ pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Mutation fails 
                 if at < next.search_documents.len() && next.search_documents[at].id == normalized.id {
                     next.search_documents[at] = move normalized
                 } else {
-                    if next.search_documents.len() == MAX_DOCUMENTS { fail .LimitExceeded }
+                    check_limit("documents", next.search_documents.len() + 1, MAX_DOCUMENTS)?
                     next.search_documents.insert(at, move normalized) catch { _ => fail .InvalidRequest }
                 }
             }
@@ -194,5 +202,6 @@ pub fn transition(state: Snapshot, base_tx: u64, target: Snapshot) -> Mutation f
     let _ = validate(target)?
     let next = target.clone()
     next.tx = move tx
+    if next.tx.len() > target.tx.len() { check_snapshot_size(next)? }
     Mutation { diff: difference(state, next), state: next }
 }

@@ -1,6 +1,6 @@
 import type {
   Availability, Calendar, CalendarEvent, Change, CivilDate, EventConflict, HolidaySet,
-  InstanceTrace, Interval, LocalDateTime, MutationDiff, Occurrence, Snapshot, SolarTime, StateAssertion, Zone,
+  IcsImportLoss, InstanceTrace, Interval, LocalDateTime, MutationDiff, Occurrence, Snapshot, SolarTime, StateAssertion, Zone,
 } from "./types.js";
 import type { Ctx } from "@mayotray/host";
 
@@ -90,7 +90,12 @@ export function calendar(value: unknown): value is Calendar {
 
 export function event(value: unknown): value is CalendarEvent {
   return optionalFields(value, ["id", "calendarId", "start", "zone", "durationMs", "busy", "policy", "rrule",
-    "rdates", "exdates", "overrides"], ["title", "categories", "tentative", "state", "solar", "gap"]) &&
+    "rdates", "exdates", "overrides"], ["title", "categories", "tentative", "state", "solar", "gap",
+    "allDay", "cancelled", "description", "location"]) &&
+    (value.allDay === undefined || typeof value.allDay === "boolean") &&
+    (value.cancelled === undefined || typeof value.cancelled === "boolean") &&
+    (value.description === undefined || string(value.description)) &&
+    (value.location === undefined || string(value.location)) &&
     (value.title === undefined || string(value.title)) && (value.categories === undefined || list(value.categories, string)) &&
     (value.tentative === undefined || typeof value.tentative === "boolean") &&
     (value.state === undefined || stateAssertion(value.state)) && (value.solar === undefined || solar(value.solar)) &&
@@ -100,6 +105,17 @@ export function event(value: unknown): value is CalendarEvent {
     (value.policy === "first" || value.policy === "second" || value.policy === "reject") &&
     (value.rrule === null || string(value.rrule)) && list(value.rdates, localDateTime) &&
     list(value.exdates, localDateTime) && Array.isArray(value.overrides) && value.overrides.every(override);
+}
+
+const importCodes: Record<IcsImportLoss["code"], true> = {
+  InvalidComponent: true, InvalidDate: true, InvalidDuration: true, InvalidEvent: true, InvalidLine: true,
+  InvalidOverride: true, InvalidRule: true, InvalidText: true, InvalidZone: true, DuplicateUid: true,
+  FloatingTime: true, OverrideMetadata: true, UnsupportedComponent: true, UnsupportedParameter: true,
+  UnsupportedProperty: true, Utf8Bom: true, ZoneMismatch: true,
+};
+export function icsImportLoss(value: unknown): value is IcsImportLoss {
+  return fields(value, "code", "detail", "location") && string(value.code) && Object.hasOwn(importCodes, value.code) &&
+    string(value.detail) && value.detail.length > 0 && string(value.location) && /^\/lines\/[1-9][0-9]*$/.test(value.location);
 }
 
 export function holidaySet(value: unknown): value is HolidaySet {

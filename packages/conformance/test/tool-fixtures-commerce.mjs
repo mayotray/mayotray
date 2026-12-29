@@ -63,8 +63,8 @@ const stockRows = ({ lots, reservations }) => [
 ];
 
 function journal(state) {
-  const lotSku = new Map();
-  const orders = new Map();
+  const lotSku = new Map(state.opening?.lots.map(({ lotId, sku }) => [lotId, sku]));
+  const orders = new Map(state.opening?.reservations.map(hold => [hold.id, keyOf(hold)]));
   return state.events.map(event => {
     let bins;
     switch (event.action) {
@@ -99,8 +99,15 @@ function journal(state) {
   });
 }
 
-const stockKeys = state => [...new Map(journal(state).flatMap(({ bins }) =>
-  bins.map(key => [`${key.sku}/${key.location}`, key]))).values()];
+function stockKeys(state) {
+  const opening = state.opening;
+  const keys = opening ? [
+    ...opening.lots.flatMap(({ sku, balances }) => balances.map(({ location }) => ({ sku, location }))),
+    ...opening.reservations.map(keyOf), ...opening.policies.map(keyOf),
+  ] : [];
+  keys.push(...journal(state).flatMap(({ bins }) => bins));
+  return [...new Map(keys.map(key => [`${key.sku}/${key.location}`, key])).values()];
+}
 
 function inventoryAudit(client, state, request) {
   const findings = [];
@@ -240,11 +247,18 @@ export const fixtures = {
       beforeMaxBuildable: before.maxBuildable, afterMaxBuildable: after.maxBuildable,
     }) };
   }),
-  "mayotray.inventory.preview": first(inventory, ({ client, state, kit, edits }) => {
-    const request = input(state, { ctx, edits, builds: [{ key: kit, units: "4" }] });
-    const { state: next, diff } = apply(client, state, request.edits, request.ctx);
-    return { input: request, output: { tx: next.tx, diff, audit: inventoryAudit(client, next, request) } };
-  }),
+  "mayotray.inventory.preview": async () => {
+    const { client, state, kit, edits } = await inventory();
+    const opening = client.checkpoint({ state, baseTx: state.tx, ctx }).state;
+    return [[state, edits], [state, [{ action: "checkpoint" }]], [opening, [
+      { action: "release", id: "release-1", reservationId: "order-1", quantity: "1" },
+      { action: "transfer", id: "transfer-2", lotId: "pin-lot", from: "overflow", to: kit.location, quantity: "1" },
+    ]]].map(([before, changes]) => {
+      const request = input(before, { ctx, edits: changes, builds: [{ key: kit, units: "4" }] });
+      const { state: next, diff } = apply(client, before, request.edits, request.ctx);
+      return { input: request, output: { tx: next.tx, diff, audit: inventoryAudit(client, next, request) } };
+    });
+  },
   "mayotray.inventory.stock": first(inventory, ({ client, state, bin: key }) => {
     const request = input(state, { key });
     const stock = client.stock({ state, ...key });

@@ -1,5 +1,7 @@
 namespace mayotray.csv
 
+pub const MAX_TABLE_CELLS: u64 = 64000
+
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 pub struct Column {
@@ -8,9 +10,61 @@ pub struct Column {
     pub scale: u32 = 0
 }
 
+@derive(std.Json)
+priv struct HeaderMapping { collision: bool, column: u64, normalized: str, original: str }
+
+priv fn header_base(original: str, column: u64) -> str fails { Error } {
+    let bytes = std.bytes.Bytes.new()
+    let separator = false
+    for i in 0..original.len() {
+        let c = original.byte(i)
+        if !std.text.is_ascii_alnum(c) {
+            separator = !bytes.is_empty()
+            continue
+        }
+        if bytes.len() + (if separator { 2 } else { 1 }) > mayotray.table.ID_LIMIT { break }
+        if separator { bytes.push_byte('_') }
+        bytes.push_byte(std.text.ascii_lower(c))
+        separator = false
+    }
+    if bytes.is_empty() { return "column_$column" }
+    bytes.to_str() ?? fail invalid("InvalidUtf8")
+}
+
+priv fn normalize_headers(mut names: Vec<str>) -> Vec<HeaderMapping> fails { Error } {
+    let mappings: Vec<HeaderMapping> = []
+    let used = Set.new<str>()
+    for i in 0..names.len() {
+        let base = header_base(names[i], i + 1)?
+        let name = base.clone()
+        let n: u64 = 1
+        while used.contains(name) {
+            n += 1
+            let suffix = "_$n"
+            let end = std.num.min(base.len(), mayotray.table.ID_LIMIT - suffix.len())
+            name = "${base[0..end]}$suffix"
+        }
+        let _ = used.insert(name.clone())
+        mappings.push(HeaderMapping { column: i + 1, original: names[i].clone(), normalized: name.clone(), collision: n > 1 })
+        names[i] = move name
+    }
+    mappings
+}
+
+priv fn bad_header(name: str, column: u64) -> Error {
+    Error {
+        code: "InvalidHeader", location: "/rows/1/$column",
+        detail: "Header ${std.json.encode(name)} at column $column must match [A-Za-z0-9_-]{1,64}"
+    }
+}
+
+priv fn snapshot_limit() -> Error {
+    Error { code: "LimitExceeded", location: "/snapshot", detail: "Table snapshot exceeds ${mayotray.table.SNAPSHOT_LIMIT} bytes" }
+}
+
 priv fn table_shape(height: u64, width: u64, columns: Vec<Column>) fails { Error } {
     if height == 0 || width == 0 { fail invalid("EmptyTable") }
-    if height > MAX_ROWS || width > MAX_COLS || width * height > MAX_CELLS {
+    if height > MAX_ROWS || width > MAX_COLS || width * height > MAX_TABLE_CELLS {
         fail invalid("LimitExceeded")
     }
     if !columns.is_empty() && columns.len() != width { fail invalid("InvalidColumns") }
@@ -32,7 +86,9 @@ priv fn table_column_type(column: Column) -> mayotray.table.ColumnType fails { E
 priv fn table_column_order(columns: Vec<Column>) -> Vec<u64> fails { Error } {
     let order: Vec<u64> = []
     for i in 0..columns.len() {
-        if columns[i].name.is_empty() || columns[i].name.len() > 64 { fail invalid("InvalidColumns") }
+        if !mayotray.table.valid_id(columns[i].name) {
+            fail Error { code: "InvalidColumns", location: "/columns/${i + 1}", detail: "Invalid column ${std.json.encode(columns[i].name)} at column ${i + 1}" }
+        }
         order.push(i)
     }
     order.sort_by { a, b => std.text.cmp(columns[a].name, columns[b].name) }
@@ -40,11 +96,6 @@ priv fn table_column_order(columns: Vec<Column>) -> Vec<u64> fails { Error } {
         if columns[order[i - 1]].name == columns[order[i]].name { fail invalid("InvalidColumns") }
     }
     order
-}
-
-priv fn table_row_id(n: u64) -> str {
-    let digits = "$n"
-    "r${std.text.repeat("0", 5 - digits.len())}$digits"
 }
 
 priv fn table_value(column: Column, value: str, row: u64, col: u64) -> mayotray.table.CellValue fails { Error } {
@@ -87,7 +138,7 @@ priv fn import_table(rows: Vec<Vec<str>>, ctx: str, table_name: str, header: boo
             let name = if header { rows[0][i].clone() } else { "C${i + 1}" }
             fields.push(Column { name, kind: "text" })
         } else if header && rows[0][i] != columns[i].name {
-            fail Error { code: "InvalidColumns", location: "R1C${i + 1}", detail: "Header does not match schema" }
+            fail Error { code: "InvalidColumns", location: "R1C${i + 1}", detail: "Header ${std.json.encode(rows[0][i])} at column ${i + 1} does not match schema" }
         }
     }
     let order = table_column_order(fields)?
@@ -99,12 +150,13 @@ priv fn import_table(rows: Vec<Vec<str>>, ctx: str, table_name: str, header: boo
     let remaining = mayotray.table.SNAPSHOT_LIMIT
     for r in start..rows.len() {
         if rows[r].len() != fields.len() { fail invalid("RaggedRow") }
-        let row = mayotray.table.Row { id: table_row_id(r - start + 1), cells: [] }
+        let row = mayotray.table.Row { id: mayotray.table.generated_row_id(r - start + 1), cells: [] }
         for i in order {
             let value = rows[r][i]
             if value.is_empty() { continue }
             let cost = fields[i].name.len() + value.len()
-            if value.len() > MAX_FIELD || cost > remaining { fail invalid("LimitExceeded") }
+            if value.len() > MAX_FIELD { fail invalid("LimitExceeded") }
+            if cost > remaining { fail snapshot_limit() }
             remaining -= cost
             row.cells.push(mayotray.table.Cell {
                 column: fields[i].name.clone(), value: table_value(fields[i], value, r + 1, i + 1)?
@@ -114,7 +166,7 @@ priv fn import_table(rows: Vec<Vec<str>>, ctx: str, table_name: str, header: boo
     }
     state.tables.push(move table)
     mayotray.table.encode_snapshot(state) catch {
-        mayotray.table.Refusal.LimitExceeded { .. } => fail invalid("LimitExceeded")
+        mayotray.table.Refusal.LimitExceeded { .. } => fail snapshot_limit()
         _ => fail invalid("InvalidTable")
     }
 }
@@ -220,7 +272,7 @@ priv fn export_table(snapshot: str, table_name: str, header: bool, columns: Vec<
     let custom_ids = false
     for r in 0..table.rows.len() {
         let row = table.rows[r]
-        if !custom_ids && row.id != table_row_id(r + 1) {
+        if !custom_ids && row.id != mayotray.table.generated_row_id(r + 1) {
             disclose(mut result.losses, partial, "RowIdentity", table.name, "Custom row IDs omitted")?
             custom_ids = true
         }

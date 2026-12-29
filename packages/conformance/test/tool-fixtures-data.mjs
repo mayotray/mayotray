@@ -278,7 +278,15 @@ export const fixtures = {
       { op: "defineView", table: tableName, view: { name: "paid", filter: ["eq", "paid", ["bool", true]] } },
     ] };
     const mutation = sdk.apply({ state, baseTx: state.tx, ctx: input.ctx, edits: input.edits });
-    return [tuple(input, { diff: mutation.diff, audit: validateAudit(sdk, HostError, mutation.state, input) })];
+    const chunk = { ...options(state), ctx: nextCtx, edits: [{
+      op: "appendRows", table: tableName, columns: state.tables[0].columns.map(({ name, kind }) => ({ name, kind })),
+      rows: [{ id: null, cells: [{ column: "amount", value: int64(11) }] }],
+    }] };
+    const appended = sdk.apply({ state, baseTx: state.tx, ctx: chunk.ctx, edits: chunk.edits });
+    return [
+      tuple(input, { diff: mutation.diff, audit: validateAudit(sdk, HostError, mutation.state, input) }),
+      tuple(chunk, { diff: appended.diff, audit: validateAudit(sdk, HostError, appended.state, chunk) }),
+    ];
   },
   "mayotray.table.query": async () => {
     const { sdk, state } = table();

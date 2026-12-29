@@ -7,7 +7,7 @@ priv enum Request {
     Scan { v: u32, text: str, delimiter: str, header: bool, partial: bool, offset: u32, limit: u32 }
     ImportTable {
         v: u32, text: str, delimiter: str, header: bool, partial: bool,
-        @std.Json(raw) ctx: str, table_name: str, columns: Vec<Column>
+        @std.Json(raw) ctx: str, table_name: str, columns: Vec<Column>, normalize_headers: bool = false
     }
     ExportTable {
         v: u32, @std.Json(raw) snapshot: str, delimiter: str, header: bool, partial: bool,
@@ -18,13 +18,18 @@ priv enum Request {
 }
 
 @derive(std.Json)
-priv struct Imported { losses: Vec<Loss>, @std.Json(raw) snapshot: str }
+@std.Json(rename_all: "camelCase")
+priv struct Imported {
+    @std.Json(omit_empty) header_mapping: Vec<HeaderMapping> = []
+    losses: Vec<Loss>
+    @std.Json(raw) snapshot: str
+}
 
 @derive(std.Json)
 priv struct Exported { losses: Vec<Loss>, text: str }
 
-priv fn exported(move grid: Grid, delimiter: str, partial: bool) -> str fails { Error } {
-    let text = emit(grid.rows, delimiter, partial, mut grid.losses)?
+priv fn exported(move grid: Grid, delimiter: str, partial: bool, max_cells: u64 = MAX_CELLS) -> str fails { Error } {
+    let text = emit_bounded(grid.rows, delimiter, partial, mut grid.losses, max_cells)?
     success(Exported { losses: grid.losses, text })
 }
 
@@ -62,13 +67,15 @@ priv fn route(input: [u8]) -> str fails { Error, std.json.Bad } {
         .Scan { text, delimiter, header, partial, offset, limit, .. } => {
             success(scan(text, Options { delimiter, header, partial }, offset.to_u64(), limit.to_u64())?)
         }
-        .ImportTable { text, delimiter, header, partial, ctx, table_name, columns, .. } => {
-            let grid = parse(text, Options { delimiter, header, partial })?
+        .ImportTable { text, delimiter, header, partial, ctx, table_name, columns, normalize_headers: normalize, .. } => {
+            if normalize && !header { fail invalid("InvalidRequest") }
+            let grid = read_rows(text, Options { delimiter, header, partial }, .Table { normalize })?
+            let header_mapping = if normalize { normalize_headers(mut grid.rows[0])? } else { [] }
             let snapshot = import_table(grid.rows, ctx, table_name, header, columns)?
-            success(Imported { losses: grid.losses, snapshot })
+            success(Imported { header_mapping, losses: grid.losses, snapshot })
         }
         .ExportTable { snapshot, delimiter, header, partial, table_name, columns, .. } => {
-            exported(export_table(snapshot, table_name, header, columns, partial)?, delimiter, partial)?
+            exported(export_table(snapshot, table_name, header, columns, partial)?, delimiter, partial, MAX_TABLE_CELLS)?
         }
         .ImportSheet { text, delimiter, partial, ctx, sheet_name, .. } => {
             let grid = parse(text, Options { delimiter, header: false, partial })?

@@ -1,0 +1,124 @@
+namespace mayotray.calendar
+
+priv fn feed(contents: str) -> str {
+    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n$contents\r\nEND:VCALENDAR\r\n"
+}
+
+priv fn meeting(uid: str, fields: str) -> str {
+    "BEGIN:VEVENT\r\nUID:$uid\r\n$fields\r\nEND:VEVENT"
+}
+
+test "iCalendar embedded zones are usable as ordinary named calendar records" {
+    let data = ics_zone_data()?
+    assert ICS_ZONE_COUNT == 597
+    for i in 0..ICS_ZONE_COUNT {
+        let id = std.text.from_utf8_slice(data[i * 38..ics_zone_name_end(data, i)])?
+        let .Some(source) = ics_lookup(data, id) else { fail CalendarError.InvalidZone }
+        let _ = timezone(source)?
+    }
+    assert ics_lookup(data, "Imaginary/City").is_none()
+}
+
+test "iCalendar parses escaped and folded TEXT without losing Unicode or list boundaries" {
+    let lines = "dtstart:20270105T120000Z\nDURATION:PT1H2M3S\nsummary:Grü\n\tße\\, tea\\; coffee\\\\\n"
+    lines.push("DESCRIPTION:one\\Ntwo\\nthree\r\nLOCATION:Room\\, 4\r\nCATEGORIES:one\\,two,three\r\n")
+    lines.push("STATUS:TENTATIVE\r\nTRANSP:TRANSPARENT")
+    let text = feed(meeting("mix\\,1", lines))
+    let imported = import_ics(text, query_context())?
+    assert imported.losses.is_empty()
+    let state = imported.snapshot
+    assert state.tx == 0 && state.events.len() == 1
+    let row = state.events[0]
+    assert row.id == "mix,1" && row.title == "Grüße, tea; coffee\\"
+    assert row.description == "one\ntwo\nthree" && row.location == "Room, 4"
+    assert row.duration_ms == 3723000 && row.categories == ["one,two", "three"]
+    assert row.tentative && !row.busy
+    let encoded = export_ics(state, .None)?
+    assert import_ics(encoded, state.ctx)?.snapshot == state
+}
+
+test "iCalendar date values retain exclusive ends, inclusive date UNTIL and overrides" {
+    let block = meeting("day", "DTSTART;VALUE=DATE:20280301\nDTEND;VALUE=DATE:20280303\nRRULE:FREQ=DAILY;UNTIL=20280304\nEXDATE;VALUE=DATE:20280302\nRDATE;VALUE=DATE:20280320,20280317")
+    let changed = meeting("day", "RECURRENCE-ID;VALUE=DATE:20280303\nDTSTART;VALUE=DATE:20280310\nDURATION:P1D")
+    let state = import_ics(feed("$changed\n$block"), query_context())?.snapshot
+    let row = state.events[0]
+    assert row.all_day && row.duration_ms == DAY_MS * 2
+    assert row.rdates == [query_local(2028, 3, 17), query_local(2028, 3, 20)]
+    let dates = query_starts(state, query_local(2028, 3, 1), query_local(2028, 3, 15))?
+    assert dates == [local_millis(query_local(2028, 3, 1))?, local_millis(query_local(2028, 3, 4))?,
+        local_millis(query_local(2028, 3, 10))?]
+    let text = export_ics(state, .None)?
+    assert text.contains("RRULE:FREQ=DAILY;UNTIL=20280304\r\n")
+    assert text.contains("RECURRENCE-ID;VALUE=DATE:20280303\r\n")
+    assert import_ics(text, state.ctx)?.snapshot == state
+}
+
+test "iCalendar uses pinned offsets, resolves elapsed DST time and rejects a conflicting zone" {
+    let block = meeting("weekend", "DTSTART;TZID=\"America/Chicago\":20270313T120000\nDURATION:P1D")
+    let state = import_ics(feed(block), query_context())?.snapshot
+    assert state.zones.len() == 1 && state.events[0].duration_ms == 23 * TEST_HOUR_MS
+    let pinned: Vec<ZoneRecord> = [ZoneRecord { id: "America/Chicago", source: .Fixed { offset: "-06:00" } }]
+    let other = import_ics(feed(block), query_context(), false, "import", move pinned)?.snapshot
+    assert other.events[0].duration_ms == 24 * TEST_HOUR_MS
+    let zone = "BEGIN:VTIMEZONE\nTZID:America/Chicago\nBEGIN:STANDARD\nDTSTART:19700101T000000\nTZOFFSETFROM:+0000\nTZOFFSETTO:+0000\nEND:STANDARD\nEND:VTIMEZONE"
+    let invalid = feed("$zone\n$block")
+    assert (try import_ics(invalid, state.ctx)).is_err()
+    let partial = import_ics(invalid, state.ctx, true)?
+    assert partial.snapshot.events.is_empty()
+    assert partial.losses.len() == 2 && partial.losses[0].code == "ZoneMismatch"
+}
+
+test "iCalendar fixed zones, solar extension and state metadata survive rule export" {
+    let zone = "A\";B:bad"
+    let event = query_event("a,b;c\\d", query_local(2027, 3, 1), .Some("FREQ=DAILY;COUNT=3"), zone)
+    event.state = .Some(ics_assertion("dim,灯;🌞"))
+    event.solar = .Some(Solar { at: "sunset", lat: "41.8781", lon: "-87.6298", offset_minutes: -30 })
+    event.gap = .Shift
+    let state = query_state([event], [store_test_zone(zone, "+05:30")])?
+    let text = export_ics(state, .None)?
+    let result = import_ics(text, state.ctx)?
+    assert result.snapshot.zones == state.zones
+    assert result.snapshot.events == state.events
+    assert export_ics(result.snapshot, .None)? == text
+}
+
+test "iCalendar partial mode isolates bad records and never makes malformed time data busy" {
+    let clean = meeting("ok", "DTSTART:20261231T100000Z\nDURATION:PT30M\nX-EXTRA:ignored\nBEGIN:VALARM\nACTION:DISPLAY\nEND:VALARM")
+    let bad = meeting("broken", "DTSTART:20260230T090000Z\nDURATION:PT30M")
+    let text = feed("BEGIN:VTODO\nUID:ignored\nEND:VTODO\n$clean\n$bad")
+    assert (try import_ics(text, query_context())).is_err()
+    let result = import_ics(text, query_context(), true)?
+    assert result.snapshot.events.len() == 1 && result.snapshot.events[0].id == "ok"
+    assert result.losses.len() == 4
+    assert result.losses[0] == IcsLoss { code: "UnsupportedComponent", detail: "Dropped VTODO component", location: "/lines/3" }
+    assert result.losses[3].code == "InvalidDate"
+    for line in [
+        "DTSTART:20260930T240000Z\nDURATION:PT1H",
+        "DTSTART:20260930T080000Z\nDURATION:P9999999999999999999999W",
+        "DTSTART:20260930T080000Z\nDURATION:PT3M4H",
+        "DTSTART:20260930T080000Z\nDTEND:20260930T070000Z",
+        "DTSTART:20260930T080000Z\nDURATION:PT1S\nDTEND:20260930T070000Z",
+        "DTSTART:20260930T080000Z\nDURATION:PT1H\nRRULE:FREQ=SECONDLY",
+        "DTSTART;VALUE=DATE:20260930\nDURATION:PT1H",
+        "DTSTART;TZID=Unknown/Zone:20260930T080000\nDURATION:PT1H",
+        "DTSTART;TZID=UTC:20260930T080000Z\nDURATION:PT1H",
+        "DTSTART;VALUE=DATE:20260💡",
+        "DTSTART:20260930T080000Z\nDURATION:PT1H\nSUMMARY:bad\\"
+    ] {
+        let source = feed(meeting("bad", line))
+        assert (try import_ics(source, query_context())).is_err()
+        let partial = import_ics(source, query_context(), true)?
+        assert partial.snapshot.events.is_empty() && partial.losses.len() == 1
+    }
+}
+
+test "iCalendar structural and resource limits remain fatal even for partial imports" {
+    for text in ["", feed("BEGIN:VEVENT"), feed("END:VEVENT"), feed("BEGIN:VCALENDAR\nEND:VCALENDAR"),
+        feed("VERSION:2.0"), feed("CALSCALE:OTHER"), feed("METHOD:CANCEL")] {
+        assert (try import_ics(text, query_context(), true)).is_err()
+    }
+    for text in [std.text.repeat("a", ICS_BYTE_LIMIT + 1), feed(std.text.repeat("b", ICS_LINE_LIMIT + 1)),
+        feed(std.text.repeat("X-A:a\n", ICS_LOSS_LIMIT + 1))] {
+        assert (try import_ics(text, query_context(), true)) is .Err(.LimitExceeded)
+    }
+}

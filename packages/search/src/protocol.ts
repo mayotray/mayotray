@@ -24,7 +24,7 @@ function name(value: unknown): value is string {
   return text(value) && value.length > 0;
 }
 
-function nat(value: unknown): value is number {
+export function nat(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0);
 }
 
@@ -125,9 +125,14 @@ function highlight(value: unknown): value is Highlight {
     value.charEnd - value.charStart <= value.byteEnd - value.byteStart;
 }
 
+function highlightFields(value: unknown, ...keys: string[]): value is Record<string, unknown> & { highlightsOmitted?: number } {
+  return fields(value, ...keys) || (fields(value, ...keys, "highlightsOmitted") &&
+    nat(value.highlightsOmitted) && value.highlightsOmitted > 0);
+}
+
 function hit(value: unknown): value is Hit {
-  return fields(value, "id", "score", "highlights") && name(value.id) && nat(value.score) &&
-    list(value.highlights, highlight) &&
+  return highlightFields(value, "id", "score", "highlights") && name(value.id) && nat(value.score) &&
+    list(value.highlights, highlight) && value.highlights.length + (value.highlightsOmitted ?? 0) <= 8192 &&
     ordered(value.highlights, (a, b) => searchFields.indexOf(a.field) - searchFields.indexOf(b.field) ||
       (a.byteEnd <= b.byteStart && a.charEnd <= b.charStart ? -1 : 1));
 }
@@ -154,9 +159,11 @@ function facetResult(value: unknown): value is FacetResult {
 }
 
 export function queryResult(value: unknown): value is QueryResult {
-  if (!fields(value, "tx", "total", "hits", "facets")) return false;
+  if (!highlightFields(value, "tx", "total", "hits", "facets")) return false;
   const { total, hits, facets } = value;
-  return tx(value.tx) && nat(total) && list(hits, hit) && hits.length <= total &&
+  return tx(value.tx) && nat(total) && list(hits, hit) && hits.length <= Math.min(total, 100) &&
+    hits.reduce((count, hit) => count + hit.highlights.length, 0) <= 16_384 &&
+    hits.reduce((count, hit) => count + (hit.highlightsOmitted ?? 0), 0) === (value.highlightsOmitted ?? 0) &&
     new Set(hits.map(hit => hit.id)).size === hits.length &&
     ordered(hits, (a, b) => b.score - a.score || compareUtf8(a.id, b.id)) &&
     list(facets, facetResult) && ordered(facets, (a, b) => compareUtf8(a.name, b.name)) &&

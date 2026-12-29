@@ -35,9 +35,16 @@ const simpleRefusals = [
 ] as const;
 const recordRefusals = ["UnknownNode", "DuplicateNode", "UnknownEdge", "DuplicateEdge", "ConstraintViolation", "NegativeWeight"] as const;
 export type GraphErrorCode = typeof simpleRefusals[number] | typeof recordRefusals[number] | "Conflict";
+export type GraphErrorDetails = {
+  readonly headTx?: Tx;
+  readonly id?: string;
+  readonly reason?: "identifierBytes" | "maxDepth" | "pathItems" | "replyBytes";
+  readonly observed?: number;
+  readonly limit?: number;
+};
 
 export class GraphError extends HostError {
-  constructor(override readonly code: GraphErrorCode, details: Record<string, unknown> = {}, options?: ErrorOptions) {
+  constructor(override readonly code: GraphErrorCode, override readonly details: GraphErrorDetails = {}, options?: ErrorOptions) {
     super(code, details, options);
     this.name = "GraphError";
   }
@@ -45,7 +52,12 @@ export class GraphError extends HostError {
 
 function refusal(code: string, details: Record<string, unknown>): GraphError {
   if (code === "Conflict") check(fields(details, "headTx") && tx(details.headTx));
-  else if (recordRefusals.some(candidate => candidate === code)) check(fields(details, "id") && typeof details.id === "string");
+  else if (code === "LimitExceeded" && fields(details, "reason", "observed", "limit")) {
+    check((details.reason === "maxDepth" || details.reason === "pathItems" || details.reason === "identifierBytes" ||
+      details.reason === "replyBytes") && typeof details.limit === "number" && Number.isSafeInteger(details.limit) &&
+      details.limit > 0 && typeof details.observed === "number" && Number.isSafeInteger(details.observed) &&
+      details.observed > details.limit);
+  } else if (recordRefusals.some(candidate => candidate === code)) check(fields(details, "id") && typeof details.id === "string");
   else check(simpleRefusals.some(candidate => candidate === code) && fields(details));
   return new GraphError(code as GraphErrorCode, details);
 }

@@ -7,6 +7,7 @@ const modules = {
   table: new WebAssembly.Module(readFileSync(new URL(import.meta.resolve("@mayotray/table/wasm/table.wasm")))),
   facts: new WebAssembly.Module(readFileSync(new URL(import.meta.resolve("@mayotray/facts/wasm/facts.wasm")))),
   calendar: new WebAssembly.Module(readFileSync(new URL(import.meta.resolve("@mayotray/calendar/wasm/calendar.wasm")))),
+  inventory: new WebAssembly.Module(readFileSync(new URL(import.meta.resolve("@mayotray/inventory/wasm/inventory.wasm")))),
 };
 const ctx = { clockMs: "0", seed: "1", timeZone: "UTC", tzVersion: "2026e" };
 
@@ -20,9 +21,10 @@ it.each([
   ["table", ["apply", "fork", "init", "query", "queryView", "transition", "validate"]],
   ["facts", ["apply", "derived", "explain", "fork", "init", "query", "transition", "validate"]],
   ["calendar", [
-    "activeAt", "addBusinessDays", "apply", "expand", "exportIcs", "findConflicts", "fork", "freeBusy", "init",
+    "activeAt", "addBusinessDays", "apply", "expand", "exportIcs", "findConflicts", "fork", "freeBusy", "importIcs", "init",
     "nextTransitions", "proposalDelta", "proposeSlots", "scheduleNextAfterCompletion", "solarTimes", "trace", "transition", "validate",
   ]],
+  ["inventory", ["apply", "checkReorders", "checkpoint", "explode", "fork", "init", "stock", "validate"]],
 ] as const)("discovers and executes a storage-agnostic %s guest", (kit, capabilities) => {
   const module = modules[kit];
   const engine = loadEngine(module);

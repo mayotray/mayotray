@@ -1,7 +1,7 @@
 import { canonical, EngineError, HostError, loadEngine } from "@mayotray/host";
 import type { Ctx, EngineInfo, Kit } from "@mayotray/host";
 import {
-  availability, civilDate, conflicts, fields, instanceTrace, milliseconds, mutationDiff,
+  availability, civilDate, conflicts, fields, icsImportLoss, instanceTrace, milliseconds, mutationDiff,
   occurrences, snapshot, solarTime, tx,
 } from "./protocol.js";
 import { fromRows, toRows } from "./rows.js";
@@ -11,7 +11,7 @@ import { proposalDelta, proposeSlotsResult } from "./proposals.js";
 import type { ProposalDelta, ProposalDeltaQuery, ProposeSlotsQuery, ProposeSlotsResult } from "./proposals.js";
 import type {
   Availability, BusinessDaysQuery, CivilDate, CompletionQuery, ConflictQuery, Edit, EventConflict,
-  ExportIcsQuery, FreeBusyQuery, InstanceTrace, Interval, MutationDiff, Occurrence, Snapshot,
+  ExportIcsQuery, FreeBusyQuery, IcsImportResult, ImportIcsQuery, InstanceTrace, Interval, MutationDiff, Occurrence, Snapshot,
   SolarTime, SolarTimesQuery, TraceQuery, Tx, WasmSource,
 } from "./types.js";
 
@@ -34,6 +34,7 @@ export interface CalendarKit extends Kit<Snapshot, Edit, MutationDiff, never> {
   trace(input: ReadInput<TraceQuery>): InstanceTrace;
   scheduleNextAfterCompletion(input: ReadInput<CompletionQuery>): string;
   exportIcs(input: ReadInput<ExportIcsQuery>): string;
+  importIcs(input: ImportIcsQuery): IcsImportResult;
   activeAt(input: ReadInput<ActiveAtQuery>): ActiveAtResult;
   nextTransitions(input: ReadInput<NextTransitionsQuery>): NextTransitionsResult;
   proposeSlots(input: ReadInput<ProposeSlotsQuery>): ProposeSlotsResult;
@@ -47,7 +48,7 @@ const simpleRefusals = [
   "NonexistentLocalTime", "LimitExceeded",
 ] as const;
 
-export type CalendarErrorCode = typeof simpleRefusals[number] | "InvalidEdit" | "Conflict";
+export type CalendarErrorCode = typeof simpleRefusals[number] | "InvalidEdit" | "Conflict" | "InvalidIcs";
 
 export class CalendarError extends HostError {
   declare readonly code: CalendarErrorCode;
@@ -65,6 +66,7 @@ function check(value: unknown): asserts value {
 
 function refusal(code: string, details: Record<string, unknown>): CalendarError {
   if (code === "Conflict") check(fields(details, "headTx") && tx(details.headTx));
+  else if (code === "InvalidIcs") check(fields(details, "loss") && icsImportLoss(details.loss));
   else if (code === "InvalidEdit") {
     check(fields(details, "editIndex", "reason") && typeof details.editIndex === "number" &&
       Number.isInteger(details.editIndex) && details.editIndex >= 0 && details.editIndex < 4096 &&
@@ -174,6 +176,14 @@ export function createCalendar(source: WasmSource | { wasm: WasmSource }): Calen
       const value = call("exportIcs", { window: null, ...input });
       check(typeof value === "string" && value.startsWith("BEGIN:VCALENDAR\r\n") && value.endsWith("END:VCALENDAR\r\n"));
       return value;
+    },
+    importIcs(input) {
+      const value = call("importIcs", input);
+      check(fields(value, "snapshot", "losses") && snapshot(value.snapshot) && value.snapshot.tx === "0" &&
+        canonical(value.snapshot.ctx) === canonical(input.ctx) && Array.isArray(value.losses) &&
+        value.losses.length <= 8192 && (input.partial === true || value.losses.length === 0) &&
+        value.losses.every(icsImportLoss));
+      return { snapshot: value.snapshot, losses: value.losses };
     },
     activeAt({ state, sources = [], ...query }) {
       const value = call("activeAt", { state, sources, query });

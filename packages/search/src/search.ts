@@ -1,6 +1,6 @@
-import { HostError, loadEngine } from "@mayotray/host";
+import { canonical, HostError, loadEngine } from "@mayotray/host";
 import type { Ctx, EngineInfo, Tx } from "@mayotray/host";
-import { check, fields, kitId, mutationDiff, queryResult, snapshot, tx } from "./protocol.js";
+import { check, fields, kitId, mutationDiff, nat, queryResult, snapshot, tx } from "./protocol.js";
 import { fromRows, toRows } from "./rows.js";
 import type { Edit, Mutation, Query, QueryResult, Snapshot, WasmSource } from "./types.js";
 
@@ -14,8 +14,14 @@ type StateInput = { state: Snapshot };
 type MutationInput = StateInput & { baseTx: Tx; ctx: Ctx };
 
 const plainRefusals = ["InvalidRequest", "UnsupportedVersion", "EngineMismatch", "InvalidContext", "LimitExceeded"] as const;
+const limitReasons = [
+  "documents", "documentBytes", "sourceBytes", "snapshotBytes", "edits", "facets", "facetEntries", "facetValueBytes",
+  "keyBytes", "stopWords", "stopWordBytes", "queryTerms", "queryBytes", "filterDepth", "filterNodes", "filterValues",
+  "queryLimit", "maxHighlightsPerDoc", "maxHighlights", "frameBytes", "frameNodes", "frameDepth", "frameStringBytes", "txIncrement",
+] as const;
 export type SearchErrorCode = typeof plainRefusals[number] | "Conflict";
-export type SearchErrorDetails = { headTx?: Tx };
+export type SearchLimitReason = typeof limitReasons[number];
+export type SearchErrorDetails = { headTx?: Tx; reason?: SearchLimitReason; observed?: number; limit?: number };
 
 export class SearchError extends HostError {
   constructor(override readonly code: SearchErrorCode, override readonly details: SearchErrorDetails = {}, options?: ErrorOptions) {
@@ -28,6 +34,12 @@ function refusal(code: string, details: Record<string, unknown>): SearchError {
   if (code === "Conflict") {
     check(fields(details, "headTx") && tx(details.headTx));
     return new SearchError(code, { headTx: details.headTx });
+  }
+  if (code === "LimitExceeded" && fields(details, "reason", "observed", "limit")) {
+    const reason = limitReasons.find(candidate => candidate === details.reason);
+    const { observed, limit } = details;
+    check(reason !== undefined && nat(observed) && nat(limit) && observed > limit);
+    return new SearchError(code, { reason, observed, limit });
   }
   const known = plainRefusals.find(candidate => candidate === code);
   check(known !== undefined && fields(details));
@@ -55,7 +67,13 @@ export function createSearch({ wasm }: SearchOptions) {
       if (!fields(input, ...operations[op])) throw new SearchError("InvalidRequest");
       const prototype = Object.getPrototypeOf(input);
       if (prototype !== Object.prototype && prototype !== null) throw new SearchError("InvalidRequest");
-      reply = engine.run(Object.defineProperties({ v: 1, op }, Object.getOwnPropertyDescriptors(input)));
+      const request = Object.defineProperties({ v: 1, op }, Object.getOwnPropertyDescriptors(input));
+      reply = engine.run(request);
+      if (!reply.ok && reply.code === "LimitExceeded" && fields(reply.details)) {
+        const limit = 8 * 1024 * 1024;
+        const observed = new TextEncoder().encode(canonical(request)).length;
+        if (observed > limit) throw new SearchError(reply.code, { reason: "frameBytes", observed, limit });
+      }
     } catch (cause) {
       if (cause instanceof TypeError) throw new SearchError("InvalidRequest", {}, { cause });
       throw cause;
@@ -94,6 +112,15 @@ export function createSearch({ wasm }: SearchOptions) {
       const value = call("query", input);
       check(queryResult(value) && value.tx === input.state.tx &&
         value.hits.length === Math.min(input.query.limit ?? 20, Math.max(0, value.total - (input.query.offset ?? 0))));
+      const { maxHighlights, maxHighlightsPerDoc, highlightOffset } = input.query;
+      if (value.highlightsOmitted || maxHighlights !== undefined || maxHighlightsPerDoc !== undefined || highlightOffset !== undefined) {
+        let remaining = maxHighlights ?? 1024;
+        for (const { highlights, highlightsOmitted = 0 } of value.hits) {
+          const available = Math.max(0, highlights.length + highlightsOmitted - (highlightOffset ?? 0));
+          check(highlights.length === Math.min(available, remaining, maxHighlightsPerDoc ?? 32));
+          remaining -= highlights.length;
+        }
+      }
       const facets = new Set(input.query.facets);
       check(value.facets.length === facets.size && value.facets.every(({ name }) => facets.has(name)));
       return value;

@@ -1,0 +1,42 @@
+namespace mayotray.csv
+
+test "normalized identifiers disclose every original and collision without aliasing a column" {
+    let long = std.text.repeat("A", 70)
+    let names: Vec<str> = ["Order ID", "Order-ID", "order_id", "order_id_2", "   ", "東京", long.clone(), long.clone()]
+    let originals = names.clone()
+    let mapping = normalize_headers(mut names)?
+    assert names[0] == "order_id" && names[1] == "order_id_2" && names[2] == "order_id_3"
+    assert names[3] == "order_id_2_2" && names[4] == "column_5" && names[5] == "column_6"
+    assert names[6].len() == 64 && names[7].len() == 64 && names[7].ends_with("_2")
+    assert mapping.len() == names.len()
+    for i in 0..mapping.len() {
+        let entry = mapping[i]
+        assert entry.column == i + 1 && entry.original == originals[i] && entry.normalized == names[i]
+        assert entry.collision == (i == 1 || i == 2 || i == 3 || i == 7)
+        assert mayotray.table.valid_id(entry.normalized)
+    }
+}
+
+test "strict import points at the bad header; mapping is opt-in even in partial mode" {
+    let request = r#"{"columns":[],"ctx":@CTX@,"delimiter":",","header":true,"op":"importTable","partial":true,"tableName":"t","text":"good,Order ID\none,two","v":1}"#.replace("@CTX@", TABLE_CTX)
+    let refused = dispatch(request)
+    assert refused.contains(r#""code":"InvalidHeader""#)
+    assert refused.contains("Order ID") && refused.contains("/rows/1/2")
+    let mapped = request.replace(r#""op":"#, r#""normalizeHeaders":true,"op":"#)
+    let reply = dispatch(mapped)
+    assert reply.contains(r#""headerMapping":[{"collision":false,"column":1,"normalized":"good","original":"good"},{"collision":false,"column":2,"normalized":"order_id","original":"Order ID"}]"#)
+    assert reply.contains(r#""column":"order_id","value":["text","two"]"#)
+    assert !dispatch(request.replace("Order ID", "order_id")).contains("headerMapping")
+    assert dispatch(mapped.replace(r#""header":true"#, r#""header":false"#)).contains("InvalidRequest")
+    assert dispatch(mapped.replace("Order ID", "good")).contains(r#""collision":true,"column":2,"normalized":"good_2""#)
+    assert dispatch(request.replace("Order ID", "good")).contains("InvalidHeader")
+}
+
+test "the expanded table rectangle budget does not change general grid limits" {
+    let data = std.text.repeat(",,,,,,,,\n", 4000)
+    let options = Options { header: false }
+    assert (try parse(data, options)).is_err()
+    let grid = read_rows(data, options, .Table { normalize: false })?
+    assert grid.total == 4000 && grid.width == 9
+    assert (try read_rows(std.text.repeat(",,,,,,,,\n", 8000), options, .Table { normalize: false })).is_err()
+}
