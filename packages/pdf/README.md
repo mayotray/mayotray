@@ -4,6 +4,8 @@ An experimental **composed** renderer for deterministic PDF reports. Pass a layo
 
 ## Render a report
 
+Install the SDK with `npm install @mayotray/pdf`.
+
 ```ts
 import { createPdf, type Document } from "@mayotray/pdf";
 import { loadPdfWasm } from "@mayotray/pdf/node";
@@ -102,10 +104,10 @@ mayotray inspect report.json --kind pdf --json
 mayotray render report.json --out receipts.pdf --json
 ```
 
-Blood 0.0.26 source installation (use a revision containing the package; the versioned command is for a matching release):
+From your Blood 0.0.26 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_pdf --name mayotray.pdf github:mayotray/mayotray@v0.1.0
+blood pkg add --path blood/mayotray_pdf --name mayotray.pdf github:mayotray/mayotray@v0.2.0
 ```
 
 ## Trust Boundary

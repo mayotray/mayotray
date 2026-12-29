@@ -53,9 +53,7 @@ Blood engines (`mayotray.*`) live in [`blood/`](blood/); TypeScript packages (`@
 
 ### Package Catalog
 
-This catalog describes `main`. The [v0.1.0 release](https://github.com/mayotray/mayotray/tree/v0.1.0) includes 21 npm packages under `@mayotray/`: `brain`, `calendar`, `cli`, `cloudflare`, `config`, `doc`, `emulate`, `facts`, `graph`, `host`, `inventory`, `ledger`, `link`, `pipeline`, `plan`, `policy`, `search`, `sheet`, `slides`, `table` and `workflow`. Use the tagged documentation for the APIs in that release.
-
-Four packages are available from source on `main` for the next npm release, not in `0.1.0`: `@mayotray/diagram`, `@mayotray/pdf`, `@mayotray/sql` and `@mayotray/video`. See [Quick Verification](#quick-verification) to build them locally.
+The 25 packages in the [`@mayotray` npm scope](https://www.npmjs.com/org/mayotray) share a release version. Install only the packages you need and use the documentation for the matching Git tag, such as [v0.2.0](https://github.com/mayotray/mayotray/tree/v0.2.0).
 
 #### Core Substrate & Host Infrastructure
 
@@ -130,9 +128,9 @@ History and replay use canonical native snapshots, not external file bytes. Code
 
 ## Quick Verification
 
-Install a [published package](#package-catalog) with `pnpm add @mayotray/brain@0.1.0`
-or `npm install @mayotray/brain@0.1.0`. Install the matching CLI with
-`npm install -g @mayotray/cli@0.1.0`.
+Install a [published package](#package-catalog) with `pnpm add @mayotray/brain@0.2.0`
+or `npm install @mayotray/brain@0.2.0`. Install the matching CLI with
+`npm install -g @mayotray/cli@0.2.0`.
 
 To build from source, install Node.js 24, the pnpm version pinned in
 [`package.json`](package.json), Blood 0.0.26,

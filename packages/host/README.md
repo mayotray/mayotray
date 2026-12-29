@@ -195,13 +195,11 @@ not match. Do not treat missing evidence as successful verification.
 There is no `mayotray.host` Blood package. `mayotray.abi` provides the canonical
 guest framing; `mayotray.brain` supplies pure history and revision kernels.
 `createWasmBrainPort` needs a Brain-capable guest, such as a compiled
-`@mayotray/brain/wasm/mayotray_brain.wasm`. Run from a Blood 0.0.26 consumer once
-`v0.1.0` is published. With repository access, you can substitute an accessible
-tag or full commit.
+`@mayotray/brain/wasm/mayotray_brain.wasm`. From your Blood 0.0.26 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_abi --name mayotray.abi github:mayotray/mayotray@v0.1.0
-blood pkg add --path blood/mayotray_brain --name mayotray.brain github:mayotray/mayotray@v0.1.0
+blood pkg add --path blood/mayotray_abi --name mayotray.abi github:mayotray/mayotray@v0.2.0
+blood pkg add --path blood/mayotray_brain --name mayotray.brain github:mayotray/mayotray@v0.2.0
 blood pkg fetch && blood check
 ```
 

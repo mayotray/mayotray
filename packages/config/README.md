@@ -4,11 +4,11 @@ A standalone MIT primitive for typed configuration, feature flags and shared
 vocabularies. The same zero-import Blood engine runs in browsers, Node and Bun.
 No environment variables, clocks, files or credentials are read by the engine.
 
-Once v0.1.0 is published, install the SDK with `npm install @mayotray/config`
+Install the SDK with `npm install @mayotray/config`
 or use the Blood package directly:
 
 ```sh
-blood pkg add --path blood/mayotray_config --name mayotray.config github:mayotray/mayotray@v0.1.0
+blood pkg add --path blood/mayotray_config --name mayotray.config github:mayotray/mayotray@v0.2.0
 ```
 
 ## Set a guardrail and preview an override

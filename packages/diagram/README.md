@@ -7,6 +7,8 @@ solution fits, the edit fails instead of quietly redrawing unrelated work.
 
 ## Insert a review step
 
+Install the SDK with `npm install @mayotray/diagram`.
+
 ```ts
 import { createDiagram } from "@mayotray/diagram";
 import { loadDiagramWasm } from "@mayotray/diagram/node";
@@ -110,11 +112,10 @@ mayotray inspect scene.json --json
 mayotray trace scene.json --target node/c --json
 ```
 
-Blood 0.0.26 source installation (use a revision containing this package;
-the versioned command is for a matching release):
+From your Blood 0.0.26 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_diagram --name mayotray.diagram github:mayotray/mayotray@v0.1.0
+blood pkg add --path blood/mayotray_diagram --name mayotray.diagram github:mayotray/mayotray@v0.2.0
 ```
 
 ## Trust Boundary

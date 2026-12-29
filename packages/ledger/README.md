@@ -83,10 +83,10 @@ For strict history, set `store.requireBuild: true` and pass `wasm: compileBuild(
 
 ## Install the Blood library
 
-Run from a Blood 0.0.26 consumer once `v0.1.0` is published. With repository access, you can substitute an accessible tag or full commit.
+From your Blood 0.0.26 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_ledger --name mayotray.ledger github:mayotray/mayotray@v0.1.0
+blood pkg add --path blood/mayotray_ledger --name mayotray.ledger github:mayotray/mayotray@v0.2.0
 blood pkg fetch && blood check
 ```
 
@@ -96,7 +96,7 @@ Ledger checks balance, currency and journal invariants on supplied entries. A ba
 
 ## Verified to Do What?
 
-| Checked for `@mayotray/ledger` 0.1.0 (`mayotray.ledger/1`) | Not claimed |
+| Checked for `@mayotray/ledger` 0.2.0 (`mayotray.ledger/1`) | Not claimed |
 | --- | --- |
 | Each currency balances, amounts round-trip without float coercion, and a bad edit refuses the whole batch. The penny test independently detects both wrong amounts even when the trial balance passes. | Invoice correctness, chart classifications, settlement amount, or authority to post. |
 | Period locks, immutable counter-entries, date-filtered statements, and posting explanations reconstruct the returned-payment example. | Interest, FX rates, rounding rules, tax treatment, or regulatory compliance. |

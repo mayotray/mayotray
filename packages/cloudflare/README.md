@@ -153,14 +153,12 @@ Both runs verify cold reads, pinned restore and re-execution after compaction.
 There is no `mayotray.cloudflare` Blood package. Brain provides the pure
 history kernel; Link handles delivery planning when a caller supplies its
 Wasm module. The optional XLSX asset is the Sheet codec. The SQLite FTS helper
-is not the `mayotray.search` engine. Run from a Blood 0.0.26 consumer once
-`v0.1.0` is published. With repository access, you can substitute an accessible
-tag or full commit.
+is not the `mayotray.search` engine. From your Blood 0.0.26 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_brain --name mayotray.brain github:mayotray/mayotray@v0.1.0
-blood pkg add --path blood/mayotray_link --name mayotray.link github:mayotray/mayotray@v0.1.0
-blood pkg add --path blood/mayotray_sheet_xlsx --name mayotray.sheet.xlsx github:mayotray/mayotray@v0.1.0
+blood pkg add --path blood/mayotray_brain --name mayotray.brain github:mayotray/mayotray@v0.2.0
+blood pkg add --path blood/mayotray_link --name mayotray.link github:mayotray/mayotray@v0.2.0
+blood pkg add --path blood/mayotray_sheet_xlsx --name mayotray.sheet.xlsx github:mayotray/mayotray@v0.2.0
 blood pkg fetch && blood check
 ```
 

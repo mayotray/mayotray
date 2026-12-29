@@ -314,11 +314,11 @@ and `snapshotRef`) and pages the loss report with `limit` and `skip`.
 
 ## Install the Blood library
 
-Run from a Blood 0.0.26 consumer once `v0.1.0` is published. With repository access, you can substitute an accessible tag or full commit.
+From your Blood 0.0.26 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_doc --name mayotray.doc github:mayotray/mayotray@v0.1.0
-blood pkg add --path blood/mayotray_doc_docx --name mayotray.doc.docx github:mayotray/mayotray@v0.1.0
+blood pkg add --path blood/mayotray_doc --name mayotray.doc github:mayotray/mayotray@v0.2.0
+blood pkg add --path blood/mayotray_doc_docx --name mayotray.doc.docx github:mayotray/mayotray@v0.2.0
 blood pkg fetch && blood check
 ```
 
@@ -336,7 +336,7 @@ authorize the whole file and its embedded data before distribution.
 
 ## Verified to Do What?
 
-| Checked for `@mayotray/doc` 0.1.0 (`mayotray.doc/1`) | Not claimed |
+| Checked for `@mayotray/doc` 0.2.0 (`mayotray.doc/1`) | Not claimed |
 | --- | --- |
 | The isolated release `--opt z` Wasm has zero imports and exactly six exports, including `mayotray_run`. The packed root bundles and runs a Brain write and render with no Node imports or globals. | A browser UI, slide layout, PPTX/PDF export, font or image fetching, or HTML sanitization. |
 | The real Sheet–Link–Doc path preserves a tagged `#DIV/0!`, refuses it at a known slide/block, and leaves all ten stored deck heads and receipts unchanged. | Source authorization, business approval, a particular dead-letter policy, or atomic writes across ten decks. |

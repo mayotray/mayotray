@@ -6,7 +6,7 @@ layout references, and typed values with their source revisions. SVG previews
 and PowerPoint files are artifacts, not a replacement for that history. The
 optional PowerPoint adapter uses a separate Wasm module.
 
-After npm publication, install the SDK with `npm install @mayotray/slides`.
+Install the SDK with `npm install @mayotray/slides`.
 For the durable replay example, also install `@mayotray/host` and `@mayotray/brain`
 as direct dependencies.
 
@@ -304,12 +304,11 @@ Read back sealed history before compaction.
 
 ## Install the Blood libraries
 
-For a Blood 0.0.26 consumer once `v0.1.0` is published (or substitute an
-accessible pinned commit). The second package is optional.
+From your Blood 0.0.26 project, run the following commands. The second package is optional.
 
 ```sh
-blood pkg add --path blood/mayotray_slides --name mayotray.slides github:mayotray/mayotray@v0.1.0
-blood pkg add --path blood/mayotray_slides_pptx --name mayotray.slides.pptx github:mayotray/mayotray@v0.1.0
+blood pkg add --path blood/mayotray_slides --name mayotray.slides github:mayotray/mayotray@v0.2.0
+blood pkg add --path blood/mayotray_slides_pptx --name mayotray.slides.pptx github:mayotray/mayotray@v0.2.0
 blood pkg fetch && blood check
 ```
 

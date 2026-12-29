@@ -4,7 +4,7 @@ Run read-only SQL over explicit typed tables and keep materialized views up to d
 
 ## Query a saved report
 
-After publication, install with `npm install @mayotray/sql`. In a built workspace:
+Install the SDK with `npm install @mayotray/sql`.
 
 ```ts
 import { loadSql } from "@mayotray/sql/node";
@@ -141,10 +141,10 @@ Reuse the same request ID and input for a retry. `snapshot`, `query` and `explai
 
 ## Install the Blood library
 
-Use Blood `0.0.26`. The original repository tag `v0.1.0` predates SQL; substitute a revision containing `blood/mayotray_sql` in this package-version command:
+From your Blood 0.0.26 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_sql --name mayotray.sql github:mayotray/mayotray@v0.1.0
+blood pkg add --path blood/mayotray_sql --name mayotray.sql github:mayotray/mayotray@v0.2.0
 blood pkg fetch && blood check
 ```
 

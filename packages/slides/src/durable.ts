@@ -28,7 +28,7 @@ export function createSlidesKit(options: SlidesOptions) {
 
 export function createDurableSlides({ wasm, store }: DurableSlidesOptions) {
   const kit = createSlidesKit({ wasm });
-  const { build = "@mayotray/slides@0.1.0", ...config } = store;
+  const { build = "@mayotray/slides@0.2.0", ...config } = store;
   const host = createDurableHost<Snapshot, Edit, MutationDiff, never>({ ...config, engine: engineId, tier: "full", build, kit });
   const stateAt = async (input: Read) => (await host.read(input)).state;
   function preview(input: Draft & { diagnostics: true }): Promise<DiagnosticPreview>;

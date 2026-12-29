@@ -4,7 +4,7 @@ Compile an edit decision list into a reproducible render plan without opening a 
 
 ## Cut one shot into two
 
-From the workspace, run `pnpm install --frozen-lockfile && pnpm build`. Run this ESM example inside `packages/video`, or use the built package tarball and its `@mayotray/host` dependency.
+Install the SDK with `npm install @mayotray/video`. Run the example as an ES module.
 
 ```js
 import assert from "node:assert/strict";
@@ -110,10 +110,10 @@ Each `{ lane, format, text }` is a separate UTF-8 sidecar, in lane order. Save o
 
 `@mayotray/video/tools.json` describes inspect, audit, trace, impact, preview and compile. The CLI accepts `--kind video`, `--target` queries for trace/impact, and a profile via `--query` on audit/preview. History uses the shared log, diff, replay, verify and lineage commands.
 
-Blood `0.0.26`: use the checked-out `blood/mayotray_video` workspace package. The release command format below follows the package version; the existing `v0.1.0` tag predates video. Substitute a reviewed revision containing this directory before running it.
+From your Blood 0.0.26 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_video --name mayotray.video github:mayotray/mayotray@v0.1.0
+blood pkg add --path blood/mayotray_video --name mayotray.video github:mayotray/mayotray@v0.2.0
 ```
 
 ## Trust Boundary

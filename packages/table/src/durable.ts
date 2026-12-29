@@ -82,7 +82,7 @@ export function createDurableTable(...args: [DurableTableOptions] | [WasmSource,
 
 function openDurableTable(wasm: WasmSource, options: DurableKitOptions) {
   const table = createTable({ wasm });
-  const { build = "@mayotray/table@0.1.0", ...config } = options;
+  const { build = "@mayotray/table@0.2.0", ...config } = options;
   const kit: HostOptions["kit"] = {
     init({ names, ctx }) {
       if (names.length !== 0) throw new HostError("InvalidRequest");
