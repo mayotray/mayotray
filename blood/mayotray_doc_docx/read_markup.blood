@@ -17,7 +17,8 @@ priv fn allowed(parent: str, tag: str) -> bool {
     match parent {
         "w:document" => tag == "w:body"
         "w:body" => tag is "w:p" | "w:tbl" | "w:sectPr"
-        "w:p" => tag is "w:pPr" | "w:r"
+        "w:p" => tag is "w:pPr" | "w:r" | "w:ins" | "w:del"
+        "w:ins" | "w:del" => tag == "w:r"
         "w:r" => tag is "w:rPr" | "w:t"
         "w:pPr" => tag is "w:pStyle" | "w:numPr" | "w:spacing" | "w:ind" | "w:jc" | "w:keepNext" |
             "w:keepLines" | "w:widowControl" | "w:outlineLvl" | "w:rPr" | "w:contextualSpacing"
@@ -44,12 +45,14 @@ priv fn inspect_markup(doc: mayotray.ooxml.Document, mut policy: ImportPolicy) f
             let _ = stack.pop() catch { _ => fail .InvalidXml }
         }
         let node = doc.nodes[i]
-        if !stack.is_empty() && !allowed(doc.nodes[stack[stack.len() - 1]].name, node.name) {
+        let deletion = node.name == "w:delText" && stack.len() >= 2 &&
+            doc.nodes[stack[stack.len() - 1]].name == "w:r" && doc.nodes[stack[stack.len() - 2]].name == "w:del"
+        if !stack.is_empty() && !deletion && !allowed(doc.nodes[stack[stack.len() - 1]].name, node.name) {
             unsupported(doc, i, mut policy)?
             i = node.after
             continue
         }
-        if node.name != "w:t" && !node.text.trim().is_empty() { fail .InvalidDocument }
+        if node.name != "w:t" && !deletion && !node.text.trim().is_empty() { fail .InvalidDocument }
         stack.push(i)
         i += 1
     }
@@ -85,36 +88,16 @@ priv fn marks(doc: mayotray.ooxml.Document, run: u64, mut policy: ImportPolicy) 
     std.text.join(result, " ")
 }
 
-priv fn run_content(doc: mayotray.ooxml.Document, run: u64, mut policy: ImportPolicy) -> str fails { DocxError } {
+priv fn run_content(doc: mayotray.ooxml.Document, run: u64, deleted: bool, mut policy: ImportPolicy) -> str fails { DocxError } {
     let text = ""
     for i in children(doc, run, "") {
         let node = doc.nodes[i]
-        if node.name == "w:t" {
+        if node.name == "w:t" || deleted && node.name == "w:delText" {
             if node.text.contains("\n") || node.text.contains("\r") || node.text.contains("\t") {
                 dropped(mut policy, "Whitespace", "${doc.path}#$i", "Normalized line breaks and tabs to spaces")?
                 text.push(node.text.replace("\n", " ").replace("\r", " ").replace("\t", " "))
             } else { text.push(node.text) }
         } else if node.name is "w:br" | "w:cr" | "w:tab" { text.push(" ") }
-        if text.len() > mayotray.doc.MAX_TEXT { fail .LimitExceeded }
-    }
-    text
-}
-
-priv fn runs(doc: mayotray.ooxml.Document, paragraph: u64) -> Vec<u64> {
-    let result: Vec<u64> = []
-    for i in children(doc, paragraph, "") {
-        if doc.nodes[i].name == "w:r" { result.push(i) }
-        if doc.nodes[i].name is "w:ins" | "w:moveTo" | "w:hyperlink" | "w:fldSimple" {
-            for r in children(doc, i, "w:r") { result.push(r) }
-        }
-    }
-    result
-}
-
-priv fn plain(doc: mayotray.ooxml.Document, paragraph: u64, mut policy: ImportPolicy) -> str fails { DocxError } {
-    let text = ""
-    for run in runs(doc, paragraph) {
-        text.push(run_content(doc, run, mut policy)?)
         if text.len() > mayotray.doc.MAX_TEXT { fail .LimitExceeded }
     }
     text

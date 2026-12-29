@@ -5,6 +5,7 @@ priv struct Reader {
     policy: ImportPolicy
     numbering: Map<str, str> = Map.new()
     previous_list: str = ""
+    proposals: Vec<mayotray.doc.Proposal> = []
     blocks: u64 = 0
     parts: u64 = 0
 }
@@ -108,12 +109,11 @@ priv fn token(mut reader: Reader, move key: str, move content: str) fails { Docx
 
 priv fn read_paragraph(doc: mayotray.ooxml.Document, i: u64, first: bool, mut reader: Reader) fails { DocxError } {
     let p = paragraph_kind(doc, i, mut reader)?
-    if p.style == "Title" && first {
-        reader.snapshot.doc_root.title = plain(doc, i, mut reader.policy)?
-        return
-    }
-    if p.style == "Heading1" {
-        section(mut reader, plain(doc, i, mut reader.policy)?)?
+    if p.style == "Title" && first || p.style == "Heading1" {
+        let title = Inline { title: true }
+        read_inline(doc, i, mut title, mut reader)?
+        if p.style == "Title" { reader.snapshot.doc_root.title = title.text }
+        else { section(mut reader, title.text)? }
         return
     }
     if p.style == "Title" { p.kind = .Heading }
@@ -125,35 +125,34 @@ priv fn read_paragraph(doc: mayotray.ooxml.Document, i: u64, first: bool, mut re
     let n = reader.snapshot.doc_nodes.len() - 1
     let b = reader.snapshot.doc_nodes[n].blocks.len() - 1
     let r = reader.snapshot.doc_nodes[n].blocks[b].rows.len()
-    let row: Vec<mayotray.doc.Part> = []
-    for run in runs(doc, i) {
-        if row.len() >= 64 { fail .LimitExceeded }
-        let style = marks(doc, run, mut reader.policy)?
-        if !style.is_empty() { token(mut reader, "docx.run.block${reader.blocks}.$r.${row.len()}", move style)? }
-        row.push(.Literal { text: run_content(doc, run, mut reader.policy)? })
-    }
-    if row.is_empty() { row.push(.Literal { text: "" }) }
-    append_row(mut reader, move row)?
+    let content = Inline { row: if p.kind is .Bullets { .Some(r) } else { .None } }
+    read_inline(doc, i, mut content, mut reader)?
+    if content.runs.is_empty() { content.runs.push(.Literal { text: "" }) }
+    append_row(mut reader, content.runs)?
 }
 
 priv fn read_table(doc: mayotray.ooxml.Document, i: u64, mut reader: Reader) fails { DocxError } {
     start_block(mut reader, .Table)?
     let width: u64 = 0
+    let r: u64 = 0
     for tr in children(doc, i, "w:tr") {
         let row: Vec<mayotray.doc.Part> = []
         for tc in children(doc, tr, "w:tc") {
             if row.len() >= 64 { fail .LimitExceeded }
-            let text = ""
+            let cell = Inline { row: .Some(r), column: .Some(row.len()) }
             let paragraphs = children(doc, tc, "w:p")
             if paragraphs.len() > 1 {
                 dropped(mut reader.policy, "CellParagraphs", "${doc.path}#$tc", "Joined table cell paragraphs with spaces")?
             }
             for p in paragraphs {
-                if !text.is_empty() { text.push(" ") }
-                text.push(plain(doc, p, mut reader.policy)?)
-                if text.len() > mayotray.doc.MAX_TEXT { fail .LimitExceeded }
+                if !cell.text.is_empty() {
+                    cell.text.push(" ")
+                    cell.offset += 1
+                    if cell.text.len() > mayotray.doc.MAX_TEXT { fail .LimitExceeded }
+                }
+                read_inline(doc, p, mut cell, mut reader)?
             }
-            row.push(.Literal { text })
+            row.push(.Literal { text: cell.text })
             if child(doc, tc, "w:tcPr")? is .Some(props) {
                 let span = std.num.parse_u64(value(doc, props, "w:gridSpan", "1")?) catch { _ => fail .InvalidDocument }
                 if span == 0 || span > 65 - row.len() { fail .InvalidDocument }
@@ -163,6 +162,7 @@ priv fn read_table(doc: mayotray.ooxml.Document, i: u64, mut reader: Reader) fai
         if width == 0 { width = row.len() }
         if width == 0 || row.len() != width { fail .InvalidDocument }
         append_row(mut reader, move row)?
+        r += 1
     }
     if width == 0 { fail .InvalidDocument }
 }
@@ -177,6 +177,12 @@ priv fn import_parts(parts: Map<str, Vec<u8>>, partial: bool) -> ImportResult fa
     if related(index, "word/document.xml", "numbering")? is .Some(path) {
         read_numbering(document(parts, path, "w:numbering")?, mut reader)?
     }
+    if related(index, "word/document.xml", "settings")? is .Some(path) {
+        let settings = document(parts, path, "w:settings")?
+        if child(settings, 0, "w:trackRevisions")?.is_some() {
+            token(mut reader, "docx.trackRevisions", if toggle(settings, 0, "w:trackRevisions")? { "on" } else { "off" })?
+        }
+    }
     let doc = document(parts, "word/document.xml", "w:document")?
     inspect_markup(doc, mut reader.policy)?
     let body = need(doc, 0, "w:body")?
@@ -190,5 +196,8 @@ priv fn import_parts(parts: Map<str, Vec<u8>>, partial: bool) -> ImportResult fa
         first = false
     }
     reader.snapshot.doc_root.theme.sort_by { a, b => std.text.cmp(a.key, b.key) }
+    if !reader.proposals.is_empty() {
+        reader.snapshot.doc_review = .Some(mayotray.doc.Review { rev: "0", proposals: reader.proposals })
+    }
     ImportResult { snapshot: reader.snapshot, losses: reader.policy.losses }
 }

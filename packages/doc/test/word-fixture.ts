@@ -2,7 +2,7 @@ import { crc32 } from "node:zlib";
 import type { Snapshot } from "@mayotray/doc";
 import { canonical } from "@mayotray/host";
 
-export function wordFile({ comments, snapshot }: { comments?: boolean; snapshot?: Snapshot } = {}) {
+export function wordFile({ comments, snapshot, body }: { comments?: boolean; snapshot?: Snapshot; body?: string } = {}) {
   const main = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
   const rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
   const pkg = "http://schemas.openxmlformats.org/package/2006/relationships";
@@ -20,7 +20,9 @@ export function wordFile({ comments, snapshot }: { comments?: boolean; snapshot?
     "word/document.xml": `<w:document xmlns:w="${main}"><w:body>
       <w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Review</w:t></w:r></w:p>
       <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Decision</w:t></w:r></w:p>
+      ${body ?? `
       <w:p><w:r><w:t>Edited in Word</w:t></w:r>${comments ? `<w:r><w:commentReference w:id="1"/></w:r>` : ""}</w:p>
+      `}
     </w:body></w:document>`,
   };
   if (snapshot) parts["word/mayotray.json"] = canonical(snapshot);

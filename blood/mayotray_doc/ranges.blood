@@ -2,7 +2,7 @@ namespace mayotray.doc
 
 priv const MAX_UNITS: u32 = 262144
 
-priv fn units(text: str) -> u32 {
+pub fn units(text: str) -> u32 {
     let n: u32 = 0
     for c in text.chars() { n += if c > 65535 { 2 } else { 1 } }
     n
@@ -34,15 +34,30 @@ priv fn locate(nodes: Vec<Node<Part>>, id: str) -> Position fails { Refusal } {
     fail .RangeConflict { block_id: id.clone() }
 }
 
-priv fn literal_text(block: Block<Part>) -> str fails { Refusal } {
-    if !(block.kind is .Paragraph | .Heading | .Callout) || block.rows.len() != 1 { fail .InvalidRequest }
+priv fn literal_text(block: Block<Part>, row: Option<u64> = .None, column: Option<u64> = .None) -> str fails { Refusal } {
+    let .Some(parts) = block.rows.get_view(row ?? 0) else { fail .InvalidRequest }
+    match block.kind {
+        .Table => {
+            let .Some(c) = column else { fail .InvalidRequest }
+            if row.is_none() || c >= parts.len() { fail .InvalidRequest }
+            let .Literal { text } = parts[c] else { fail .InvalidRequest }
+            return text.clone()
+        }
+        .Bullets => if row.is_none() || column.is_some() { fail .InvalidRequest }
+        .Paragraph | .Heading | .Callout => if row.is_some() || column.is_some() || block.rows.len() != 1 { fail .InvalidRequest }
+        .AssetRef => fail .InvalidRequest
+    }
     let out = ""
-    for part in block.rows[0] {
+    for part in parts {
         let .Literal { text } = part else { fail .InvalidRequest }
         out.push(text)
         if out.len() > MAX_UNITS.to_u64() { fail .LimitExceeded }
     }
     out
+}
+
+priv fn same_target(range: RangeHandle, step: Step) -> bool {
+    range.block_id == step.block_id && range.row == step.row && range.column == step.column
 }
 
 priv fn shift(mut range: RangeHandle, step: Step) fails { Refusal } {
@@ -55,7 +70,7 @@ priv fn shift(mut range: RangeHandle, step: Step) fails { Refusal } {
         range.end += step.start
         return
     }
-    if step.block_id != range.block_id { return }
+    if !same_target(range, step) { return }
     let point = range.start == range.end
     let follows = range.start > step.start || range.start == step.start && (!point || range.affinity is .After)
     if step.split is .Some(id) {
@@ -91,7 +106,7 @@ priv fn current(nodes: Vec<Node<Part>>, review: Review, original: RangeHandle) -
     }
     range.base_rev = review.rev.clone()
     let pos = locate(nodes, range.block_id)?
-    let text = literal_text(nodes[pos.node].blocks[pos.block])?
+    let text = literal_text(nodes[pos.node].blocks[pos.block], range.row, range.column)?
     let _ = byte_offset(text, range.start)?
     let _ = byte_offset(text, range.end)?
     range

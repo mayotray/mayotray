@@ -6,13 +6,14 @@ priv enum Action { Replace, Split, Join, AddComment, RemoveComment, Comment }
 priv struct Mark {
     action: Action
     actor: str
-    block_id: str
+    target: str
     start: u64
     end: u64
     text: str = ""
     comment_id: str = ""
     author: str = ""
     after: bool = false
+    order: u64 = 0
 }
 
 priv struct ReviewWriter {
@@ -24,18 +25,32 @@ priv struct ReviewWriter {
 
 priv struct ReviewBlock { text: str, next: str, paragraph: bool }
 
+priv fn review_key(id: str, row: u64 = 0, column: u64 = 0) -> str {
+    "$row:$column:$id"
+}
+
 priv fn review_blocks(ast: mayotray.doc.ResolvedAst) -> Map<str, ReviewBlock> {
     let result: Map<str, ReviewBlock> = Map.new()
     for node in ast.nodes {
         for i in 0..node.blocks.len() {
             let block = node.blocks[i]
-            let text = ""
-            let literal = for run in block.rows[0] {
-                if run.provenance.is_some() || run.token.is_some() { break false }
-                text.push(run.text)
-            } else { true }
             let next = if i + 1 < node.blocks.len() { node.blocks[i + 1].id.clone() } else { "" }
-            result.insert(block.id.clone(), ReviewBlock { text, next, paragraph: literal && block.kind is .Paragraph })
+            for r in 0..block.rows.len() {
+                if block.kind is .Table {
+                    for c in 0..block.rows[r].len() {
+                        result.insert(review_key(block.id, r, c), ReviewBlock {
+                            text: block.rows[r][c].text.clone(), next: "", paragraph: false
+                        })
+                    }
+                    continue
+                }
+                let text = ""
+                let literal = for run in block.rows[r] {
+                    if run.provenance.is_some() || run.token.is_some() { break false }
+                    text.push(run.text)
+                } else { true }
+                result.insert(review_key(block.id, r), ReviewBlock { text, next: next.clone(), paragraph: literal && block.kind is .Paragraph })
+            }
         }
     }
     result
@@ -48,19 +63,20 @@ priv fn position(text: str, offset: u32) -> u64 fails { DocxError } {
 priv fn project(state: mayotray.doc.Snapshot, blocks: Map<str, ReviewBlock>, active: Vec<Mark>,
     actor: str, op: mayotray.doc.RevisionOp) -> Mark fails { DocxError } {
     let range = mayotray.doc.remap(state, mayotray.doc.op_range(op)) catch { _ => fail .Unsupported }
-    let .Some(block) = blocks.get_view(range.block_id) else { fail .Unsupported }
+    let target = review_key(range.block_id, range.row ?? 0, range.column ?? 0)
+    let .Some(block) = blocks.get_view(target) else { fail .Unsupported }
     let start = position(block.text, range.start)?
     let end = position(block.text, range.end)?
     if end < start || start != end && !(op is .Replace { .. }) { fail .Unsupported }
-    let mark = Mark { block_id: range.block_id.clone(), start, end, actor: actor.clone(), action: .Replace, after: range.affinity is .After }
+    let mark = Mark { target, start, end, actor: actor.clone(), action: .Replace, after: range.affinity is .After }
     match op {
         .Replace { text, .. } => mark.text = text.clone()
         .Split { right_id, .. } => {
-            if !block.paragraph || blocks.contains(right_id) { fail .Unsupported }
+            if !block.paragraph || blocks.contains(review_key(right_id)) { fail .Unsupported }
             mark.action = .Split
         }
         .Join { right_id, .. } => {
-            let .Some(right) = blocks.get_view(right_id) else { fail .Unsupported }
+            let .Some(right) = blocks.get_view(review_key(right_id)) else { fail .Unsupported }
             if !block.paragraph || !right.paragraph || block.next != right_id || start != block.text.len() { fail .Unsupported }
             mark.action = .Join
         }
@@ -80,7 +96,7 @@ priv fn project(state: mayotray.doc.Snapshot, blocks: Map<str, ReviewBlock>, act
         }
         .RemoveAnchor { thread_id, .. } => {
             for anchor in active {
-                if anchor.comment_id == thread_id && anchor.block_id == mark.block_id && anchor.start == start {
+                if anchor.comment_id == thread_id && anchor.target == mark.target && anchor.start == start {
                     let removal = anchor.clone()
                     removal.action = .RemoveComment
                     removal.actor = actor.clone()
@@ -93,11 +109,15 @@ priv fn project(state: mayotray.doc.Snapshot, blocks: Map<str, ReviewBlock>, act
     mark
 }
 
-priv fn overlaps(a: Mark, b: Mark) -> bool {
-    if !a.comment_id.is_empty() && a.comment_id == b.comment_id { return true }
-    if a.block_id != b.block_id { return false }
-    if a.start == b.start { return a.comment_id.is_empty() && b.comment_id.is_empty() }
-    a.start < b.end && b.start < a.end
+priv fn overlaps(mark: Mark, previous: Mark) -> bool {
+    if !mark.comment_id.is_empty() && mark.comment_id == previous.comment_id { return true }
+    if mark.target != previous.target { return false }
+    if mark.start == previous.start {
+        if previous.action is .Replace && previous.start == previous.end && mark.action is .Replace &&
+            (mark.start < mark.end || mark.after) { return false }
+        return mark.comment_id.is_empty() && previous.comment_id.is_empty()
+    }
+    mark.start < previous.end && previous.start < mark.end
 }
 
 priv fn plan_review(state: mayotray.doc.Snapshot, ast: mayotray.doc.ResolvedAst, mut policy: ImportPolicy)
@@ -107,11 +127,12 @@ priv fn plan_review(state: mayotray.doc.Snapshot, ast: mayotray.doc.ResolvedAst,
     let blocks = review_blocks(ast)
     let active: Vec<Mark> = []
     for anchor in review.anchors {
-        if blocks.get_view(anchor.block_id) is .Some(block) && (try position(block.text, anchor.offset)) is .Ok(start) {
-            active.push(Mark { block_id: anchor.block_id.clone(), start, end: start, action: .Comment, actor: "",
+        let target = review_key(anchor.block_id, anchor.row ?? 0, anchor.column ?? 0)
+        if blocks.get_view(target) is .Some(block) && (try position(block.text, anchor.offset)) is .Ok(start) {
+            active.push(Mark { target, start, end: start, action: .Comment, actor: "",
                 comment_id: anchor.comment_id.clone(), author: anchor.actor.clone(), text: anchor.text.clone(), after: anchor.affinity is .After })
         } else {
-            dropped(mut policy, "Comments", anchor.comment_id, "Cannot place comment on the current literal paragraph")?
+            dropped(mut policy, "Comments", anchor.comment_id, "Cannot place comment on the current literal text")?
         }
     }
     let planned: Vec<Mark> = []
@@ -127,7 +148,7 @@ priv fn plan_review(state: mayotray.doc.Snapshot, ast: mayotray.doc.ResolvedAst,
             if planned.len() > before && mark.action is .Replace && mark.start == mark.end {
                 let last = planned.len() - 1
                 if planned[last].action is .Replace && planned[last].text.is_empty() &&
-                    planned[last].block_id == mark.block_id && planned[last].start == mark.start {
+                    planned[last].target == mark.target && planned[last].start == mark.start {
                     planned[last].text = mark.text.clone()
                     continue
                 }
@@ -136,7 +157,7 @@ priv fn plan_review(state: mayotray.doc.Snapshot, ast: mayotray.doc.ResolvedAst,
                 if overlaps(mark, previous) { break true }
             } else { false }
             let covered = for anchor in active {
-                if mark.block_id == anchor.block_id && mark.start < anchor.start && anchor.start < mark.end {
+                if mark.target == anchor.target && mark.start < anchor.start && anchor.start < mark.end {
                     break true
                 }
             } else { false }
@@ -145,6 +166,7 @@ priv fn plan_review(state: mayotray.doc.Snapshot, ast: mayotray.doc.ResolvedAst,
                 planned.truncate(before)
                 break
             }
+            mark.order = planned.len()
             planned.push(move mark)
         }
     }
@@ -156,9 +178,9 @@ priv fn plan_review(state: mayotray.doc.Snapshot, ast: mayotray.doc.ResolvedAst,
         if !removed.contains(anchor.comment_id) { planned.push(anchor.clone()) }
     }
     for mark in planned {
-        let marks = writer.marks.remove(mark.block_id) ?? []
+        let marks = writer.marks.remove(mark.target) ?? []
         marks.push(mark.clone())
-        writer.marks.insert(mark.block_id.clone(), move marks)
+        writer.marks.insert(mark.target.clone(), move marks)
     }
     writer
 }

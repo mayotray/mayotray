@@ -84,3 +84,48 @@ test "restoring a tracked snapshot does not reuse range versions from the abando
     let current = apply(restored.state, 3, [.AcceptProposal { actor: "editor", proposal_id: "p" }])?
     assert render_markdown(current.state)?.contains("😀45 / 30")
 }
+
+test "literal review ranges stay within one item or cell, even beside linked content" {
+    let state = memo()
+    state.doc_root.theme = [Token { key: "name", value: "linked" }]
+    state.doc_nodes[0].blocks = [
+        Block { id: "list", kind: .Bullets, rows: [
+            [.Token { token: "name" }], [.Literal { text: "📅3" }, .Literal { text: "0 days" }]
+        ] },
+        Block { id: "grid", kind: .Table, rows: [
+            [.Token { token: "name" }, .Literal { text: "📅30" }],
+            [.Literal { text: "📅30" }, .Literal { text: "📅30" }]
+        ] }
+    ]
+    let list = RangeHandle { block_id: "list", row: .Some(1), start: 2, end: 4, affinity: .After, base_rev: "0" }
+    let cell = RangeHandle { block_id: "grid", row: .Some(1), column: .Some(0), start: 2, end: 4, affinity: .After, base_rev: "0" }
+    let other = cell.clone()
+    other.column = .Some(1)
+    other.start = 3
+    other.end = 3
+    let marked = apply(state, 0, [.Direct { actor: "writer", ops: [
+        .AddAnchor { range: other.clone(), thread_id: "date", text: "Check" }
+    ] }])?.state
+    let pending = apply(marked, 1, [.Propose { actor: "writer", proposal_id: "p", ops: [
+        .Replace { range: list.clone(), text: "45" }, .Replace { range: cell.clone(), text: "1" }
+    ] }])?.state
+    let accepted = apply(pending, 2, [.AcceptProposal { actor: "editor", proposal_id: "p" }])?.state
+    assert render_markdown(accepted)?.contains("📅45 days") && render_markdown(accepted)?.contains("| 📅1 | 📅30 |")
+    let .Some(review) = accepted.doc_review else { fail Refusal.InvalidRequest }
+    assert review.anchors[0].offset == 3 && remap(accepted, other)?.start == 3
+    assert (try remap(accepted, cell)) is .Err(.RangeConflict { .. })
+    other.row = .Some(0)
+    assert (try apply(accepted, 3, [.Direct { actor: "writer", ops: [
+        .RemoveAnchor { range: other.clone(), thread_id: "date" }
+    ] }])) is .Err(.RangeConflict { .. })
+    other.column = .Some(0)
+    assert (try remap(state, other)) is .Err(.InvalidRequest)
+    for target in [cell.clone(), list] {
+        let bad = target.clone()
+        bad.start = 1
+        assert (try remap(state, bad)) is .Err(.InvalidRequest)
+        bad.row = .Some(2)
+        bad.start = 2
+        assert (try remap(state, bad)) is .Err(.InvalidRequest)
+    }
+}

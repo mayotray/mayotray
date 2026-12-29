@@ -2,7 +2,7 @@ namespace mayotray.doc
 
 priv const MAX_OPS: u64 = 64
 priv const MAX_HISTORY: u64 = 1024
-priv const MAX_REVIEW_ITEMS: u64 = 256
+pub const MAX_REVIEW_ITEMS: u64 = 256
 
 pub fn op_range(op: RevisionOp) -> RangeHandle {
     match op {
@@ -11,12 +11,18 @@ pub fn op_range(op: RevisionOp) -> RangeHandle {
     }
 }
 
+priv fn check_address(row: Option<u64>, column: Option<u64>, structural: bool) fails { Refusal } {
+    if structural && row.is_some() || (row ?? 0) >= 256 || (column ?? 0) >= 64 ||
+        column.is_some() && row.is_none() { fail .InvalidRequest }
+}
+
 priv fn check_ops(ops: Vec<RevisionOp>, head: u64) fails { Refusal } {
     if ops.is_empty() { fail .InvalidRequest }
     if ops.len() > MAX_OPS { fail .LimitExceeded }
     for op in ops {
         let range = op_range(op)
         check_key(range.block_id)?
+        check_address(range.row, range.column, op is .Split { .. } | .Join { .. })?
         if unsigned(range.base_rev)? > head || range.end > MAX_UNITS || range.start > range.end {
             fail .RangeConflict { block_id: range.block_id }
         }
@@ -46,6 +52,7 @@ priv fn check_review(nodes: Vec<Node<Part>>, review: Review) fails { Refusal } {
     for step in review.history {
         check_key(step.actor)?
         check_key(step.block_id)?
+        check_address(step.row, step.column, step.joined.is_some() || step.split.is_some())?
         if step.start > step.end || step.end > MAX_UNITS || step.inserted > MAX_UNITS { fail .InvalidRequest }
         let structural = false
         for other in [step.joined.clone(), step.split.clone(), step.added_anchor.clone(), step.removed_anchor.clone()] {
@@ -74,7 +81,7 @@ priv fn check_review(nodes: Vec<Node<Part>>, review: Review) fails { Refusal } {
         check_text(anchor.text)?
         if !comments.insert(anchor.comment_id.clone()) { fail .InvalidRequest }
         let pos = locate(nodes, anchor.block_id)?
-        let _ = byte_offset(literal_text(nodes[pos.node].blocks[pos.block])?, anchor.offset)?
+        let _ = byte_offset(literal_text(nodes[pos.node].blocks[pos.block], anchor.row, anchor.column)?, anchor.offset)?
     }
 }
 

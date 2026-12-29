@@ -26,7 +26,8 @@ export type Part =
 export type Block<P = Part> = { id: string; kind: BlockKind; rows: readonly (readonly P[])[] };
 export type Node<P = Part> = { id: string; kind: NodeKind; title: string; blocks: readonly Block<P>[] };
 export type Affinity = "before" | "after";
-export type RangeHandle = { affinity: Affinity; baseRev: Tx; blockId: string; start: number; end: number };
+type TextAddress = { blockId: string; row?: number; column?: number };
+export type RangeHandle = TextAddress & { affinity: Affinity; baseRev: Tx; start: number; end: number };
 export type RevisionOp =
   | { op: "replace"; range: RangeHandle; text: string }
   | { op: "join" | "split"; range: RangeHandle; rightId: string }
@@ -36,11 +37,11 @@ export type Proposal = { actor: string; proposalId: string; ops: readonly Revisi
   | { status: "pending"; resolvedBy?: never }
   | { status: "accepted" | "rejected"; resolvedBy: string }
 );
-export type CommentAnchor = {
-  actor: string; affinity: Affinity; blockId: string; commentId: string; offset: number; text: string;
+export type CommentAnchor = TextAddress & {
+  actor: string; affinity: Affinity; commentId: string; offset: number; text: string;
 };
-export type RevisionStep = {
-  actor: string; blockId: string; start: number; end: number; inserted: number;
+export type RevisionStep = TextAddress & {
+  actor: string; start: number; end: number; inserted: number;
   addedAnchor?: string; removedAnchor?: string; joined?: string; split?: string;
 };
 export type Review = {

@@ -55,6 +55,44 @@ it("reads foreign Word content and requires opt-in for comments and stale native
   expect(edited.snapshot).toEqual(clean.snapshot);
 });
 
+it("imports foreign insertions and deletions as independent decisions against the original text", () => {
+  const body = `<w:p>
+    <w:r><w:t>📅</w:t></w:r>
+    <w:del w:id="12" w:author="A &amp; B"><w:r><w:delText>30</w:delText></w:r></w:del>
+    <w:ins w:id="13" w:author="C"><w:r><w:t>4</w:t></w:r><w:r><w:t>5</w:t></w:r></w:ins>
+    <w:r><w:t xml:space="preserve"> days</w:t></w:r>
+  </w:p>`;
+  const bytes = wordFile({ body });
+  const imported = codec.import(bytes);
+  expect(imported.losses).toEqual([]);
+  expect(codec.import(bytes, { partial: true })).toEqual(imported);
+  const pending = imported.snapshot;
+  const proposals = pending.doc_review!.proposals;
+  expect(proposals).toMatchObject([
+    { actor: "A & B", status: "pending", ops: [{ op: "replace", text: "", range: { baseRev: "0", start: 2, end: 4 } }] },
+    { actor: "C", status: "pending", ops: [{ op: "replace", text: "45", range: { baseRev: "0", start: 4, end: 4 } }] },
+  ]);
+  expect(doc.renderMarkdown({ state: pending })).toContain("📅30 days");
+  const ctx = { clockMs: "0", seed: "1", timeZone: "UTC", tzVersion: "2026e" };
+  const decisions: [number[], string][] = [[[], "30"], [[0], ""], [[1], "3045"], [[1, 0], "45"]];
+  for (const [accept, expected] of decisions) {
+    const edits = [1, 0].map(i => ({
+      op: accept.includes(i) ? "acceptProposal" as const : "rejectProposal" as const,
+      actor: "editor", proposalId: proposals[i]!.proposalId,
+    }));
+    const { state } = doc.apply({ state: pending, ctx, baseTx: pending.tx, edits });
+    expect(doc.renderMarkdown({ state })).toContain(`📅${expected} days`);
+    expect(codec.import(codec.export(state).bytes)).toEqual({ snapshot: state, losses: [] });
+  }
+  expect(codec.import(codec.export(pending).bytes)).toEqual(imported);
+  const extra = wordFile({ body, comments: true, snapshot: state });
+  expect(() => codec.import(extra)).toThrow("Unsupported");
+  const recovered = codec.import(extra, { partial: true });
+  expect(recovered.snapshot).toEqual(pending);
+  expect(recovered.losses.map(loss => loss.code)).toContain("StaleSnapshot");
+  expect(recovered.losses.map(loss => loss.code)).not.toContain("Revisions");
+});
+
 it("reports asset references rather than fetching them or silently dropping their meaning", () => {
   const asset: Snapshot = { ...state, doc_root: { ...state.doc_root, theme: [] }, doc_slots: [], doc_nodes: [{
     id: "cover", kind: "section", title: "Brand", blocks: [

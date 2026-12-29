@@ -72,6 +72,7 @@ priv fn index_package(parts: Map<str, Vec<u8>>, mut policy: ImportPolicy) -> may
     }
     let .Some(main) = related(index, "", "officeDocument")? else { fail .MissingPart }
     if main != "word/document.xml" { fail .InvalidDocument }
+    let settings = related(index, main, "settings")? ?? ""
     for path in index.roles.keys_view() {
         let kind = index.roles.get(path) ?? ""
         if !(kind is "rels" | "unknown") && !index.targets.contains(path) {
@@ -86,14 +87,11 @@ priv fn index_package(parts: Map<str, Vec<u8>>, mut policy: ImportPolicy) -> may
             "settings" | "webSettings" => "w:$kind"
             _ => ""
         }
-        if kind == "officeDocument" && path == main || kind == "numbering" && index.targets.contains(path) { continue }
+        if path == main || path == settings || kind == "numbering" && index.targets.contains(path) { continue }
         if !root.is_empty() || kind is "customXml" | "customXmlProps" | "officeDocument" || std.text.ascii_lower_str(path).ends_with(".xml") {
             let doc = document(parts, path, root)?
             if kind == "customXml" && (doc.nodes[0].name != "b:Sources" || doc.nodes.len() > 1 || !doc.nodes[0].text.trim().is_empty()) {
                 dropped(mut policy, "CustomXml", path, "Dropped a custom XML data store")?
-            }
-            if kind == "settings" && child(doc, 0, "w:trackRevisions")?.is_some() {
-                dropped(mut policy, "Revisions", path, "Change tracking settings were not imported")?
             }
             if kind is "styles" | "stylesWithEffects" {
                 for i in 0..doc.nodes.len() {

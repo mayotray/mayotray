@@ -1,15 +1,16 @@
 namespace mayotray.doc
 
-priv fn replace_text(mut row: Vec<Part>, start: u64, end: u64, text: str) fails { Refusal } {
+priv fn replace_text(mut row: Vec<Part>, column: Option<u64>, start: u64, end: u64, text: str) fails { Refusal } {
     let cursor: u64 = 0
     let inserted = false
-    for i in 0..row.len() {
+    let limit = if column is .Some(c) { c + 1 } else { row.len() }
+    for i in (column ?? 0)..limit {
         let .Literal { text: old } = row[i] else { fail .InvalidRequest }
         let next = cursor + old.len()
         if next >= start && cursor <= end {
             let part = ""
             if start > cursor { part.push(old[0..start - cursor]) }
-            if !inserted && (start < next || i + 1 == row.len()) {
+            if !inserted && (start < next || i + 1 == limit) {
                 part.push(text)
                 inserted = true
             }
@@ -45,9 +46,9 @@ priv fn move_anchors(mut anchors: Vec<Anchor>, step: Step) fails { Refusal } {
     for anchor in mut anchors {
         let point = RangeHandle {
             block_id: anchor.block_id.clone(), start: anchor.offset, end: anchor.offset,
-            affinity: anchor.affinity, base_rev: "0"
+            affinity: anchor.affinity, base_rev: "0", row: anchor.row, column: anchor.column
         }
-        if step.block_id == point.block_id && step.start < point.start && point.start < step.end {
+        if same_target(point, step) && step.start < point.start && point.start < step.end {
             point.start = step.start
             point.end = step.start
         }
@@ -60,7 +61,8 @@ priv fn move_anchors(mut anchors: Vec<Anchor>, step: Step) fails { Refusal } {
 priv fn remove_anchor(mut anchors: Vec<Anchor>, range: RangeHandle, id: str) fails { Refusal } {
     for i in 0..anchors.len() {
         let anchor = anchors[i]
-        if anchor.comment_id == id && anchor.block_id == range.block_id && anchor.offset == range.start {
+        if anchor.comment_id == id && anchor.block_id == range.block_id && anchor.offset == range.start &&
+            anchor.row == range.row && anchor.column == range.column {
             let _ = anchors.remove(i) catch { _ => fail .InvalidRequest }
             return
         }
@@ -73,12 +75,13 @@ priv fn perform(mut nodes: Vec<Node<Part>>, mut review: Review, actor: str, op: 
     let pos = locate(nodes, range.block_id)?
     let i = pos.node
     let j = pos.block
-    let content = literal_text(nodes[i].blocks[j])?
+    let content = literal_text(nodes[i].blocks[j], range.row, range.column)?
     let start = byte_offset(content, range.start)?
-    let step = Step { actor: actor.clone(), block_id: range.block_id.clone(), start: range.start, end: range.end, inserted: 0 }
+    let step = Step { actor: actor.clone(), block_id: range.block_id.clone(), row: range.row, column: range.column,
+        start: range.start, end: range.end, inserted: 0 }
     match op {
         .Replace { text, .. } => {
-            replace_text(mut nodes[i].blocks[j].rows[0], start, byte_offset(content, range.end)?, text)?
+            replace_text(mut nodes[i].blocks[j].rows[range.row ?? 0], range.column, start, byte_offset(content, range.end)?, text)?
             step.inserted = units(text)
         }
         .Join { right_id, .. } => {
@@ -110,7 +113,7 @@ priv fn perform(mut nodes: Vec<Node<Part>>, mut review: Review, actor: str, op: 
             }
             review.anchors.push(Anchor {
                 actor: actor.clone(), affinity: range.affinity, block_id: range.block_id.clone(),
-                comment_id: comment_id.clone(), offset: range.start, text: text.clone()
+                row: range.row, column: range.column, comment_id: comment_id.clone(), offset: range.start, text: text.clone()
             })
             step.added_anchor = .Some(comment_id.clone())
         }

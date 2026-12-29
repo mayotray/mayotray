@@ -53,9 +53,10 @@ export function createDoc(options: DocOptions) {
     },
     fork: (input: StateInput) => genesis("fork", input),
     apply: (input: MutationInput & { edits: readonly Edit[] }) => mutate("apply", input),
-    range({ state, blockId, start, end = start, affinity = "after" }: StateInput &
-      Pick<RangeHandle, "blockId" | "start"> & Partial<Pick<RangeHandle, "end" | "affinity">>): RangeHandle {
-      return { blockId, start, end, affinity, baseRev: state.doc_review?.rev ?? state.tx };
+    range({ state, blockId, row, column, start, end = start, affinity = "after" }: StateInput &
+      Pick<RangeHandle, "blockId" | "row" | "column" | "start"> & Partial<Pick<RangeHandle, "end" | "affinity">>): RangeHandle {
+      return { blockId, ...(row === undefined ? {} : { row }), ...(column === undefined ? {} : { column }),
+        start, end, affinity, baseRev: state.doc_review?.rev ?? state.tx };
     },
     remap(input: StateInput & { range: RangeHandle }): RangeHandle {
       const value = call("validate", input);

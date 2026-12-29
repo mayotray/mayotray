@@ -116,9 +116,22 @@ export function metadata(value: unknown): value is Pick<Snapshot, "engine" | "sc
 const offset = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= 262144;
 const affinity = (v: unknown) => v === "before" || v === "after";
 
+function addressed(v: unknown, ...keys: string[]): v is Record<string, unknown> {
+  if (!record(v) || !text(v.blockId)) return false;
+  if (Object.hasOwn(v, "row")) {
+    if (typeof v.row !== "number" || !Number.isInteger(v.row) || v.row < 0 || v.row >= 256) return false;
+    keys.push("row");
+    if (Object.hasOwn(v, "column")) {
+      if (typeof v.column !== "number" || !Number.isInteger(v.column) || v.column < 0 || v.column >= 64) return false;
+      keys.push("column");
+    }
+  }
+  return fields(v, "blockId", ...keys);
+}
+
 export function range(v: unknown): v is RangeHandle {
-  return fields(v, "affinity", "baseRev", "blockId", "end", "start") && affinity(v.affinity) &&
-    tx(v.baseRev) && text(v.blockId) && offset(v.start) && offset(v.end);
+  return addressed(v, "affinity", "baseRev", "end", "start") && affinity(v.affinity) &&
+    tx(v.baseRev) && offset(v.start) && offset(v.end);
 }
 
 function revisionOp(v: unknown): v is RevisionOp {
@@ -141,15 +154,15 @@ function proposal(v: unknown): v is Proposal {
 }
 
 function step(v: unknown): v is RevisionStep {
-  if (!record(v) || !text(v.actor) || !text(v.blockId) || !offset(v.start) || !offset(v.end) || !offset(v.inserted)) return false;
+  if (!record(v) || !text(v.actor) || !offset(v.start) || !offset(v.end) || !offset(v.inserted)) return false;
   const extras = ["joined", "split", "addedAnchor", "removedAnchor"].filter(key => Object.hasOwn(v, key));
   return extras.length <= 1 && extras.every(key => text(v[key])) &&
-    fields(v, "actor", "blockId", "start", "end", "inserted", ...extras);
+    addressed(v, "actor", "start", "end", "inserted", ...extras);
 }
 
 function anchor(v: unknown): v is CommentAnchor {
-  return fields(v, "actor", "affinity", "blockId", "commentId", "offset", "text") &&
-    text(v.actor) && affinity(v.affinity) && text(v.blockId) && text(v.commentId) && offset(v.offset) && text(v.text);
+  return addressed(v, "actor", "affinity", "commentId", "offset", "text") &&
+    text(v.actor) && affinity(v.affinity) && text(v.commentId) && offset(v.offset) && text(v.text);
 }
 
 export function review(v: unknown): v is Review {
