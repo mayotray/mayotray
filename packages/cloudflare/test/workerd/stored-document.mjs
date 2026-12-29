@@ -30,7 +30,7 @@ export class StoredDocument extends DurableObject {
   receipt(doc, id) { return this.adapter.receipt(doc, id); }
   load(doc, tx) { return this.adapter.load(doc, tx); }
   range(doc, after, through, includeCommit) { return this.adapter.range(doc, after, through, includeCommit); }
-  compact(doc, floor, checkpoint, digest) { return this.adapter.compact(doc, floor, checkpoint, digest); }
+  compact(doc, floor, checkpoint, digest, options) { return this.adapter.compact(doc, floor, checkpoint, digest, options); }
   async commit(doc, proposal) {
     if (this.fault === "beforeCommit") {
       this.fault = null;

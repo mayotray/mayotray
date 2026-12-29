@@ -219,10 +219,13 @@ export async function receiveFrozenDelivery(
       load: (doc, at) => storage.load(doc, at),
       range: (doc, after, through, includeCommit) => storage.range(doc, after, through, includeCommit),
       ...(storage.floor && { floor: doc => storage.floor!(doc) }),
-      ...(storage.compact && { compact: (doc, floor, checkpoint, digest) => {
-        if (doc !== targetDoc) throw new HostError("InvalidDelivery", { requestId });
-        return storage.compact!(doc, floor, checkpoint, digest);
-      } }),
+      ...(storage.compact && {
+        supportsReceiptPruning: storage.supportsReceiptPruning === true,
+        compact: (doc, floor, checkpoint, digest, options) => {
+          if (doc !== targetDoc) throw new HostError("InvalidDelivery", { requestId });
+          return storage.compact!(doc, floor, checkpoint, digest, options);
+        },
+      }),
       commit: async (doc, proposal) => {
         if (doc !== targetDoc || proposal.receipt.requestId !== requestId) throw new HostError("InvalidDelivery", { requestId });
         if (!sameRevision(proposal.entry.base, targetBase)) return { kind: "conflict", head: await storage.head(doc) };

@@ -10,6 +10,16 @@ pnpm add @mayotray/cloudflare @mayotray/host @mayotray/sheet
 npm install @mayotray/cloudflare @mayotray/host @mayotray/sheet
 ```
 
+## Idle Wasm memory
+
+`disposeWasm(module)` drops the idle instance of a precompiled kit or Brain
+module from the shared host cache. Call it after a burst, for example in a
+`finally` block after awaiting the last operation. It does not affect storage,
+and other clients of that module reload on demand. Each host cache retains at
+most four idle instances totaling at most 16 MiB of linear memory. This is not
+an isolate memory limit: budget separately for active calls, the JavaScript
+heap and reclamation by the runtime. No eviction timers are required.
+
 ## Optional XLSX codec
 
 Prefer `@mayotray/sheet/xlsx` for the browser-clean codec, `@mayotray/sheet/wasm/sheet_xlsx.wasm` for the Worker module, and `@mayotray/sheet/xlsx/node` for disk loading in Node or Bun. The compatibility exports `@mayotray/cloudflare/xlsx` and `@mayotray/cloudflare/wasm/sheet_xlsx.wasm` remain available. Cloudflare stages the same bytes from Sheet’s public Wasm export for the legacy subpath and release manifest. Pass the precompiled `WebAssembly.Module` to `createXlsxCodec`. `codec.export(snapshot)` returns XLSX bytes; `codec.import(bytes, ctx)` returns a detached Sheet snapshot and `staleFormulaCells`. Import does not commit to a workbook or recalculate stale formulas.
@@ -106,6 +116,31 @@ immutable R2 key). Those bytes are hash-checked before archiving and are not
 compiled by the Worker. Without them, a new seal fails closed. `routedStorage`
 and `receiveFrozenDelivery` forward retention methods and evidence reads to the
 backing adapter; retention still requires an adapter such as `SqliteStorage`.
+
+### SQLite receipt retention
+
+`host.compact("500", archive, { pruneReceiptsBeforeTx: "400" })` removes
+expired receipt chunks and reserves their request IDs in the same transaction
+as the verified floor update. The cutoff is exclusive and cannot exceed the
+new floor. Omit the option to keep all receipts. Only expire results after
+retries and pending deliveries have settled; an archive does not restore them.
+Custom RPC adapters must forward the fifth `storage.compact` argument and
+advertise `supportsReceiptPruning: true` to opt in.
+
+Opening a version 1 database upgrades the schema to version 2 transactionally.
+Each pruning pass checks up to 1,000 receipt IDs, indexing older unindexed
+receipts as it encounters them. A backlog may take several floor advances to
+clear. Deleted pages are reusable, not necessarily returned to the filesystem.
+Leave `incrementalVacuum` off (the default) on Durable Objects. Only on a
+backend that supports both pragmas, `new SqliteStorage(backend, {
+incrementalVacuum: true })` checks `PRAGMA auto_vacuum` at compaction and
+reclaims up to 256 free pages if the database is already in incremental mode.
+The adapter never changes the database mode or runs a full vacuum.
+
+After a workspace build, compare the same deterministic workbook with
+`pnpm exec node packages/cloudflare/scripts/compaction-bench.mjs keep` and
+`pnpm exec node packages/cloudflare/scripts/compaction-bench.mjs prune`.
+Both runs verify cold reads, pinned restore and re-execution after compaction.
 
 There is no `mayotray.cloudflare` Blood package. Brain provides the pure
 history kernel; Link handles delivery planning when a caller supplies its

@@ -1,5 +1,5 @@
-import { canonical, HostError, parseCanonical } from "@mayotray/host";
-import type { Checkpoint, Decision, Doc, Entry, Patch, Proposal, Receipt, Revision, Row, StorageAdapter, Tx } from "@mayotray/host";
+import { canonical, HostError, parseCanonical, receiptPruneCutoff, receiptPruneLimit } from "@mayotray/host";
+import type { Checkpoint, CompactOptions, Decision, Doc, Entry, Patch, Proposal, Receipt, Revision, Row, StorageAdapter, Tx } from "@mayotray/host";
 import { checkPart, corrupt, decodeText, split } from "./parts.js";
 import type { Part } from "./parts.js";
 import { initialize, transaction } from "./schema.js";
@@ -129,13 +129,16 @@ class Refusal extends Error {
 export type SqliteCommitProjection = (doc: Doc, entry: Entry) => undefined;
 
 export class SqliteStorage implements StorageAdapter {
+  readonly supportsReceiptPruning = true;
   #storage: SqliteBackend;
   #project: SqliteCommitProjection | undefined;
+  #incrementalVacuum: boolean;
 
-  constructor(storage: SqliteBackend, options?: { project?: SqliteCommitProjection }) {
+  constructor(storage: SqliteBackend, options?: { project?: SqliteCommitProjection; incrementalVacuum?: boolean }) {
     initialize(storage);
     this.#storage = storage;
     this.#project = options?.project;
+    this.#incrementalVacuum = options?.incrementalVacuum === true;
   }
 
   #head(doc: Doc): Revision | null {
@@ -296,8 +299,27 @@ export class SqliteStorage implements StorageAdapter {
       ...(anchorEntry.commit && { anchorEntry }) };
   }
 
-  async compact(doc: Doc, floor: Tx, checkpoint: Checkpoint, commitDigest: string) {
+  #pruneReceipts(doc: Doc, cutoff: string) {
+    const { sql } = this.#storage;
+    const candidates = [...sql.exec<{ request_id: string; tx_key: string }>(
+      `SELECT request_id, tx_key FROM receipts WHERE doc = ? AND part = 0 AND tx_key < ?
+       ORDER BY tx_key, request_id LIMIT ?`, doc, cutoff, receiptPruneLimit,
+    )];
+    for (const { request_id: id, tx_key: indexed } of candidates) {
+      const key = txKey(readReceipt(this.#receiptParts(doc, id), id).tx);
+      if (indexed !== "" && key !== indexed) corrupt();
+      if (key >= cutoff) {
+        sql.exec("UPDATE receipts SET tx_key = ? WHERE doc = ? AND request_id = ? AND part = 0", key, doc, id);
+        continue;
+      }
+      sql.exec("INSERT INTO pruned_receipts (doc, request_id) VALUES (?, ?)", doc, id);
+      sql.exec("DELETE FROM receipts WHERE doc = ? AND request_id = ?", doc, id);
+    }
+  }
+
+  async compact(doc: Doc, floor: Tx, checkpoint: Checkpoint, commitDigest: string, options?: CompactOptions) {
     const key = txKey(checkpoint.revision.tx);
+    const cutoff = receiptPruneCutoff(checkpoint.revision.tx, options);
     const parts = split(canonical(checkpoint));
     const { sql } = this.#storage;
     this.#storage.transactionSync(() => {
@@ -310,7 +332,12 @@ export class SqliteStorage implements StorageAdapter {
         doc, key, part, parts.length, body,
       );
       sql.exec("DELETE FROM journal WHERE doc = ? AND tx_key < ?", doc, key);
+      if (cutoff !== undefined) this.#pruneReceipts(doc, txKey(cutoff));
       sql.exec("INSERT OR REPLACE INTO retention (doc, floor_key) VALUES (?, ?)", doc, key);
+      if (this.#incrementalVacuum) {
+        const [mode] = sql.exec<{ auto_vacuum: number }>("PRAGMA auto_vacuum");
+        if (mode?.auto_vacuum === 2) Array.from(sql.exec("PRAGMA incremental_vacuum(256)"));
+      }
     });
   }
 
@@ -331,6 +358,8 @@ export class SqliteStorage implements StorageAdapter {
           if (found[0]!.fingerprint !== receipt.fingerprint) throw new Refusal({ kind: "mismatch" });
           return found;
         }
+        const [expired] = sql.exec("SELECT 1 FROM pruned_receipts WHERE doc = ? AND request_id = ?", doc, receipt.requestId);
+        if (expired) throw new Refusal({ kind: "mismatch" });
         const head = this.#head(doc);
         if (entry.base !== null && !validRevision(entry.base)) corrupt();
         if (!sameRevision(head, entry.base)) throw new Refusal({ kind: "conflict", head });
@@ -375,8 +404,8 @@ export class SqliteStorage implements StorageAdapter {
           );
         }
         for (const [part, body] of prepared.receipt.entries()) sql.exec(
-          "INSERT INTO receipts (doc, request_id, fingerprint, part, part_count, body) VALUES (?, ?, ?, ?, ?, ?)",
-          doc, receipt.requestId, receipt.fingerprint, part, prepared.receipt.length, body,
+          "INSERT INTO receipts (doc, request_id, fingerprint, part, part_count, body, tx_key) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          doc, receipt.requestId, receipt.fingerprint, part, prepared.receipt.length, body, key,
         );
         sql.exec(`INSERT INTO head (doc, tx_key, digest, engine) VALUES (?, ?, ?, ?)
           ON CONFLICT (doc) DO UPDATE SET tx_key = excluded.tx_key, digest = excluded.digest, engine = excluded.engine`,

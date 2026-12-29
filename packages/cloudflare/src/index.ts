@@ -1,3 +1,4 @@
+export { disposeWasm } from "@mayotray/host";
 export { SqliteStorage } from "./sqlite.js";
 export type { SqliteCommitProjection } from "./sqlite.js";
 export type { SqliteBackend } from "./schema.js";

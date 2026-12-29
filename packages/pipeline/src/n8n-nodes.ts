@@ -1,10 +1,10 @@
-import { check, field, id, integer, list, only, port, support, text } from "./n8n-guards.js";
+import { check, field, id, integer, list, object, only, port, support, text } from "./n8n-guards.js";
 import type { ObjectData } from "./n8n-guards.js";
 import type { Mapping, Node, Predicate, Scalar } from "./types.js";
 
 const base = "n8n-nodes-base.";
 const versions = new Map<string, number[]>([
-  ["manualTrigger", [1]], ["webhook", [2.1, 2, 2.2, 2.3]], ["noOp", [1]],
+  ["manualTrigger", [1]], ["webhook", [2.1, 2, 2.2, 2.3]], ["respondToWebhook", [1, 1.1, 1.2, 1.3, 1.4]], ["noOp", [1]],
   ["if", [2.2, 2, 2.1, 2.3, 2.4]], ["switch", [3.2, 3, 3.1, 3.3, 3.4, 3.5]],
   ["set", [3.4, 3.3, 3.5]], ["merge", [3.2, 3, 3.1, 3.3]], ["wait", [1.1, 1, 1.2, 1.3]],
   ["httpRequest", [4.2, 4, 4.1, 4.3, 4.4, 4.5, 4.6]], ["executeWorkflow", [1.2, 1, 1.1, 1.3, 1.4]],
@@ -114,15 +114,36 @@ function assignment(value: unknown, index: number) {
   return { ...row, ...literal(m.value) };
 }
 
+function credentials(value: unknown) {
+  const refs = value === undefined ? {} : object(value);
+  for (const [key, ref] of Object.entries(refs)) {
+    id(key);
+    support(ref !== null && typeof ref === "object" && !Array.isArray(ref), "Expected a host credential reference");
+    const data = ref as ObjectData;
+    if (data.kind === "secret_ref") {
+      only(data, "kind", "key", "scope");
+      id(text(data.key));
+      id(text(data.scope));
+    } else {
+      only(data, "id", "name");
+      support(typeof data.id === "string" && data.id.length > 0 && typeof data.name === "string" && data.name.length > 0,
+        "Expected a credential id and name");
+    }
+  }
+  return refs;
+}
+
 export function decodeNode(raw: ObjectData, outgoing: boolean, inputs: number): Omit<Node, "id"> {
-  support(!Object.hasOwn(raw, "credentials"), "Credentials are host-owned");
   support(!Object.hasOwn(raw, "pollTimes"), "Polling is host-owned");
-  only(raw, "id", "name", "position", "type", "typeVersion", "parameters");
+  only(raw, "id", "name", "position", "type", "typeVersion", "parameters", "credentials", "onError",
+    "retryOnFail", "maxTries", "waitBetweenTries", "alwaysOutputData", "continueOnFail", "notes", "notesInFlow",
+    "disabled", "executeOnce", "webhookId");
   check(typeof raw.type === "string" && raw.type !== "");
   const type = raw.type.startsWith(base) ? raw.type.slice(base.length) : raw.type;
   const accepted = versions.get(type);
   support(accepted && raw.type === nodeType(type) &&
     (raw.typeVersion === undefined || accepted.some(v => v === raw.typeVersion)), "Unsupported node class or version");
+  const refs = credentials(raw.credentials);
   const params = raw.parameters;
   switch (type) {
     case "manualTrigger":
@@ -134,14 +155,33 @@ export function decodeNode(raw: ObjectData, outgoing: boolean, inputs: number): 
     case "webhook":
     case "httpRequest": {
       const hook = type === "webhook";
-      const p = only(params, hook ? "path" : "url", hook ? "httpMethod" : "method", "authentication", "options");
+      const p = hook ? only(params, "path", "httpMethod", "responseMode", "authentication", "options")
+        : only(params, "url", "method", "authentication", "genericAuthType", "nodeCredentialType", "options");
       if (p.options !== undefined) only(p.options);
-      support(p.authentication === undefined || p.authentication === "none", "Authentication is host-owned");
+      if (p.authentication === "genericCredentialType" || p.authentication === "predefinedCredentialType") {
+        const generic = p.authentication === "genericCredentialType";
+        const slot = generic ? p.genericAuthType : p.nodeCredentialType;
+        support(!hook && typeof slot === "string" && Object.hasOwn(refs, slot) &&
+          (generic ? p.nodeCredentialType : p.genericAuthType) === undefined, "Expected a matching credential reference");
+      } else {
+        support((p.authentication === undefined || p.authentication === "none") &&
+          p.genericAuthType === undefined && p.nodeCredentialType === undefined, "Authentication is host-owned");
+      }
+      support(p.responseMode === undefined || p.responseMode === "onReceived" || p.responseMode === "lastNode" ||
+        p.responseMode === "responseNode", "Unsupported webhook response mode");
       const verb = hook ? p.httpMethod : p.method;
       const method = verb === undefined ? "GET" : text(verb);
       support(methods.includes(method), "Unsupported HTTP method");
       return hook ? { kind: "trigger", target: webhook(text(p.path)), method }
         : { kind: "action", target: url(text(p.url)), method };
+    }
+    case "respondToWebhook": {
+      const p = only(params, "respondWith", "options");
+      const options = only(p.options === undefined ? {} : p.options, "responseCode");
+      if (options.responseCode !== undefined) integer(options.responseCode, 100, 599);
+      support(!outgoing && (p.respondWith === undefined || p.respondWith === "firstIncomingItem" ||
+        p.respondWith === "allIncomingItems" || p.respondWith === "noData"), "Unsupported webhook response");
+      return { kind: "sink" };
     }
     case "mayotray.connector": {
       const p = only(params, "target", "method");

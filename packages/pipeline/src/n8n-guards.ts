@@ -137,5 +137,5 @@ export function policy(options?: N8nOptions) {
       return fallback();
     }
   }
-  return { convert, losses };
+  return { convert, losses, partial: data.partial === true };
 }

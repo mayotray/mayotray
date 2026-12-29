@@ -11,7 +11,16 @@ export interface SqliteBackend {
 
 const initialized = new WeakSet<SqliteBackend>();
 const active = new WeakSet<SqliteBackend>();
-const schemaVersion = 1;
+const schemaVersion = 2;
+
+function installReceiptRetention(sql: SqliteBackend["sql"]) {
+  sql.exec("ALTER TABLE receipts ADD COLUMN tx_key TEXT NOT NULL DEFAULT ''");
+  sql.exec("CREATE INDEX receipts_by_tx ON receipts (doc, tx_key) WHERE part = 0");
+  sql.exec(`CREATE TABLE pruned_receipts (
+    doc TEXT NOT NULL, request_id TEXT NOT NULL, PRIMARY KEY (doc, request_id)
+  ) STRICT, WITHOUT ROWID`);
+  sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", "schema_version", schemaVersion);
+}
 
 export function transaction<T>(storage: SqliteBackend, run: () => T): T {
   if (active.has(storage)) return run();
@@ -31,7 +40,8 @@ export function initialize(storage: SqliteBackend): void {
     sql.exec("CREATE TABLE IF NOT EXISTS retention (doc TEXT PRIMARY KEY, floor_key TEXT NOT NULL) STRICT");
     const [version] = sql.exec<{ value: number }>("SELECT value FROM meta WHERE key = ?", "schema_version");
     if (version) {
-      if (version.value !== schemaVersion) throw new HostError("UnsupportedStorageSchema", { version: version.value });
+      if (version.value === 1) installReceiptRetention(sql);
+      else if (version.value !== schemaVersion) throw new HostError("UnsupportedStorageSchema", { version: version.value });
       return;
     }
     sql.exec(`CREATE TABLE head (
@@ -65,7 +75,7 @@ export function initialize(storage: SqliteBackend): void {
       part_count INTEGER NOT NULL, body BLOB NOT NULL CHECK (length(body) BETWEEN 1 AND 262144),
       PRIMARY KEY (doc, request_id, part)
     ) STRICT, WITHOUT ROWID`);
-    sql.exec("INSERT INTO meta (key, value) VALUES (?, ?)", "schema_version", schemaVersion);
+    installReceiptRetention(sql);
   });
   initialized.add(storage);
 }

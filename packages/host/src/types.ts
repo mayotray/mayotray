@@ -52,6 +52,7 @@ export type Entry = {
   targetState?: JsonText;
 };
 export type Receipt = { requestId: string; fingerprint: string; tx: Tx; result: JsonText };
+export type CompactOptions = { pruneReceiptsBeforeTx?: Tx };
 export type Proposal = { entry: Entry; receipt: Receipt; checkpoint?: Checkpoint };
 export type Decision =
   | { kind: "committed" | "duplicate"; receipt: Receipt }
@@ -66,7 +67,8 @@ export interface StorageAdapter {
   receipt(doc: Doc, requestId: string): Promise<Receipt | null>;
   load(doc: Doc, at?: Tx): Promise<{ checkpoint: Checkpoint; anchorEntry?: Entry; tail: Entry[]; at: Revision } | null>;
   range(doc: Doc, after: Tx, through: Tx, includeCommit?: boolean): Promise<Entry[]>;
-  compact?(doc: Doc, floor: Tx, checkpoint: Checkpoint, commitDigest: string): Promise<void>;
+  readonly supportsReceiptPruning?: boolean;
+  compact?(doc: Doc, floor: Tx, checkpoint: Checkpoint, commitDigest: string, options?: CompactOptions): Promise<void>;
   commit(doc: Doc, proposal: Proposal): Promise<Decision>;
 }
 
