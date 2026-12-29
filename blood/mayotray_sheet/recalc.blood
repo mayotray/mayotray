@@ -131,7 +131,8 @@ priv fn settled_cells<P>(sources: Map<Addr, Source<P>>, layout: Footprints, calc
 }
 
 priv fn recalculate<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S: std.Storable>(
-    e: E, sources: Map<Addr, Source<P>>, mut state: Snapshot, dirty: Option<Set<Addr>>, mut work: u64
+    e: E, sources: Map<Addr, Source<P>>, mut state: Snapshot, dirty: Option<Set<Addr>>, mut work: u64,
+    staged: Vec<Addr> = []
 ) fails { Refusal } {
     let roots = sources.keys()
     roots.sort()
@@ -145,7 +146,9 @@ priv fn recalculate<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S: std.
     }
     let existing: Map<Addr, Spill> = Map.new()
     for spill in state.spills { existing.insert(spill_key(spill), spill) }
-    let layout = allocate_spills(sources, state.spills, existing, mut work)?
+    let priority = state.spills.map(spill_key)
+    for key in staged { priority.push(key) }
+    let layout = allocate_spills(sources, priority, existing, mut work)?
     let incremental = dirty.is_some() && state.spills.is_empty()
     loop {
         let occupied = roots.clone()
@@ -167,7 +170,7 @@ priv fn recalculate<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S: std.
                 demand_root(e, root, sources, state, layout, occupied, book, mut calc, mut work)?
             }
         }
-        let next = allocate_spills(sources, state.spills, calc.candidates, mut work)?
+        let next = allocate_spills(sources, priority, calc.candidates, mut work)?
         if layout.spills == next.spills {
             state.cells = settled_cells(sources, layout, calc)?
             state.spills = move next.spills

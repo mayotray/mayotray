@@ -58,6 +58,7 @@ priv fn dependencies<P>(sources: Map<Addr, Source<P>>) -> Dependencies fails { R
     }
     let direct: Map<Addr, Vec<Addr>> = Map.new()
     let ranges: Map<u32, Vec<RangeWatcher>> = Map.new()
+    let targets: Map<Mention, Vec<graph.NodeId>> = []
     let work = SHEET_WORK_LIMIT
     for reader in keys {
         let .Some(source) = sources.get_view(reader) else { fail .InvalidRequest }
@@ -72,13 +73,23 @@ priv fn dependencies<P>(sources: Map<Addr, Source<P>>) -> Dependencies fails { R
                 }
             } else {
                 ranges.push_entry(area.first.sheet_id, RangeWatcher { area, reader })
-                let begin = std.slice.partition_point<Addr>(keys, { key => key < area.first })
-                for i in begin..keys.len() {
-                    if keys[i] > area.last { break }
-                    spend_work(mut work, 1)?
-                    if covers_key(area, keys[i]) && nodes.lookup(keys[i]) is .Some(to_id) {
-                        let _ = g.add_edge(from_id, to_id, ()) catch { _ => fail .LimitExceeded { edit_index: .None } }
+                if targets.get_view(area) is .Some(known) {
+                    spend_work(mut work, known.len())?
+                } else {
+                    let matched: Vec<graph.NodeId> = []
+                    let begin = std.slice.partition_point<Addr>(keys, { key => key < area.first })
+                    for i in begin..keys.len() {
+                        if keys[i] > area.last { break }
+                        spend_work(mut work, 1)?
+                        if covers_key(area, keys[i]) && nodes.lookup(keys[i]) is .Some(to_id) {
+                            matched.push(to_id)
+                        }
                     }
+                    targets.insert(area, move matched)
+                }
+                let .Some(dependents) = targets.get_view(area) else { fail .InvalidRequest }
+                for to_id in dependents {
+                    let _ = g.add_edge(from_id, to_id, ()) catch { _ => fail .LimitExceeded { edit_index: .None } }
                 }
             }
         }

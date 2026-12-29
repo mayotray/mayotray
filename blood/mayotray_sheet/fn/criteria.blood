@@ -140,6 +140,76 @@ priv fn criterion_matches(rule: Criterion, cell: Value, mut work: u64) -> bool f
     criterion_order(rule.op, value_cmp(cell, rule.target))
 }
 
+@derive(Copy, Eq, Hash)
+priv struct GroupKey { source: Mention, dest: Mention }
+
+priv struct CriteriaGroup {
+    matches: u64 = 0
+    numbers: u64 = 0
+    total: f64 = 0.0
+    error: Option<str> = .None
+}
+
+priv fn criteria_result(name: str, group: CriteriaGroup) -> Value {
+    if name is "COUNTIF" | "COUNTIFS" { return .Number(group.matches.to_f64()) }
+    if group.error is .Some(code) { return .Error(code.clone()) }
+    if name is "AVERAGEIF" | "AVERAGEIFS" {
+        if group.numbers == 0 { return .Error("#DIV/0!") }
+        return finite_number(group.total / group.numbers.to_f64())
+    }
+    finite_number(group.total)
+}
+
+priv fn criteria_key(cell: Value) -> ScalarKey {
+    if cell is .Blank { return .Text("") }
+    if cell is .Error(code) { return .Text(std.text.upper(code)) }
+    if cell is .Text(_) && to_number(cell) is .Number(n) { return scalar_key(.Number(n), false) }
+    scalar_key(cell, true)
+}
+
+priv fn group_criteria(source: Arg, dest: Arg) -> Map<ScalarKey, CriteriaGroup> {
+    let groups: Map<ScalarKey, CriteriaGroup> = []
+    for i in 0..source.values.len() {
+        let key = criteria_key(source.values[i])
+        let group = groups.lookup(key) ?? CriteriaGroup {}
+        group.matches += 1
+        match dest.values[i] {
+            .Error(code) => if group.error.is_none() { group.error = .Some(code.clone()) }
+            .Number(n) => {
+                group.total += n
+                group.numbers += 1
+            }
+            _ => {}
+        }
+        groups.insert(move key, move group)
+    }
+    groups
+}
+
+priv fn indexed_criteria(
+    name: str, source: Arg, dest: Arg, rule: Criterion, mut work: u64, mut pass: RecalcPass
+) -> Option<Value> fails { Refusal } {
+    if !source.values.is_empty() || !(rule.op is .Equal) || !rule.pattern.is_empty() { return .None }
+    let .Some(a) = source.reference else { return .None }
+    let .Some(b) = dest.reference else { return .None }
+    let id = GroupKey { source: a, dest: b }
+    if !pass.groups.contains(id) {
+        let .Some(keys) = pass.ranges.get_view(a) else { return .None }
+        let .Some(values) = pass.ranges.get_view(b) else { return .None }
+        let size = keys.arg.values.len()
+        let cost = 512 + 256 * size + 4 * keys.text_bytes
+        if cost > pass.remaining { return .None }
+        pass.remaining -= cost
+        pass.skipped += size
+        charge(mut work, size)?
+        pass.groups.insert(id, group_criteria(keys.arg, values.arg))
+    }
+    let .Some(groups) = pass.groups.get_view(id) else { return .None }
+    charge(mut work, 1)?
+    let group = groups.lookup(scalar_key(rule.target, true)) ?? CriteriaGroup {}
+    .Some(criteria_result(name, group))
+}
+
 priv fn criteria_function(name: str, args: Vec<Arg>, mut work: u64, mut pass: RecalcPass) -> Arg fails { Refusal } {
     let n = args.len()
     let valid = match name {
@@ -150,7 +220,7 @@ priv fn criteria_function(name: str, args: Vec<Arg>, mut work: u64, mut pass: Re
         _ => false
     }
     if !valid { return scalar_arg(.Error("#ERROR!")) }
-    if !table_shapes(args, mut work)? { return scalar_arg(.Error("#VALUE!")) }
+    if !table_shapes(args, mut work, pass.ranges)? { return scalar_arg(.Error("#VALUE!")) }
     let counting = name == "COUNTIF" || name == "COUNTIFS"
     let multiple = name.ends_with("IFS")
     let first: u64 = if multiple && !counting { 1 } else { 0 }
@@ -165,9 +235,12 @@ priv fn criteria_function(name: str, args: Vec<Arg>, mut work: u64, mut pass: Re
         if args[i + 1].values[0] is .Error(_) { return scalar_arg(args[i + 1].values[0]) }
         rules.push(parse_criterion(args[i + 1].values[0], mut work)?)
     }
-    let total: f64 = 0.0
-    let count: u64 = 0
-    let size = args[dest].values.len()
+    if !multiple && indexed_criteria(name, args[first], args[dest], rules[0], mut work, mut pass)? is .Some(value) {
+        return scalar_arg(value)
+    }
+    let group = CriteriaGroup {}
+    let output = table_arg(args[dest], pass.ranges)
+    let size = output.values.len()
     let key: Option<MaskKey> = .None
     let cost = 512 + 8 * size
     if pairs == 1 && args[first].reference is .Some(rect) && pass.ranges.contains(rect) {
@@ -175,43 +248,49 @@ priv fn criteria_function(name: str, args: Vec<Arg>, mut work: u64, mut pass: Re
         if raw is .Text(text) { cost += 2 * text.len() }
         key = .Some(MaskKey { rect, criterion: scalar_key(raw, false) })
     }
-    let cached: Option<view Vec<MaskStep>> = if key is .Some(id) { pass.masks.get_view(id) } else { .None }
+    let cached: Option<view CriteriaMask> = if key is .Some(id) { pass.masks.get_view(id) } else { .None }
+    let target: Option<Mention> = if counting { .None } else { args[dest].reference }
+    if args[first].values.is_empty() && cached is .Some(mask) &&
+        (counting || (args[dest].values.is_empty() && target == mask.dest)) {
+        charge(mut work, 1)?
+        return scalar_arg(criteria_result(name, mask.group))
+    }
+    if args[first].values.is_empty() || args[dest].values.is_empty() { pass.skipped += size }
     let save = key.is_some() && cached.is_none() && cost <= pass.remaining
     let steps = Vec.with_capacity<MaskStep>(if save { size } else { 0 })
     for i in 0..size {
         let before = work
         let include = if cached is .Some(mask) {
-            charge(mut work, mask[i].work.to_u64())?
-            mask[i].include
+            charge(mut work, mask.steps[i].work.to_u64())?
+            mask.steps[i].include
         } else {
             for j in 0..pairs {
-                if !criterion_matches(rules[j], args[first + 2 * j].values[i], mut work)? { break false }
+                let source = table_arg(args[first + 2 * j], pass.ranges)
+                if !criterion_matches(rules[j], source.values[i], mut work)? { break false }
             } else { true }
         }
         if save { steps.push(MaskStep { include, work: (work - before).to_u32() }) }
         if !include { continue }
-        if counting {
-            count += 1
-            continue
-        }
+        group.matches += 1
+        if counting { continue }
         charge(mut work, 1)?
-        match args[dest].values[i] {
+        match output.values[i] {
             .Error(e) => return scalar_arg(.Error(e.clone()))
             .Number(x) => {
-                total += x
-                count += 1
+                group.total += x
+                group.numbers += 1
             }
             _ => {}
         }
     }
-    if save && key is .Some(id) {
-        pass.remaining -= cost
-        pass.masks.insert(id, move steps)
+    let result = scalar_arg(criteria_result(name, group))
+    if key is .Some(id) {
+        if save {
+            pass.remaining -= cost
+            pass.masks.insert(id, CriteriaMask { steps, dest: target, group })
+        } else if !counting && args[dest].values.is_empty() && pass.masks.remove(id) is .Some(previous) {
+            pass.masks.insert(id, CriteriaMask { steps: move previous.steps, dest: target, group })
+        }
     }
-    if counting { return scalar_arg(.Number(count.to_f64())) }
-    if name == "AVERAGEIF" || name == "AVERAGEIFS" {
-        if count == 0 { return scalar_arg(.Error("#DIV/0!")) }
-        total /= count.to_f64()
-    }
-    scalar_arg(finite_number(total))
+    result
 }

@@ -55,3 +55,49 @@ test "memo admission is bounded and circular reads are never shared" {
     let _ = memo_eval(mut fresh, "=MATCH(2,A1:A2,0)", [[.Error("#CIRC!")], [.Number(2.0)]])?
     assert fresh.ranges.len() == 0 && fresh.indexes.len() == 0
 }
+
+test "borrowed table ranges agree with scans on duplicates, coercion, errors and reverse search" {
+    let pass = RecalcPass { remaining: SNAPSHOT_LIMIT }
+    let uncached = RecalcPass {}
+    let rows: Vec<Vec<Value>> = [
+        [.Text("élan"), .Number(0.1)], [.Text("ÉLAN"), .Number(0.2)],
+        [.Number(-0.0), .Number(0.3)], [.Blank, .Number(1.0)], [.Text(""), .Number(2.0)],
+        [.Bool(true), .Number(3.0)], [.Error("#DIV/0!"), .Number(4.0)], [.Text("late"), .Number(5.0)],
+        [.Text("0"), .Number(0.4)], [.Text("TRUE"), .Number(6.0)], [.Text("50%"), .Number(7.0)],
+        [.Number(0.5), .Error("#REF!")], [.Text("0.5"), .Error("#N/A")]
+    ]
+    while rows.len() < 64 { rows.push([.Number(7.0), .Number(2.0)]) }
+    for input in [
+        "=COUNTIF(A1:A64,7)", "=COUNTIF(A1:A64,0)", "=COUNTIF(A1:A64,TRUE)", r#"=COUNTIF(A1:A64,"")"#,
+        "=COUNTIF(A1:A64,\"#DIV/0!\")", r#"=SUMIF(A1:A64,"ÉLAN",B1:B64)"#, "=SUMIF(A1:A64,0,B1:B64)",
+        "=AVERAGEIF(A1:A64,7,B1:B64)", "=SUMIF(A1:A64,0.5,B1:B64)", "=AVERAGEIF(A1:A64,42,B1:B64)",
+        r#"=MATCH("late",A1:A64,0)"#, r#"=VLOOKUP("ÉLAN",A1:B64,2,FALSE)"#,
+        r#"=XLOOKUP("late",A1:A64,B1:B64,,0,-1)"#, r#"=XLOOKUP("élan",A1:A64,B1:B64,,0,-1)"#
+    ] {
+        let (expected, baseline) = memo_eval(mut uncached, input, rows)?
+        let _ = memo_eval(mut pass, input, rows)?
+        let (actual, work) = memo_eval(mut pass, input, rows)?
+        check_scalar(input, actual, expected)
+        assert work < baseline
+    }
+    assert pass.groups.len() == 2 && pass.indexes.len() == 3
+    for input in [
+        r#"=COUNTIF(A1:A64,"é*")"#, r#"=SUMIF(A1:A64,"é*",B1:B64)"#,
+        r#"=AVERAGEIF(A1:A64,"é*",B1:B64)"#, r#"=SUMIF(A1:A64,"é*")"#,
+        r#"=COUNTIF(A1:A64,"é*")"#, r#"=SUMIF(A1:A64,">1",B1:B64)"#
+    ] {
+        let (expected, baseline) = memo_eval(mut uncached, input, rows)?
+        let (first, _) = memo_eval(mut pass, input, rows)?
+        let (actual, work) = memo_eval(mut pass, input, rows)?
+        check_scalar(input, first, expected)
+        check_scalar(input, actual, expected)
+        assert work < baseline
+    }
+    for input in [
+        r#"=MATCH("é*",A1:A64,0)"#, r#"=XLOOKUP("é*",A1:A64,B1:B64,,2)"#
+    ] {
+        let (expected, _) = memo_eval(mut uncached, input, rows)?
+        let (actual, _) = memo_eval(mut pass, input, rows)?
+        check_scalar(input, actual, expected)
+    }
+}

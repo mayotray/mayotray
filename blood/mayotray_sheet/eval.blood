@@ -4,6 +4,7 @@ priv enum Action {
     Visit(u32)
     LeaveName
     Resolve
+    ResolveTable
     Unary(str)
     Binary { op: str, snap: bool }
     Choose { yes: u32, no: Option<u32> }
@@ -320,7 +321,10 @@ priv fn schedule_call(mut frame: EvalFrame, name: str, args: Vec<u32>) {
         let pos = n - i - 1
         let by_ref = pos == 0 && (name is "INDEX" | "OFFSET" | "ISREF" | "ISFORMULA" | "FORMULATEXT" |
             "AREAS" | "ROW" | "ROWS" | "COLUMN" | "COLUMNS") || pos == 1 && name == "CELL"
-        if !by_ref { frame.tasks.push(.Resolve) }
+        let table = (pos == 1 && name is "VLOOKUP" | "HLOOKUP" | "MATCH" | "XLOOKUP") ||
+            (pos == 2 && name == "XLOOKUP") ||
+            ((pos == 0 || pos == 2) && name is "COUNTIF" | "SUMIF" | "AVERAGEIF")
+        if !by_ref { frame.tasks.push(if table { .ResolveTable } else { .Resolve }) }
         frame.tasks.push(.Visit(args[pos]))
     }
 }
@@ -395,7 +399,7 @@ priv fn pop_arg(mut frame: EvalFrame) -> Arg fails { Refusal } {
     frame.data.pop() catch { _ => fail .InvalidRequest }
 }
 
-priv fn start_read<F: FunctionSet>(set: F, mut frame: EvalFrame, aggregate: bool, mut pass: RecalcPass) fails { Refusal } {
+priv fn start_read<F: FunctionSet>(set: F, mut frame: EvalFrame, aggregate: bool, mut pass: RecalcPass, table: bool = false) fails { Refusal } {
     if frame.data.is_empty() { fail .InvalidRequest }
     let last = frame.data.len() - 1
     if frame.data[last].values.is_empty() {
@@ -405,9 +409,13 @@ priv fn start_read<F: FunctionSet>(set: F, mut frame: EvalFrame, aggregate: bool
         } else if frame.data[last].ranged {
             reserve_elements(mut frame.elements, frame.data[last].height * frame.data[last].width)?
             if pass.ranges.get_view(rect) is .Some(scan) {
-                charge(mut frame.work, scan.values.len() + scan.text_bytes)?
-                frame.data[last].values = scan.values.clone()
-                pass.skipped += scan.values.len()
+                if table && scan.arg.values.len() >= TABLE_VIEW_MIN {
+                    pass.skipped += 1
+                    return
+                }
+                charge(mut frame.work, scan.arg.values.len() + scan.text_bytes)?
+                frame.data[last].values = scan.arg.values.clone()
+                pass.skipped += scan.arg.values.len()
                 return
             }
         }
@@ -517,6 +525,7 @@ priv fn step_action<F: FunctionSet>(set: F, mut frame: EvalFrame, task: Action, 
             let _ = frame.active_names.remove(name)
         }
         .Resolve => start_read(set, mut frame, false, mut pass)?
+        .ResolveTable => start_read(set, mut frame, false, mut pass, true)?
         .Unary(op) => {
             let arg = pop_arg(mut frame)?
             let result = apply_unary(op, move arg, frame.addr, spills, mut frame.work)?
@@ -603,7 +612,7 @@ priv fn advance_in_pass<F: FunctionSet>(
                 return .NeedValue(point)
             }
             if !cursor.aggregate && cursor.rect.first != cursor.rect.last {
-                remember_range(mut pass, cursor.rect, frame.data[frame.data.len() - 1].values)
+                remember_range(mut pass, cursor.rect, frame.data[frame.data.len() - 1])
             }
             frame.reading = .None
         }

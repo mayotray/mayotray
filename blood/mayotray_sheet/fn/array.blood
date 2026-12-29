@@ -1,11 +1,11 @@
 namespace mayotray.sheet
 
-priv fn table_shapes(args: Vec<Arg>, mut work: u64) -> bool fails { Refusal } {
+priv fn table_shapes(args: Vec<Arg>, mut work: u64, ranges: Map<Mention, RangeScan> = []) -> bool fails { Refusal } {
     charge(mut work, args.len())?
     for a in args {
         if a.width == 0 || a.height == 0 { return false }
         if a.height > ARRAY_ELEMENT_LIMIT / a.width { fail .LimitExceeded { edit_index: .None } }
-        if a.values.len() != a.width * a.height { return false }
+        if table_arg(a, ranges).values.len() != a.width * a.height { return false }
     }
     true
 }

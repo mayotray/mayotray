@@ -58,6 +58,26 @@ test "an omitted row index follows an explicit first cell in a sparse sheet" {
     round_trip(book)?
 }
 
+test "external cell formulas with or without the optional equals recalculate from missing caches" {
+    let archive = fixture("""
+        <c r="A1"><v>7</v></c>
+        <c r="B1"><f>=SUM(A1:A5)</f></c>
+        <c r="C1"><f>SUM(A1:A5)</f><v/></c>
+    """, "")?
+    let result = import_xlsx_with_status(archive.to_bytes(), context())?
+    assert result.missing_caches.len() == 2
+    let initial = mayotray.sheet.init([], context())?
+    let recalculated = mayotray.sheet.transition(initial, 0, context(), result.snapshot)?
+    for i in 1..3 {
+        assert result.snapshot.cells[i].input == .Some("=SUM(A1:A5)")
+        assert result.snapshot.cells[i].value is .Blank
+        assert same_value(recalculated.state.cells[i].value, .Number(7.0))
+    }
+    let empty = fixture("<c><f>=</f></c>", "")?
+    assert (try import_xlsx(empty.to_bytes(), context())) is .Err(.InvalidCell)
+    assert decode_fixture("<c><f>==1</f></c>")?.cells[0].input == .Some("==1")
+}
+
 test "missing and stale caches are flagged by address, not mistaken for zero or empty strings" {
     let archive = fixture("""
         <c r="A1"><f>SUM(B1:C1)</f></c>

@@ -98,8 +98,8 @@ priv fn write_formula(mut out: std.bytes.Bytes, input: str) fails { XlsxError } 
 
 priv fn read_formula(doc: Document, node: u64) -> str fails { XlsxError } {
     let text = only_text(doc, node)?
-    if text.is_empty() { fail .InvalidCell }
+    if text.is_empty() || text == "=" { fail .InvalidCell }
     if text.len() > 131072 { fail .LimitExceeded }
-    if extension(doc, node, "bare") == .Some("1") { return text }
+    if text.starts_with("=") || extension(doc, node, "bare") == .Some("1") { return text }
     "=$text"
 }
