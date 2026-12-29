@@ -51,6 +51,10 @@ mayotray audit bookings.json --time 2024-03-10T00:00:00Z
 mayotray audit orders.json --time 1772798400000
 mayotray preview journal.json --set '{"op":"closePeriod","through":"2026-01-31"}'
 mayotray trace orders.json --target '{"table":"orders","id":"o1"}'
+mayotray audit - --kind sql --query '{"sql":"SELECT cents FROM sales"}' --json < sales.json
+mayotray trace sales.json --target sales
+mayotray impact sales.json --target orders
+mayotray preview sales.slice.json --at 1 --pins trusted.json --set '{"op":"delete","table":"orders","id":"o1"}' --query '{"sql":"SELECT cents FROM sales"}'
 mayotray impact warehouse.json --target '{"sku":"bolt","location":"east"}'
 mayotray verify close.slice.json --pins trusted.json --json
 mayotray log close.slice.json --pins trusted.json --limit 5
@@ -89,6 +93,7 @@ Pass a public SDK snapshot (the `state` object, not its receipt). Detection uses
 | `policy` | Vocabulary, rule and predicate findings | `Request` → decision, matched rule IDs, obligations, errors and predicate witnesses | `{requests: Request[]}` plus `--set EDIT` → only decisions that flip in this batch |
 | `inventory` | Negative available stock on backorders, reorders, BOM shortages with `--query '{ "sku":"wheel","location":"east","units":"2" }'` | `{sku,location}` with optional `eventId`/`lotId` → stock, events and replayed shipment effects | `{sku,location}` → direct recipe consumers, BOM, reorders and optional `--set` effects. Recipe demand defaults to one; override with `--query '{"units":"2"}'`. |
 | `search` | Config and documents, optional query check | Document ID plus `--query` Query → returned hit or absence in this window, not score attribution | Document ID or `config` and `--query` → result and facet deltas for `--set` (default deletion or config reset). No claims about other queries. |
+| `sql` | Table and materialized view validation; optional `--query '{"sql":"SELECT ..."}'` returns columns in `header` and tagged cells in each item's `fields` | View name or `{"sql":"SELECT ..."}` → dependencies and plan steps | Table or view name → all directly and transitively dependent views |
 
 `--query` on audit also applies to preview. Structural candidates aren't measured runtime reads. Views do not expose individual aggregate contributions. ICS supports `inspect` only: it unfolds iCalendar 2.0 components and lists events and zones without importing or expanding them.
 

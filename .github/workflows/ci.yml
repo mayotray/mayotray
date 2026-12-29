@@ -38,6 +38,11 @@ jobs:
         run: |
           pnpm test --reporter=json --outputFile.json="$RUNNER_TEMP/tests.json"
           jq -e '.numTotalTests > 0 and .numPassedTests == .numTotalTests' "$RUNNER_TEMP/tests.json"
+      - name: Require the SQL differential suite
+        run: |
+          jq -e '[.testResults[] | select(.name | endswith("/packages/sql/test/oracle.test.ts"))
+            | .assertionResults[] | select(.status == "passed" and (.title | startswith("matches SQLite: ")))]
+            | length >= 300' "$RUNNER_TEMP/tests.json"
       - name: Require the wander differential suite and report its timing
         run: |
           jq -e '
@@ -111,7 +116,7 @@ jobs:
         run: MAYOTRAY_BUN="$RUNNER_TEMP/runtimes/node_modules/@oven/bun-linux-x64/bin/bun" pnpm --filter @mayotray/pipeline test:packed
       - name: Verify packed emulate on Node, Bun and in a browser bundle
         run: MAYOTRAY_BUN="$RUNNER_TEMP/runtimes/node_modules/@oven/bun-linux-x64/bin/bun" pnpm --filter @mayotray/emulate test:packed
-      - name: Verify packed CLI, inventory, ledger and search
+      - name: Verify packed CLI, inventory, ledger, search and SQL
         env:
           MAYOTRAY_BUN: ${{ runner.temp }}/runtimes/node_modules/@oven/bun-linux-x64/bin/bun
           MAYOTRAY_WORKERD: ${{ runner.temp }}/runtimes/node_modules/@cloudflare/workerd-linux-64/bin/workerd
@@ -120,6 +125,7 @@ jobs:
           pnpm --filter @mayotray/inventory --fail-if-no-match test:packed
           pnpm --filter @mayotray/ledger --fail-if-no-match test:packed
           pnpm --filter @mayotray/search --fail-if-no-match test:packed
+          pnpm --filter @mayotray/sql --fail-if-no-match test:packed
       - name: Run all four packed Sheet tiers on Node, Bun and workerd
         run: |
           fixtures="$PWD/packages/sheet/test/m5/fixtures"

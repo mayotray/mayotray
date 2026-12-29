@@ -1,0 +1,353 @@
+namespace mayotray.sql
+
+priv const STORE_TABLES: u64 = 64
+priv const STORE_VIEWS: u64 = 32
+priv const STORE_EDITS: u64 = 4096
+priv const STORE_ROWS: u64 = 8192
+priv const STORE_COLUMNS: u64 = 64
+priv const STORE_CELLS: u64 = 32768
+priv const STORE_BYTES: u64 = 3145728
+
+pub fn init() -> Snapshot {
+    Snapshot { engine: ENGINE, schema: SCHEMA, sql_tables: [], sql_views: [], tx: "0" }
+}
+
+priv fn store_tx(text: str) -> u64 fails { Refusal } {
+    let number = std.num.parse_u64(text) catch { _ => fail .InvalidRequest }
+    if "$number" != text { fail .InvalidRequest }
+    number
+}
+
+priv fn check_store_name(name: str) fails { Refusal } {
+    if name.is_empty() { fail .InvalidRequest }
+    if name.len() > 64 { fail .LimitExceeded }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(c == '_' || c >= 'a' && c <= 'z' || i != 0 && c >= '0' && c <= '9') { fail .InvalidRequest }
+    }
+}
+
+priv fn check_row_id(id: str) fails { Refusal } {
+    if id.is_empty() || id.ends_with(" ") { fail .InvalidRequest }
+    if id.len() > 128 { fail .LimitExceeded }
+    for i in 0..id.len() {
+        if id.byte(i) < 32 || id.byte(i) == 127 { fail .InvalidRequest }
+    }
+}
+
+priv fn check_row(columns: Vec<Column>, row: Row) fails { Refusal } {
+    check_row_id(row.id)?
+    if row.values.len() != columns.len() { fail .InvalidRequest }
+    for i in 0..columns.len() {
+        let kind = columns[i].r#type
+        let fits = match row.values[i] {
+            .Blank | .ErrorCode { .. } => true
+            .Bool { .. } => kind == "bool"
+            .Decimal { .. } => kind == "decimal"
+            .FloatBits { .. } => kind == "f64"
+            .I64Decimal { .. } => kind == "i64"
+            .Text { .. } => kind == "text"
+        }
+        if !fits && kind != "any" { fail .InvalidRequest }
+        check_cell(row.values[i])?
+    }
+}
+
+priv fn check_table(table: Table) fails { Refusal } {
+    check_store_name(table.name)?
+    if table.columns.is_empty() { fail .InvalidRequest }
+    if table.columns.len() > STORE_COLUMNS || table.rows.len() > STORE_ROWS ||
+        table.rows.len() * table.columns.len() > STORE_CELLS { fail .LimitExceeded }
+    let names: Set<str> = []
+    for column in table.columns {
+        check_store_name(column.name)?
+        if !names.insert(column.name.clone()) || !(column.r#type is "bool" | "decimal" | "f64" | "i64" | "text" | "any") {
+            fail .InvalidRequest
+        }
+    }
+    let previous = ""
+    for row in table.rows {
+        if !(std.text.cmp(previous, row.id) is .Less) { fail .InvalidRequest }
+        check_row(table.columns, row)?
+        previous = row.id.clone()
+    }
+}
+
+priv fn table_name(table: Table) -> view str { table.name }
+priv fn view_name(saved: MaterializedView) -> view str { saved.name }
+priv fn row_id(row: Row) -> view str { row.id }
+
+priv fn store_position<T>(items: Vec<T>, key: str, key_of: T -> view str) -> u64 {
+    let low: u64 = 0
+    let high = items.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if std.text.cmp(key_of(items[mid]), key) is .Less { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+priv fn store_find<T>(items: Vec<T>, key: str, key_of: T -> view str) -> Option<u64> {
+    let i = store_position(items, key, key_of)
+    if i < items.len() && key_of(items[i]) == key { return .Some(i) }
+    .None
+}
+
+priv fn store_put<T>(mut items: Vec<T>, move item: T, key_of: T -> view str, limit: u64) fails { Refusal } {
+    let i = store_position(items, key_of(item), key_of)
+    if i < items.len() && key_of(items[i]) == key_of(item) {
+        items[i] = move item
+    } else {
+        if items.len() >= limit { fail .LimitExceeded }
+        items.insert(i, move item) catch { _ => fail .InvalidRequest }
+    }
+}
+
+priv fn store_remove<T>(mut items: Vec<T>, key: str, key_of: T -> view str) fails { Refusal } {
+    if store_find(items, key, key_of) is .Some(i) {
+        let _ = items.remove(i) catch { _ => fail .InvalidRequest }
+    }
+}
+
+priv fn view_order(state: Snapshot) -> Vec<graph.NodeId> fails { Refusal } {
+    let edges: Vec<(graph.NodeId, graph.NodeId)> = []
+    for i in 0..state.sql_views.len() {
+        for name in state.sql_views[i].dependencies {
+            if store_find(state.sql_views, name, view_name) is .Some(parent) {
+                edges.push((graph.NodeId.from_u32(parent.to_u32()), graph.NodeId.from_u32(i.to_u32())))
+            } else if store_find(state.sql_tables, name, table_name).is_none() { fail .InvalidQuery }
+        }
+    }
+    let g = graph.CsrDiGraph.from_edges(state.sql_views.len(), edges) catch { _ => fail .LimitExceeded }
+    g.toposort() catch { _ => fail .DependencyCycle }
+}
+
+@derive(Copy)
+priv struct Storage { bytes: u64, cells: u64 = 0 }
+
+priv fn stored_size<T: std.Json>(item: T) -> u64 {
+    let empty: [u8; 0] = []
+    let size: u64 = 0
+    std.Json.to_json(item, mut empty, mut size)
+    size
+}
+
+priv fn table_storage(state: Snapshot) -> Storage fails { Refusal } {
+    let header = init()
+    header.tx = state.tx.clone()
+    let bytes = stored_size(header) - stored_size(header.sql_tables) + stored_size(state.sql_tables)
+    if !state.sql_views.is_empty() { bytes += state.sql_views.len() - 1 }
+    let records: u64 = 0
+    let cells: u64 = 0
+    for table in state.sql_tables {
+        records += table.rows.len()
+        cells += table.rows.len() * table.columns.len()
+    }
+    if bytes > STORE_BYTES || records > STORE_ROWS || cells > STORE_CELLS { fail .LimitExceeded }
+    Storage { bytes, cells }
+}
+
+priv fn count_view(mut storage: Storage, saved: MaterializedView) fails { Refusal } {
+    if saved.columns.len() > STORE_COLUMNS || saved.rows.len() > STORE_ROWS { fail .LimitExceeded }
+    if saved.columns.is_empty() || saved.columns.contains("") { fail .InvalidRequest }
+    for row in saved.rows {
+        if row.len() != saved.columns.len() { fail .InvalidRequest }
+    }
+    storage.bytes += stored_size(saved)
+    storage.cells += saved.rows.len() * saved.columns.len()
+    if storage.bytes > STORE_BYTES || storage.cells > STORE_CELLS { fail .LimitExceeded }
+}
+
+pub fn validate(state: Snapshot) -> u64 fails { Refusal } {
+    if state.engine != ENGINE { fail .EngineMismatch }
+    if state.schema != SCHEMA { fail .UnsupportedVersion }
+    let tx = store_tx(state.tx)?
+    if state.sql_tables.len() > STORE_TABLES || state.sql_views.len() > STORE_VIEWS { fail .LimitExceeded }
+    let previous = ""
+    for table in state.sql_tables {
+        if !(std.text.cmp(previous, table.name) is .Less) { fail .InvalidRequest }
+        check_table(table)?
+        previous = table.name.clone()
+    }
+    let storage = table_storage(state)?
+    previous = ""
+    for saved in state.sql_views {
+        check_store_name(saved.name)?
+        if !(std.text.cmp(previous, saved.name) is .Less) || store_find(state.sql_tables, saved.name, table_name).is_some() {
+            fail .InvalidRequest
+        }
+        count_view(mut storage, saved)?
+        if plan(state, saved.sql)?.dependencies != saved.dependencies { fail .InvalidRequest }
+        previous = saved.name.clone()
+    }
+    for id in view_order(state)? {
+        let saved = state.sql_views[id.index()]
+        let result = execute(state, saved.sql)?
+        if saved.columns != result.columns || saved.rows != result.rows { fail .InvalidRequest }
+    }
+    tx
+}
+
+pub fn fork(state: Snapshot) -> Snapshot fails { Refusal } {
+    let _ = validate(state)?
+    let next = state.clone()
+    next.tx = "0"
+    next
+}
+
+pub fn query(state: Snapshot, sql: str) -> QueryResult fails { Refusal } {
+    let _ = validate(state)?
+    execute(state, sql)?
+}
+
+pub fn explain(state: Snapshot, sql: str) -> Plan fails { Refusal } {
+    let _ = validate(state)?
+    let program = parse(sql)?
+    let result = describe_plan(state, program)
+    let _ = run_program(state, move program, true)?
+    result
+}
+
+priv fn stage_edit(mut state: Snapshot, edit: Edit) fails { Refusal } {
+    match edit {
+        .PutTable { table } => {
+            if store_find(state.sql_views, table.name, view_name).is_some() { fail .InvalidRequest }
+            let sorted = table.clone()
+            sorted.rows.sort_by { a, b => std.text.cmp(a.id, b.id) }
+            check_table(sorted)?
+            store_put(mut state.sql_tables, move sorted, table_name, STORE_TABLES)?
+        }
+        .Upsert { table, row } => {
+            let .Some(i) = store_find(state.sql_tables, table, table_name) else { fail .InvalidRequest }
+            check_row(state.sql_tables[i].columns, row)?
+            store_put(mut state.sql_tables[i].rows, row.clone(), row_id, STORE_ROWS)?
+        }
+        .Delete { table, id } => {
+            let .Some(i) = store_find(state.sql_tables, table, table_name) else { fail .InvalidRequest }
+            check_row_id(id)?
+            store_remove(mut state.sql_tables[i].rows, id, row_id)?
+        }
+        .SaveView { name, sql } => {
+            check_store_name(name)?
+            if store_find(state.sql_tables, name, table_name).is_some() { fail .InvalidRequest }
+            let saved = MaterializedView {
+                name: name.clone(), sql: sql.clone(), dependencies: plan(state, sql)?.dependencies, columns: [], rows: []
+            }
+            store_put(mut state.sql_views, move saved, view_name, STORE_VIEWS)?
+        }
+        .Drop { name } => {
+            check_store_name(name)?
+            store_remove(mut state.sql_tables, name, table_name)?
+            store_remove(mut state.sql_views, name, view_name)?
+        }
+    }
+}
+
+priv fn row_changes(mut keys: Vec<str>, name: str, before: Vec<Row>, after: Vec<Row>) {
+    let a: u64 = 0
+    let b: u64 = 0
+    while a < before.len() || b < after.len() {
+        let order: Ordering = if a == before.len() { .Greater } else if b == after.len() { .Less }
+            else { std.text.cmp(before[a].id, after[b].id) }
+        match order {
+            .Less => {
+                keys.push("row/$name/${before[a].id}")
+                a += 1
+            }
+            .Greater => {
+                keys.push("row/$name/${after[b].id}")
+                b += 1
+            }
+            .Equal => {
+                if before[a] != after[b] { keys.push("row/$name/${after[b].id}") }
+                a += 1
+                b += 1
+            }
+        }
+    }
+}
+
+priv fn store_changes(move keys: Vec<str>) -> Vec<Change> {
+    keys.sort()
+    let result: Vec<Change> = []
+    for key in move keys {
+        result.push(Change { element: Element { named: Named { key, r#namespace: KIT } } })
+    }
+    result
+}
+
+priv fn finish_store(before: Snapshot, move next: Snapshot, restored: bool) -> Mutation fails { Refusal } {
+    let storage = table_storage(next)?
+    let changed: Vec<str> = []
+    let recomputed: Vec<str> = []
+    let dirty: Set<str> = []
+    for table in before.sql_tables {
+        if store_find(next.sql_tables, table.name, table_name).is_none() {
+            changed.push("table/${table.name}")
+            row_changes(mut changed, table.name, table.rows, [])
+        }
+    }
+    for table in next.sql_tables {
+        if store_find(before.sql_tables, table.name, table_name) is .Some(i) {
+            if before.sql_tables[i] == table { continue }
+            row_changes(mut changed, table.name, before.sql_tables[i].rows, table.rows)
+        } else {
+            row_changes(mut changed, table.name, [], table.rows)
+        }
+        changed.push("table/${table.name}")
+        let _ = dirty.insert(table.name.clone())
+    }
+    for saved in before.sql_views {
+        if store_find(next.sql_views, saved.name, view_name).is_none() { changed.push("view/${saved.name}") }
+    }
+    for id in view_order(next)? {
+        let i = id.index()
+        let name = next.sql_views[i].name.clone()
+        let old = store_find(before.sql_views, name, view_name)
+        let same = old is .Some(j) && before.sql_views[j].sql == next.sql_views[i].sql
+        let affected = !same
+        for dependency in next.sql_views[i].dependencies {
+            if dirty.contains(dependency) { affected = true }
+        }
+        if affected {
+            let _ = dirty.insert(name.clone())
+            if same { recomputed.push("view/$name") } else { changed.push("view/$name") }
+            if !restored {
+                let result = execute(next, next.sql_views[i].sql)?
+                next.sql_views[i].columns = result.columns
+                next.sql_views[i].rows = result.rows
+            }
+        } else if !restored && next.sql_views[i].columns.is_empty() && old is .Some(j) {
+            next.sql_views[i] = before.sql_views[j].clone()
+        }
+        count_view(mut storage, next.sql_views[i])?
+    }
+    let diff = MutationDiff {
+        base_tx: before.tx.clone(), changed_inputs: store_changes(move changed),
+        recomputed_dependents: store_changes(move recomputed), tx: next.tx.clone()
+    }
+    Mutation { state: next, diff }
+}
+
+priv fn next_revision(state: Snapshot, base_tx: u64) -> str fails { Refusal } {
+    if validate(state)? != base_tx { fail .Conflict { head_tx: state.tx.clone() } }
+    if base_tx == std.u64.MAX { fail .LimitExceeded }
+    "${base_tx + 1}"
+}
+
+pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Mutation fails { Refusal } {
+    let tx = next_revision(state, base_tx)?
+    if edits.len() > STORE_EDITS { fail .LimitExceeded }
+    let next = state.clone()
+    next.tx = move tx
+    for edit in edits { stage_edit(mut next, edit)? }
+    finish_store(state, move next, false)?
+}
+
+pub fn transition(state: Snapshot, base_tx: u64, target: Snapshot) -> Mutation fails { Refusal } {
+    let tx = next_revision(state, base_tx)?
+    let _ = validate(target)?
+    let next = target.clone()
+    next.tx = move tx
+    finish_store(state, move next, true)?
+}

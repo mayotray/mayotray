@@ -1,0 +1,68 @@
+namespace mayotray.sql
+
+test "case is lazy and exact decimals do not route through floats" {
+    let sql = "SELECT CASE WHEN 2 > 1 THEN DECIMAL '1.25' * 2 ELSE 9223372036854775807 + 1 END AS price"
+    let result = query(init(), sql)?
+    assert result.columns == ["price"]
+    assert result.rows == [[Cell.Decimal { value: "2.50" }]]
+    assert (try query(init(), "SELECT DECIMAL '1.25' * 0.5")) is .Err(.InvalidQuery)
+    assert (try query(init(), "SELECT 9223372036854775807 + 1")) is .Err(.Overflow)
+    assert (try query(init(), "SELECT DECIMAL '1.0' / 3")) is .Err(.Overflow)
+}
+
+test "bind columns and reject illegal phases even on empty input" {
+    let state = store_fixture()?
+    for sql in [
+        "SELECT nope FROM other",
+        "SELECT n FROM stock a LEFT JOIN other b ON a.n=b.n",
+        "SELECT n FROM other WHERE sum(n) > 0",
+        "SELECT COUNT(*) FROM other GROUP BY MAX(n)",
+        "SELECT SUM(MAX(n)) FROM other",
+        "SELECT SUM(*) FROM other",
+        "SELECT ROW_NUMBER() FROM other",
+        "SELECT * FROM other ORDER BY 2",
+        "SELECT * FROM other UNION SELECT 1, 2",
+        "SELECT * FROM other; SELECT 1"
+    ] {
+        assert (try query(state, sql)) is .Err(.InvalidQuery)
+        assert (try explain(state, sql)) is .Err(.InvalidQuery)
+    }
+    assert query(state, "SELECT count(*), max(n) FROM other")?.rows == [[integer_cell(0), Cell.Blank]]
+}
+
+test "explanation resolves CTE names and never evaluates proposed row arithmetic" {
+    let sql = "WITH view1 AS (SELECT n FROM stock) SELECT sum(n+9223372036854775807) OVER (ORDER BY n) FROM view1"
+    let state = store_fixture()?
+    let report = explain(state, sql)?
+    assert report.dependencies == ["stock"]
+    assert report.steps == ["scan stock", "project", "materialize view1", "scan view1", "window sum", "project"]
+    assert (try query(state, sql)) is .Err(.Overflow)
+}
+
+test "window peers, explicit row frames, stable offsets, and partition-wide totals" {
+    let sql = "WITH t(n) AS (SELECT 1 UNION ALL SELECT 1 UNION ALL SELECT 2) SELECT RANK() OVER (ORDER BY n), DENSE_RANK() OVER (ORDER BY n), SUM(n) OVER (ORDER BY n), SUM(n) OVER (ORDER BY n ROWS UNBOUNDED PRECEDING), SUM(n) OVER (), LEAD(n, 1, 9) OVER (ORDER BY n) FROM t ORDER BY n"
+    let result = query(init(), sql)?
+    assert result.rows == [
+        [integer_cell(1), integer_cell(1), integer_cell(2), integer_cell(1), integer_cell(4), integer_cell(1)],
+        [integer_cell(1), integer_cell(1), integer_cell(2), integer_cell(2), integer_cell(4), integer_cell(2)],
+        [integer_cell(3), integer_cell(2), integer_cell(4), integer_cell(4), integer_cell(4), integer_cell(9)]
+    ]
+}
+
+test "set semantics collapse nulls and compare numeric kinds without rounding" {
+    let sql = "SELECT NULL AS n UNION SELECT NULL UNION SELECT 1.0 UNION SELECT 1 UNION SELECT 9007199254740993 UNION SELECT 9007199254740992.0 ORDER BY n NULLS LAST"
+    let result = query(init(), sql)?
+    assert result.rows.len() == 4
+    assert result.rows[2][0] == integer_cell(9007199254740993)
+    assert result.rows[3][0] is .Blank
+}
+
+test "lexing handles comments, Unicode and escaped strings with bounded nesting" {
+    let sql = "SELECT /* comment */ 'O''Brien 🍊' AS label -- end"
+    assert query(init(), sql)?.rows == [[Cell.Text { value: "O'Brien 🍊" }]]
+    for bad in ["SELECT 'err", "SELECT /*", "SELECT \"", "SELECT €", "SELECT 1e+", "SELECT ("] {
+        assert (try query(init(), bad)) is .Err(.InvalidQuery)
+    }
+    assert (try query(init(), "SELECT ${std.text.repeat("(", 64)}1")) is .Err(.LimitExceeded)
+    assert (try query(init(), "SELECT ${std.text.repeat("1+", 64)}1")) is .Err(.LimitExceeded)
+}

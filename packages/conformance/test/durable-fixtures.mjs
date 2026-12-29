@@ -97,6 +97,15 @@ export const durableFixtures = {
     open: options("createDurableSlides"),
     edits: () => [{ op: "setDeck", deck: { title: "Forecast" }, slides: [{ id: "intro", notes: "Opening" }] }],
   },
+  sql: {
+    wasm: "mayotray_sql.wasm",
+    open: options("createDurableSql"),
+    edits: () => [
+      { op: "putTable", table: { name: "orders", columns: [{ name: "cents", type: "i64" }],
+        rows: [{ id: "o1", values: [{ kind: "i64Decimal", value: "9007199254740993" }] }] } },
+      { op: "saveView", name: "sales", sql: "SELECT cents FROM orders" },
+    ],
+  },
   table: {
     open: positional("createDurableTable"),
     edits: () => [

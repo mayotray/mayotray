@@ -1,0 +1,1298 @@
+[
+  {
+    "name": "mayotray.sql.inspect",
+    "description": "Summarize table and materialized view sizes without disclosing row values.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source","limit","skip"],
+      "properties": {
+        "source": {"$ref": "#/$defs/Source"},
+        "limit": {"type": "integer","minimum": 1,"maximum": 256},
+        "skip": {"type": "integer","minimum": 0,"maximum": 9007199254740991}
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(?:0|[1-9][0-9]{0,18}|1(?:[0-7][0-9]{18}|8(?:[0-3][0-9]{17}|4(?:[0-3][0-9]{16}|4(?:[0-5][0-9]{15}|6(?:[0-6][0-9]{14}|7(?:[0-3][0-9]{13}|4(?:[0-3][0-9]{12}|40(?:[0-6][0-9]{10}|7(?:[0-2][0-9]{9}|3(?:[0-6][0-9]{8}|70(?:[0-8][0-9]{6}|9(?:[0-4][0-9]{5}|5(?:[0-4][0-9]{4}|5(?:0[0-9]{3}|1(?:[0-5][0-9]{2}|6(?:0[0-9]|1[0-5])))))))))))))))))(?![\\s\\S])"},
+        "I64": {"type": "string","pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])"},
+        "Name": {"type": "string","pattern": "^[a-z_][a-z0-9_]{0,63}$"},
+        "Id": {"type": "string","minLength": 1,"maxLength": 128,"pattern": "^[^\\u0000-\\u001f\\u007f]*[^\\u0000-\\u0020\\u007f]$"},
+        "Cell": {
+          "oneOf": [
+            {"type": "object","additionalProperties": false,"required": ["kind"],"properties": {"kind": {"const": "blank"}}},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "text"},"value": {"type": "string"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "bool"},"value": {"type": "boolean"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "i64Decimal"},"value": {"$ref": "#/$defs/I64"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "floatBits"},"value": {"type": "string","pattern": "^[a-f0-9]{16}$"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "errorCode"},"value": {"type": "string","minLength": 1}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "decimal"},"value": {"type": "string","pattern": "^-?(0|[1-9][0-9]{0,28})(?:\\.[0-9]{1,28})?$"}}
+            }
+          ]
+        },
+        "Row": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id","values"],
+          "properties": {"id": {"$ref": "#/$defs/Id"},"values": {"type": "array","items": {"$ref": "#/$defs/Cell"},"minItems": 1}}
+        },
+        "Table": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name","columns","rows"],
+          "properties": {
+            "name": {"$ref": "#/$defs/Name"},
+            "columns": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name","type"],
+                "properties": {"name": {"$ref": "#/$defs/Name"},"type": {"enum": ["i64","decimal","f64","text","bool","any"]}}
+              },
+              "minItems": 1
+            },
+            "rows": {"type": "array","items": {"$ref": "#/$defs/Row"},"maxItems": 8192}
+          }
+        },
+        "View": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name","sql","dependencies","columns","rows"],
+          "properties": {
+            "name": {"$ref": "#/$defs/Name"},
+            "sql": {"type": "string","minLength": 1,"maxLength": 16384},
+            "dependencies": {"type": "array","items": {"$ref": "#/$defs/Name"},"uniqueItems": true},
+            "columns": {"type": "array","items": {"type": "string","minLength": 1},"minItems": 1},
+            "rows": {"type": "array","items": {"type": "array","items": {"$ref": "#/$defs/Cell"},"minItems": 1}}
+          }
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["engine","schema","tx","sql_tables","sql_views"],
+          "properties": {
+            "engine": {"const": "mayotray.sql/1"},
+            "schema": {"const": 1},
+            "tx": {"$ref": "#/$defs/Tx"},
+            "sql_tables": {"type": "array","items": {"$ref": "#/$defs/Table"},"maxItems": 64},
+            "sql_views": {"type": "array","items": {"$ref": "#/$defs/View"},"maxItems": 32}
+          }
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","snapshot"],
+              "properties": {"kind": {"const": "snapshot"},"snapshot": {"$ref": "#/$defs/Snapshot"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","document","at","proofRef"],
+              "properties": {
+                "kind": {"const": "history"},
+                "document": {"type": "string","minLength": 1,"maxLength": 256},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind","id"],
+                  "properties": {"kind": {"enum": ["revision","cut","tag"]},"id": {"type": "string","minLength": 1,"maxLength": 256}}
+                },
+                "proofRef": {"type": "string","minLength": 1,"maxLength": 1024}
+              }
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tx","tableCount","viewCount","total","omitted","rows"],
+      "properties": {
+        "tx": {"$ref": "#/$defs/Tx"},
+        "tableCount": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "viewCount": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "total": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "omitted": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind","name","columnCount","rowCount"],
+            "properties": {
+              "kind": {"enum": ["table","view"]},
+              "name": {"$ref": "#/$defs/Name"},
+              "columnCount": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+              "rowCount": {"type": "integer","minimum": 0,"maximum": 9007199254740991}
+            }
+          },
+          "maxItems": 256
+        }
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(?:0|[1-9][0-9]{0,18}|1(?:[0-7][0-9]{18}|8(?:[0-3][0-9]{17}|4(?:[0-3][0-9]{16}|4(?:[0-5][0-9]{15}|6(?:[0-6][0-9]{14}|7(?:[0-3][0-9]{13}|4(?:[0-3][0-9]{12}|40(?:[0-6][0-9]{10}|7(?:[0-2][0-9]{9}|3(?:[0-6][0-9]{8}|70(?:[0-8][0-9]{6}|9(?:[0-4][0-9]{5}|5(?:[0-4][0-9]{4}|5(?:0[0-9]{3}|1(?:[0-5][0-9]{2}|6(?:0[0-9]|1[0-5])))))))))))))))))(?![\\s\\S])"},
+        "Name": {"type": "string","pattern": "^[a-z_][a-z0-9_]{0,63}$"}
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.sql.audit",
+    "description": "Validate the snapshot and optionally run a read-only SQL query. Report refusal codes without changing state.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source","limit","skip"],
+      "properties": {
+        "source": {"$ref": "#/$defs/Source"},
+        "limit": {"type": "integer","minimum": 1,"maximum": 256},
+        "skip": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "sql": {"type": "string","minLength": 1,"maxLength": 16384}
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(?:0|[1-9][0-9]{0,18}|1(?:[0-7][0-9]{18}|8(?:[0-3][0-9]{17}|4(?:[0-3][0-9]{16}|4(?:[0-5][0-9]{15}|6(?:[0-6][0-9]{14}|7(?:[0-3][0-9]{13}|4(?:[0-3][0-9]{12}|40(?:[0-6][0-9]{10}|7(?:[0-2][0-9]{9}|3(?:[0-6][0-9]{8}|70(?:[0-8][0-9]{6}|9(?:[0-4][0-9]{5}|5(?:[0-4][0-9]{4}|5(?:0[0-9]{3}|1(?:[0-5][0-9]{2}|6(?:0[0-9]|1[0-5])))))))))))))))))(?![\\s\\S])"},
+        "I64": {"type": "string","pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])"},
+        "Name": {"type": "string","pattern": "^[a-z_][a-z0-9_]{0,63}$"},
+        "Id": {"type": "string","minLength": 1,"maxLength": 128,"pattern": "^[^\\u0000-\\u001f\\u007f]*[^\\u0000-\\u0020\\u007f]$"},
+        "Cell": {
+          "oneOf": [
+            {"type": "object","additionalProperties": false,"required": ["kind"],"properties": {"kind": {"const": "blank"}}},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "text"},"value": {"type": "string"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "bool"},"value": {"type": "boolean"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "i64Decimal"},"value": {"$ref": "#/$defs/I64"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "floatBits"},"value": {"type": "string","pattern": "^[a-f0-9]{16}$"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "errorCode"},"value": {"type": "string","minLength": 1}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "decimal"},"value": {"type": "string","pattern": "^-?(0|[1-9][0-9]{0,28})(?:\\.[0-9]{1,28})?$"}}
+            }
+          ]
+        },
+        "Row": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id","values"],
+          "properties": {"id": {"$ref": "#/$defs/Id"},"values": {"type": "array","items": {"$ref": "#/$defs/Cell"},"minItems": 1}}
+        },
+        "Table": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name","columns","rows"],
+          "properties": {
+            "name": {"$ref": "#/$defs/Name"},
+            "columns": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name","type"],
+                "properties": {"name": {"$ref": "#/$defs/Name"},"type": {"enum": ["i64","decimal","f64","text","bool","any"]}}
+              },
+              "minItems": 1
+            },
+            "rows": {"type": "array","items": {"$ref": "#/$defs/Row"},"maxItems": 8192}
+          }
+        },
+        "View": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name","sql","dependencies","columns","rows"],
+          "properties": {
+            "name": {"$ref": "#/$defs/Name"},
+            "sql": {"type": "string","minLength": 1,"maxLength": 16384},
+            "dependencies": {"type": "array","items": {"$ref": "#/$defs/Name"},"uniqueItems": true},
+            "columns": {"type": "array","items": {"type": "string","minLength": 1},"minItems": 1},
+            "rows": {"type": "array","items": {"type": "array","items": {"$ref": "#/$defs/Cell"},"minItems": 1}}
+          }
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["engine","schema","tx","sql_tables","sql_views"],
+          "properties": {
+            "engine": {"const": "mayotray.sql/1"},
+            "schema": {"const": 1},
+            "tx": {"$ref": "#/$defs/Tx"},
+            "sql_tables": {"type": "array","items": {"$ref": "#/$defs/Table"},"maxItems": 64},
+            "sql_views": {"type": "array","items": {"$ref": "#/$defs/View"},"maxItems": 32}
+          }
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","snapshot"],
+              "properties": {"kind": {"const": "snapshot"},"snapshot": {"$ref": "#/$defs/Snapshot"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","document","at","proofRef"],
+              "properties": {
+                "kind": {"const": "history"},
+                "document": {"type": "string","minLength": 1,"maxLength": 256},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind","id"],
+                  "properties": {"kind": {"enum": ["revision","cut","tag"]},"id": {"type": "string","minLength": 1,"maxLength": 256}}
+                },
+                "proofRef": {"type": "string","minLength": 1,"maxLength": 1024}
+              }
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tx","clean","total","omitted","rows"],
+      "properties": {
+        "tx": {"$ref": "#/$defs/Tx"},
+        "clean": {"type": "boolean"},
+        "total": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "omitted": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["code"],
+            "properties": {"code": {"type": "string","minLength": 1}}
+          },
+          "maxItems": 256
+        }
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(?:0|[1-9][0-9]{0,18}|1(?:[0-7][0-9]{18}|8(?:[0-3][0-9]{17}|4(?:[0-3][0-9]{16}|4(?:[0-5][0-9]{15}|6(?:[0-6][0-9]{14}|7(?:[0-3][0-9]{13}|4(?:[0-3][0-9]{12}|40(?:[0-6][0-9]{10}|7(?:[0-2][0-9]{9}|3(?:[0-6][0-9]{8}|70(?:[0-8][0-9]{6}|9(?:[0-4][0-9]{5}|5(?:[0-4][0-9]{4}|5(?:0[0-9]{3}|1(?:[0-5][0-9]{2}|6(?:0[0-9]|1[0-5])))))))))))))))))(?![\\s\\S])"}
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.sql.trace",
+    "description": "Explain a named materialized view or supplied SQL statement at the selected revision.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["source","limit","skip","name"],
+          "properties": {
+            "source": {"$ref": "#/$defs/Source"},
+            "limit": {"type": "integer","minimum": 1,"maximum": 256},
+            "skip": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+            "name": {"$ref": "#/$defs/Name"}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["source","limit","skip","sql"],
+          "properties": {
+            "source": {"$ref": "#/$defs/Source"},
+            "limit": {"type": "integer","minimum": 1,"maximum": 256},
+            "skip": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+            "sql": {"type": "string","minLength": 1,"maxLength": 16384}
+          }
+        }
+      ],
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(?:0|[1-9][0-9]{0,18}|1(?:[0-7][0-9]{18}|8(?:[0-3][0-9]{17}|4(?:[0-3][0-9]{16}|4(?:[0-5][0-9]{15}|6(?:[0-6][0-9]{14}|7(?:[0-3][0-9]{13}|4(?:[0-3][0-9]{12}|40(?:[0-6][0-9]{10}|7(?:[0-2][0-9]{9}|3(?:[0-6][0-9]{8}|70(?:[0-8][0-9]{6}|9(?:[0-4][0-9]{5}|5(?:[0-4][0-9]{4}|5(?:0[0-9]{3}|1(?:[0-5][0-9]{2}|6(?:0[0-9]|1[0-5])))))))))))))))))(?![\\s\\S])"},
+        "I64": {"type": "string","pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])"},
+        "Name": {"type": "string","pattern": "^[a-z_][a-z0-9_]{0,63}$"},
+        "Id": {"type": "string","minLength": 1,"maxLength": 128,"pattern": "^[^\\u0000-\\u001f\\u007f]*[^\\u0000-\\u0020\\u007f]$"},
+        "Cell": {
+          "oneOf": [
+            {"type": "object","additionalProperties": false,"required": ["kind"],"properties": {"kind": {"const": "blank"}}},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "text"},"value": {"type": "string"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "bool"},"value": {"type": "boolean"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "i64Decimal"},"value": {"$ref": "#/$defs/I64"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "floatBits"},"value": {"type": "string","pattern": "^[a-f0-9]{16}$"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "errorCode"},"value": {"type": "string","minLength": 1}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "decimal"},"value": {"type": "string","pattern": "^-?(0|[1-9][0-9]{0,28})(?:\\.[0-9]{1,28})?$"}}
+            }
+          ]
+        },
+        "Row": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id","values"],
+          "properties": {"id": {"$ref": "#/$defs/Id"},"values": {"type": "array","items": {"$ref": "#/$defs/Cell"},"minItems": 1}}
+        },
+        "Table": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name","columns","rows"],
+          "properties": {
+            "name": {"$ref": "#/$defs/Name"},
+            "columns": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name","type"],
+                "properties": {"name": {"$ref": "#/$defs/Name"},"type": {"enum": ["i64","decimal","f64","text","bool","any"]}}
+              },
+              "minItems": 1
+            },
+            "rows": {"type": "array","items": {"$ref": "#/$defs/Row"},"maxItems": 8192}
+          }
+        },
+        "View": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name","sql","dependencies","columns","rows"],
+          "properties": {
+            "name": {"$ref": "#/$defs/Name"},
+            "sql": {"type": "string","minLength": 1,"maxLength": 16384},
+            "dependencies": {"type": "array","items": {"$ref": "#/$defs/Name"},"uniqueItems": true},
+            "columns": {"type": "array","items": {"type": "string","minLength": 1},"minItems": 1},
+            "rows": {"type": "array","items": {"type": "array","items": {"$ref": "#/$defs/Cell"},"minItems": 1}}
+          }
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["engine","schema","tx","sql_tables","sql_views"],
+          "properties": {
+            "engine": {"const": "mayotray.sql/1"},
+            "schema": {"const": 1},
+            "tx": {"$ref": "#/$defs/Tx"},
+            "sql_tables": {"type": "array","items": {"$ref": "#/$defs/Table"},"maxItems": 64},
+            "sql_views": {"type": "array","items": {"$ref": "#/$defs/View"},"maxItems": 32}
+          }
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","snapshot"],
+              "properties": {"kind": {"const": "snapshot"},"snapshot": {"$ref": "#/$defs/Snapshot"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","document","at","proofRef"],
+              "properties": {
+                "kind": {"const": "history"},
+                "document": {"type": "string","minLength": 1,"maxLength": 256},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind","id"],
+                  "properties": {"kind": {"enum": ["revision","cut","tag"]},"id": {"type": "string","minLength": 1,"maxLength": 256}}
+                },
+                "proofRef": {"type": "string","minLength": 1,"maxLength": 1024}
+              }
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tx","dependencies","steps"],
+      "properties": {
+        "tx": {"$ref": "#/$defs/Tx"},
+        "dependencies": {"type": "array","items": {"$ref": "#/$defs/Name"},"uniqueItems": true},
+        "steps": {"type": "array","items": {"type": "string","minLength": 1}}
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(?:0|[1-9][0-9]{0,18}|1(?:[0-7][0-9]{18}|8(?:[0-3][0-9]{17}|4(?:[0-3][0-9]{16}|4(?:[0-5][0-9]{15}|6(?:[0-6][0-9]{14}|7(?:[0-3][0-9]{13}|4(?:[0-3][0-9]{12}|40(?:[0-6][0-9]{10}|7(?:[0-2][0-9]{9}|3(?:[0-6][0-9]{8}|70(?:[0-8][0-9]{6}|9(?:[0-4][0-9]{5}|5(?:[0-4][0-9]{4}|5(?:0[0-9]{3}|1(?:[0-5][0-9]{2}|6(?:0[0-9]|1[0-5])))))))))))))))))(?![\\s\\S])"},
+        "Name": {"type": "string","pattern": "^[a-z_][a-z0-9_]{0,63}$"}
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.sql.impact",
+    "description": "Page materialized views that depend directly or transitively on a named table or view.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source","limit","skip","name"],
+      "properties": {
+        "source": {"$ref": "#/$defs/Source"},
+        "limit": {"type": "integer","minimum": 1,"maximum": 256},
+        "skip": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "name": {"$ref": "#/$defs/Name"}
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(?:0|[1-9][0-9]{0,18}|1(?:[0-7][0-9]{18}|8(?:[0-3][0-9]{17}|4(?:[0-3][0-9]{16}|4(?:[0-5][0-9]{15}|6(?:[0-6][0-9]{14}|7(?:[0-3][0-9]{13}|4(?:[0-3][0-9]{12}|40(?:[0-6][0-9]{10}|7(?:[0-2][0-9]{9}|3(?:[0-6][0-9]{8}|70(?:[0-8][0-9]{6}|9(?:[0-4][0-9]{5}|5(?:[0-4][0-9]{4}|5(?:0[0-9]{3}|1(?:[0-5][0-9]{2}|6(?:0[0-9]|1[0-5])))))))))))))))))(?![\\s\\S])"},
+        "I64": {"type": "string","pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])"},
+        "Name": {"type": "string","pattern": "^[a-z_][a-z0-9_]{0,63}$"},
+        "Id": {"type": "string","minLength": 1,"maxLength": 128,"pattern": "^[^\\u0000-\\u001f\\u007f]*[^\\u0000-\\u0020\\u007f]$"},
+        "Cell": {
+          "oneOf": [
+            {"type": "object","additionalProperties": false,"required": ["kind"],"properties": {"kind": {"const": "blank"}}},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "text"},"value": {"type": "string"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "bool"},"value": {"type": "boolean"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "i64Decimal"},"value": {"$ref": "#/$defs/I64"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "floatBits"},"value": {"type": "string","pattern": "^[a-f0-9]{16}$"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "errorCode"},"value": {"type": "string","minLength": 1}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "decimal"},"value": {"type": "string","pattern": "^-?(0|[1-9][0-9]{0,28})(?:\\.[0-9]{1,28})?$"}}
+            }
+          ]
+        },
+        "Row": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id","values"],
+          "properties": {"id": {"$ref": "#/$defs/Id"},"values": {"type": "array","items": {"$ref": "#/$defs/Cell"},"minItems": 1}}
+        },
+        "Table": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name","columns","rows"],
+          "properties": {
+            "name": {"$ref": "#/$defs/Name"},
+            "columns": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name","type"],
+                "properties": {"name": {"$ref": "#/$defs/Name"},"type": {"enum": ["i64","decimal","f64","text","bool","any"]}}
+              },
+              "minItems": 1
+            },
+            "rows": {"type": "array","items": {"$ref": "#/$defs/Row"},"maxItems": 8192}
+          }
+        },
+        "View": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name","sql","dependencies","columns","rows"],
+          "properties": {
+            "name": {"$ref": "#/$defs/Name"},
+            "sql": {"type": "string","minLength": 1,"maxLength": 16384},
+            "dependencies": {"type": "array","items": {"$ref": "#/$defs/Name"},"uniqueItems": true},
+            "columns": {"type": "array","items": {"type": "string","minLength": 1},"minItems": 1},
+            "rows": {"type": "array","items": {"type": "array","items": {"$ref": "#/$defs/Cell"},"minItems": 1}}
+          }
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["engine","schema","tx","sql_tables","sql_views"],
+          "properties": {
+            "engine": {"const": "mayotray.sql/1"},
+            "schema": {"const": 1},
+            "tx": {"$ref": "#/$defs/Tx"},
+            "sql_tables": {"type": "array","items": {"$ref": "#/$defs/Table"},"maxItems": 64},
+            "sql_views": {"type": "array","items": {"$ref": "#/$defs/View"},"maxItems": 32}
+          }
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","snapshot"],
+              "properties": {"kind": {"const": "snapshot"},"snapshot": {"$ref": "#/$defs/Snapshot"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","document","at","proofRef"],
+              "properties": {
+                "kind": {"const": "history"},
+                "document": {"type": "string","minLength": 1,"maxLength": 256},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind","id"],
+                  "properties": {"kind": {"enum": ["revision","cut","tag"]},"id": {"type": "string","minLength": 1,"maxLength": 256}}
+                },
+                "proofRef": {"type": "string","minLength": 1,"maxLength": 1024}
+              }
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tx","total","omitted","rows"],
+      "properties": {
+        "tx": {"$ref": "#/$defs/Tx"},
+        "total": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "omitted": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "rows": {
+          "type": "array",
+          "items": {"type": "object","additionalProperties": false,"required": ["name"],"properties": {"name": {"$ref": "#/$defs/Name"}}},
+          "maxItems": 256
+        }
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(?:0|[1-9][0-9]{0,18}|1(?:[0-7][0-9]{18}|8(?:[0-3][0-9]{17}|4(?:[0-3][0-9]{16}|4(?:[0-5][0-9]{15}|6(?:[0-6][0-9]{14}|7(?:[0-3][0-9]{13}|4(?:[0-3][0-9]{12}|40(?:[0-6][0-9]{10}|7(?:[0-2][0-9]{9}|3(?:[0-6][0-9]{8}|70(?:[0-8][0-9]{6}|9(?:[0-4][0-9]{5}|5(?:[0-4][0-9]{4}|5(?:0[0-9]{3}|1(?:[0-5][0-9]{2}|6(?:0[0-9]|1[0-5])))))))))))))))))(?![\\s\\S])"},
+        "Name": {"type": "string","pattern": "^[a-z_][a-z0-9_]{0,63}$"}
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.sql.preview",
+    "description": "Apply edits to a detached snapshot at its transaction and return the native diff and post-edit audit.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source","limit","skip","ctx","edits"],
+      "properties": {
+        "source": {"$ref": "#/$defs/Source"},
+        "limit": {"type": "integer","minimum": 1,"maximum": 256},
+        "skip": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "ctx": {"$ref": "#/$defs/Ctx"},
+        "edits": {"type": "array","items": {"$ref": "#/$defs/Edit"},"minItems": 1,"maxItems": 4096},
+        "sql": {"type": "string","minLength": 1,"maxLength": 16384}
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(?:0|[1-9][0-9]{0,18}|1(?:[0-7][0-9]{18}|8(?:[0-3][0-9]{17}|4(?:[0-3][0-9]{16}|4(?:[0-5][0-9]{15}|6(?:[0-6][0-9]{14}|7(?:[0-3][0-9]{13}|4(?:[0-3][0-9]{12}|40(?:[0-6][0-9]{10}|7(?:[0-2][0-9]{9}|3(?:[0-6][0-9]{8}|70(?:[0-8][0-9]{6}|9(?:[0-4][0-9]{5}|5(?:[0-4][0-9]{4}|5(?:0[0-9]{3}|1(?:[0-5][0-9]{2}|6(?:0[0-9]|1[0-5])))))))))))))))))(?![\\s\\S])"},
+        "I64": {"type": "string","pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])"},
+        "Name": {"type": "string","pattern": "^[a-z_][a-z0-9_]{0,63}$"},
+        "Id": {"type": "string","minLength": 1,"maxLength": 128,"pattern": "^[^\\u0000-\\u001f\\u007f]*[^\\u0000-\\u0020\\u007f]$"},
+        "Cell": {
+          "oneOf": [
+            {"type": "object","additionalProperties": false,"required": ["kind"],"properties": {"kind": {"const": "blank"}}},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "text"},"value": {"type": "string"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "bool"},"value": {"type": "boolean"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "i64Decimal"},"value": {"$ref": "#/$defs/I64"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "floatBits"},"value": {"type": "string","pattern": "^[a-f0-9]{16}$"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "errorCode"},"value": {"type": "string","minLength": 1}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "decimal"},"value": {"type": "string","pattern": "^-?(0|[1-9][0-9]{0,28})(?:\\.[0-9]{1,28})?$"}}
+            }
+          ]
+        },
+        "Row": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id","values"],
+          "properties": {"id": {"$ref": "#/$defs/Id"},"values": {"type": "array","items": {"$ref": "#/$defs/Cell"},"minItems": 1}}
+        },
+        "Table": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name","columns","rows"],
+          "properties": {
+            "name": {"$ref": "#/$defs/Name"},
+            "columns": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name","type"],
+                "properties": {"name": {"$ref": "#/$defs/Name"},"type": {"enum": ["i64","decimal","f64","text","bool","any"]}}
+              },
+              "minItems": 1
+            },
+            "rows": {"type": "array","items": {"$ref": "#/$defs/Row"},"maxItems": 8192}
+          }
+        },
+        "View": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name","sql","dependencies","columns","rows"],
+          "properties": {
+            "name": {"$ref": "#/$defs/Name"},
+            "sql": {"type": "string","minLength": 1,"maxLength": 16384},
+            "dependencies": {"type": "array","items": {"$ref": "#/$defs/Name"},"uniqueItems": true},
+            "columns": {"type": "array","items": {"type": "string","minLength": 1},"minItems": 1},
+            "rows": {"type": "array","items": {"type": "array","items": {"$ref": "#/$defs/Cell"},"minItems": 1}}
+          }
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["engine","schema","tx","sql_tables","sql_views"],
+          "properties": {
+            "engine": {"const": "mayotray.sql/1"},
+            "schema": {"const": 1},
+            "tx": {"$ref": "#/$defs/Tx"},
+            "sql_tables": {"type": "array","items": {"$ref": "#/$defs/Table"},"maxItems": 64},
+            "sql_views": {"type": "array","items": {"$ref": "#/$defs/View"},"maxItems": 32}
+          }
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","snapshot"],
+              "properties": {"kind": {"const": "snapshot"},"snapshot": {"$ref": "#/$defs/Snapshot"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","document","at","proofRef"],
+              "properties": {
+                "kind": {"const": "history"},
+                "document": {"type": "string","minLength": 1,"maxLength": 256},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind","id"],
+                  "properties": {"kind": {"enum": ["revision","cut","tag"]},"id": {"type": "string","minLength": 1,"maxLength": 256}}
+                },
+                "proofRef": {"type": "string","minLength": 1,"maxLength": 1024}
+              }
+            }
+          ]
+        },
+        "Ctx": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["clockMs","seed","timeZone","tzVersion"],
+          "properties": {
+            "clockMs": {"$ref": "#/$defs/I64"},
+            "seed": {"type": "string","pattern": "^(0|[1-9][0-9]{0,18})$"},
+            "timeZone": {"const": "UTC"},
+            "tzVersion": {"const": "2026e"}
+          }
+        },
+        "Edit": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","table"],
+              "properties": {"op": {"const": "putTable"},"table": {"$ref": "#/$defs/Table"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","table","row"],
+              "properties": {"op": {"const": "upsert"},"table": {"$ref": "#/$defs/Name"},"row": {"$ref": "#/$defs/Row"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","table","id"],
+              "properties": {"op": {"const": "delete"},"table": {"$ref": "#/$defs/Name"},"id": {"$ref": "#/$defs/Id"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","name","sql"],
+              "properties": {"op": {"const": "saveView"},"name": {"$ref": "#/$defs/Name"},"sql": {"type": "string","minLength": 1,"maxLength": 16384}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op","name"],
+              "properties": {"op": {"const": "drop"},"name": {"$ref": "#/$defs/Name"}}
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tx","diff","audit"],
+      "properties": {
+        "tx": {"$ref": "#/$defs/Tx"},
+        "diff": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["v","baseTx","tx","changedInputs","recomputedDependents"],
+          "properties": {
+            "v": {"const": 1},
+            "baseTx": {"$ref": "#/$defs/Tx"},
+            "tx": {"$ref": "#/$defs/Tx"},
+            "changedInputs": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["element"],
+                "properties": {
+                  "element": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["named"],
+                    "properties": {
+                      "named": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["namespace","key"],
+                        "properties": {
+                          "namespace": {"const": "mayotray.sql"},
+                          "key": {"type": "string","pattern": "^(?:(?:table|view)/[a-z_][a-z0-9_]{0,63}|row/[a-z_][a-z0-9_]{0,63}/[^\\u0000-\\u001f\\u007f]{1,128})$"}
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "uniqueItems": true
+            },
+            "recomputedDependents": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["element"],
+                "properties": {
+                  "element": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["named"],
+                    "properties": {
+                      "named": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["namespace","key"],
+                        "properties": {
+                          "namespace": {"const": "mayotray.sql"},
+                          "key": {"type": "string","pattern": "^view/[a-z_][a-z0-9_]{0,63}$"}
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "uniqueItems": true
+            }
+          }
+        },
+        "audit": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tx","clean","total","omitted","rows"],
+          "properties": {
+            "tx": {"$ref": "#/$defs/Tx"},
+            "clean": {"type": "boolean"},
+            "total": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+            "omitted": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+            "rows": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["code"],
+                "properties": {"code": {"type": "string","minLength": 1}}
+              },
+              "maxItems": 256
+            }
+          }
+        }
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(?:0|[1-9][0-9]{0,18}|1(?:[0-7][0-9]{18}|8(?:[0-3][0-9]{17}|4(?:[0-3][0-9]{16}|4(?:[0-5][0-9]{15}|6(?:[0-6][0-9]{14}|7(?:[0-3][0-9]{13}|4(?:[0-3][0-9]{12}|40(?:[0-6][0-9]{10}|7(?:[0-2][0-9]{9}|3(?:[0-6][0-9]{8}|70(?:[0-8][0-9]{6}|9(?:[0-4][0-9]{5}|5(?:[0-4][0-9]{4}|5(?:0[0-9]{3}|1(?:[0-5][0-9]{2}|6(?:0[0-9]|1[0-5])))))))))))))))))(?![\\s\\S])"}
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.sql.query",
+    "description": "Evaluate a read-only SQL query. Page the result rows after SQL ordering, limit and offset.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source","limit","skip","sql"],
+      "properties": {
+        "source": {"$ref": "#/$defs/Source"},
+        "limit": {"type": "integer","minimum": 1,"maximum": 256},
+        "skip": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "sql": {"type": "string","minLength": 1,"maxLength": 16384}
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(?:0|[1-9][0-9]{0,18}|1(?:[0-7][0-9]{18}|8(?:[0-3][0-9]{17}|4(?:[0-3][0-9]{16}|4(?:[0-5][0-9]{15}|6(?:[0-6][0-9]{14}|7(?:[0-3][0-9]{13}|4(?:[0-3][0-9]{12}|40(?:[0-6][0-9]{10}|7(?:[0-2][0-9]{9}|3(?:[0-6][0-9]{8}|70(?:[0-8][0-9]{6}|9(?:[0-4][0-9]{5}|5(?:[0-4][0-9]{4}|5(?:0[0-9]{3}|1(?:[0-5][0-9]{2}|6(?:0[0-9]|1[0-5])))))))))))))))))(?![\\s\\S])"},
+        "I64": {"type": "string","pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])"},
+        "Name": {"type": "string","pattern": "^[a-z_][a-z0-9_]{0,63}$"},
+        "Id": {"type": "string","minLength": 1,"maxLength": 128,"pattern": "^[^\\u0000-\\u001f\\u007f]*[^\\u0000-\\u0020\\u007f]$"},
+        "Cell": {
+          "oneOf": [
+            {"type": "object","additionalProperties": false,"required": ["kind"],"properties": {"kind": {"const": "blank"}}},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "text"},"value": {"type": "string"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "bool"},"value": {"type": "boolean"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "i64Decimal"},"value": {"$ref": "#/$defs/I64"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "floatBits"},"value": {"type": "string","pattern": "^[a-f0-9]{16}$"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "errorCode"},"value": {"type": "string","minLength": 1}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "decimal"},"value": {"type": "string","pattern": "^-?(0|[1-9][0-9]{0,28})(?:\\.[0-9]{1,28})?$"}}
+            }
+          ]
+        },
+        "Row": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id","values"],
+          "properties": {"id": {"$ref": "#/$defs/Id"},"values": {"type": "array","items": {"$ref": "#/$defs/Cell"},"minItems": 1}}
+        },
+        "Table": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name","columns","rows"],
+          "properties": {
+            "name": {"$ref": "#/$defs/Name"},
+            "columns": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name","type"],
+                "properties": {"name": {"$ref": "#/$defs/Name"},"type": {"enum": ["i64","decimal","f64","text","bool","any"]}}
+              },
+              "minItems": 1
+            },
+            "rows": {"type": "array","items": {"$ref": "#/$defs/Row"},"maxItems": 8192}
+          }
+        },
+        "View": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name","sql","dependencies","columns","rows"],
+          "properties": {
+            "name": {"$ref": "#/$defs/Name"},
+            "sql": {"type": "string","minLength": 1,"maxLength": 16384},
+            "dependencies": {"type": "array","items": {"$ref": "#/$defs/Name"},"uniqueItems": true},
+            "columns": {"type": "array","items": {"type": "string","minLength": 1},"minItems": 1},
+            "rows": {"type": "array","items": {"type": "array","items": {"$ref": "#/$defs/Cell"},"minItems": 1}}
+          }
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["engine","schema","tx","sql_tables","sql_views"],
+          "properties": {
+            "engine": {"const": "mayotray.sql/1"},
+            "schema": {"const": 1},
+            "tx": {"$ref": "#/$defs/Tx"},
+            "sql_tables": {"type": "array","items": {"$ref": "#/$defs/Table"},"maxItems": 64},
+            "sql_views": {"type": "array","items": {"$ref": "#/$defs/View"},"maxItems": 32}
+          }
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","snapshot"],
+              "properties": {"kind": {"const": "snapshot"},"snapshot": {"$ref": "#/$defs/Snapshot"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","document","at","proofRef"],
+              "properties": {
+                "kind": {"const": "history"},
+                "document": {"type": "string","minLength": 1,"maxLength": 256},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind","id"],
+                  "properties": {"kind": {"enum": ["revision","cut","tag"]},"id": {"type": "string","minLength": 1,"maxLength": 256}}
+                },
+                "proofRef": {"type": "string","minLength": 1,"maxLength": 1024}
+              }
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tx","columns","total","omitted","rows"],
+      "properties": {
+        "tx": {"$ref": "#/$defs/Tx"},
+        "columns": {"type": "array","items": {"type": "string","minLength": 1},"minItems": 1},
+        "total": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "omitted": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "rows": {"type": "array","items": {"type": "array","items": {"$ref": "#/$defs/Cell"},"minItems": 1},"maxItems": 256}
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(?:0|[1-9][0-9]{0,18}|1(?:[0-7][0-9]{18}|8(?:[0-3][0-9]{17}|4(?:[0-3][0-9]{16}|4(?:[0-5][0-9]{15}|6(?:[0-6][0-9]{14}|7(?:[0-3][0-9]{13}|4(?:[0-3][0-9]{12}|40(?:[0-6][0-9]{10}|7(?:[0-2][0-9]{9}|3(?:[0-6][0-9]{8}|70(?:[0-8][0-9]{6}|9(?:[0-4][0-9]{5}|5(?:[0-4][0-9]{4}|5(?:0[0-9]{3}|1(?:[0-5][0-9]{2}|6(?:0[0-9]|1[0-5])))))))))))))))))(?![\\s\\S])"},
+        "I64": {"type": "string","pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])"},
+        "Cell": {
+          "oneOf": [
+            {"type": "object","additionalProperties": false,"required": ["kind"],"properties": {"kind": {"const": "blank"}}},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "text"},"value": {"type": "string"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "bool"},"value": {"type": "boolean"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "i64Decimal"},"value": {"$ref": "#/$defs/I64"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "floatBits"},"value": {"type": "string","pattern": "^[a-f0-9]{16}$"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "errorCode"},"value": {"type": "string","minLength": 1}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "decimal"},"value": {"type": "string","pattern": "^-?(0|[1-9][0-9]{0,28})(?:\\.[0-9]{1,28})?$"}}
+            }
+          ]
+        }
+      }
+    },
+    "mode": "read"
+  },
+  {
+    "name": "mayotray.sql.explain",
+    "description": "Return the query dependencies and deterministic plan steps for a read-only SQL statement.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source","limit","skip","sql"],
+      "properties": {
+        "source": {"$ref": "#/$defs/Source"},
+        "limit": {"type": "integer","minimum": 1,"maximum": 256},
+        "skip": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+        "sql": {"type": "string","minLength": 1,"maxLength": 16384}
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(?:0|[1-9][0-9]{0,18}|1(?:[0-7][0-9]{18}|8(?:[0-3][0-9]{17}|4(?:[0-3][0-9]{16}|4(?:[0-5][0-9]{15}|6(?:[0-6][0-9]{14}|7(?:[0-3][0-9]{13}|4(?:[0-3][0-9]{12}|40(?:[0-6][0-9]{10}|7(?:[0-2][0-9]{9}|3(?:[0-6][0-9]{8}|70(?:[0-8][0-9]{6}|9(?:[0-4][0-9]{5}|5(?:[0-4][0-9]{4}|5(?:0[0-9]{3}|1(?:[0-5][0-9]{2}|6(?:0[0-9]|1[0-5])))))))))))))))))(?![\\s\\S])"},
+        "I64": {"type": "string","pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])"},
+        "Name": {"type": "string","pattern": "^[a-z_][a-z0-9_]{0,63}$"},
+        "Id": {"type": "string","minLength": 1,"maxLength": 128,"pattern": "^[^\\u0000-\\u001f\\u007f]*[^\\u0000-\\u0020\\u007f]$"},
+        "Cell": {
+          "oneOf": [
+            {"type": "object","additionalProperties": false,"required": ["kind"],"properties": {"kind": {"const": "blank"}}},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "text"},"value": {"type": "string"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "bool"},"value": {"type": "boolean"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "i64Decimal"},"value": {"$ref": "#/$defs/I64"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "floatBits"},"value": {"type": "string","pattern": "^[a-f0-9]{16}$"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "errorCode"},"value": {"type": "string","minLength": 1}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","value"],
+              "properties": {"kind": {"const": "decimal"},"value": {"type": "string","pattern": "^-?(0|[1-9][0-9]{0,28})(?:\\.[0-9]{1,28})?$"}}
+            }
+          ]
+        },
+        "Row": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id","values"],
+          "properties": {"id": {"$ref": "#/$defs/Id"},"values": {"type": "array","items": {"$ref": "#/$defs/Cell"},"minItems": 1}}
+        },
+        "Table": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name","columns","rows"],
+          "properties": {
+            "name": {"$ref": "#/$defs/Name"},
+            "columns": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name","type"],
+                "properties": {"name": {"$ref": "#/$defs/Name"},"type": {"enum": ["i64","decimal","f64","text","bool","any"]}}
+              },
+              "minItems": 1
+            },
+            "rows": {"type": "array","items": {"$ref": "#/$defs/Row"},"maxItems": 8192}
+          }
+        },
+        "View": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name","sql","dependencies","columns","rows"],
+          "properties": {
+            "name": {"$ref": "#/$defs/Name"},
+            "sql": {"type": "string","minLength": 1,"maxLength": 16384},
+            "dependencies": {"type": "array","items": {"$ref": "#/$defs/Name"},"uniqueItems": true},
+            "columns": {"type": "array","items": {"type": "string","minLength": 1},"minItems": 1},
+            "rows": {"type": "array","items": {"type": "array","items": {"$ref": "#/$defs/Cell"},"minItems": 1}}
+          }
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["engine","schema","tx","sql_tables","sql_views"],
+          "properties": {
+            "engine": {"const": "mayotray.sql/1"},
+            "schema": {"const": 1},
+            "tx": {"$ref": "#/$defs/Tx"},
+            "sql_tables": {"type": "array","items": {"$ref": "#/$defs/Table"},"maxItems": 64},
+            "sql_views": {"type": "array","items": {"$ref": "#/$defs/View"},"maxItems": 32}
+          }
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","snapshot"],
+              "properties": {"kind": {"const": "snapshot"},"snapshot": {"$ref": "#/$defs/Snapshot"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind","document","at","proofRef"],
+              "properties": {
+                "kind": {"const": "history"},
+                "document": {"type": "string","minLength": 1,"maxLength": 256},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind","id"],
+                  "properties": {"kind": {"enum": ["revision","cut","tag"]},"id": {"type": "string","minLength": 1,"maxLength": 256}}
+                },
+                "proofRef": {"type": "string","minLength": 1,"maxLength": 1024}
+              }
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tx","dependencies","steps"],
+      "properties": {
+        "tx": {"$ref": "#/$defs/Tx"},
+        "dependencies": {"type": "array","items": {"$ref": "#/$defs/Name"},"uniqueItems": true},
+        "steps": {"type": "array","items": {"type": "string","minLength": 1}}
+      },
+      "$defs": {
+        "Tx": {"type": "string","pattern": "^(?:0|[1-9][0-9]{0,18}|1(?:[0-7][0-9]{18}|8(?:[0-3][0-9]{17}|4(?:[0-3][0-9]{16}|4(?:[0-5][0-9]{15}|6(?:[0-6][0-9]{14}|7(?:[0-3][0-9]{13}|4(?:[0-3][0-9]{12}|40(?:[0-6][0-9]{10}|7(?:[0-2][0-9]{9}|3(?:[0-6][0-9]{8}|70(?:[0-8][0-9]{6}|9(?:[0-4][0-9]{5}|5(?:[0-4][0-9]{4}|5(?:0[0-9]{3}|1(?:[0-5][0-9]{2}|6(?:0[0-9]|1[0-5])))))))))))))))))(?![\\s\\S])"},
+        "Name": {"type": "string","pattern": "^[a-z_][a-z0-9_]{0,63}$"}
+      }
+    },
+    "mode": "inspect"
+  }
+]

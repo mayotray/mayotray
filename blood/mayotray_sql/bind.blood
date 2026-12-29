@@ -1,0 +1,110 @@
+namespace mayotray.sql
+
+priv struct Field { name: str, qualifier: str }
+priv struct Binding {
+    fields: Vec<Field> = []
+    outputs: Vec<Projection> = []
+    grouped: bool = false
+    windows: Vec<u64> = []
+}
+
+priv fn expand(mut nodes: Vec<Expr>, mut binding: Binding, outputs: Vec<Projection>) fails { Refusal } {
+    for output in outputs {
+        if nodes[output.expr].op != "star" {
+            binding.outputs.push(output.clone())
+            continue
+        }
+        let qualifier = nodes[output.expr].qualifier.clone()
+        let before = binding.outputs.len()
+        for i in 0..binding.fields.len() {
+            let field = binding.fields[i]
+            if !qualifier.is_empty() && field.qualifier != qualifier { continue }
+            if nodes.len() >= 1024 { fail .LimitExceeded }
+            binding.outputs.push(Projection { expr: nodes.len(), label: field.name.clone() })
+            nodes.push(Expr { op: "column", column: i })
+        }
+        if output.alias || before == binding.outputs.len() { fail .InvalidQuery }
+    }
+    if binding.outputs.len() > 128 { fail .LimitExceeded }
+}
+
+priv fn output_id(node: Expr, outputs: Vec<Projection>, ordinal: bool) -> u64 fails { Refusal } {
+    if ordinal && node.op == "literal" && node.literal is .I64Decimal { value } {
+        let n = std.num.parse_u64(value) catch { _ => fail .InvalidQuery }
+        if n == 0 || n > outputs.len() { fail .InvalidQuery }
+        return outputs[n - 1].expr
+    }
+    if node.op == "column" && node.qualifier.is_empty() {
+        for output in outputs {
+            if output.label == node.name { return output.expr }
+        }
+    }
+    ABSENT
+}
+
+@derive(Copy)
+priv enum Phase { Input, Group, Having, Output, Sort, WindowArg }
+
+priv fn bind_expr(mut nodes: Vec<Expr>, id: u64, mut b: Binding, phase: Phase, ordinal: bool = false) -> u64 fails { Refusal } {
+    if id == ABSENT { return id }
+    let node = nodes[id].clone()
+    if node.op == "star" { fail .InvalidQuery }
+    if phase is .Sort || phase is .Group || phase is .Having {
+        let output = output_id(node, b.outputs, ordinal)?
+        if output != ABSENT && (phase is .Sort || node.op == "literal") {
+            if phase is .Group { let _ = bind_expr(mut nodes, output, mut b, .Input)? }
+            return output
+        }
+    }
+    if node.op == "column" {
+        if node.column != ABSENT { return id }
+        for i in 0..b.fields.len() {
+            if node.name != b.fields[i].name || !node.qualifier.is_empty() && node.qualifier != b.fields[i].qualifier { continue }
+            if node.column != ABSENT { fail .InvalidQuery }
+            node.column = i
+        }
+        if node.column == ABSENT {
+            if phase is .Group || phase is .Having {
+                let output = output_id(node, b.outputs, false)?
+                if output != ABSENT {
+                    let _ = bind_expr(mut nodes, output, mut b, if phase is .Group { Phase.Input } else { Phase.WindowArg })?
+                    return output
+                }
+            }
+            fail .InvalidQuery
+        }
+    }
+    let next = phase
+    if node.op == "aggregate" {
+        if phase is .Input || phase is .Group { fail .InvalidQuery }
+        b.grouped = true
+        next = .Input
+    }
+    if node.op == "window" {
+        if !(phase is .Output || phase is .Sort) { fail .InvalidQuery }
+        if !b.windows.contains(id) { b.windows.push(id) }
+        next = .WindowArg
+        for key in node.window.partition { let _ = bind_expr(mut nodes, key, mut b, .WindowArg)? }
+        for key in node.window.order { let _ = bind_expr(mut nodes, key.expr, mut b, .WindowArg)? }
+    }
+    for i in 0..node.args.len() {
+        let arg = bind_expr(mut nodes, node.args[i], mut b, next)?
+        node.args[i] = arg
+    }
+    nodes[id] = move node
+    id
+}
+
+priv fn bind_select(mut nodes: Vec<Expr>, mut part: Select, mut b: Binding) fails { Refusal } {
+    expand(mut nodes, mut b, part.fields)?
+    for output in b.outputs.clone() { let _ = bind_expr(mut nodes, output.expr, mut b, .Output)? }
+    let _ = bind_expr(mut nodes, part.predicate, mut b, .Input)?
+    for i in 0..part.groups.len() {
+        let arg = bind_expr(mut nodes, part.groups[i], mut b, .Group, true)?
+        part.groups[i] = arg
+    }
+    if !part.groups.is_empty() { b.grouped = true }
+    part.having = bind_expr(mut nodes, part.having, mut b, .Having)?
+    for key in mut part.order { key.expr = bind_expr(mut nodes, key.expr, mut b, .Sort, true)? }
+    if part.having != ABSENT && !b.grouped { fail .InvalidQuery }
+}

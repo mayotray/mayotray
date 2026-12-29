@@ -29,6 +29,7 @@ const loadSdk = {
   search: () => Promise.all([import("@mayotray/search"), import("@mayotray/search/node")]),
   sheet: () => Promise.all([import("@mayotray/sheet"), import("@mayotray/sheet/node")]),
   slides: () => Promise.all([import("@mayotray/slides"), import("@mayotray/slides/node")]),
+  sql: () => Promise.all([import("@mayotray/sql"), import("@mayotray/sql/node")]),
   table: () => Promise.all([import("@mayotray/table"), import("@mayotray/table/node")]),
   workflow: () => Promise.all([import("@mayotray/workflow"), import("@mayotray/workflow/node")]),
 };

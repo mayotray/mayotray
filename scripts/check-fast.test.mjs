@@ -264,7 +264,8 @@ describe("Blood policies", () => {
     hasRule(f, rule, bloodManifest, line);
   });
 
-  it.each(["pkg/time", "pkg/tls", "pkg/jwt", "pkg/bls", "pkg/kzg", "pkg/merkle", "pkg/secp256k1", "http/tls"])(
+  it.each(["pkg/time", "pkg/tls", "pkg/jwt", "pkg/bls", "pkg/kzg", "pkg/merkle", "pkg/secp256k1", "http/tls",
+    "bsqlite", "sql", "sql.sqlite", "pkg/pg"])(
     "rejects Blood dependency %s", dependency => {
       const f = fixture();
       f.write(bloodManifest, f.read(bloodManifest).replace("    caps", `    test_deps: [Dep { name: "${dependency}", source: .Blood }]\n    caps`));

@@ -1,0 +1,247 @@
+namespace mayotray.sql
+
+priv const ABSENT: u64 = std.u64.MAX
+
+@derive(Copy)
+priv struct SortKey { expr: u64, descending: bool, nulls_first: bool }
+
+priv struct Window {
+    partition: Vec<u64> = []
+    order: Vec<SortKey> = []
+    frame: str = "range"
+}
+
+priv struct Expr {
+    op: str
+    name: str = ""
+    qualifier: str = ""
+    args: Vec<u64> = []
+    literal: Cell = .Blank
+    distinct: bool = false
+    window: Window = Window {}
+    depth: u64 = 1
+    column: u64 = ABSENT
+}
+
+priv struct Parser {
+    sql: str
+    words: Vec<Token>
+    at: u64 = 0
+    nodes: Vec<Expr> = []
+}
+
+priv fn peek(p: Parser) -> view str from { p } { p.words[p.at].text }
+
+priv fn eat(mut p: Parser, word: str) -> bool {
+    if peek(p) != word { return false }
+    p.at += 1
+    true
+}
+
+priv fn expect(mut p: Parser, word: str) fails { Refusal } {
+    if !eat(mut p, word) { fail .InvalidQuery }
+}
+
+priv fn is_name(word: str) -> bool {
+    !word.is_empty() && (letter(word.byte(0)) || word.byte(0) == '"')
+}
+
+priv fn identifier(mut p: Parser) -> str fails { Refusal } {
+    let word = peek(p).to_owned()
+    if !is_name(word) { fail .InvalidQuery }
+    p.at += 1
+    if word.byte(0) == '"' {
+        if word.len() == 2 { fail .InvalidQuery }
+        let quoted = word[1..word.len() - 1].clone()
+        return quoted.replace("\"\"", "\"")
+    }
+    word
+}
+
+priv fn emit(mut p: Parser, move node: Expr) -> u64 fails { Refusal } {
+    for id in node.args {
+        node.depth = std.num.max(node.depth, p.nodes[id].depth + 1)
+    }
+    if node.depth > 32 || p.nodes.len() >= 512 { fail .LimitExceeded }
+    let id = p.nodes.len()
+    p.nodes.push(move node)
+    id
+}
+
+priv fn priority(op: str) -> u64 {
+    match op {
+        "or" => 1
+        "and" => 2
+        "=" | "==" | "!=" | "<>" | "is" => 4
+        "<" | ">" | "<=" | ">=" => 5
+        "+" | "-" => 6
+        "*" | "/" | "%" => 7
+        "||" => 8
+        _ => 0
+    }
+}
+
+priv fn expression(mut p: Parser, min: u64 = 1, depth: u64 = 0) -> u64 fails { Refusal } {
+    if depth >= 32 { fail .LimitExceeded }
+    let left = primary(mut p, depth + 1)?
+    while priority(peek(p)) >= min {
+        let op = peek(p).to_owned()
+        p.at += 1
+        let right = priority(op) + 1
+        if op == "is" && eat(mut p, "not") { op = "is not" }
+        if op == "==" { op = "=" }
+        let rhs = expression(mut p, right, depth + 1)?
+        left = emit(mut p, Expr { op: "binary", name: op, args: [left, rhs] })?
+    }
+    left
+}
+
+priv fn expression_list(mut p: Parser, depth: u64) -> Vec<u64> fails { Refusal } {
+    let args: Vec<u64> = []
+    loop {
+        args.push(expression(mut p, 1, depth)?)
+        if !eat(mut p, ",") { break }
+    }
+    args
+}
+
+priv fn order_by(mut p: Parser, depth: u64) -> Vec<SortKey> fails { Refusal } {
+    let keys: Vec<SortKey> = []
+    if !eat(mut p, "order") { return keys }
+    expect(mut p, "by")?
+    loop {
+        let expr = expression(mut p, 1, depth)?
+        let descending = eat(mut p, "desc")
+        if !descending { let _ = eat(mut p, "asc") }
+        let nulls_first = !descending
+        if eat(mut p, "nulls") {
+            nulls_first = eat(mut p, "first")
+            if !nulls_first { expect(mut p, "last")? }
+        }
+        keys.push(SortKey { expr, descending, nulls_first })
+        if !eat(mut p, ",") { break }
+    }
+    keys
+}
+
+priv fn over(mut p: Parser, depth: u64) -> Window fails { Refusal } {
+    expect(mut p, "(")?
+    let w = Window {}
+    if eat(mut p, "partition") {
+        expect(mut p, "by")?
+        w.partition = expression_list(mut p, depth)?
+    }
+    w.order = order_by(mut p, depth)?
+    if peek(p) == "rows" || peek(p) == "range" {
+        w.frame = peek(p).to_owned()
+        p.at += 1
+        let between = eat(mut p, "between")
+        expect(mut p, "unbounded")?
+        expect(mut p, "preceding")?
+        if between {
+            expect(mut p, "and")?
+            if eat(mut p, "unbounded") {
+                expect(mut p, "following")?
+                w.frame = "all"
+            } else {
+                expect(mut p, "current")?
+                expect(mut p, "row")?
+            }
+        }
+    }
+    expect(mut p, ")")?
+    w
+}
+
+priv fn call_expr(mut p: Parser, name: str, depth: u64) -> u64 fails { Refusal } {
+    let distinct = eat(mut p, "distinct")
+    let args: Vec<u64> = []
+    if !eat(mut p, ")") {
+        if name == "count" && !distinct && eat(mut p, "*") {
+            args.push(emit(mut p, Expr { op: "literal", literal: .I64Decimal { value: "1" } })?)
+        } else {
+            args = expression_list(mut p, depth)?
+        }
+        expect(mut p, ")")?
+    }
+    let n = args.len()
+    let op = match name {
+        "sum" | "count" | "avg" | "min" | "max" if n == 1 => "aggregate"
+        "row_number" | "rank" | "dense_rank" if n == 0 => "window"
+        "lag" | "lead" if n >= 1 && n <= 3 => "window"
+        "coalesce" if n >= 2 => "coalesce"
+        "ifnull" if n == 2 => "coalesce"
+        "nullif" if n == 2 => "nullif"
+        _ => fail .InvalidQuery
+    }
+    let window = Window {}
+    if eat(mut p, "over") {
+        if op != "aggregate" && op != "window" { fail .InvalidQuery }
+        op = "window"
+        window = over(mut p, depth)?
+    } else if op == "window" { fail .InvalidQuery }
+    if distinct && op != "aggregate" { fail .InvalidQuery }
+    emit(mut p, Expr { op, name: name.clone(), args, window, distinct })?
+}
+
+priv fn primary(mut p: Parser, depth: u64) -> u64 fails { Refusal } {
+    let s = peek(p).to_owned()
+    if s.is_empty() { fail .InvalidQuery }
+    if eat(mut p, "(") {
+        let id = expression(mut p, 1, depth)?
+        expect(mut p, ")")?
+        return id
+    }
+    if eat(mut p, "case") {
+        let args: Vec<u64> = []
+        while eat(mut p, "when") {
+            args.push(expression(mut p, 1, depth)?)
+            expect(mut p, "then")?
+            args.push(expression(mut p, 1, depth)?)
+        }
+        if args.is_empty() { fail .InvalidQuery }
+        if eat(mut p, "else") { args.push(expression(mut p, 1, depth)?) }
+        expect(mut p, "end")?
+        return emit(mut p, Expr { op: "case", args })?
+    }
+    if s == "not" || s == "-" || s == "+" {
+        p.at += 1
+        if s == "-" && eat(mut p, "9223372036854775808") {
+            return emit(mut p, Expr { op: "literal", literal: .I64Decimal { value: "-9223372036854775808" } })?
+        }
+        let arg = expression(mut p, if s == "not" { 3 } else { 9 }, depth)?
+        return emit(mut p, Expr { op: "unary", name: s, args: [arg] })?
+    }
+    if eat(mut p, "*") { return emit(mut p, Expr { op: "star" })? }
+    if s == "decimal" && p.words[p.at + 1].text.starts_with("'") {
+        p.at += 1
+        let quoted = peek(p).to_owned()
+        p.at += 1
+        let literal = Cell.Decimal { value: quoted[1..quoted.len() - 1].clone() }
+        check_cell(literal) catch { _ => fail .InvalidQuery }
+        return emit(mut p, Expr { op: "literal", literal })?
+    }
+    if is_name(s) && s != "null" && s != "true" && s != "false" {
+        let name = identifier(mut p)?
+        if eat(mut p, "(") { return call_expr(mut p, name, depth)? }
+        if eat(mut p, ".") {
+            if eat(mut p, "*") { return emit(mut p, Expr { op: "star", qualifier: name })? }
+            let field = identifier(mut p)?
+            return emit(mut p, Expr { op: "column", name: field, qualifier: name })?
+        }
+        return emit(mut p, Expr { op: "column", name })?
+    }
+    p.at += 1
+    let literal: Cell = match s {
+        "null" => .Blank
+        "true" => .I64Decimal { value: "1" }
+        "false" => .I64Decimal { value: "0" }
+        _ if s.byte(0) == '\'' => {
+            let quoted = s[1..s.len() - 1].clone()
+            .Text { value: quoted.replace("''", "'") }
+        }
+        _ if std.text.is_ascii_digit(s.byte(0)) || s.byte(0) == '.' && s.len() > 1 => numeric(s)?
+        _ => fail .InvalidQuery
+    }
+    emit(mut p, Expr { op: "literal", literal })?
+}

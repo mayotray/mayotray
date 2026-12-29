@@ -1,0 +1,86 @@
+namespace mayotray.sql
+
+priv fn window_keys(nodes: Vec<Expr>, w: Window, data: Data, mut budget: Budget) -> Vec<Keys> fails { Refusal } {
+    let keys: Vec<Keys> = []
+    for i in 0..data.groups.len() {
+        let key = Keys {}
+        for expr in w.partition { key.partition.push(evaluate(nodes, expr, data, i, mut budget)?) }
+        for term in w.order { key.order.push(evaluate(nodes, term.expr, data, i, mut budget)?) }
+        keys.push(move key)
+    }
+    keys
+}
+
+priv fn shifted(nodes: Vec<Expr>, node: Expr, data: Data, indices: Vec<u64>, start: u64, end: u64, at: u64, mut budget: Budget) -> Cell fails { Refusal } {
+    let offset: i64 = 1
+    if node.args.len() >= 2 {
+        let cell = evaluate(nodes, node.args[1], data, indices[at], mut budget)?
+        let .I64Decimal { value } = cell else { fail .InvalidQuery }
+        offset = std.num.parse_i64(value) catch { _ => fail .InvalidQuery }
+    }
+    let forward = (node.name == "lead") == (offset >= 0)
+    if offset != std.i64.MIN {
+        let distance = if offset < 0 { (-offset).to_u64() } else { offset.to_u64() }
+        if forward && distance < end - at {
+            return evaluate(nodes, node.args[0], data, indices[at + distance], mut budget)?
+        }
+        if !forward && distance <= at - start {
+            return evaluate(nodes, node.args[0], data, indices[at - distance], mut budget)?
+        }
+    }
+    if node.args.len() == 3 { return evaluate(nodes, node.args[2], data, indices[at], mut budget)? }
+    .Blank
+}
+
+priv fn compute_window(nodes: Vec<Expr>, id: u64, data: Data, mut budget: Budget) -> Computed fails { Refusal } {
+    let node = nodes[id]
+    let keys = window_keys(nodes, node.window, data, mut budget)?
+    let indices = sorted_indices(keys, node.window.order)
+    let values: Vec<Cell> = Vec.filled(indices.len(), .Blank)
+    let start: u64 = 0
+    while start < indices.len() {
+        let end = start + 1
+        while end < indices.len() && compare_row(keys[indices[start]].partition, keys[indices[end]].partition, []) is .Equal {
+            end += 1
+        }
+        let dense: u64 = 0
+        let first = start
+        let frame: Vec<Cell> = []
+        let result: Cell = .Blank
+        while first < end {
+            dense += 1
+            let after = first + 1
+            while after < end && compare_row(keys[indices[first]].order, keys[indices[after]].order, []) is .Equal {
+                after += 1
+            }
+            for at in first..after {
+                let value: Cell = match node.name {
+                    "row_number" => .I64Decimal { value: "${at - start + 1}" }
+                    "rank" => .I64Decimal { value: "${first - start + 1}" }
+                    "dense_rank" => .I64Decimal { value: "$dense" }
+                    "lag" | "lead" => shifted(nodes, node, data, indices, start, end, at, mut budget)?
+                    _ => {
+                        let until = match node.window.frame {
+                            "rows" => at + 1
+                            "all" => end
+                            _ => after
+                        }
+                        if frame.len() < until - start {
+                            for j in start + frame.len()..until {
+                                frame.push(evaluate(nodes, node.args[0], data, indices[j], mut budget)?)
+                            }
+                            charge(mut budget, frame.len())?
+                            result = aggregate(node.name, frame)?
+                        }
+                        charge(mut budget, 0, size(result))?
+                        result.clone()
+                    }
+                }
+                values[indices[at]] = move value
+            }
+            first = after
+        }
+        start = end
+    }
+    Computed { id, values }
+}

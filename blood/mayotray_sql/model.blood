@@ -1,0 +1,99 @@
+namespace mayotray.sql
+
+pub const KIT: str = "mayotray.sql"
+pub const ENGINE: str = "mayotray.sql/1"
+pub const SCHEMA: u32 = 1
+
+@derive(Eq, std.Json)
+@std.Json(tag: "kind", rename_all: "camelCase", deny_unknown_fields)
+pub enum Cell {
+    Blank
+    Text { value: str }
+    Bool { value: bool }
+    FloatBits { value: str }
+    I64Decimal { value: str }
+    ErrorCode { value: str }
+    Decimal { value: str }
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Column { pub name: str, pub r#type: str }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Row { pub id: str, pub values: Vec<Cell> }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Table { pub columns: Vec<Column>, pub name: str, pub rows: Vec<Row> }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MaterializedView {
+    pub columns: Vec<str>
+    pub dependencies: Vec<str>
+    pub name: str
+    pub rows: Vec<Vec<Cell>>
+    pub sql: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Snapshot {
+    pub engine: str
+    pub schema: u32
+    pub sql_tables: Vec<Table>
+    pub sql_views: Vec<MaterializedView>
+    pub tx: str
+}
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "camelCase", deny_unknown_fields)
+pub enum Edit {
+    PutTable { table: Table }
+    Upsert { table: str, row: Row }
+    Delete { table: str, id: str }
+    SaveView { name: str, sql: str }
+    Drop { name: str }
+}
+
+@derive(std.Json)
+pub struct Named { pub key: str, pub r#namespace: str }
+
+@derive(std.Json)
+pub struct Element { pub named: Named }
+
+@derive(std.Json)
+pub struct Change { pub element: Element }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MutationDiff {
+    pub base_tx: str
+    pub changed_inputs: Vec<Change>
+    pub recomputed_dependents: Vec<Change>
+    pub tx: str
+    pub v: u32 = 1
+}
+
+@derive(std.Json)
+pub struct Mutation { pub diff: MutationDiff, pub state: Snapshot }
+
+@derive(std.Json)
+pub struct QueryResult { pub columns: Vec<str>, pub rows: Vec<Vec<Cell>>, pub tx: str }
+
+@derive(std.Json)
+pub struct Plan { pub dependencies: Vec<str>, pub steps: Vec<str>, pub tx: str }
+
+pub enum Refusal {
+    InvalidRequest
+    InvalidQuery
+    UnsupportedVersion
+    InvalidContext
+    EngineMismatch
+    LimitExceeded
+    Overflow
+    DependencyCycle
+    Conflict { head_tx: str }
+}

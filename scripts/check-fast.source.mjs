@@ -535,7 +535,7 @@ export function checkScripts(ws, packages) {
 
 const blank = value => value.replace(/[^\r\n]/g, " ");
 const lexical = /\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|\br(#*)"[\s\S]*?"\1|"""[\s\S]*?"""|"(?:\\[\s\S]|[^"\\])*"|'(?:\\.|[^'\\\r\n])'/g;
-const forbiddenBlood = "time|tls|http[./]tls|jwt|bls|kzg|merkle|secp256k1";
+const forbiddenBlood = "time|tls|http[./]tls|jwt|bls|kzg|merkle|secp256k1|bsqlite|sql|pg";
 const bloodDependency = new RegExp(`^(?:pkg[./])?(?:${forbiddenBlood})(?:[./]|$)`);
 const bloodModule = new RegExp(
   `\\b(?:pkg\\s*[./]\\s*(?:${forbiddenBlood})\\b|std\\s*\\.\\s*(?:crypto\\b|hash\\s*\\.\\s*blake3\\w*)|` +

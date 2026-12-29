@@ -1,0 +1,349 @@
+namespace mayotray.sql
+
+priv const CELL_TEXT_LIMIT: u64 = 65536
+
+priv fn check_cell(c: Cell) fails { Refusal } {
+    match c {
+        .Blank | .Bool { .. } => {}
+        .Text { value } => if value.len() > CELL_TEXT_LIMIT { fail .LimitExceeded }
+        .ErrorCode { value } => {
+            if value.is_empty() || value.len() > 128 || value.starts_with(" ") || value.ends_with(" ") {
+                fail .InvalidRequest
+            }
+            for i in 0..value.len() {
+                if value.byte(i) < 32 || value.byte(i) == 127 { fail .InvalidRequest }
+            }
+        }
+        .FloatBits { value } => {
+            if value.len() != 16 { fail .InvalidRequest }
+            let bits = std.num.parse_u64_radix(value, 16) ?? fail .InvalidRequest
+            if std.text.fmt_hex_u64(bits, 16) != value { fail .InvalidRequest }
+        }
+        .I64Decimal { value } => {
+            let n = std.num.parse_i64(value) ?? fail .InvalidRequest
+            if "$n" != value { fail .InvalidRequest }
+        }
+        .Decimal { value } => {
+            if value.len() > decimal.Decimal.MAX_STR_LEN { fail .InvalidRequest }
+            let n = decimal.Decimal.parse_exact(value) ?? fail .InvalidRequest
+            if n.to_str() != value { fail .InvalidRequest }
+        }
+    }
+}
+
+priv fn integer_cell(n: i64) -> Cell { .I64Decimal { value: "$n" } }
+
+priv fn predicate_cell(flag: bool) -> Cell {
+    integer_cell(if flag { 1 } else { 0 })
+}
+
+priv fn float_cell(n: f64) -> Cell fails { Refusal } {
+    if !n.is_finite() { fail .Overflow }
+    .FloatBits { value: std.text.fmt_hex_u64(n.to_bits(), 16) }
+}
+
+priv fn numeric(s: str) -> Cell fails { Refusal } {
+    if s.contains(".") || s.contains("e") || s.contains("E") {
+        return float_cell(std.num.parse_f64(s) ?? fail .InvalidQuery)?
+    }
+    let n = std.num.parse_i64(s) catch {
+        std.Overflow { .. } => fail .Overflow
+        std.Malformed { .. } => fail .InvalidQuery
+    }
+    integer_cell(n)
+}
+
+priv fn cell_integer(c: Cell) -> i64 fails { Refusal } {
+    match c {
+        .Bool { value } => if value { 1 } else { 0 }
+        .I64Decimal { value } => std.num.parse_i64(value) ?? fail .InvalidRequest
+        _ => fail .InvalidQuery
+    }
+}
+
+priv fn cell_decimal(c: Cell) -> decimal.Decimal fails { Refusal } {
+    if c is .Decimal { value } { return decimal.Decimal.parse_exact(value) ?? fail .InvalidRequest }
+    decimal.Decimal.from_i64(cell_integer(c)?)
+}
+
+priv fn decode_float(bits: str) -> f64 {
+    std.f64.from_bits(std.num.parse_u64_radix(bits, 16) ?? 0)
+}
+
+priv fn finite_number(c: Cell) -> f64 fails { Refusal } {
+    if c is .FloatBits { value } {
+        let n = decode_float(value)
+        if !n.is_finite() { fail .InvalidQuery }
+        return n
+    }
+    if c is .Decimal { .. } { return cell_decimal(c)?.to_f64() }
+    cell_integer(c)?.to_f64()
+}
+
+priv fn text_truth(s: str) -> bool {
+    let end: u64 = if s.starts_with("+") || s.starts_with("-") { 1 } else { 0 }
+    let dot = false
+    while end < s.len() {
+        let ch = s.byte(end)
+        if ch == '.' && !dot { dot = true } else if ch < '0' || ch > '9' { break }
+        end += 1
+    }
+    if end < s.len() && (s.byte(end) == 'e' || s.byte(end) == 'E') {
+        let at = end + 1
+        if at < s.len() && (s.byte(at) == '+' || s.byte(at) == '-') { at += 1 }
+        let start = at
+        while at < s.len() && s.byte(at) >= '0' && s.byte(at) <= '9' { at += 1 }
+        if at > start { end = at }
+    }
+    (std.num.parse_f64(s[0..end]) ?? 0.0) != 0.0
+}
+
+priv fn truth(c: Cell) -> bool fails { Refusal } {
+    match c {
+        .Blank => false
+        .Text { value } => text_truth(value.trim_start_view())
+        _ => finite_number(c)? != 0.0
+    }
+}
+
+priv fn compare_floats(a: f64, b: f64) -> Ordering {
+    if a.is_nan() {
+        if b.is_nan() { return a.to_bits().cmp(b.to_bits()) }
+        return .Greater
+    }
+    if b.is_nan() || a < b { return .Less }
+    if a > b { .Greater } else { .Equal }
+}
+
+priv fn compare_float_decimal(x: f64, d: decimal.Decimal) -> Ordering {
+    let rounded = compare_floats(x, d.to_f64())
+    if !(rounded is .Equal) || x == 0.0 { return rounded }
+    let (lo, hi, negative, scale) = d.to_parts()
+    if scale == 0 && hi == 0 && lo <= 9007199254740992 { return .Equal }
+    let bits = x.abs().to_bits()
+    let mantissa = (bits & 0x000fffffffffffff) | 0x0010000000000000
+    let exponent = (bits >> 52).to_i64() - 1075
+    let left = std.bigint.BigInt.from_u64(mantissa).mul(std.bigint.BigInt.from_u64(10).pow(scale.to_u32()))
+    let right = std.bigint.BigInt.from_u64(hi.to_u64()).shl(64).add(std.bigint.BigInt.from_u64(lo))
+    if exponent < 0 { right = right.shl((-exponent).to_u64()) } else { left = left.shl(exponent.to_u64()) }
+    if negative { right.cmp(left) } else { left.cmp(right) }
+}
+
+priv fn compare(a: Cell, b: Cell) -> Ordering {
+    if a is .Blank { return if b is .Blank { .Equal } else { .Less } }
+    if b is .Blank { return .Greater }
+    if a is .ErrorCode { value: x } {
+        if b is .ErrorCode { value: y } { return std.text.cmp(x, y) }
+        return .Greater
+    }
+    if b is .ErrorCode { .. } { return .Less }
+    if a is .Text { value: x } {
+        if b is .Text { value: y } { return std.text.cmp(x, y) }
+        return .Greater
+    }
+    if b is .Text { .. } { return .Less }
+    if a is .FloatBits { value: x } {
+        if b is .FloatBits { value: y } { return compare_floats(decode_float(x), decode_float(y)) }
+        return compare_float_decimal(decode_float(x), cell_decimal(b) ?? decimal.Decimal.ZERO)
+    }
+    let left = cell_decimal(a) ?? decimal.Decimal.ZERO
+    if b is .FloatBits { value: y } { return compare_float_decimal(decode_float(y), left).reverse() }
+    left.cmp(cell_decimal(b) ?? decimal.Decimal.ZERO)
+}
+
+priv fn float_text(n: f64) -> str {
+    if n == 0.0 { return "0.0" }
+    if n.abs() >= 0.0001 && n.abs() < 1e17 {
+        if n.trunc() == n { return "${n.to_i64()}.0" }
+        return std.json.encode(n)
+    }
+    let sci = std.text.fmt_f64_sci(n, 16)
+    let short = std.text.fmt_f64_sci(n, 12)
+    if (std.num.parse_f64(short) ?? 0.0) == n { sci = short }
+    let exp = sci.find("e") ?? return sci
+    let end = exp
+    while end > 1 && sci.byte(end - 1) == '0' && sci.byte(end - 2) != '.' { end -= 1 }
+    "${sci[0..end]}${sci[exp..sci.len()]}"
+}
+
+priv fn concat_text(c: Cell) -> str fails { Refusal } {
+    match c {
+        .Text { value } | .Decimal { value } | .I64Decimal { value } => value.clone()
+        .Bool { value } => if value { "1" } else { "0" }
+        .FloatBits { .. } => float_text(finite_number(c)?)
+        _ => fail .InvalidQuery
+    }
+}
+
+priv fn decimal_bound(op: str, a: decimal.Decimal, b: decimal.Decimal, mode: decimal.Rounding) -> decimal.Decimal fails { Refusal } {
+    match op {
+        "+" => a.add_with(b, mode) ?? fail .Overflow
+        "-" => a.sub_with(b, mode) ?? fail .Overflow
+        "*" => a.mul_with(b, mode) ?? fail .Overflow
+        _ => fail .InvalidQuery
+    }
+}
+
+priv fn exact_decimal(op: str, a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { Refusal } {
+    let lower = decimal_bound(op, a, b, .Floor)?
+    let scale = if op == "*" { a.scale() + b.scale() } else { std.num.max(a.scale(), b.scale()) }
+    if lower.scale() < scale && lower != decimal_bound(op, a, b, .Ceiling)? { fail .Overflow }
+    lower
+}
+
+priv fn decimal_operation(op: str, a: decimal.Decimal, b: decimal.Decimal) -> Cell fails { Refusal } {
+    if (op == "/" || op == "%") && b.is_zero() { return .Blank }
+    let result = match op {
+        "/" => a.div_exact(b) ?? fail .Overflow
+        "%" => a.checked_rem(b) ?? fail .Overflow
+        _ => exact_decimal(op, a, b)?
+    }
+    .Decimal { value: result.to_str() }
+}
+
+priv fn remainder_operand(c: Cell) -> i64 fails { Refusal } {
+    if c is .FloatBits { .. } {
+        let n = finite_number(c)?
+        if n >= std.i64.MAX.to_f64() { return std.i64.MAX }
+        if n <= std.i64.MIN.to_f64() { return std.i64.MIN }
+        return n.trunc().to_i64()
+    }
+    cell_integer(c)?
+}
+
+priv fn arithmetic(op: str, a: Cell, b: Cell) -> Cell fails { Refusal } {
+    let real = a is .FloatBits { .. } || b is .FloatBits { .. }
+    if a is .Decimal { .. } || b is .Decimal { .. } {
+        return decimal_operation(op, cell_decimal(a)?, cell_decimal(b)?)?
+    }
+    if op == "%" {
+        let x = remainder_operand(a)?
+        let y = remainder_operand(b)?
+        if y == 0 { return .Blank }
+        let r = if y == -1 { 0i64 } else { x.checked_rem(y) ?? fail .Overflow }
+        return if real { float_cell(r.to_f64())? } else { integer_cell(r) }
+    }
+    if real {
+        let x = finite_number(a)?
+        let y = finite_number(b)?
+        if op == "/" && y == 0.0 { return .Blank }
+        let n = match op {
+            "+" => x + y
+            "-" => x - y
+            "*" => x * y
+            "/" => x / y
+            _ => fail .InvalidQuery
+        }
+        return float_cell(n)?
+    }
+    let x = cell_integer(a)?
+    let y = cell_integer(b)?
+    if op == "/" && y == 0 { return .Blank }
+    let n = match op {
+        "+" => x.checked_add(y) ?? fail .Overflow
+        "-" => x.checked_sub(y) ?? fail .Overflow
+        "*" => x.checked_mul(y) ?? fail .Overflow
+        "/" => x.checked_div(y) ?? fail .Overflow
+        _ => fail .InvalidQuery
+    }
+    integer_cell(n)
+}
+
+priv fn binary(op: str, a: Cell, b: Cell) -> Cell fails { Refusal } {
+    let missing = a is .Blank || b is .Blank
+    if op == "is" || op == "is not" {
+        return predicate_cell((compare(a, b) is .Equal) == (op == "is"))
+    }
+    if op == "and" || op == "or" {
+        let decisive = op == "or"
+        if (!(a is .Blank) && truth(a)? == decisive) || (!(b is .Blank) && truth(b)? == decisive) {
+            return predicate_cell(decisive)
+        }
+        return if missing { .Blank } else { predicate_cell(!decisive) }
+    }
+    if missing { return .Blank }
+    match op {
+        "=" | "==" => predicate_cell(compare(a, b) is .Equal)
+        "!=" | "<>" => predicate_cell(!(compare(a, b) is .Equal))
+        "<" => predicate_cell(compare(a, b) is .Less)
+        "<=" => predicate_cell(!(compare(a, b) is .Greater))
+        ">" => predicate_cell(compare(a, b) is .Greater)
+        ">=" => predicate_cell(!(compare(a, b) is .Less))
+        "||" => {
+            let value = concat_text(a)?
+            let suffix = concat_text(b)?
+            if value.len() + suffix.len() > CELL_TEXT_LIMIT { fail .LimitExceeded }
+            value.push(suffix)
+            .Text { value }
+        }
+        _ => arithmetic(op, a, b)?
+    }
+}
+
+@derive(Copy)
+priv struct FloatTotal { sum: f64 = 0.0, correction: f64 = 0.0 }
+
+priv fn FloatTotal.include(mut total: FloatTotal, x: f64) {
+    let next = total.sum + x
+    if total.sum.abs() >= x.abs() {
+        total.correction += (total.sum - next) + x
+    } else {
+        total.correction += (x - next) + total.sum
+    }
+    total.sum = next
+}
+
+priv fn float_aggregate(values: Vec<Cell>, average: bool, count: i64) -> Cell fails { Refusal } {
+    let total = FloatTotal {}
+    for c in values {
+        if c is .Blank { continue }
+        if c is .FloatBits { .. } {
+            total.include(finite_number(c)?)
+        } else {
+            let n = cell_integer(c)?
+            let low = n % 16384
+            total.include((n - low).to_f64())
+            total.include(low.to_f64())
+        }
+    }
+    let sum = total.sum + total.correction
+    float_cell(if average { sum / count.to_f64() } else { sum })?
+}
+
+priv fn aggregate(name: str, values: Vec<Cell>) -> Cell fails { Refusal } {
+    let count: i64 = 0
+    let best: Cell = .Blank
+    let exact = false
+    let real = false
+    for c in values {
+        if c is .Blank { continue }
+        count += 1
+        if name == "min" || name == "max" {
+            if best is .Blank || compare(c, best) == (if name == "min" { .Less } else { .Greater }) {
+                best = c.clone()
+            }
+        }
+        if c is .Decimal { .. } { exact = true }
+        if c is .FloatBits { .. } { real = true }
+    }
+    match name {
+        "count" => return integer_cell(count)
+        "min" | "max" => return best
+        "sum" | "avg" => if count == 0 { return .Blank }
+        _ => fail .InvalidQuery
+    }
+    if !exact && (real || name == "avg") { return float_aggregate(values, name == "avg", count)? }
+    if exact {
+        let total = decimal.Decimal.ZERO
+        for c in values {
+            if !(c is .Blank) { total = exact_decimal("+", total, cell_decimal(c)?)? }
+        }
+        if name == "avg" { return decimal_operation("/", total, decimal.Decimal.from_i64(count))? }
+        return .Decimal { value: total.to_str() }
+    }
+    let sum: i64 = 0
+    for c in values {
+        if !(c is .Blank) { sum = sum.checked_add(cell_integer(c)?) ?? fail .Overflow }
+    }
+    integer_cell(sum)
+}
