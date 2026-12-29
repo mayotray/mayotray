@@ -1,0 +1,33 @@
+namespace mayotray.pdf
+
+priv fn ledger_blocks(snapshot: mayotray.ledger.Snapshot) -> Vec<Block> fails { Error } {
+    let report = mayotray.ledger.trial_balance(snapshot) catch {
+        mayotray.ledger.Refusal.LimitExceeded => fail .LimitExceeded
+        _ => fail .InvalidSnapshot
+    }
+    let blocks: Vec<Block> = [
+        .Text { text: "Trial balance", font: "Helvetica-Bold", size: 22 },
+        .Text { text: "Revision ${report.tx}  |  All postings  |  Amounts in minor units" }
+    ]
+    if report.rows.is_empty() {
+        blocks.push(.Callout { text: "No accounts in this ledger." })
+        return blocks
+    }
+    let rows: Vec<Vec<str>> = []
+    for row in report.rows {
+        let side = if row.normal == .Debit { "Dr" } else { "Cr" }
+        rows.push([
+            row.account_id.clone(), "${row.currency} / $side",
+            "${row.debits.value}", "${row.credits.value}", "${row.balance.value}"
+        ])
+    }
+    for total in report.totals {
+        rows.push(["Total", total.currency.clone(), "${total.debits.value}", "${total.credits.value}", ""])
+    }
+    blocks.push(.Table {
+        headers: ["Account", "Currency / Side", "Debits", "Credits", "Balance"],
+        rows, right: [2, 3, 4]
+    })
+    blocks.push(.Text { text: "Balances are signed relative to the normal side (Dr: debit, Cr: credit).", size: 9 })
+    blocks
+}

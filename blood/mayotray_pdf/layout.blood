@@ -1,0 +1,153 @@
+namespace mayotray.pdf
+
+priv const INK: str = "0.08 0.16 0.25"
+priv const TEAL: str = "0 0.44 0.42"
+priv const MUTED: str = "0.31 0.38 0.46"
+priv const EDGE: str = "0.81 0.85 0.88"
+priv const WHITE: str = "1 1 1"
+
+priv struct Layout {
+    width: u64
+    top: u64
+    y: u64
+    pages: Vec<str> = []
+    stream: str = ""
+    used: u64 = 0
+}
+
+priv fn next_page(mut p: Layout) fails { Error } {
+    p.used += p.stream.len()
+    if p.used > MAX_PDF || p.pages.len() >= 256 { fail .LimitExceeded }
+    p.pages.push(std.mem.take(mut p.stream))
+    p.y = p.top
+}
+
+priv fn reserve(mut p: Layout, height: u64) fails { Error } {
+    if height > p.top - 72 { fail .LimitExceeded }
+    if p.y < height + 72 { next_page(mut p)? }
+}
+
+priv fn paragraph(mut p: Layout, text: str, font: u64, size: u64, align: str) fails { Error } {
+    if size < 7 || size > 48 { fail .InvalidRequest }
+    let leading = size + size / 3 + 2
+    let lines = wrap(text, font, size, p.width)?
+    if lines.len() > 1 || size >= 16 { reserve(mut p, leading * 2)? }
+    for item in lines {
+        reserve(mut p, leading)?
+        draw_text(mut p.stream, item, font, size, 48, p.y - size, p.width, align, INK)?
+        p.y -= leading
+    }
+    p.y -= 8
+}
+
+priv fn callout(mut p: Layout, text: str) fails { Error } {
+    let lines = wrap(text, 2, 12, p.width - 36)?
+    let height = lines.len() * 17 + 24
+    reserve(mut p, height)?
+    let base = p.y - height
+    p.stream.push("0.92 0.97 0.96 rg 48 $base ${p.width} $height re f\n$TEAL rg 48 $base 4 $height re f\n")
+    for i in 0..lines.len() {
+        draw_text(mut p.stream, lines[i], 2, 12, 66, p.y - 24 - i * 17, p.width - 36, "left", INK)?
+    }
+    p.y = base - 14
+}
+
+priv struct Row { cells: Vec<Vec<Line>> = [], height: u64 = 0 }
+
+priv fn row(cells: Vec<str>, font: u64, width: u64) -> Row fails { Error } {
+    let r = Row {}
+    for cell in cells {
+        let lines = wrap(cell, font, 10, width - 16)?
+        r.height = std.num.max(r.height, 12 + lines.len() * 13)
+        r.cells.push(move lines)
+    }
+    r
+}
+
+priv fn draw_row(mut p: Layout, r: Row, right: Vec<u64>, header: bool, shaded: bool) fails { Error } {
+    let fill = if header { INK } else if shaded { "0.96 0.97 0.98" } else { WHITE }
+    let color = if header { WHITE } else { INK }
+    let font: u64 = if header { 2 } else { 1 }
+    let base = p.y - r.height
+    p.stream.push("$fill rg $EDGE RG 0.5 w\n")
+    for i in 0..r.cells.len() {
+        let x = 48 + i * p.width / r.cells.len()
+        let width = 48 + (i + 1) * p.width / r.cells.len() - x
+        p.stream.push("$x $base $width ${r.height} re B\n")
+        let align = if right.contains(i) { "right" } else { "left" }
+        for j in 0..r.cells[i].len() {
+            draw_text(mut p.stream, r.cells[i][j], font, 10, x + 8, p.y - 16 - j * 13, width - 16, align, color)?
+        }
+    }
+    p.y = base
+}
+
+priv fn table(mut p: Layout, headers: Vec<str>, rows: Vec<Vec<str>>, right: Vec<u64>) fails { Error } {
+    if headers.is_empty() || headers.len() > 10 || right.len() > headers.len() { fail .InvalidRequest }
+    for i in right { if i >= headers.len() { fail .InvalidRequest } }
+    let width = p.width / headers.len()
+    let head = row(headers, 2, width)?
+    if rows.is_empty() {
+        reserve(mut p, head.height)?
+        draw_row(mut p, head, right, true, false)?
+    }
+    for i in 0..rows.len() {
+        if rows[i].len() != headers.len() { fail .InvalidRequest }
+        let body = row(rows[i], 1, width)?
+        if i == 0 || p.y < body.height + 72 {
+            reserve(mut p, head.height + body.height)?
+            draw_row(mut p, head, right, true, false)?
+        }
+        draw_row(mut p, body, right, false, i % 2 == 1)?
+    }
+    p.y -= 14
+}
+
+priv fn bars(mut p: Layout, labels: Vec<str>, values: Vec<u64>) fails { Error } {
+    if labels.len() != values.len() || labels.is_empty() || labels.len() > 20 { fail .InvalidRequest }
+    let peak: u64 = 1
+    for v in values {
+        if v > 1000000000 { fail .LimitExceeded }
+        peak = std.num.max(peak, v)
+    }
+    reserve(mut p, labels.len() * 24)?
+    let span = p.width - 206
+    for i in 0..labels.len() {
+        let y = p.y - 17
+        let name = single(labels[i], 1, 10, 130)?
+        let value = single("${values[i]}", 2, 10, 64)?
+        let length = values[i] * span / peak
+        draw_text(mut p.stream, name, 1, 10, 48, y + 2, 130, "left", INK)?
+        p.stream.push("0.92 0.95 0.96 rg 188 $y $span 11 re f\n$TEAL rg 188 $y $length 11 re f\n")
+        draw_text(mut p.stream, value, 2, 10, p.width - 16, y + 2, 64, "right", INK)?
+        p.y -= 24
+    }
+    p.y -= 12
+}
+
+pub fn render(blocks: Vec<Block>, header: str = "", footer: str = "", landscape: bool = false) -> Rendered fails { Error } {
+    let top: u64 = if landscape { 414 } else { 720 }
+    let p = Layout { width: if landscape { 768 } else { 516 }, top, y: top }
+    for block in blocks {
+        match block {
+            .Text { text, font, size, align } => paragraph(mut p, text, font_number(font)?, size, align)?
+            .Callout { text } => callout(mut p, text)?
+            .Table { headers, rows, right } => table(mut p, headers, rows, right)?
+            .Bars { labels, values } => bars(mut p, labels, values)?
+            .Rect { width, height } => {
+                if width == 0 || height == 0 || width > p.width { fail .InvalidRequest }
+                reserve(mut p, height)?
+                p.stream.push("$TEAL rg 48 ${p.y - height} $width $height re f\n")
+                p.y -= height + 10
+            }
+            .Rule => {
+                reserve(mut p, 14)?
+                p.stream.push("$EDGE rg 48 ${p.y - 3} ${p.width} 1 re f\n")
+                p.y -= 14
+            }
+            .PageBreak => next_page(mut p)?
+        }
+    }
+    next_page(mut p)?
+    serialize(p.pages, p.width + 96, top + 72, header, footer)?
+}

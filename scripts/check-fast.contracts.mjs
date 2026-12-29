@@ -205,6 +205,7 @@ function cliRegistry(ws) {
   for (const [source, file, kit, factory] of [
     [registry, "registry.ts", "brain", "createBrain"],
     [ws.read("packages/cli/src/proof.ts"), "proof.ts", "link", "createLink"],
+    [ws.read("packages/cli/src/pdf.ts"), "pdf.ts", "pdf", "createPdf"],
   ]) {
     if (source === undefined) continue;
     try {

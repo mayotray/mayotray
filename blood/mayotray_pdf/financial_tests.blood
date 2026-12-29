@@ -1,0 +1,107 @@
+namespace mayotray.pdf
+
+priv fn financial_book(edits: Vec<mayotray.sheet.Edit>) -> str fails { mayotray.sheet.Refusal, std.json.Bad, std.Malformed } {
+    let ctx = mayotray.sheet.Ctx { clock_ms: 0, seed: 0, time_zone: "UTC", tz_version: mayotray.sheet.TZ_VERSION }
+    let book = mayotray.sheet.apply(mayotray.sheet.init([], ctx)?, 0, ctx, edits)?.state
+    let envelope = std.json.encode(mayotray.sheet.json_state(book))
+    std.text.from_utf8_slice(std.json.Cursor.new(envelope).field("state")?.raw()?)?
+}
+
+test "sheet uses a complete text heading, preserves sparse rows, and starts each tab on a fresh page" {
+    let raw = financial_book([
+        .Set { sheet_id: 1, row: 1, col: 1, input: "Item" },
+        .Set { sheet_id: 1, row: 1, col: 2, input: "Units" },
+        .Set { sheet_id: 1, row: 2, col: 1, input: "Delivery" },
+        .Set { sheet_id: 1, row: 2, col: 2, input: "3.25" },
+        .Set { sheet_id: 1, row: 101, col: 2, input: "=B2*2" },
+        .AddSheet { sheet_id: 8, name: "Forecast" },
+        .Set { sheet_id: 8, row: 1, col: 1, input: "TRUE" },
+        .Set { sheet_id: 8, row: 1, col: 3, input: "17" },
+        .AddSheet { sheet_id: 3, name: "Notes" }
+    ])?
+    let blocks = sheet_blocks(raw)?
+    assert blocks.len() == 8
+    assert blocks[0] is .Text { text: "Sheet1", .. }
+    let .Table { headers, rows, right } = blocks[1] else { fail Error.InvalidRequest }
+    assert headers == ["Item", "Units"] && right == [1]
+    assert rows.len() == 100 && rows[0] == ["Delivery", "3.25"]
+    assert rows[1] == ["", ""] && rows[99] == ["", "6.5"]
+    assert blocks[2] is .PageBreak && blocks[3] is .Text { text: "Forecast", .. }
+    let .Table { headers: letters, rows: first, right: numeric } = blocks[4] else { fail Error.InvalidRequest }
+    assert letters == ["A", "B", "C"] && first == [["TRUE", "", "17"]] && numeric == [2]
+    assert blocks[5] is .PageBreak && blocks[6] is .Text { text: "Notes", .. } && blocks[7] is .Callout { .. }
+}
+
+test "sheet displays cached spills but rejects malformed caches and failures anywhere in the workbook" {
+    let raw = financial_book([.Set { sheet_id: 1, row: 1, col: 1, input: "={1,2}" }])?
+    let blocks = sheet_blocks(raw.replace("={1,2}", "=SEQUENCE(1,2)"))?
+    let .Table { rows, .. } = blocks[1] else { fail Error.InvalidRequest }
+    assert rows == [["1", "2"]]
+    assert (try sheet_blocks(raw.replace(r#""width":2"#, r#""width":3"#))) is .Err(.InvalidSnapshot)
+    let bad = financial_book([
+        .Set { sheet_id: 1, row: 1, col: 1, input: "Valid" },
+        .AddSheet { sheet_id: 2, name: "Errors" },
+        .Set { sheet_id: 2, row: 1, col: 1, input: "=1/0" }
+    ])?
+    assert (try sheet_blocks(bad)) is .Err(.Unsupported)
+}
+
+test "sheet refuses noncanonical cells and revisions rather than silently changing the displayed values" {
+    let raw = financial_book([.Set { sheet_id: 1, row: 1, col: 1, input: "Item" }])?
+    for bad in [
+        raw.replace(r#""tx":"1""#, r#""tx":"01""#),
+        raw.replace(r#""row":1"#, r#""row":0"#),
+        raw.replace(r#""anchor":null,"#, ""),
+        raw.replace(r#"["text","Item"]"#, r#"["text","Other"]"#),
+        raw.replace(r#"["text","Item"]"#, r#"["blank",true]"#),
+        raw.replace(r#"["text","Item"]"#, r#"["number","0"]"#),
+        raw.replace(r#"["text","Item"]"#, r#"["text","Item",null]"#)
+    ] {
+        assert (try sheet_blocks(bad)) is .Err(.InvalidSnapshot)
+    }
+}
+
+test "sheet bounds sparse expansion before allocation, including combined tab areas" {
+    let raw = financial_book([.Set { sheet_id: 1, row: 1, col: 10, input: "Edge" }])?
+    let blocks = sheet_blocks(raw)?
+    let .Table { headers, rows, .. } = blocks[1] else { fail Error.InvalidRequest }
+    assert headers[9] == "J" && rows[0][9] == "Edge"
+    assert (try sheet_blocks(raw.replace(r#""col":10"#, r#""col":11"#))) is .Err(.LimitExceeded)
+    assert (try sheet_blocks(raw.replace(r#""row":1"#, r#""row":1048576"#))) is .Err(.LimitExceeded)
+    let large = financial_book([
+        .Set { sheet_id: 1, row: 600, col: 10, input: "First" },
+        .AddSheet { sheet_id: 2, name: "Second" },
+        .Set { sheet_id: 2, row: 600, col: 10, input: "Last" }
+    ])?
+    assert (try sheet_blocks(large)) is .Err(.LimitExceeded)
+}
+
+test "trial balance preserves full minor units, opposite normal sides, and separate currency totals" {
+    let book = mayotray.ledger.apply(mayotray.ledger.init(), 0, [
+        .CreateAccount { id: "cash", kind: .Asset, currency: "USD" },
+        .CreateAccount { id: "income", kind: .Income, currency: "USD" },
+        .CreateAccount { id: "reserve", kind: .Equity, currency: "EUR" },
+        .Post { id: "refund", date: "2026-01-10", rate: .None, lines: [
+            mayotray.ledger.Line { account_id: "cash", side: .Credit, amount: mayotray.ledger.minor(std.i64.MAX), currency: "USD" },
+            mayotray.ledger.Line { account_id: "income", side: .Debit, amount: mayotray.ledger.minor(std.i64.MAX), currency: "USD" }
+        ] }
+    ])?.state
+    let blocks = ledger_blocks(book)?
+    assert blocks[0] is .Text { text: "Trial balance", .. }
+    let .Table { headers, rows, right } = blocks[2] else { fail Error.InvalidRequest }
+    assert headers == ["Account", "Currency / Side", "Debits", "Credits", "Balance"] && right == [2, 3, 4]
+    assert rows[0] == ["cash", "USD / Dr", "0", "9223372036854775807", "-9223372036854775807"]
+    assert rows[1] == ["income", "USD / Cr", "9223372036854775807", "0", "-9223372036854775807"]
+    assert rows[2] == ["reserve", "EUR / Cr", "0", "0", "0"]
+    assert rows[3] == ["Total", "EUR", "0", "0", ""]
+    assert rows[4] == ["Total", "USD", "9223372036854775807", "9223372036854775807", ""]
+    book.entries[0].lines[0].amount = mayotray.ledger.minor(1)
+    assert (try ledger_blocks(book)) is .Err(.InvalidSnapshot)
+}
+
+test "empty ledger reports no accounts and still validates the snapshot" {
+    let book = mayotray.ledger.init()
+    assert ledger_blocks(book)?[2] is .Callout { .. }
+    book.engine = "invalid"
+    assert (try ledger_blocks(book)) is .Err(.InvalidSnapshot)
+}

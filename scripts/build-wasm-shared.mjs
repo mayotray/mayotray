@@ -5,7 +5,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { brotliCompressSync, constants } from "node:zlib";
-import { toolchain } from "./wasm-manifest.mjs";
+import { expectedPaths, toolchain } from "./wasm-manifest.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const directory = id => join("blood", id.replaceAll(".", "_"));
@@ -78,6 +78,10 @@ export async function withWasmWorkspace(packages, build) {
 }
 
 export async function buildWasm({ kit, artifacts, entrypoint, brotli = false }) {
+  if (kit) for (const filename of Object.keys(artifacts)) {
+    assert(expectedPaths.includes(`packages/${kit}/dist/wasm/${filename}`),
+      `Register ${kit}/${filename} in the Wasm manifest before building`);
+  }
   const output = outputDirectory(kit);
   await withWasmWorkspace(Object.values(artifacts), async ({ blood, compile }) => {
     await blood("pkg", "fetch");

@@ -1,0 +1,53 @@
+namespace mayotray.pdf
+
+priv const MAX_PDF: u64 = 6000000
+
+priv struct Writer {
+    out: std.bytes.Bytes
+    offsets: Vec<u64> = []
+}
+
+priv fn object(mut w: Writer, body: str) fails { Error } {
+    if w.out.len() + body.len() > MAX_PDF { fail .LimitExceeded }
+    w.offsets.push(w.out.len())
+    w.out.push_str("${w.offsets.len()} 0 obj\n$body\nendobj\n")
+}
+
+priv fn serialize(pages: Vec<str>, width: u64, height: u64, header: str, footer: str) -> Rendered fails { Error } {
+    let w = Writer { out: std.bytes.Bytes.new() }
+    w.out.push_str("%PDF-1.7\n")
+    object(mut w, "<< /Type /Catalog /Pages 2 0 R >>")?
+    let kids = ""
+    for i in 0..pages.len() { kids.push("${7 + i * 2} 0 R ") }
+    object(mut w, "<< /Type /Pages /Count ${pages.len()} /Kids [$kids] /MediaBox [0 0 $width $height] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R /F4 6 0 R >> >> >>")?
+    for font in FONTS {
+        object(mut w, "<< /Type /Font /Subtype /Type1 /BaseFont /$font /Encoding /WinAnsiEncoding >>")?
+    }
+    let title = single(header, 2, 10, width - 126)?
+    let label = single(footer, 1, 9, width - 196)?
+    for i in 0..pages.len() {
+        let stream = ""
+        let top = height - 44
+        stream.push("$TEAL rg 48 $top 20 3 re f\n$EDGE rg 48 54 ${width - 96} 0.75 re f\n")
+        draw_text(mut stream, title, 2, 10, 78, top - 2, width - 126, "left", TEAL)?
+        draw_text(mut stream, label, 1, 9, 48, 36, width - 196, "left", MUTED)?
+        let folio = single("Page ${i + 1} of ${pages.len()}", 2, 9, 96)?
+        draw_text(mut stream, folio, 2, 9, width - 144, 36, 96, "right", MUTED)?
+        stream.push(pages[i])
+        object(mut w, "<< /Type /Page /Parent 2 0 R /Contents ${8 + i * 2} 0 R >>")?
+        object(mut w, "<< /Length ${stream.len()} >>\nstream\n${stream}endstream")?
+    }
+    let xref = w.out.len()
+    let count = w.offsets.len() + 1
+    w.out.push_str("xref\n0 $count\n0000000000 65535 f \n")
+    for offset in w.offsets {
+        let padded = "${10000000000 + offset}"
+        w.out.push_str("${padded[1..11]} 00000 n \n")
+    }
+    w.out.push_str("trailer\n<< /Size $count /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n")
+    if w.out.len() > MAX_PDF { fail .LimitExceeded }
+    let doc = pdf.parse_doc(w.out) catch { _ => fail .InvalidRequest }
+    let summary = pdf.check_doc(w.out, mut doc) catch { _ => fail .InvalidRequest }
+    if summary.pages != pages.len() { fail .InvalidRequest }
+    Rendered { pages: summary.pages, bytes: std.bytes.Bytes.into_vec(move w.out) }
+}

@@ -25,7 +25,7 @@ jobs:
       - name: Install Blood and linker
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld
+          sudo apt-get install -y clang lld poppler-utils qpdf
           sh scripts/install-blood.sh
       - run: blood pkg fetch
       - run: blood check && blood lint && blood test
@@ -87,6 +87,12 @@ jobs:
         run: pnpm examples:verify-parity "$RUNNER_TEMP/runtimes/node_modules/@oven/bun-linux-x64/bin/bun"
       - name: Verify packed Brain on Node, Bun and in a browser bundle
         run: MAYOTRAY_BUN="$RUNNER_TEMP/runtimes/node_modules/@oven/bun-linux-x64/bin/bun" pnpm --filter @mayotray/brain test:packed
+      - name: Check PDF structure, text, rendering and cross-runtime byte equality
+        env:
+          MAYOTRAY_BUN: ${{ runner.temp }}/runtimes/node_modules/@oven/bun-linux-x64/bin/bun
+        run: |
+          pnpm --filter @mayotray/pdf test:packed
+          node packages/conformance/test/pdf-oracle.mjs
       - name: Verify packed XLSX and Link on Node, Bun and in a browser bundle
         run: MAYOTRAY_BUN="$RUNNER_TEMP/runtimes/node_modules/@oven/bun-linux-x64/bin/bun" pnpm --filter @mayotray/link test:packed
       - name: Verify packed workflow on Node, Bun and in a browser bundle

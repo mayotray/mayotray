@@ -49,10 +49,12 @@ function build(directory) {
     run("scripts/build-csv-wasm.mjs", output("table"));
   }
   runBuilder("ledger", output("ledger"));
+  runBuilder("pdf", output("pdf"));
   return [
     ...tiers.map(tier => `sheet/${tier}.wasm`),
     ...(values.quick ? [] : ["brain/mayotray_brain.wasm", "table/csv.wasm"]),
     "ledger/ledger.wasm",
+    "pdf/mayotray_pdf.wasm",
   ];
 }
 

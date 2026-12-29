@@ -21,6 +21,9 @@ mayotray inspect contacts.csv --skip 50 --limit 10 --json
 mayotray audit - --kind csv --partial < contacts.csv
 mayotray inspect - --kind sheet.csv --delimiter ';' < grid.csv
 mayotray inspect quarterly.pptx --partial --json
+mayotray inspect report.json --kind pdf
+mayotray render report.json --out report.pdf --json
+mayotray render deck.slice.json --at 1 --pins trusted.json --out deck.pdf
 mayotray inspect dispatch.n8n.json --partial --json
 mayotray audit - --kind n8n < dispatch.n8n.json
 mayotray trace dispatch.json --target run/order-1
@@ -61,6 +64,8 @@ mayotray lineage publication.json --target deck
 With A1 = 2, B1 = `=6/$A$1` and C1 = `=SUM(B1:B1)`, setting A1 to zero previews **three** affected cells and **two** new `#DIV/0!` errors. Exit status is 2. The input stays unchanged.
 
 ## Inputs and commands
+
+`render` accepts an `@mayotray/pdf` document such as `{"kind":"layout","blocks":[{"kind":"text","text":"Quarterly review"}]}` or a native `doc`, `slides`, `ledger` or `sheet` snapshot. Use `--at` with trusted pins to render a verified historical snapshot. Only `render` writes a file: `--out` must be a new path, never `-`. Reports contain `counts.pages`, `counts.bytes` and the input digest, not the binary. `inspect` on a PDF document (or `inspect --kind pdf` on a native snapshot) measures without writing. Neither command imports existing PDFs or accepts `--partial`.
 
 Pass a public SDK snapshot (the `state` object, not its receipt). Detection uses content except for CSV, which has no reliable signature. `--kind` asserts a kit name below, `xlsx`, `pptx`, `docx`, `n8n`, `ics`, `slice` or `brain`, or selects a CSV codec; with `--at` it asserts the selected kit. Native snapshots work without history. `inspect` shows structure and counts, `audit` checks validation and invariants, and `trace` and `impact` accept `--target ID` or a JSON object. JSON selects and edits use the corresponding public SDK types, including tagged values and decimal strings.
 

@@ -111,6 +111,15 @@ describe("check:fast", () => {
 });
 
 describe("cross-wave guardrails", () => {
+  it("requires a runtime SDK or Blood dependency for each declared composition", () => {
+    const f = fixture();
+    f.update(manifest, data => { data.kind = "composed"; data.composes = ["mayotray.doc"]; });
+    f.write(bloodManifest, blood("mayotray.calc").replace("caps: []", 'caps: []\n    test_deps: [Dep { name: "mayotray.doc" }]'));
+    hasRule(f, "sdk-composition", manifest);
+    f.write(bloodManifest, blood("mayotray.calc").replace("caps: []", 'caps: []\n    deps: [Dep { name: "mayotray.doc" }]'));
+    expect(f.check().some(hit => hit.rule === "sdk-composition")).toBe(false);
+  });
+
   it("rejects raw SDK Wasm compilation, but not the host ABI compiler or test fixtures", () => {
     const f = fixture();
     const host = "packages/host/src";

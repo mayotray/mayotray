@@ -5,6 +5,7 @@ import { domainFailure, envelope, help, human, Invalid, json, options, read, req
   type Options, type Report } from "./contract.js";
 import { csv } from "./csv.js";
 import { docx } from "./domains.js";
+import { isPdfDocument, pdf } from "./pdf.js";
 import { proof, select } from "./proof.js";
 import { n8n } from "./pipeline.js";
 import { kindOf, primitive } from "./registry.js";
@@ -56,8 +57,10 @@ async function run(args: Options): Promise<Report> {
   const history = kind === "brain" || kind === "slice";
   if (args.at) {
     requireInput(history, "--at selects history; use --time for UTC");
-    return primitive(await select(data, args), args);
+    const state = await select(data, args);
+    return args.verb === "render" || args.kind === "pdf" ? pdf(state, args) : primitive(state, args);
   }
+  if (args.verb === "render" || args.kind === "pdf" || isPdfDocument(data)) return pdf(data, args);
   requireInput(kind && (args.kind === undefined || args.kind === kind), "Unrecognized input or --kind mismatch");
   const historical = ["log", "diff", "replay", "verify", "lineage"].includes(args.verb);
   if (history) {

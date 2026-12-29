@@ -1,0 +1,169 @@
+namespace mayotray.pdf
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+priv struct SheetWire {
+    schema: u32
+    engine: str
+    tx: str
+    calc_tx: str
+    ctx: mayotray.sheet.JsonContext
+    locale: str
+    date_system: str
+    sheets: Vec<mayotray.sheet.Sheet>
+    names: Vec<mayotray.sheet.Name>
+    cells: Vec<SheetCell>
+    spills: Vec<mayotray.sheet.Spill>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+priv struct SheetCell {
+    sheet_id: u32
+    row: u32
+    col: u32
+    kind: mayotray.sheet.Kind
+    @std.Json(raw) input: str
+    @std.Json(raw) anchor: str
+    @std.Json(raw) value: str
+}
+
+priv fn sheet_revision(text: str) -> u64 fails { Error } {
+    let n = std.num.parse_u64(text) catch { _ => fail .InvalidSnapshot }
+    if "$n" != text { fail .InvalidSnapshot }
+    n
+}
+
+priv fn sheet_value(raw: str) -> mayotray.sheet.Value fails { Error } {
+    let p = std.json.Pull.new(raw)
+    try {
+        p.enter_array()?
+        if p.next_elem_kind()?.is_none() { fail .InvalidSnapshot }
+        let tag = p.read_str()?
+        let payload = p.next_elem_kind()?
+        if tag == "blank" && payload.is_none() { return .Blank }
+        if payload.is_none() { fail .InvalidSnapshot }
+        let value: mayotray.sheet.Value = match tag {
+            "boolean" => .Bool(p.read_bool()?)
+            "text" => .Text(p.read_str()?)
+            "error" => .Error(p.read_str()?)
+            "number" => {
+                let bits = p.read_str()?
+                if bits.len() != 16 || !std.enc.is_lower_hex(bits) { fail .InvalidSnapshot }
+                let bytes = std.enc.hex_decode_vec(bits)?
+                .Number(std.f64.from_bits(std.bytes.load_u64_be(bytes, 0)))
+            }
+            _ => fail .InvalidSnapshot
+        }
+        if p.next_elem_kind()?.is_some() { fail .InvalidSnapshot }
+        value
+    } catch { _ => fail .InvalidSnapshot }
+}
+
+priv fn check_sheet_literal(input: str, value: mayotray.sheet.Value) fails { Error } {
+    let source = mayotray.sheet.compile_formula(input, [], [], "tier3_full") catch { _ => fail .InvalidSnapshot }
+    if source.kind != .Literal || source.plan.nodes.len() != 1 { fail .InvalidSnapshot }
+    let .Literal(expected) = source.plan.nodes[0] else { fail .InvalidSnapshot }
+    if std.json.encode(mayotray.sheet.json_value(expected)) != std.json.encode(mayotray.sheet.json_value(value)) {
+        fail .InvalidSnapshot
+    }
+}
+
+priv fn sheet_snapshot(snapshot: str) -> mayotray.sheet.Snapshot fails { Error } {
+    if snapshot.len() > mayotray.sheet.SNAPSHOT_LIMIT { fail .LimitExceeded }
+    let wire = std.json.decode<SheetWire>(snapshot) catch { _ => fail .InvalidSnapshot }
+    if wire.sheets.len() > 32 || wire.cells.len() > mayotray.sheet.READ_LIMIT { fail .LimitExceeded }
+    let ctx = wire.ctx.decode() catch { _ => fail .InvalidSnapshot }
+    let name_bytes: u64 = 0
+    for name in wire.names { name_bytes += name.name.len() + name.formula.len() }
+    let work = name_bytes * wire.names.len()
+    let cells: Vec<mayotray.sheet.Cell> = []
+    for cell in wire.cells {
+        let input = std.json.decode<Option<str>>(cell.input) catch { _ => fail .InvalidSnapshot }
+        let anchor = std.json.decode<Option<mayotray.sheet.Addr>>(cell.anchor) catch { _ => fail .InvalidSnapshot }
+        let value = sheet_value(cell.value)?
+        if input is .Some(text) {
+            if cell.kind == .Literal { check_sheet_literal(text, value)? }
+            else { work += text.len() + name_bytes }
+        }
+        cells.push(mayotray.sheet.Cell {
+            sheet_id: cell.sheet_id, row: cell.row, col: cell.col, kind: cell.kind, input, anchor, value
+        })
+    }
+    if work > 262144 { fail .LimitExceeded }
+    let book = mayotray.sheet.Snapshot {
+        schema: wire.schema, engine: wire.engine, tx: sheet_revision(wire.tx)?, calc_tx: sheet_revision(wire.calc_tx)?,
+        ctx, locale: wire.locale, date_system: wire.date_system, sheets: wire.sheets,
+        names: wire.names, cells, spills: wire.spills
+    }
+    let _ = mayotray.sheet.validate(book, "tier3_full") catch {
+        mayotray.sheet.Refusal.LimitExceeded { .. } | mayotray.sheet.Refusal.FormulaNestingExceeded { .. } =>
+            fail .LimitExceeded
+        _ => fail .InvalidSnapshot
+    }
+    book
+}
+
+priv fn sheet_table(book: mayotray.sheet.Snapshot, id: u32, mut remaining: u64) -> Block fails { Error } {
+    let height: u64 = 0
+    let width: u64 = 0
+    let labels: u64 = 0
+    for cell in book.cells {
+        if cell.sheet_id != id { continue }
+        height = std.num.max(height, cell.row.to_u64())
+        width = std.num.max(width, cell.col.to_u64())
+        if cell.row == 1 && cell.value is .Text(s) && !s.trim().is_empty() { labels += 1 }
+    }
+    if height == 0 { return .Callout { text: "This sheet is empty." } }
+    if width > 10 || height * width > remaining { fail .LimitExceeded }
+    remaining -= height * width
+    let first: u64 = if labels == width && height > 1 { 2 } else { 1 }
+    let headers: Vec<str> = []
+    for i in 0..width { headers.push("ABCDEFGHIJ"[i..i + 1].clone()) }
+    let rows = Vec.filled<Vec<str>>(height + 1 - first, Vec.filled<str>(width, ""))
+    let numeric = Vec.filled(width, false)
+    let mixed = Vec.filled(width, false)
+    for cell in book.cells {
+        if cell.sheet_id != id { continue }
+        let col = cell.col.to_u64() - 1
+        let row = cell.row.to_u64()
+        if row < first {
+            let .Text(s) = cell.value else { fail .InvalidSnapshot }
+            headers[col] = s.clone()
+            continue
+        }
+        rows[row - first][col] = match cell.value {
+            .Blank => ""
+            .Number(n) => {
+                numeric[col] = true
+                let text = ""
+                std.text.push_f64_shortest_compact(mut text, n)
+                text
+            }
+            .Text(s) => {
+                mixed[col] = true
+                s.clone()
+            }
+            .Bool(b) => {
+                mixed[col] = true
+                if b { "TRUE" } else { "FALSE" }
+            }
+            .Error(_) => fail .Unsupported
+        }
+    }
+    let right: Vec<u64> = []
+    for i in 0..width { if numeric[i] && !mixed[i] { right.push(i) } }
+    .Table { headers, rows, right }
+}
+
+priv fn sheet_blocks(snapshot: str) -> Vec<Block> fails { Error } {
+    let book = sheet_snapshot(snapshot)?
+    let blocks: Vec<Block> = []
+    let remaining = mayotray.sheet.READ_LIMIT
+    for tab in book.sheets {
+        if !blocks.is_empty() { blocks.push(.PageBreak) }
+        blocks.push(.Text { text: tab.name.clone(), font: "Helvetica-Bold", size: 22 })
+        blocks.push(sheet_table(book, tab.sheet_id, mut remaining)?)
+    }
+    blocks
+}
