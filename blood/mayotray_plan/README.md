@@ -44,7 +44,10 @@ graph indexes and conflicts are never persisted. `changedInputs` and
 Recomputation includes backward float changes and project-wide `criticalPath`
 and `conflicts` invalidations.
 
-`schedule` and `validate` take `state`. Use an immutable snapshot as the
+`schedule` and `validate` take `state`. Set `driversOnly: true` on `schedule`
+to return just the array of tight dependencies, including noncritical ties,
+in `(to, from, kind)` order (native `driving_edges(state)`). Without that
+option the full schedule is unchanged. Use an immutable snapshot as the
 baseline. `fork` resets its transaction to `"0"`; apply delays or actuals on the
 fork, then call `compare` with `baseline` and the new `state`. It returns both
 schedules, changes in critical membership and progress, signed shifts for matching tasks,
@@ -66,16 +69,22 @@ and a validated `target` and restores inputs at a new transaction.
 - All CPM math uses integer working hours. `earlyStart`, `earlyFinish`,
   `lateStart`, `lateFinish` contain `hour` (working offset) and `ms` (decimal
   epoch milliseconds). A shift's close and the next opening have the same
-  working offset. Positive durations end at close; starts and zero-length
-  milestones use the next opening. `makespan`, float, lag and shifts are in
-  working hours, not elapsed time. `finishMs` includes terminal milestones.
+  working offset. At that boundary, positive durations end at close; starts
+  and both endpoints of a milestone use the next opening. `makespan` is the
+  maximum early finish offset over **all** tasks, not just sinks. `finishMs`
+  is the maximum early finish instant: Friday 17:00 and Monday 09:00 can tie
+  at hour 8, but the Monday milestone wins in civil time. An empty plan
+  finishes at its first opening. Float, lag and shifts use working hours.
 - Each incoming dependency constrains the named endpoints (`FS`, `SS`, `FF`,
   `SF`) with signed `lag` (default 0). `delayHours` adds a nonnegative wait
   after release and all incoming bounds. The backward pass caps every finish
-  at makespan. `freeFloat` holds all other early times fixed; `totalFloat`
-  allows successors to move. Zero total float is critical, including ties
-  and binding deadlines. `CycleDetected.details.witness` is a closed directed
-  walk from the lowest ID in any cyclic Tarjan component.
+  at makespan. `totalFloat` allows successors to move; `freeFloat` is the
+  smaller of total float and the least outgoing slack (total float alone
+  for a sink). Zero total float is critical, including binding deadlines.
+  `criticalEdges` lists every tight dependency between critical tasks in
+  `(to, from, kind)` order. Tightness compares working offsets, not civil
+  instants, after applying lag and delay. `CycleDetected.details.witness` is
+  a closed directed walk from the lowest ID in any cyclic Tarjan component.
 - `constraint` defaults to `{"kind":"ASAP"}`. `SNET`, `MSO`, `FNLT`, `MFO`
   take `at` as a local work date `{"date":{"year":2026,"month":3,"day":10},"hour":11}`.
   Starts must be in `[open, close)` and finishes in `(open, close]`; milestones

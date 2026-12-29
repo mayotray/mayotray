@@ -96,6 +96,19 @@ random, 31 text, 69 math/trig, 54 engineering, 60 statistical, 70 distribution,
 information/reference functions. These groups follow the Blood dispatch
 modules; compatibility aliases count as separate names.
 
+Within a recalculation pass, resolved ranges, single-criterion masks and
+exact-match indexes share a bounded scratch budget. An uncached scan is
+the fallback; cache hits still count against work and array limits. Each
+spill-layout retry and each new calculation starts with an empty cache.
+To compare two builds, run `node packages/sheet/scripts/lookup-bench.mjs
+before/tier3_full.wasm after/tier3_full.wasm` from the repository root.
+It checks byte-identical replies and stable memory after warmup, then
+reports median time for a 1,000-row recalculation and peak 64 KiB pages.
+
+Grouped static references such as `SUM((A1:A2,A4:A5))` retain area order
+and count overlaps. They work in `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
+`COUNTA`, `AREAS` and `ISREF`, not as general multi-area arrays.
+
 **Use the packaged Wasm as the canonical Brain revision writer.** The native
 peer is a test referee, not an interchangeable writer. Native and Wasm keep
 their respective IronCalc rounding (including the two power paths in

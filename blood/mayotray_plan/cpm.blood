@@ -1,10 +1,14 @@
 namespace mayotray.plan
 
 @derive(Copy)
-priv struct Window { duration: i64, earliest: i64, latest: i64 }
+priv struct Window { duration: i64, earliest: i64, latest: i64, successor_slack: i64 = std.i64.MAX }
 
 @derive(Copy)
 priv struct Arc { from: u64, weight: i64 }
+
+priv fn Arc.early_bound(arc: Arc, windows: Vec<Window>) -> i64 {
+    windows[arc.from].earliest + arc.weight
+}
 
 priv struct Network { incoming: Vec<Vec<Arc>>, order: Vec<graph.NodeId> }
 
@@ -114,74 +118,85 @@ priv fn network(tasks: Vec<Task>, windows: Vec<Window>) -> Network fails { PlanE
     Network { incoming, order }
 }
 
-priv fn solve(tasks: Vec<Task>, net: Network, mut windows: Vec<Window>) -> (i64, Vec<i64>) fails { PlanError } {
+priv fn solve(tasks: Vec<Task>, net: Network, mut windows: Vec<Window>) -> i64 fails { PlanError } {
     let makespan: i64 = 0
     for node in net.order {
         let i = node.index()
         let start = windows[i].earliest
-        for arc in net.incoming[i] { start = std.num.max(start, windows[arc.from].earliest + arc.weight) }
+        for arc in net.incoming[i] { start = std.num.max(start, arc.early_bound(windows)) }
         if start > windows[i].latest { fail .InfeasibleConstraint { task: tasks[i].id.clone() } }
         windows[i].earliest = start
         makespan = std.num.max(makespan, start + windows[i].duration)
     }
-    let free: Vec<i64> = []
-    for w in mut windows {
-        w.latest = std.num.min(w.latest, makespan - w.duration)
-        free.push(w.latest - w.earliest)
-    }
     for k in 0..net.order.len() {
         let i = net.order[net.order.len() - 1 - k].index()
         let target = windows[i]
+        let latest = std.num.min(target.latest, makespan - target.duration)
+        windows[i].latest = latest
         for arc in net.incoming[i] {
             let j = arc.from
-            let latest = std.num.min(windows[j].latest, target.latest - arc.weight)
-            windows[j].latest = latest
-            let slack = target.earliest - arc.weight - windows[j].earliest
-            let available = std.num.min(free[j], slack)
-            free[j] = available
+            let bound = std.num.min(windows[j].latest, latest - arc.weight)
+            let slack = std.num.min(windows[j].successor_slack, target.earliest - arc.early_bound(windows))
+            windows[j].latest = bound
+            windows[j].successor_slack = slack
         }
     }
-    (makespan, free)
+    makespan
 }
 
 pub fn schedule(state: Snapshot) -> Schedule fails { PlanError } {
+    let (result, _) = analyze(state, false)?
+    result
+}
+
+pub fn driving_edges(state: Snapshot) -> Vec<CriticalEdge> fails { PlanError } {
+    let (_, drivers) = analyze(state, true)?
+    drivers
+}
+
+priv fn analyze(state: Snapshot, collect_drivers: bool) -> (Schedule, Vec<CriticalEdge>) fails { PlanError } {
     check_snapshot(state)?
     let axis = open_axis(state.ctx, state.calendar)?
     let windows: Vec<Window> = []
     for task in state.tasks { windows.push(task_window(axis, task)?) }
     let net = network(state.tasks, windows)?
-    let (makespan, free) = solve(state.tasks, net, mut windows)?
+    let makespan = solve(state.tasks, net, mut windows)?
     if makespan > DAY_LIMIT * axis.hours { fail .LimitExceeded }
     let tasks: Vec<Timing> = []
     let critical_tasks: Vec<str> = []
     let critical_edges: Vec<CriticalEdge> = []
+    let drivers: Vec<CriticalEdge> = []
     let finish = epoch(mut axis, 0, false)?
     for i in 0..windows.len() {
         let w = windows[i]
         let task = state.tasks[i]
         let total = w.latest - w.earliest
-        if total == 0 {
-            critical_tasks.push(task.id.clone())
+        if total == 0 { critical_tasks.push(task.id.clone()) }
+        if total == 0 || collect_drivers {
             for k in 0..net.incoming[i].len() {
                 let arc = net.incoming[i][k]
+                if arc.early_bound(windows) != w.earliest { continue }
                 let prev = windows[arc.from]
-                if prev.earliest == prev.latest && prev.earliest + arc.weight == w.earliest {
-                    let link = task.dependencies[k]
-                    critical_edges.push(CriticalEdge { from: link.from.clone(), kind: link.kind.clone(), to: task.id.clone() })
-                }
+                let critical = total == 0 && prev.earliest == prev.latest
+                if !collect_drivers && !critical { continue }
+                let link = task.dependencies[k]
+                let edge = CriticalEdge { from: link.from.clone(), kind: link.kind.clone(), to: task.id.clone() }
+                if critical { critical_edges.push(edge.clone()) }
+                if collect_drivers { drivers.push(move edge) }
             }
         }
         let end = w.earliest + w.duration
-        let ms = epoch(mut axis, end, w.duration > 0)?
+        let finish_at_close = w.duration > 0
+        let ms = epoch(mut axis, end, finish_at_close)?
         finish = std.num.max(finish, ms)
         tasks.push(Timing {
             early_finish: Instant { hour: end, ms: "$ms" },
             early_start: instant(mut axis, w.earliest, false)?,
-            free_float: free[i], id: task.id.clone(), is_critical: total == 0,
-            late_finish: instant(mut axis, w.latest + w.duration, w.duration > 0)?,
+            free_float: std.num.min(total, w.successor_slack), id: task.id.clone(), is_critical: total == 0,
+            late_finish: instant(mut axis, w.latest + w.duration, finish_at_close)?,
             late_start: instant(mut axis, w.latest, false)?, total_float: total
         })
     }
     let conflicts = overloads(state, windows, mut axis)?
-    Schedule { conflicts, critical_edges, critical_tasks, finish_ms: "$finish", makespan, tasks }
+    (Schedule { conflicts, critical_edges, critical_tasks, finish_ms: "$finish", makespan, tasks }, drivers)
 }

@@ -16,6 +16,12 @@ pub trait CellEvaluator<P, S> {
     fn step_in_book(e: Self, mut frame: S, answer: Option<Value>, spills: Vec<Spill>, occupied: Vec<Addr>, _book: BookInfo) -> Step fails { Refusal } {
         e.step_cell(mut frame, answer, spills, occupied)?
     }
+    fn step_in_pass(
+        e: Self, mut frame: S, answer: Option<Value>, spills: Vec<Spill>, occupied: Vec<Addr>,
+        book: BookInfo, mut _pass: RecalcPass
+    ) -> Step fails { Refusal } {
+        e.step_in_book(mut frame, answer, spills, occupied, book)?
+    }
 }
 
 pub struct BookInfo {
@@ -43,6 +49,7 @@ priv struct Continuation<S> {
 }
 
 priv struct Calculation {
+    pass: RecalcPass = RecalcPass { remaining: SNAPSHOT_LIMIT }
     values: Map<Addr, Value>
     candidates: Map<Addr, Spill>
     active: Map<Addr, u64>
@@ -85,7 +92,11 @@ priv fn demand_root<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S: std.
                 continue
             }
         }
-        let result = e.step_in_book(mut stack[top].frame, answer, layout.spills, occupied, book)?
+        let result = e.step_in_pass(mut stack[top].frame, answer, layout.spills, occupied, book, mut calc.pass)?
+        if calc.pass.skipped > 0 {
+            spend_work(mut work, calc.pass.skipped)?
+            calc.pass.skipped = 0
+        }
         match result {
             .NeedValue(request) => { stack[top].waiting = .Some(request) }
             .Done(output) => {

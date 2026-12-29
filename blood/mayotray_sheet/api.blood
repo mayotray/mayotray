@@ -1,6 +1,6 @@
 namespace mayotray.sheet
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 pub struct Mention { pub first: Addr, pub last: Addr }
 
 pub enum Node {
@@ -73,10 +73,11 @@ impl CellEvaluator<CompiledPlan, EvalFrame> for Linked {
         advance_eval(installed_functions(), mut frame, answer, spills, occupied, true, BookInfo {})?
     }
 
-    fn step_in_book(
-        _e: Linked, mut frame: EvalFrame, answer: Option<Value>, spills: Vec<Spill>, occupied: Vec<Addr>, book: BookInfo
+    fn step_in_pass(
+        _e: Linked, mut frame: EvalFrame, answer: Option<Value>, spills: Vec<Spill>, occupied: Vec<Addr>,
+        book: BookInfo, mut pass: RecalcPass
     ) -> Step fails { Refusal } {
-        advance_eval(installed_functions(), mut frame, answer, spills, occupied, true, book)?
+        advance_in_pass(installed_functions(), mut frame, answer, spills, occupied, true, book, mut pass)?
     }
 }
 

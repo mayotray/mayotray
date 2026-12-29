@@ -38,6 +38,69 @@ test "mixed precedence projects real business dates and both kinds of slack" {
     assert result.tasks[4].early_start == result.tasks[4].early_finish
 }
 
+test "Friday close and Monday opening share a work offset but not a project finish" {
+    let state = project()?
+    state.calendar.holiday_sets = []
+    state.tasks = [Task { id: "work", duration_days: 1 }]
+    let friday = Instant { hour: 8, ms: "1772816400000" }
+    let monday = Instant { hour: 8, ms: "1773046800000" }
+    let baseline = schedule(state)?
+    assert baseline.makespan == 8 && baseline.finish_ms == friday.ms
+    let gate = Task { id: "gate", dependencies: [dependency("work")] }
+    let added = apply(state, "0", state.ctx, [.UpsertTask { task: gate }])?
+    let out = schedule(added.state)?
+    assert out.makespan == 8 && out.finish_ms == monday.ms
+    assert out.tasks[0].early_start == monday && out.tasks[0].early_finish == monday
+    assert out.tasks[0].late_start == monday && out.tasks[0].late_finish == monday
+    assert out.tasks[1].early_finish == friday && out.tasks[1].late_finish == friday
+    assert out.critical_edges == [CriticalEdge { from: "work", kind: "FS", to: "gate" }]
+    assert compare(state, added.state)?.makespan_delta == 0
+}
+
+test "all tight relations drive a critical join including parallel kinds and delay" {
+    let state = project()?
+    state.tasks = [
+        Task { id: "a", duration_hours: 6 },
+        Task { id: "b", duration_hours: 7 },
+        Task { id: "c", duration_hours: 5 },
+        Task { id: "join", delay_hours: 2, dependencies: [
+            dependency("a", "FS"), dependency("a", "SS", 6), dependency("b", "FF", -1), dependency("c")
+        ] }
+    ]
+    let out = schedule(state)?
+    assert out.tasks[3].early_start.hour == 8
+    assert out.critical_tasks == ["a", "b", "join"]
+    assert out.critical_edges == [
+        CriticalEdge { from: "a", kind: "FS", to: "join" },
+        CriticalEdge { from: "a", kind: "SS", to: "join" },
+        CriticalEdge { from: "b", kind: "FF", to: "join" }
+    ]
+    state.tasks.push(Task { id: "other", duration_days: 2 })
+    assert schedule(state)?.critical_edges.is_empty()
+    assert driving_edges(state)? == out.critical_edges
+}
+
+test "a nonterminal finish caps float even when every successor finishes earlier" {
+    let state = project()?
+    state.tasks = [
+        Task { id: "long", duration_hours: 12 },
+        Task { id: "short", duration_hours: 3 },
+        Task { id: "watch", duration_hours: 10 },
+        Task { id: "x", duration_hours: 2, dependencies: [dependency("long", "SS", 1)] },
+        Task { id: "y", duration_hours: 1, dependencies: [dependency("long", "SF", 5), dependency("watch", "SS")] }
+    ]
+    let out = schedule(state)?
+    assert out.makespan == 12 && out.finish_ms == "1773147600000"
+    assert out.critical_tasks == ["long"] && out.critical_edges.is_empty()
+    assert out.tasks[1].free_float == 9 && out.tasks[1].total_float == 9
+    assert out.tasks[2].free_float == 2 && out.tasks[2].total_float == 2
+    assert out.tasks[3].free_float == 9 && out.tasks[4].free_float == 7
+    for task in out.tasks {
+        assert 0 <= task.free_float && task.free_float <= task.total_float
+        assert task.total_float <= out.makespan - task.early_finish.hour
+    }
+}
+
 test "hard starts and finishes, deadlines, early bounds and infeasible edits" {
     let state = project()?
     state.tasks = [
@@ -52,6 +115,7 @@ test "hard starts and finishes, deadlines, early bounds and infeasible edits" {
     assert out.tasks[0].total_float == 15
     assert out.tasks[1].early_start.hour == 9
     assert out.tasks[2].late_start.hour == 2
+    assert out.tasks[2].free_float == 2 && out.tasks[2].total_float == 2
     assert out.tasks[3].early_start.hour == 11 && out.tasks[3].total_float == 0
     assert out.tasks[4].early_start.hour == 9 && out.tasks[4].total_float == 0
     state.tasks[2].dependencies = [dependency("b")]

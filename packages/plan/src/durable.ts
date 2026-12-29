@@ -38,6 +38,10 @@ export function createDurablePlan({ wasm, store, calendar }: DurablePlanOptions)
       const { state } = await host.read(input);
       return kit.schedule({ state });
     },
+    async drivingEdges(input?: { at?: Tx }) {
+      const { state } = await host.read(input);
+      return kit.drivingEdges({ state });
+    },
     async compare({ at, baseline }: { at?: Tx; baseline: Snapshot }) {
       const { state } = await host.read(at === undefined ? {} : { at });
       return kit.compare({ baseline, state });

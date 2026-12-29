@@ -63,10 +63,13 @@ priv fn binary_lookup(keys: Arg, key: Value, count: u64, plan: Lookup, mut work:
     if lo < count { .Ok(.Some(lo)) } else { .Ok(.None) }
 }
 
-priv fn lookup_position(keys: Arg, key: Value, plan: Lookup, mut work: u64) -> Result<Option<u64>, Value> fails { Refusal } {
+priv fn lookup_position(keys: Arg, key: Value, plan: Lookup, mut work: u64, mut pass: RecalcPass) -> Result<Option<u64>, Value> fails { Refusal } {
     let count = if plan.columns { keys.width } else { keys.height }
     if plan.search == 2 || plan.search == -2 { return binary_lookup(keys, key, count, plan, mut work)? }
     let pattern = if plan.mode == 2 { table_pattern(key, mut work)? } else { [] }
+    if (plan.mode == 0 || plan.mode == 2) && pattern.is_empty() {
+        if indexed_position(mut pass, keys, key, count, plan, mut work)? is .Some(result) { return result }
+    }
     let best: Option<u64> = .None
     for step in 0..count {
         charge(mut work, 1)?
@@ -93,7 +96,7 @@ priv fn lookup_position(keys: Arg, key: Value, plan: Lookup, mut work: u64) -> R
     .Ok(best)
 }
 
-priv fn lookup_function(name: str, args: Vec<Arg>, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
+priv fn lookup_function(name: str, args: Vec<Arg>, mut work: u64, mut elements: u64, mut pass: RecalcPass) -> Arg fails { Refusal } {
     let valid = match name {
         "INDEX" | "MATCH" => args.len() >= 2 && args.len() <= 3
         "XLOOKUP" => args.len() >= 3 && args.len() <= 6
@@ -132,7 +135,7 @@ priv fn lookup_function(name: str, args: Vec<Arg>, mut work: u64, mut elements: 
         plan.mode = mode.to_i64()
         plan.search = search.to_i64()
     } else if name == "MATCH" {
-        let match_arg = table_option(args, 2, .Number(1.0))
+        let match_arg = if args.len() == 2 { Value.Number(1.0) } else { table_option(args, 2, .Number(0.0)) }
         let .Number(mode) = match_arg else { return scalar_arg(match_arg) }
         if mode != 0.0 && mode != 1.0 && mode != -1.0 { return scalar_arg(.Error("#N/A")) }
         plan.mode = if mode == 0.0 { 2 } else { -mode.to_i64() }
@@ -145,13 +148,13 @@ priv fn lookup_function(name: str, args: Vec<Arg>, mut work: u64, mut elements: 
         let size = if plan.columns { args[1].height } else { args[1].width }
         if index.to_u64() > size { return scalar_arg(.Error("#REF!")) }
         field = index.to_u64() - 1
-        let range_arg = table_option(args, 3, .Bool(true))
+        let range_arg = if args.len() == 3 { Value.Bool(true) } else { table_option(args, 3, .Bool(false)) }
         let .Bool(approx) = range_arg else { return scalar_arg(range_arg) }
         plan.mode = if approx { -1 } else { 2 }
         plan.search = if approx { 2 } else { 1 }
         plan.last_equal = approx
     }
-    let pos = match lookup_position(args[1], args[0].values[0], plan, mut work)? {
+    let pos = match lookup_position(args[1], args[0].values[0], plan, mut work, mut pass)? {
         .Err(e) => return scalar_arg(e)
         .Ok(.None) => {
             if name == "XLOOKUP" && args.len() > 3 {

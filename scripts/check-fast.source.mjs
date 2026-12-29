@@ -135,6 +135,58 @@ function checkDebugger(ws, file, node) {
     "Committed debugger statement", "Remove the debugger statement.");
 }
 
+const rpcBases = new Set(["DurableObject", "WorkerEntrypoint", "RpcTarget"]);
+function rpcClassCheck(ws) {
+  const parents = new Map();
+  const candidates = [];
+  const key = (file, name) => `${runtimeModule(file)}:${name}`;
+  function visit(file, node) {
+    if (node.type === "ImportDeclaration") {
+      const target = relativeTarget(ws, file, node.source.value);
+      for (const spec of node.specifiers) {
+        const name = spec.imported?.name ?? spec.imported?.value ?? "default";
+        if (target) parents.set(key(file, spec.local.name), key(target, name));
+        if (node.source.value === "cloudflare:workers" && rpcBases.has(name)) parents.set(key(file, spec.local.name), name);
+      }
+    }
+    if (node.type === "ExportDefaultDeclaration" && node.declaration.type === "ClassDeclaration") {
+      parents.set(key(file, "default"), key(file, node.declaration.start));
+    }
+    if (node.type === "VariableDeclarator" && node.id.name && node.init?.type === "ClassExpression") {
+      parents.set(key(file, node.id.name), key(file, node.init.start));
+    }
+    if (node.type !== "ClassDeclaration" && node.type !== "ClassExpression") return;
+    const base = unwrap(node.superClass);
+    if (!base) return;
+    const name = base.name ?? propertyName(base);
+    const parent = rpcBases.has(name) ? name : key(file, name);
+    parents.set(key(file, node.start), parent);
+    if (node.id) parents.set(key(file, node.id.name), parent);
+    for (const member of node.body.body) {
+      if (member.type !== "MethodDefinition" || member.static || member.key.type === "PrivateIdentifier" ||
+          member.kind === "constructor" || !member.value.body) continue;
+      if (member.accessibility === "private" || propertyName(member) === "trace") candidates.push({ file, member, parent });
+    }
+  }
+  function check() {
+    for (const { file, member, parent } of candidates) {
+      const seen = new Set();
+      let base = parent;
+      while (parents.has(base) && !seen.has(base)) {
+        seen.add(base);
+        base = parents.get(base);
+      }
+      if (!rpcBases.has(base)) continue;
+      if (propertyName(member) === "trace" && base !== "RpcTarget") ws.report(file, member.start, "cloudflare-rpc-reserved",
+        `trace is a reserved ${base} entrypoint`, "Rename the RPC method or use a JavaScript #private helper.");
+      else if (member.accessibility === "private") ws.report(file, member.start, "cloudflare-rpc-private",
+        `TypeScript private method ${propertyName(member) ?? "(computed)"} remains on the ${base} RPC prototype`,
+        "Use a JavaScript #private method or a module-local function.");
+    }
+  }
+  return { visit, check };
+}
+
 function checkAmbient(ws, file, code, identifiers) {
   if (!identifiers.size) return;
   const result = transformSync(file, code, { define: globalProbe, sourcemap: true });
@@ -417,6 +469,7 @@ function checkTestWasmBuilds(ws, file, program) {
 export function checkScripts(ws, packages) {
   const paths = [];
   const checkDurableKits = durableKitCheck(ws);
+  const rpc = rpcClassCheck(ws);
   for (const pkg of packages.values()) {
     if (!pkg.path.startsWith("packages/")) continue;
     if (pkg.data.kind === "composed" && Array.isArray(pkg.data.composes)) {
@@ -475,6 +528,7 @@ export function checkScripts(ws, packages) {
         }
         const ancestors = [];
         for (const node of nodes(program, browser ? ancestors : undefined)) {
+          rpc.visit(file, node);
           checkModuleReference(node, reference);
           if (dir === "src") checkSdkSource(ws, packages, file, node);
           if (browser && node.type === "ImportExpression" && stringValue(node.source) === undefined) {
@@ -525,11 +579,13 @@ export function checkScripts(ws, packages) {
         checkReferenceComment(comment, reference);
       }
       for (const node of nodes(ast.program)) {
+        rpc.visit(file, node);
         checkDebugger(ws, file, node);
         checkModuleReference(node, reference);
       }
     }
   }
+  rpc.check();
   return paths;
 }
 

@@ -4,6 +4,7 @@ import { runStorageAdapterSuite } from "@mayotray/host/testing";
 import { createBrainPort, createSheetKit, createWorkbook } from "@mayotray/sheet";
 import { receiveFrozenDelivery, routedStorage } from "cloudflare-host";
 import { StoredDocument } from "./stored-document.mjs";
+import { assertRpcSurface, storageMethods } from "./rpc-surface.mjs";
 import { address, context, equal, expectReject, number, set, source, twice } from "./sheet-vectors.mjs";
 import table from "./tier1_table.wasm";
 import full from "./tier3_full.wasm";
@@ -13,7 +14,7 @@ export class SheetDocument extends StoredDocument {
   pendingLoss = false;
   counts = { sheetCalls: 0, commits: 0, loads: 0, samples: 0, reused: 0 };
 
-  workbook(doc) {
+  #workbook(doc) {
     if (this.book) return this.book;
     const kit = createSheetKit(table);
     const brain = createBrainPort(table);
@@ -61,8 +62,8 @@ export class SheetDocument extends StoredDocument {
   }
 
   info() { return createSheetKit(table).info(); }
-  create(doc, input) { return this.workbook(doc).host.create(input); }
-  edit(doc, input) { return this.workbook(doc).host.apply(input); }
+  create(doc, input) { return this.#workbook(doc).host.create(input); }
+  edit(doc, input) { return this.#workbook(doc).host.apply(input); }
   async interruptedEdit(doc, input) {
     try {
       await this.edit(doc, input);
@@ -72,23 +73,24 @@ export class SheetDocument extends StoredDocument {
     }
     throw new Error("Expected the edit reply to be lost");
   }
-  snapshot(doc, at) { return this.workbook(doc).host.read(at === undefined ? {} : { at }); }
+  snapshot(doc, at) { return this.#workbook(doc).host.read(at === undefined ? {} : { at }); }
   async cells(doc, range) {
     const { state } = await this.snapshot(doc);
-    return this.workbook(doc).kit.read({ ...range, state });
+    return this.#workbook(doc).kit.read({ ...range, state });
   }
   async cycles(doc) {
     const { state } = await this.snapshot(doc);
-    return this.workbook(doc).kit.integrity({ state });
+    return this.#workbook(doc).kit.integrity({ state });
   }
   activity() { return { ...this.counts, rowsWritten: this.rowsWritten }; }
   diskImage(doc) {
+    const inspect = query => this.ctx.storage.sql.exec(query, doc).toArray();
     return canonical([
-      this.inspect("SELECT * FROM head WHERE doc = ?", doc),
-      this.inspect("SELECT relation, key, part, part_count, hex(body) AS body FROM live WHERE doc = ? ORDER BY relation, key, part", doc),
-      this.inspect("SELECT tx_key, part, part_count, hex(body) AS body FROM journal WHERE doc = ? ORDER BY tx_key, part", doc),
-      this.inspect("SELECT tx_key, part, part_count, hex(body) AS body FROM checkpoints WHERE doc = ? ORDER BY tx_key, part", doc),
-      this.inspect("SELECT request_id, fingerprint, part, part_count, hex(body) AS body FROM receipts WHERE doc = ? ORDER BY request_id, part", doc),
+      inspect("SELECT * FROM head WHERE doc = ?"),
+      inspect("SELECT relation, key, part, part_count, hex(body) AS body FROM live WHERE doc = ? ORDER BY relation, key, part"),
+      inspect("SELECT tx_key, part, part_count, hex(body) AS body FROM journal WHERE doc = ? ORDER BY tx_key, part"),
+      inspect("SELECT tx_key, part, part_count, hex(body) AS body FROM checkpoints WHERE doc = ? ORDER BY tx_key, part"),
+      inspect("SELECT request_id, fingerprint, part, part_count, hex(body) AS body FROM receipts WHERE doc = ? ORDER BY request_id, part"),
     ]);
   }
 }
@@ -212,3 +214,8 @@ export class AdapterSuiteRunner extends DurableObject {
     }
   }
 }
+
+assertRpcSurface(SheetDocument, [
+  ...storageMethods, "info", "create", "edit", "interruptedEdit", "snapshot", "cells", "cycles", "activity", "diskImage",
+]);
+assertRpcSurface(AdapterSuiteRunner, ["run", "runPinnedRetention"]);

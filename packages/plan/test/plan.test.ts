@@ -60,6 +60,80 @@ it("skips a Monday holiday and keeps the shift at 09:00 local across spring DST"
   } }).state })).toThrowError(expect.objectContaining({ code: "InvalidCalendar" }));
 });
 
+it("keeps both drivers when Friday close and a pinned Monday opening tie in working hours", () => {
+  const friday = { hour: 8, ms: ms("2026-03-06T17:00Z") };
+  const monday = { hour: 8, ms: ms("2026-03-09T09:00Z") };
+  const { state: baseline } = apply(genesis(), upsert({ id: "work", durationDays: 1 }));
+  const { state } = apply(baseline,
+    upsert({ id: "gate", dependencies: [{ from: "work", kind: "FS" }, { from: "open", kind: "FS" }] }),
+    upsert({ id: "open", constraint: { kind: "MSO", at: { date: date(9), hour: 9 } } }));
+  const drivers = [{ from: "open", kind: "FS", to: "gate" }, { from: "work", kind: "FS", to: "gate" }];
+  expect(plan.compare({ baseline, state })).toMatchObject({
+    makespanDelta: 0,
+    baseline: { makespan: 8, finishMs: friday.ms },
+    current: {
+      makespan: 8, finishMs: monday.ms, criticalEdges: drivers,
+      tasks: [
+        { id: "gate", earlyStart: monday, earlyFinish: monday, lateStart: monday, lateFinish: monday },
+        { id: "open", earlyStart: monday, earlyFinish: monday },
+        { id: "work", earlyFinish: friday, lateFinish: friday },
+      ],
+    },
+  });
+  expect(plan.drivingEdges({ state })).toEqual(drivers);
+  expect(() => plan.schedule({ state, driversOnly: true } as never)).toThrow(PlanError);
+  expect(() => plan.drivingEdges({ state, driversOnly: false } as never)).toThrow(PlanError);
+  expect(() => apply(baseline, upsert({ id: "gate", actualFinish: { date: date(6), hour: 17 } })))
+    .toThrowError(expect.objectContaining({ code: "InvalidDate" }));
+});
+
+it("returns every binding relation in canonical order even off the critical path", () => {
+  const links = [
+    { from: "b", kind: "SF", lag: 6 }, { from: "a", kind: "SS", lag: 4 },
+    { from: "c", kind: "FS" }, { from: "a", kind: "FS" }, { from: "b", kind: "FF", lag: -1 },
+  ] as const;
+  const drivers = [
+    { from: "a", kind: "FS", to: "join" }, { from: "a", kind: "SS", to: "join" },
+    { from: "b", kind: "FF", to: "join" }, { from: "b", kind: "SF", to: "join" },
+  ];
+  for (const reverse of [false, true]) {
+    const edits = [
+      upsert({ id: "a", durationHours: 4 }), upsert({ id: "b", durationHours: 7 }),
+      upsert({ id: "c", durationHours: 3 }),
+      upsert({ id: "join", durationHours: 2, delayHours: 2, dependencies: reverse ? links.toReversed() : links }),
+    ];
+    const { state } = apply(genesis(), ...(reverse ? edits.toReversed() : edits));
+    expect(plan.schedule({ state }).criticalEdges).toEqual(drivers);
+    expect(plan.drivingEdges({ state })).toEqual(drivers);
+    const later = apply(state, upsert({ id: "other", durationHours: 12 })).state;
+    const result = plan.schedule({ state: later });
+    expect(result.criticalEdges).toEqual([]);
+    expect(result.tasks[0]).toMatchObject({ id: "a", freeFloat: 0, totalFloat: 4 });
+    expect(plan.drivingEdges({ state: later })).toEqual(drivers);
+  }
+});
+
+it.each(["SS", "SF"] as const)("uses the long %s predecessor's finish to cap all float", kind => {
+  const { state } = apply(genesis(),
+    upsert({ id: "long", durationHours: 12 }),
+    upsert({ id: "short", durationHours: 3 }),
+    upsert({ id: "watch", durationHours: 10 }),
+    upsert({ id: "leaf", durationHours: 1, dependencies: [
+      { from: "long", kind, lag: kind === "SS" ? 4 : 5 }, { from: "watch", kind: "SS" },
+    ] }));
+  const result = plan.schedule({ state });
+  expect(result).toMatchObject({
+    makespan: 12, finishMs: ms("2026-03-09T13:00Z"), criticalTasks: ["long"],
+    tasks: [
+      { id: "leaf", earlyFinish: { hour: 5 }, freeFloat: 7, totalFloat: 7 },
+      { id: "long", earlyFinish: { hour: 12 }, freeFloat: 0, totalFloat: 0 },
+      { id: "short", earlyFinish: { hour: 3 }, freeFloat: 9, totalFloat: 9 },
+      { id: "watch", earlyFinish: { hour: 10 }, freeFloat: 2, totalFloat: 2 },
+    ],
+  });
+  expect(plan.drivingEdges({ state })).toEqual([{ from: "long", kind, to: "leaf" }]);
+});
+
 it("distinguishes all four endpoint constraints and preserves over-allocation above u32", () => {
   const crew = { id: "crew", capacity: 0xffff_ffff };
   const assignments = [{ resource: crew.id, units: crew.capacity }];

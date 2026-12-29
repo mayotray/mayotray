@@ -39,6 +39,21 @@ test "range elements and scalar arguments have separate numeric coercions" {
     expect_cell("=COUNTA(A1:A3)", registration_rows(), .Number(3.0))?
 }
 
+test "grouped reference unions preserve area order, overlap and aggregate coercions" {
+    let rows: Vec<Vec<Value>> = [
+        [.Number(1.0), .Text("99")], [.Number(2.0), .Bool(true)], [.Number(3.0), .Blank]
+    ]
+    expect_cell("=SUM((A1:A2,A2:A3))", rows, .Number(8.0))?
+    expect_cell("=SUM(10,(A1,A2),(B1:B3,A3:A3))", rows, .Number(16.0))?
+    expect_cell("=SUM((B1,A1))", [[.Error("#REF!"), .Error("#N/A")]], .Error("#N/A"))?
+    expect_cell("=AVERAGE(((A1:A2,B1:B3),A3))", rows, .Number(2.0))?
+    expect_cell("=COUNT((B1:B3,A2:A3))", rows, .Number(2.0))?
+    expect_cell("=COUNTA((B1:B3,A2:A3))", rows, .Number(4.0))?
+    for invalid in ["=SUM((1,2))", "=SUM((A1,))", "=SUM((,A1))", "=SUM((A1,A2)*2)", "=IF((A1,A2),1,0)"] {
+        expect_cell(invalid, rows, .Error("#ERROR!"))?
+    }
+}
+
 test "logical functions evaluate eagerly except for catches and conditionals" {
     let rows = registration_rows()
     expect_cell("=ABS(A1)", rows, .Number(90.0))?
@@ -121,6 +136,15 @@ test "text registration, search offsets and scalar slicing across UTF-8 boundari
     expect_cell(r#"=FIND("z","α😀z")"#, [], .Number(3.0))?
     expect_cell(r#"=SEARCH("Z","α😀z")"#, [], .Number(3.0))?
     expect_cell(r#"=TEXT(DATE(2024,2,29),"yyyy-mm-dd")"#, [], .Text("2024-02-29"))?
+}
+
+test "TEXT scales percentages before rounding and only signs nonzero magnitudes" {
+    expect_cell(r#"=TEXT(-0.014, "0%")"#, [], .Text("-1%"))?
+    expect_cell(r#"=TEXT(-0.015,"0%")"#, [], .Text("-2%"))?
+    expect_cell(r#"=TEXT(-0.005,"0%")"#, [], .Text("-1%"))?
+    expect_cell(r#"=TEXT(-0.004,"0%")"#, [], .Text("0%"))?
+    expect_cell(r#"=TEXT(-0.004,"0.0%")"#, [], .Text("-0.4%"))?
+    expect_cell(r#"=TEXT(-0.004,"0%;(0%)")"#, [], .Text("(0%)"))?
 }
 
 test "FILTER SORT UNIQUE preserve shape, stable order, and no-match behavior" {

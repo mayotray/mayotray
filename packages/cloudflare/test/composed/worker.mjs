@@ -7,6 +7,7 @@ import board from "./board.txt";
 import link from "./link.wasm";
 import sheet from "./sheet.wasm";
 import { context, source, spec, target } from "./model.mjs";
+import { assertRpcSurface } from "../workerd/rpc-surface.mjs";
 
 class Barrier extends RpcTarget {
   constructor(signal) { super(); this.signal = signal; }
@@ -34,52 +35,52 @@ export class Supervisor extends DurableObject {
     }),
   });
 
-  board(doc) { return this.boards.getByName(doc); }
+  #board(doc) { return this.boards.getByName(doc); }
 
-  async abort(doc, stale, before) {
+  async #abort(doc, stale, before) {
     this.ctx.facets.abort(doc, new Error("fixture crash seam"));
     const staleError = await stale.identity().then(() => null, error => error.message);
-    const after = await this.board(doc).identity();
+    const after = await this.#board(doc).identity();
     return { before, after, staleError };
   }
 
-  async interrupt(doc, operation) {
-    const stale = this.board(doc);
+  async #interrupt(doc, operation) {
+    const stale = this.#board(doc);
     const before = await stale.identity();
     const committed = Promise.withResolvers();
     const inFlight = operation(stale, new Barrier(committed.resolve))
       .then(() => null, error => error.message);
     await Promise.race([committed.promise, inFlight.then(error => { throw Error(`RPC ended before barrier: ${error}`); })]);
-    const reopened = await this.abort(doc, stale, before);
+    const reopened = await this.#abort(doc, stale, before);
     return { ...reopened, inFlightError: await inFlight };
   }
 
-  edit(command, options = {}) {
+  #edit(command, options = {}) {
     return this.room.commit(async () => {
-      const editOptions = { targetBase: await this.board(target).head(target), ...options };
+      const editOptions = { targetBase: await this.#board(target).head(target), ...options };
       if (options.crash) {
-        const result = await this.interrupt(source, (facet, barrier) => facet.mutate(source, "apply", command, editOptions, barrier));
+        const result = await this.#interrupt(source, (facet, barrier) => facet.mutate(source, "apply", command, editOptions, barrier));
         return { result, patch: null };
       }
-      return this.board(source).mutate(source, "apply", command, editOptions);
+      return this.#board(source).mutate(source, "apply", command, editOptions);
     });
   }
 
-  async action(op, { which = source, command, options, delivery, receipt, after, limit, query, id }) {
-    const board = this.board(which);
-    const src = this.board(source);
-    const dst = this.board(target);
+  async #action(op, { which = source, command, options, delivery, receipt, after, limit, query, id }) {
+    const board = this.#board(which);
+    const src = this.#board(source);
+    const dst = this.#board(target);
     switch (op) {
       case "init":
         await dst.mutate(target, "create", { requestId: "create", ctx: context });
         await src.mutate(source, "create", { requestId: "create", ctx: context });
         await src.register(spec);
         return src.state(source);
-      case "edit": return this.edit(command, options);
+      case "edit": return this.#edit(command, options);
       case "revert": return this.room.commit(() => src.mutate(source, "revertTo", command));
       case "target-edit": return (await dst.mutate(target, "apply", command)).result;
       case "deliver": return dst.receive(delivery);
-      case "crash-target": return this.interrupt(target, (facet, barrier) => facet.receive(delivery, barrier));
+      case "crash-target": return this.#interrupt(target, (facet, barrier) => facet.receive(delivery, barrier));
       case "drain":
         return drainOutbox({
           pending: limit => src.pending(source, limit),
@@ -90,7 +91,7 @@ export class Supervisor extends DurableObject {
       case "cursor": return src.cursor(source);
       case "lag": return src.lag(source);
       case "gap": return src.gap(source, await dst.head(target));
-      case "abort": return this.abort(which, board, await board.identity());
+      case "abort": return this.#abort(which, board, await board.identity());
       case "receipt": return board.receipt(which, id);
       case "state": return board.state(which);
       case "activity": return board.activity();
@@ -118,20 +119,23 @@ export class Supervisor extends DurableObject {
     if (request.headers.get("Upgrade") === "websocket") {
       const after = JSON.parse(url.searchParams.get("after"));
       const { 0: client, 1: server } = new WebSocketPair();
-      await this.room.connect(server, after, revision => this.board(source).catchUp(source, revision));
+      await this.room.connect(server, after, revision => this.#board(source).catchUp(source, revision));
       return new Response(null, { status: 101, webSocket: client });
     }
     const input = await request.json();
-    return Response.json(await report(() => this.action(url.pathname.slice(1), input)));
+    return Response.json(await report(() => this.#action(url.pathname.slice(1), input)));
   }
 
   async webSocketMessage(socket, message) {
-    const result = await report(() => this.edit(JSON.parse(message)));
+    const result = await report(() => this.#edit(JSON.parse(message)));
     socket.send(JSON.stringify({ type: "result", boot: this.boot, result }));
   }
 
   webSocketClose(socket) { socket.close(); }
 }
+
+assertRpcSurface(Barrier, ["committed"]);
+assertRpcSurface(Supervisor, ["fetch", "webSocketMessage", "webSocketClose"]);
 
 export default {
   fetch(request, env) { return env.BOARD_SUPERVISORS.getByName("pipeline-and-rollup").fetch(request); },

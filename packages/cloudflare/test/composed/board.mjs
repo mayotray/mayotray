@@ -8,6 +8,7 @@ import { createBrainPort, createWorkbook } from "@mayotray/sheet";
 import linkModule from "./link.wasm";
 import sheetModule from "./sheet.wasm";
 import { context, key } from "./model.mjs";
+import { assertRpcSurface } from "../workerd/rpc-surface.mjs";
 
 const element = ({ relation, key }) => {
   if (relation !== "cell") return null;
@@ -45,7 +46,7 @@ export class Board extends DurableObject {
       WHERE rowid IN (SELECT id FROM mayotray_search_keys WHERE doc = ?)`, doc);
   }
 
-  freeze(doc, targetBase, { requestId, link }) {
+  #freeze(doc, targetBase, { requestId, link }) {
     const cellKey = key(link.source.element.sheetCell);
     const cell = this.sql.readRows(doc).find(row => row.relation === "cell" && row.key === cellKey);
     const value = cell ? text(cell) : null;
@@ -60,11 +61,11 @@ export class Board extends DurableObject {
 
   gap(doc, targetBase) {
     return this.ctx.storage.transactionSync(() => this.outbox.stage(doc, this.sql.readHead(doc), {
-      gap: true, freeze: delivery => this.freeze(doc, targetBase, delivery),
+      gap: true, freeze: delivery => this.#freeze(doc, targetBase, delivery),
     }));
   }
 
-  workbook(doc, options = {}, onCommit = () => {}) {
+  #workbook(doc, options = {}, onCommit = () => {}) {
     const storage = new SqliteStorage(this.ctx.storage, {
       project: (doc, entry) => {
         this.index.projectCommit(doc, entry);
@@ -73,7 +74,7 @@ export class Board extends DurableObject {
             const ref = element(row);
             return ref ? [{ element: ref }] : [];
           });
-          this.outbox.stage(doc, entry.revision, { changes, freeze: delivery => this.freeze(doc, options.targetBase, delivery) });
+          this.outbox.stage(doc, entry.revision, { changes, freeze: delivery => this.#freeze(doc, options.targetBase, delivery) });
         }
         if (options.constraint) {
           this.ctx.storage.sql.exec("INSERT INTO meta (key, value) VALUES ('schema_version', 1)");
@@ -103,22 +104,23 @@ export class Board extends DurableObject {
   }
 
   async mutate(doc, method, command, options, barrier) {
+    if (!["create", "apply", "revertTo"].includes(method)) throw new Error("Unknown mutation");
     let patch = null;
-    const { storage, open } = this.workbook(doc, options, value => { patch = value; });
+    const { storage, open } = this.#workbook(doc, options, value => { patch = value; });
     const result = await open(storage)[method](command);
-    if (barrier) await this.holdAfterCommit(barrier);
+    if (barrier) await this.#holdAfterCommit(barrier);
     return { result, patch };
   }
 
   async receive(delivery, barrier) {
-    const { storage, open } = this.workbook(delivery.targetDoc);
+    const { storage, open } = this.#workbook(delivery.targetDoc);
     const result = await receiveFrozenDelivery(delivery, storage,
       (command, guarded) => open(guarded).apply(parseCanonical(command)));
-    if (barrier) await this.holdAfterCommit(barrier);
+    if (barrier) await this.#holdAfterCommit(barrier);
     return result;
   }
 
-  async holdAfterCommit(barrier) {
+  async #holdAfterCommit(barrier) {
     await this.ctx.storage.sync();
     await barrier.committed();
     await scheduler.wait(30_000);
@@ -132,3 +134,8 @@ export class Board extends DurableObject {
     } }, doc, after, limit);
   }
 }
+
+assertRpcSurface(Board, [
+  "identity", "activity", "head", "state", "receipt", "pending", "acknowledge", "register", "cursor", "lag",
+  "search", "image", "rebuild", "damageSearch", "gap", "mutate", "receive", "catchUp",
+]);

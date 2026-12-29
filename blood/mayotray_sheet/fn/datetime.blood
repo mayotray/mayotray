@@ -21,10 +21,6 @@ priv fn is_datetime(name: str) -> bool {
 
 priv fn map_datetime(name: str) -> bool { name == "ISOWEEKNUM" }
 
-priv fn datetime_omitted(arg: Arg) -> bool {
-    !arg.ranged && arg.reference.is_none() && arg.values.len() == 1 && arg.values[0] is .Blank
-}
-
 priv fn datetime_number(arg: Arg, strict: bool, datedif: bool) -> Value {
     let v = finance_scalar(arg)
     if strict && v is .Bool(_) { return .Error("#VALUE!") }
@@ -204,7 +200,7 @@ priv fn full_datetime(name: str, args: Vec<Arg>, mut work: u64, mut elements: u6
     }
     let business = name.starts_with("WORKDAY") || name.starts_with("NETWORKDAYS")
     let strict = business || name == "YEARFRAC"
-    if strict && (datetime_omitted(args[0]) || datetime_omitted(args[1])) { return scalar_arg(.Error("#N/A")) }
+    if strict && (omitted_arg(args[0]) || omitted_arg(args[1])) { return scalar_arg(.Error("#N/A")) }
     let first = datetime_number(args[0], strict || name == "WEEKNUM", name == "DATEDIF")
     let .Number(a) = first else { return scalar_arg(first) }
     if name == "WEEKNUM" || name == "ISOWEEKNUM" { return scalar_arg(datetime_week(name, a.floor().to_i64(), args)) }

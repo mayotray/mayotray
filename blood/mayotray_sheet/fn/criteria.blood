@@ -140,7 +140,7 @@ priv fn criterion_matches(rule: Criterion, cell: Value, mut work: u64) -> bool f
     criterion_order(rule.op, value_cmp(cell, rule.target))
 }
 
-priv fn criteria_function(name: str, args: Vec<Arg>, mut work: u64) -> Arg fails { Refusal } {
+priv fn criteria_function(name: str, args: Vec<Arg>, mut work: u64, mut pass: RecalcPass) -> Arg fails { Refusal } {
     let n = args.len()
     let valid = match name {
         "COUNTIF" => n == 2
@@ -167,10 +167,28 @@ priv fn criteria_function(name: str, args: Vec<Arg>, mut work: u64) -> Arg fails
     }
     let total: f64 = 0.0
     let count: u64 = 0
-    for i in 0..args[dest].values.len() {
-        let include = for j in 0..pairs {
-            if !criterion_matches(rules[j], args[first + 2 * j].values[i], mut work)? { break false }
-        } else { true }
+    let size = args[dest].values.len()
+    let key: Option<MaskKey> = .None
+    let cost = 512 + 8 * size
+    if pairs == 1 && args[first].reference is .Some(rect) && pass.ranges.contains(rect) {
+        let raw = args[first + 1].values[0]
+        if raw is .Text(text) { cost += 2 * text.len() }
+        key = .Some(MaskKey { rect, criterion: scalar_key(raw, false) })
+    }
+    let cached: Option<view Vec<MaskStep>> = if key is .Some(id) { pass.masks.get_view(id) } else { .None }
+    let save = key.is_some() && cached.is_none() && cost <= pass.remaining
+    let steps = Vec.with_capacity<MaskStep>(if save { size } else { 0 })
+    for i in 0..size {
+        let before = work
+        let include = if cached is .Some(mask) {
+            charge(mut work, mask[i].work.to_u64())?
+            mask[i].include
+        } else {
+            for j in 0..pairs {
+                if !criterion_matches(rules[j], args[first + 2 * j].values[i], mut work)? { break false }
+            } else { true }
+        }
+        if save { steps.push(MaskStep { include, work: (work - before).to_u32() }) }
         if !include { continue }
         if counting {
             count += 1
@@ -185,6 +203,10 @@ priv fn criteria_function(name: str, args: Vec<Arg>, mut work: u64) -> Arg fails
             }
             _ => {}
         }
+    }
+    if save && key is .Some(id) {
+        pass.remaining -= cost
+        pass.masks.insert(id, move steps)
     }
     if counting { return scalar_arg(.Number(count.to_f64())) }
     if name == "AVERAGEIF" || name == "AVERAGEIFS" {

@@ -123,6 +123,12 @@ blood pkg fetch && blood check
 
 ## Trust Boundary
 
+On `DurableObject` and `WorkerEntrypoint` subclasses, keep only intended RPC
+methods and platform handlers on the prototype. Inherited methods and getters
+count too. Use JavaScript `#helpers` or module-local functions, not TypeScript
+`private` methods: the modifier disappears at runtime. Keep diagnostic and
+fault-injection endpoints in tests only.
+
 The adapter can commit rows, history and projections atomically within one
 SQLite Facet and verify bounded catch-up windows. It cannot guarantee atomicity
 across objects or exactly-once external effects. The application owns trusted

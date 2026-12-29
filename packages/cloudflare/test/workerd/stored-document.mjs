@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { canonical, parseCanonical } from "@mayotray/host";
 import { SqliteStorage } from "cloudflare-host";
+import { assertRpcSurface, storageMethods } from "./rpc-surface.mjs";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -23,7 +24,6 @@ export class StoredDocument extends DurableObject {
   });
 
   identity() { return this.instance; }
-  evict() { this.ctx.abort("standalone test eviction"); }
   inject(fault) { this.fault = fault; }
   head(doc) { return this.adapter.head(doc); }
   floor(doc) { return this.adapter.floor(doc); }
@@ -44,7 +44,6 @@ export class StoredDocument extends DurableObject {
     }
     return decision;
   }
-  inspect(query, ...bindings) { return this.ctx.storage.sql.exec(query, ...bindings).toArray(); }
   damage(doc, { kind, tx }) {
     const sql = this.ctx.storage.sql;
     const key = tx.padStart(20, "0");
@@ -92,3 +91,5 @@ export class StoredDocument extends DurableObject {
     }
   }
 }
+
+assertRpcSurface(StoredDocument, storageMethods);
