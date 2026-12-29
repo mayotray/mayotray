@@ -2,7 +2,7 @@ import { EngineError } from "@mayotray/host";
 import type { Revision } from "@mayotray/host";
 import type {
   Block, BlockKind, DocChange, MutationDiff, Node, Part, Provenance, ResolvedAst, ResolvedPart, Root, Scalar, Slot,
-  SlotBinding, SlotLocation, Snapshot, Token,
+  CommentAnchor, Proposal, RangeHandle, Review, RevisionOp, RevisionStep, SlotBinding, SlotLocation, Snapshot, Token,
 } from "./types.js";
 
 export const kitId = "mayotray.doc";
@@ -113,10 +113,56 @@ export function metadata(value: unknown): value is Pick<Snapshot, "engine" | "sc
   return fields(value, "engine", "schema", "tx") && value.engine === engineId && value.schema === 1 && tx(value.tx);
 }
 
+const offset = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= 262144;
+const affinity = (v: unknown) => v === "before" || v === "after";
+
+export function range(v: unknown): v is RangeHandle {
+  return fields(v, "affinity", "baseRev", "blockId", "end", "start") && affinity(v.affinity) &&
+    tx(v.baseRev) && text(v.blockId) && offset(v.start) && offset(v.end);
+}
+
+function revisionOp(v: unknown): v is RevisionOp {
+  if (!record(v) || !range(v.range)) return false;
+  switch (v.op) {
+    case "replace": return fields(v, "op", "range", "text") && text(v.text);
+    case "split":
+    case "join": return fields(v, "op", "range", "rightId") && text(v.rightId);
+    case "addAnchor": return fields(v, "op", "range", "text", "threadId") && text(v.text) && text(v.threadId);
+    case "removeAnchor": return fields(v, "op", "range", "threadId") && text(v.threadId);
+    default: return false;
+  }
+}
+
+function proposal(v: unknown): v is Proposal {
+  if (!record(v) || !text(v.actor) || !text(v.proposalId) || !list(v.ops, revisionOp)) return false;
+  return v.status === "pending" ? fields(v, "actor", "proposalId", "status", "ops") :
+    (v.status === "accepted" || v.status === "rejected") && text(v.resolvedBy) &&
+    fields(v, "actor", "proposalId", "status", "ops", "resolvedBy");
+}
+
+function step(v: unknown): v is RevisionStep {
+  if (!record(v) || !text(v.actor) || !text(v.blockId) || !offset(v.start) || !offset(v.end) || !offset(v.inserted)) return false;
+  const extras = ["joined", "split", "addedAnchor", "removedAnchor"].filter(key => Object.hasOwn(v, key));
+  return extras.length <= 1 && extras.every(key => text(v[key])) &&
+    fields(v, "actor", "blockId", "start", "end", "inserted", ...extras);
+}
+
+function anchor(v: unknown): v is CommentAnchor {
+  return fields(v, "actor", "affinity", "blockId", "commentId", "offset", "text") &&
+    text(v.actor) && affinity(v.affinity) && text(v.blockId) && text(v.commentId) && offset(v.offset) && text(v.text);
+}
+
+export function review(v: unknown): v is Review {
+  return (fields(v, "rev", "anchors", "history", "proposals") ||
+    (fields(v, "rev", "anchors", "history", "proposals", "reviewer") && text(v.reviewer))) &&
+    tx(v.rev) && list(v.anchors, anchor) && list(v.history, step) && list(v.proposals, proposal);
+}
+
 export function snapshot(value: unknown): value is Snapshot {
-  if (!fields(value, "engine", "schema", "tx", "doc_root", "doc_nodes", "doc_slots")) return false;
-  const { doc_root, doc_nodes, doc_slots, ...meta } = value;
-  return metadata(meta) && root(doc_root) && list(doc_nodes, node) && list(doc_slots, slot);
+  if (!record(value)) return false;
+  const { doc_root, doc_nodes, doc_slots, doc_review, ...meta } = value;
+  return metadata(meta) && root(doc_root) && list(doc_nodes, node) && list(doc_slots, slot) &&
+    (!Object.hasOwn(value, "doc_review") || review(doc_review));
 }
 
 function provenance(value: unknown): value is Provenance {
@@ -141,7 +187,8 @@ function docChange(value: unknown): value is DocChange {
   return fields(value, "element") && fields(value.element, "named") &&
     fields(value.element.named, "namespace", "key") && value.element.named.namespace === kitId &&
     text(value.element.named.key) &&
-    (value.element.named.key === "root" || /^(?:theme|slot|block|section|slide)\/./su.test(value.element.named.key));
+    (value.element.named.key === "root" || value.element.named.key === "review" ||
+      /^(?:theme|slot|block|section|slide)\/./su.test(value.element.named.key));
 }
 
 export function mutationDiff(value: unknown): value is MutationDiff {

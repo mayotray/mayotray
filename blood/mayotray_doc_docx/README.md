@@ -16,6 +16,19 @@ part** before returning that snapshot. Partial recovery after a mismatch
 reports `StaleSnapshot` and builds a fresh snapshot from Word content. This
 is not authentication or redaction.
 
+Pending proposals are projected onto the current literal runs as tracked
+insertions and deletions, paragraph mark changes, and point comment
+references backed by `word/comments.xml`. Resolved proposals add no revision
+markup: the body shows the current accepted content and active comments.
+Review history, proposal grouping and range affinity are native metadata.
+Stale or overlapping revisions, including a deletion spanning an existing
+comment, require partial export. The codec omits the whole conflicting
+proposal from the body and reports `Revisions` at its proposal ID. The
+validated native snapshot still contains that proposal; partial import
+returns the same losses. Without matching native metadata, foreign revision
+and comment markup still requires partial import and does not recreate review
+history.
+
 Limits include 1,024 ZIP entries, 384-byte paths, 8 MiB archive and entry
 limits, 32 MiB total inflation, 1 MiB XML tokens, depth 64, 65,536 nodes,
 128 attributes per tag, 32-byte entity references and 256 unknown namespaces

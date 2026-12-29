@@ -22,3 +22,14 @@ errors before rendering or PowerPoint export. `trace`, `impact` and
 `diff_revisions` use the same `mayotray.slides` named selectors. The host
 owns revision digests, storage, Link cursors, settled Cuts and release policy.
 The separate `mayotray.slides.pptx` package is not a core dependency.
+
+For constraint layout, set `Slide.flow` to a `Flow` frame and assign
+`Element.slot` a `LayoutSlot` with a slide-local ID and zero-based column.
+Slots stack in element order on a 12,700-EMU point grid. `apply` resolves
+`.SetSlot { slide_id, slot_id, content }` against the detached candidate
+and solves once per batch. A successful semantic mutation includes
+`inverse_edits`; `diff.slot_changes` distinguishes authored edits from
+displaced neighbors. `undo` reconstructs the prior detached snapshot,
+whereas a forward commit advances the transaction. `.LayoutOverflow`
+reports the slot, axis and exact EMU deficit without publishing a partial
+candidate. Text extents are deterministic estimates, not installed font metrics.

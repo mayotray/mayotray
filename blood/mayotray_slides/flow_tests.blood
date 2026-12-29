@@ -1,0 +1,70 @@
+namespace mayotray.slides
+
+priv fn label(text: str) -> Content {
+    .TextBox { runs: [Run { text: text.clone(), size: "127000" }], text_align: .Left }
+}
+
+priv fn stack() -> Slide {
+    Slide {
+        id: "review", flow: .Some(Flow {
+            bounds: Bounds { x: 1, y: 1, width: 1041401, height: 1270000 }, columns: 2, gap_emu: 12700
+        }),
+        elements: [
+            Element { id: "heading", slot: .Some(LayoutSlot { id: "title" }), content: label("One") },
+            Element { id: "aside", slot: .Some(LayoutSlot { id: "aside", column: 1 }), content: label("Two") },
+            Element { id: "body", slot: .Some(LayoutSlot { id: "body" }), content: label("Three") }
+        ]
+    }
+}
+
+priv fn change_title(text: str) -> Edit {
+    .SetSlot { slide_id: "review", slot_id: "title", content: label(text) }
+}
+
+test "integer column boundaries and reversible displacement have exact selector diffs" {
+    let first = apply(init(), 0, [.SetSlide { slide: stack() }])?
+    let before = first.state
+    let edited = apply(before, 1, [change_title("One two three")])?
+    let items = edited.state.slides[0].elements
+    assert items[0].bounds == Bounds { x: 12700, y: 12700, width: 508000, height: 457200 }
+    assert items[1] == before.slides[0].elements[1] && items[1].bounds.x == 533400
+    assert items[2].bounds.y == items[0].bounds.y + items[0].bounds.height + 12700
+    assert audit(edited.state)?.is_empty()
+    assert edited.diff == diff_revisions(before, edited.state)?
+    assert edited.diff.elements == ["body", "heading"]
+    assert change_keys(edited.diff.changed_inputs) == ["element/heading"]
+    assert change_keys(edited.diff.recomputed_dependents) == ["element/body", "slide/review"]
+    assert edited.diff.slot_changes.len() == 2 && edited.diff.slot_changes[0].authored
+    assert !edited.diff.slot_changes[1].authored && edited.diff.slot_changes[1].after == .Some(items[2].bounds)
+    let inverse_edits = edited.inverse_edits ?? []
+    assert inverse_edits == [change_title("One")]
+    assert undo(edited.state, inverse_edits)? == before
+}
+
+test "width includes leading ink and zero-advance marks never split unbroken text" {
+    let before = apply(init(), 0, [.SetSlide { slide: stack() }])?.state
+    let wrapped = wrapped_lines(before, [Run { text: "j", size: "127000" }, Run { text: "́A", size: "127000" }], 152400)?
+    assert wrapped.len() == 1 && wrapped[0].width == 168275 && wrapped[0].inset == 15875
+    match try apply(before, 1, [change_title("abcd\nefg\nlong_unbroken_filename.txt")]) {
+        .Err(.LayoutOverflow(details)) => {
+            assert details.slide_id == "review" && details.slot_id == "title" && details.axis == .Width
+            assert details.available_emu == 508000 && details.needed_emu == details.available_emu + details.deficit_emu
+        }
+        _ => assert false
+    }
+}
+
+test "flow refuses height on a displaced neighbor and rejects ambiguous or forged slots" {
+    let state = apply(init(), 0, [.SetSlide { slide: stack() }])?.state
+    let prior = std.json.encode(state)
+    assert (try apply(state, 1, [change_title("a\nb\nc\nd\ne\nf\ng\nh")])) is .Err(.LayoutOverflow(
+        Overflow { slot_id: "body", axis: .Height, .. }))
+    assert std.json.encode(state) == prior
+    let draft = state.clone()
+    draft.slides[0].elements[1].bounds.x += 1
+    assert (try validate(draft)) is .Err(.InvalidRequest)
+    let ambiguous = stack()
+    ambiguous.elements[1].slot = .Some(LayoutSlot { id: "title" })
+    assert (try apply(state, 1, [.SetSlide { slide: ambiguous }])) is .Err(.InvalidRequest)
+    assert (try apply(state, 1, [.SetSlot { slide_id: "review", slot_id: "absent", content: label("X") }])) is .Err(.InvalidRequest)
+}

@@ -157,13 +157,24 @@ priv fn write_slide(mut writer: PptxWriter, state: mayotray.slides.Snapshot, dec
                 out.push_str("<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/></p:spPr>")
                 out.push_str("<p:txBody><a:bodyPr lIns=\"0\" tIns=\"0\" rIns=\"0\" bIns=\"0\"/>")
                 match element.content {
-                    .TextBox { runs, text_align } => write_runs(mut out, mut writer, state, runs, text_align, element.id)?
+                    .TextBox { runs, text_align } => {
+                        if element.slot.is_some() {
+                            let wrapped = mayotray.slides.wrapped_runs(state, runs, box.width) catch { _ => fail .InvalidPresentation }
+                            write_runs(mut out, mut writer, state, wrapped, text_align, element.id)?
+                        } else { write_runs(mut out, mut writer, state, runs, text_align, element.id)? }
+                    }
                     .AssetSlot { slot_key } | .LinkSlot { slot_key } => {
                         if element.content is .AssetSlot { .. } {
                             report_export_loss(mut writer, "AssetSlot", element.id, "Wrote the asset URI as text; no image bytes were supplied")?
                         }
                         let .Some(value) = mayotray.slides.slot_value(state, slot_key) else { fail .InvalidPresentation }
-                        write_plain_text(mut out, mayotray.slides.scalar_text(value))?
+                        let text = mayotray.slides.scalar_text(value)
+                        if element.slot.is_some() && element.content is .LinkSlot { .. } {
+                            let wrapped = mayotray.slides.wrapped_runs(state, [mayotray.slides.Run { text }], box.width) catch {
+                                _ => fail .InvalidPresentation
+                            }
+                            write_runs(mut out, mut writer, state, wrapped, .Left, element.id)?
+                        } else { write_plain_text(mut out, text)? }
                     }
                     _ => fail .InvalidPresentation
                 }

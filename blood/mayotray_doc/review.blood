@@ -1,0 +1,150 @@
+namespace mayotray.doc
+
+priv const MAX_OPS: u64 = 64
+priv const MAX_HISTORY: u64 = 1024
+priv const MAX_REVIEW_ITEMS: u64 = 256
+
+pub fn op_range(op: RevisionOp) -> RangeHandle {
+    match op {
+        .Replace { range, .. } | .Split { range, .. } | .Join { range, .. } | .AddAnchor { range, .. } |
+        .RemoveAnchor { range, .. } => range.clone()
+    }
+}
+
+priv fn check_ops(ops: Vec<RevisionOp>, head: u64) fails { Refusal } {
+    if ops.is_empty() { fail .InvalidRequest }
+    if ops.len() > MAX_OPS { fail .LimitExceeded }
+    for op in ops {
+        let range = op_range(op)
+        check_key(range.block_id)?
+        if unsigned(range.base_rev)? > head || range.end > MAX_UNITS || range.start > range.end {
+            fail .RangeConflict { block_id: range.block_id }
+        }
+        if !(op is .Replace { .. }) && range.start != range.end { fail .InvalidRequest }
+        match op {
+            .Replace { text, .. } => {
+                check_text(text)?
+                if range.start == range.end && text.is_empty() { fail .InvalidRequest }
+            }
+            .Join { right_id, .. } => check_key(right_id)?
+            .Split { right_id, .. } => check_key(right_id)?
+            .AddAnchor { thread_id, text, .. } => {
+                check_key(thread_id)?
+                check_text(text)?
+            }
+            .RemoveAnchor { thread_id, .. } => check_key(thread_id)?
+        }
+    }
+}
+
+priv fn check_review(nodes: Vec<Node<Part>>, review: Review) fails { Refusal } {
+    let head = unsigned(review.rev)?
+    if review.history.len() > MAX_HISTORY || review.proposals.len() > MAX_REVIEW_ITEMS ||
+        review.anchors.len() > MAX_REVIEW_ITEMS { fail .LimitExceeded }
+    if review.history.len() > head { fail .InvalidRequest }
+    if review.reviewer is .Some(actor) { check_key(actor)? }
+    for step in review.history {
+        check_key(step.actor)?
+        check_key(step.block_id)?
+        if step.start > step.end || step.end > MAX_UNITS || step.inserted > MAX_UNITS { fail .InvalidRequest }
+        let structural = false
+        for other in [step.joined.clone(), step.split.clone(), step.added_anchor.clone(), step.removed_anchor.clone()] {
+            if other is .Some(id) {
+                if structural || step.start != step.end || step.inserted != 0 { fail .InvalidRequest }
+                check_key(id)?
+                structural = true
+            }
+        }
+    }
+    let ids: Set<str> = Set.new()
+    let total: u64 = 0
+    for p in review.proposals {
+        total += p.ops.len()
+        if total > MAX_HISTORY { fail .LimitExceeded }
+        check_key(p.actor)?
+        check_key(p.proposal_id)?
+        if !ids.insert(p.proposal_id.clone()) || p.resolved_by.is_some() == (p.status is .Pending) { fail .InvalidRequest }
+        if p.resolved_by is .Some(actor) { check_key(actor)? }
+        check_ops(p.ops, head)?
+    }
+    let comments: Set<str> = Set.new()
+    for anchor in review.anchors {
+        check_key(anchor.actor)?
+        check_key(anchor.comment_id)?
+        check_text(anchor.text)?
+        if !comments.insert(anchor.comment_id.clone()) { fail .InvalidRequest }
+        let pos = locate(nodes, anchor.block_id)?
+        let _ = byte_offset(literal_text(nodes[pos.node].blocks[pos.block])?, anchor.offset)?
+    }
+}
+
+priv fn proposal_index(review: Review, id: str) -> u64 {
+    for i in 0..review.proposals.len() {
+        if review.proposals[i].proposal_id == id { return i }
+    }
+    review.proposals.len()
+}
+
+priv fn restored_review(target: Snapshot, previous: u64) -> Review fails { Refusal } {
+    let review = target.doc_review.clone().unwrap_or(Review { rev: "0" })
+    let rev = unsigned(review.rev)?
+    if previous == std.u64.MAX || rev > std.u64.MAX - previous - 1 { fail .LimitExceeded }
+    let origin = previous + 1
+    review.rev = "${origin + rev}"
+    for proposal in mut review.proposals {
+        for i in 0..proposal.ops.len() {
+            let op = proposal.ops[i].clone()
+            let range = op_range(op)
+            range.base_rev = "${origin + unsigned(range.base_rev)?}"
+            proposal.ops[i] = match move op {
+                .Replace { text, .. } => .Replace { range, text }
+                .Split { right_id, .. } => .Split { range, right_id }
+                .Join { right_id, .. } => .Join { range, right_id }
+                .AddAnchor { thread_id, text, .. } => .AddAnchor { range, thread_id, text }
+                .RemoveAnchor { thread_id, .. } => .RemoveAnchor { range, thread_id }
+            }
+        }
+    }
+    review
+}
+
+priv fn resolve_proposal(mut nodes: Vec<Node<Part>>, mut review: Review, actor: str, id: str, status: Decision)
+    fails { Refusal } {
+    check_key(actor)?
+    if review.reviewer is .Some(owner) && owner != actor { fail .ProposalRequired }
+    let i = proposal_index(review, id)
+    if i == review.proposals.len() || !(review.proposals[i].status is .Pending) { fail .InvalidRequest }
+    if status is .Accepted {
+        let p = review.proposals[i].clone()
+        execute_ops(mut nodes, mut review, p.actor, p.ops)?
+    }
+    review.proposals[i].status = status
+    review.proposals[i].resolved_by = .Some(actor.clone())
+}
+
+priv fn review_edit(mut nodes: Vec<Node<Part>>, mut review: Review, edit: Edit) fails { Refusal } {
+    match edit {
+        .RequireProposals { actor } => {
+            check_key(actor)?
+            if review.reviewer.is_some() { fail .ProposalRequired }
+            review.reviewer = .Some(actor.clone())
+        }
+        .Propose { actor, proposal_id, ops } => {
+            check_key(actor)?
+            check_key(proposal_id)?
+            if proposal_index(review, proposal_id) != review.proposals.len() { fail .InvalidRequest }
+            let candidate = nodes.clone()
+            let trial = review.clone()
+            execute_ops(mut candidate, mut trial, actor, ops)?
+            review.proposals.push(Proposal { actor: actor.clone(), proposal_id: proposal_id.clone(), ops: ops.clone() })
+        }
+        .AcceptProposal { actor, proposal_id } => resolve_proposal(mut nodes, mut review, actor, proposal_id, .Accepted)?
+        .RejectProposal { actor, proposal_id } => resolve_proposal(mut nodes, mut review, actor, proposal_id, .Rejected)?
+        .Direct { actor, ops } => {
+            if review.reviewer.is_some() { fail .ProposalRequired }
+            check_key(actor)?
+            execute_ops(mut nodes, mut review, actor, ops)?
+        }
+        _ => fail .InvalidRequest
+    }
+}

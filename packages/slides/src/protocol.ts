@@ -1,7 +1,7 @@
 import { EngineError } from "@mayotray/host";
 import type {
-  Bounds, Content, Deck, Element, Explanation, Finding, Layout, Master, MutationDiff, Paint, Placeholder, Run, Scalar,
-  Series, Slide, SlidesChange, SlidesSelectorKey, Slot, Snapshot, Token,
+  Bounds, Content, Deck, Edit, Element, Explanation, Finding, Flow, Layout, LayoutOverflow, LayoutSlot, Master,
+  MutationDiff, Paint, Placeholder, Run, Scalar, Series, Slide, SlidesChange, SlidesSelectorKey, Slot, SlotChange, Snapshot, Token,
 } from "./types.js";
 
 export const kitId = "mayotray.slides";
@@ -18,9 +18,13 @@ export function fields(value: unknown, ...keys: string[]): value is Record<strin
 
 type Guard<T> = (value: unknown) => value is T;
 
-function shape<T>(guards: { [K in keyof T]: Guard<T[K]> }): Guard<T> {
+function shape<T>(guards: { [K in keyof T]-?: Guard<T[K]> }, optional: (keyof T)[] = []): Guard<T> {
   const keys = Object.keys(guards) as (keyof T & string)[];
-  return (value): value is T => fields(value, ...keys) && keys.every(key => guards[key](value[key]));
+  return (value): value is T => {
+    const present = optional.length === 0 ? keys :
+      keys.filter(key => !optional.includes(key) || (value != null && Object.hasOwn(value, key)));
+    return fields(value, ...present) && present.every(key => guards[key](value[key]));
+  };
 }
 
 function array<T>(item: Guard<T>): Guard<T[]> {
@@ -60,6 +64,12 @@ function scalar(value: unknown): value is Scalar {
 }
 
 const bounds = shape<Bounds>({ x: integer, y: integer, width: integer, height: integer });
+const flow = shape<Flow>({ bounds, columns: integer, gapEmu: integer });
+const layoutSlot = shape<LayoutSlot>({ id, column: integer, minHeightEmu: integer });
+const slotChange = shape<SlotChange>({ slideId: id, slotId: id, authored: bool, before: bounds, after: bounds }, ["before", "after"]);
+export const overflow = shape<LayoutOverflow>({
+  slideId: id, slotId: id, axis: oneOf("width", "height"), neededEmu: integer, availableEmu: integer, deficitEmu: integer,
+});
 const token = shape<Token>({ key: id, kind: oneOf("color", "font", "size"), value: text });
 const master = shape<Master>({ id, name: text, background: text });
 const placeholder = shape<Placeholder>({ id, bounds });
@@ -83,11 +93,11 @@ function content(value: unknown): value is Content {
     Object.hasOwn(contents, value.kind) && contents[value.kind as Content["kind"]](value);
 }
 
-export const element = shape<Element>({ id, bounds, content, allowOverlap: bool, background: bool, placeholder: text });
-const slideFields = { id, background: text, hidden: bool, layoutId: text, notes: text };
-const slide = shape<Slide>({ ...slideFields, elements: array(element) });
+export const element = shape<Element>({ id, bounds, content, allowOverlap: bool, background: bool, placeholder: text, slot: layoutSlot }, ["slot"]);
+const slideFields = { id, background: text, flow, hidden: bool, layoutId: text, notes: text };
+const slide = shape<Slide>({ ...slideFields, elements: array(element) }, ["flow"]);
 export type SlideRow = Omit<Slide, "elements"> & { position: number; elementIds: string[] };
-export const slideRow = shape<SlideRow>({ ...slideFields, position: integer, elementIds: array(id) });
+export const slideRow = shape<SlideRow>({ ...slideFields, position: integer, elementIds: array(id) }, ["flow"]);
 export const slot = shape<Slot>({
   slotKey: id,
   sourceDoc: text,
@@ -97,6 +107,12 @@ export const slot = shape<Slot>({
 const header = { engine: oneOf(engineId), schema: oneOf(1), tx };
 export const metadata = shape<Pick<Snapshot, "engine" | "schema" | "tx">>(header);
 export const snapshot = shape<Snapshot>({ ...header, deck, slides: array(slide), slots: array(slot) });
+export const inverseEdits = array((value: unknown): value is Edit =>
+  fields(value, "op", "slideId", "slotId", "content") && value.op === "setSlot" &&
+    id(value.slideId) && id(value.slotId) && content(value.content) ||
+  fields(value, "op", "deck", "slides") && value.op === "setDeck" && deck(value.deck) && array(slide)(value.slides) ||
+  fields(value, "op", "slot") && value.op === "bind" && slot(value.slot) ||
+  fields(value, "op", "slotKey") && value.op === "unbind" && id(value.slotKey));
 
 function selector(value: unknown): value is SlidesSelectorKey {
   return text(value) && (value === "deck" || /^(theme|master|layout|slide|element|slot)\/[A-Za-z0-9._:-]{1,96}$/.test(value));
@@ -104,8 +120,8 @@ function selector(value: unknown): value is SlidesSelectorKey {
 const change = shape<SlidesChange>({ element: shape({ named: shape({ namespace: oneOf(kitId), key: selector }) }) });
 export const mutationDiff = shape<MutationDiff>({
   v: oneOf(1), baseTx: tx, tx, slides: array(id), elements: array(id),
-  changedInputs: array(change), recomputedDependents: array(change),
-});
+  changedInputs: array(change), recomputedDependents: array(change), slotChanges: array(slotChange),
+}, ["slotChanges"]);
 export const findings = array(shape<Finding>({ code: text, detail: text, location: text }));
 export const explanation = shape<Explanation>({ target: selector, selectors: array(selector) });
 export const strings = array(text);

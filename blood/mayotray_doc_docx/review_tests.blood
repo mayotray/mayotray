@@ -1,0 +1,116 @@
+namespace mayotray.doc.docx
+
+priv fn reviewed(move review: mayotray.doc.Review) -> mayotray.doc.Snapshot {
+    let state = mayotray.doc.init()
+    state.doc_root.theme = [mayotray.doc.Token { key: "docx.run.left.0.0", value: "bold" }]
+    state.doc_nodes = [mayotray.doc.Node {
+        id: "section", kind: .Section, title: "", blocks: [
+            mayotray.doc.Block { id: "left", kind: .Paragraph, rows: [[.Literal { text: "A😀" }, .Literal { text: "BC" }]] },
+            mayotray.doc.Block { id: "middle", kind: .Paragraph, rows: [[.Literal { text: "Two" }]] },
+            mayotray.doc.Block { id: "right", kind: .Paragraph, rows: [[.Literal { text: "Three" }]] }
+        ]
+    }]
+    state.doc_review = .Some(review)
+    state
+}
+
+priv fn selection(block: str, start: u32, end: u32, base: str = "0") -> mayotray.doc.RangeHandle {
+    mayotray.doc.RangeHandle { block_id: block.clone(), start, end, affinity: .After, base_rev: base.clone() }
+}
+
+test "pending DOCX replacement resolves UTF-16 boundaries across styled runs and retains exact native review" {
+    let state = reviewed(mayotray.doc.Review { rev: "0", proposals: [
+        mayotray.doc.Proposal { proposal_id: "p", actor: "A & \"B\"", ops: [
+            .Replace { range: selection("left", 1, 4), text: "<new>" }
+        ] }
+    ] })
+    let changed = mayotray.doc.apply(state, 0, [.Direct { actor: "editor", ops: [
+        .Replace { range: selection("left", 0, 0), text: "+" }
+    ] }])?.state
+    let result = export_docx(changed)?
+    assert result.losses.is_empty() && result.bytes == export_docx(changed)?.bytes
+    assert import_docx(result.bytes)?.snapshot == changed
+    let parts = open_parts(result.bytes)?
+    let body = std.text.from_utf8(parts.get("word/document.xml")?)?
+    assert !parts.contains("word/comments.xml")
+    assert body.contains(">+A</w:t>") && body.contains(">C</w:t>")
+    assert body.contains("<w:del w:id=\"0\" w:author=\"A &amp; &quot;B&quot;\">")
+    assert body.contains("<w:b/></w:rPr><w:delText xml:space=\"preserve\">😀</w:delText>")
+    assert body.contains(">B</w:delText></w:r></w:del><w:ins w:id=\"1\"") && body.contains(">&lt;new&gt;</w:t>")
+    for accept in [true, false] {
+        let edit: mayotray.doc.Edit = if accept { .AcceptProposal { actor: "editor", proposal_id: "p" } }
+            else { .RejectProposal { actor: "editor", proposal_id: "p" } }
+        let resolved = mayotray.doc.apply(changed, 1, [edit])?.state
+        let bytes = export_docx(resolved)?.bytes
+        assert import_docx(bytes)?.snapshot == resolved
+        let plain = std.text.from_utf8(open_parts(bytes)?.get("word/document.xml")?)?
+        assert !plain.contains("<w:ins") && !plain.contains("<w:del")
+        assert plain.contains("&lt;new&gt;") == accept && plain.contains("😀") != accept
+    }
+}
+
+test "split and join use paragraph marks and point comments retain author and tracked reference runs" {
+    let state = reviewed(mayotray.doc.Review {
+        rev: "0",
+        anchors: [mayotray.doc.Anchor { actor: "first", affinity: .Before, block_id: "right", comment_id: "old", offset: 1, text: "Old & original" }],
+        proposals: [mayotray.doc.Proposal { proposal_id: "structure", actor: "second", ops: [
+            .Split { range: selection("left", 3, 3), right_id: "split" },
+            .Join { range: selection("middle", 3, 3), right_id: "right" },
+            .AddAnchor { range: selection("left", 3, 3), thread_id: "new", text: "New <note>" },
+            .RemoveAnchor { range: selection("right", 1, 1), thread_id: "old" }
+        ] }]
+    })
+    let bytes = export_docx(state)?.bytes
+    assert import_docx(bytes)?.snapshot == state
+    let parts = open_parts(bytes)?
+    let body = std.text.from_utf8(parts.get("word/document.xml")?)?
+    assert body.contains("<w:rPr><w:ins w:id=\"0\" w:author=\"second\"/></w:rPr></w:pPr>")
+    assert body.contains("<w:rPr><w:del w:id=\"2\" w:author=\"second\"/></w:rPr></w:pPr>")
+    assert body.contains("<w:commentReference w:id=\"0\"/></w:r></w:ins><w:r><w:t xml:space=\"preserve\">BC")
+    assert body.contains("<w:commentReference w:id=\"1\"/></w:r></w:del>")
+    assert std.text.from_utf8(parts.get("[Content_Types].xml")?)?.contains("wordprocessingml.comments+xml")
+    assert std.text.from_utf8(parts.get("word/_rels/document.xml.rels")?)?.contains("Target=\"comments.xml\"")
+    let comments = std.text.from_utf8(parts.get("word/comments.xml")?)?
+    assert comments.contains("w:author=\"first\"") && comments.contains("Old &amp; original") && comments.contains("New &lt;note&gt;")
+    let edited = zip.Archive.new()
+    for path in parts.keys_view() {
+        let content = std.text.from_utf8(parts.get(path)?)?
+        edited.put(path, content.replace("Old &amp; original", "Changed"), .Stored)?
+    }
+    assert (try import_docx(edited.to_bytes())) is .Err(.Unsupported)
+    let fallback = import_docx(edited.to_bytes(), true)?
+    assert fallback.snapshot.doc_review.is_none() && !fallback.losses.is_empty()
+    assert fallback.losses[fallback.losses.len() - 1].code == "StaleSnapshot"
+    let accepted = mayotray.doc.apply(state, 0, [.AcceptProposal { actor: "editor", proposal_id: "structure" }])?.state
+    let clean = open_parts(export_docx(accepted)?.bytes)?
+    let final_body = std.text.from_utf8(clean.get("word/document.xml")?)?
+    assert !final_body.contains("<w:ins") && !final_body.contains("<w:del") && final_body.contains("<w:commentReference")
+    assert !std.text.from_utf8(clean.get("word/comments.xml")?)?.contains("Old &amp; original")
+}
+
+test "unsupported, stale and overlapping proposals require explicit partial mode and never emit half a proposal" {
+    let state = reviewed(mayotray.doc.Review { rev: "1", proposals: [
+        mayotray.doc.Proposal { actor: "writer", proposal_id: "one", ops: [
+            .Replace { range: selection("left", 1, 4, "1"), text: "first" }
+        ] },
+        mayotray.doc.Proposal { actor: "writer", proposal_id: "two", ops: [
+            .Replace { range: selection("right", 0, 0, "1"), text: "orphan" },
+            .Replace { range: selection("left", 3, 5, "1"), text: "overlap" }
+        ] },
+        mayotray.doc.Proposal { actor: "writer", proposal_id: "three", ops: [
+            .Replace { range: selection("middle", 0, 1), text: "stale" }
+        ] },
+        mayotray.doc.Proposal { actor: "writer", proposal_id: "four", ops: [
+            .Join { range: selection("left", 5, 5, "1"), right_id: "right" }
+        ] }
+    ] })
+    assert dispatch("{\"op\":\"export\",\"snapshot\":${std.json.encode(state)},\"v\":1}").contains("\"code\":\"Unsupported\"")
+    let result = export_docx(state, true)?
+    assert result.losses.len() == 3 && result.losses[0].code == "Revisions"
+    assert result.losses[0].location == "two" && result.losses[1].location == "three" && result.losses[2].location == "four"
+    let body = std.text.from_utf8(open_parts(result.bytes)?.get("word/document.xml")?)?
+    assert body.contains("first") && !body.contains("orphan") && !body.contains("overlap") && !body.contains("stale")
+    assert (try import_docx(result.bytes)) is .Err(.Unsupported)
+    let restored = import_docx(result.bytes, true)?
+    assert restored.snapshot == state && restored.losses == result.losses
+}

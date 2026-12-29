@@ -36,6 +36,61 @@ In a browser or worker, use the same root import. Serve `@mayotray/doc/wasm/mayo
 
 Use `createDurableDoc({ wasm, store })` to keep one Brain history per document. `store` supplies `doc`, `actor`, `brain`, `storage`, `authorize`, and `sampleContext`; give `build` an identity that matches your deployed artifact. `create({ requestId })` initializes an empty document. `apply({ requestId, baseTx, edits })` commits one candidate; `snapshot({ at })`, `renderMarkdown({ at })`, and `renderResolvedAst({ at })` read a retained transaction (or the current head if `at` is omitted). Use `diffRevisions({ before, after })` with two transaction IDs from the same history, or pass two snapshots to the stateless client. Use a pinned transaction when rendering both Markdown and AST so the reads cannot straddle a publication.
 
+## Review a change without publishing it
+
+Use the `note` paragraph above. `doc.range` captures a half-open UTF-16
+range in a stable block, not a search string. Validation happens inside
+the mutation. The reviewer can accept the group or reject it in one step:
+
+```ts
+const { state: locked } = doc.requireProposals({ state, ctx, baseTx: state.tx, actor: "editor" });
+const range = doc.range({ state: locked, blockId: "note", start: 0, end: 7 });
+const { state: pending } = doc.propose({
+  state: locked, ctx, baseTx: locked.tx, actor: "writer", proposalId: "p1",
+  ops: [
+    { op: "replace", range, text: "Final" },
+    { op: "addAnchor", range: { ...range, start: 14, end: 14 }, threadId: "c1", text: "Check dates" },
+  ],
+});
+const decision = { state: pending, ctx, baseTx: pending.tx, actor: "editor", proposalId: "p1" };
+const accepted = doc.acceptProposal(decision).state;
+const rejected = doc.rejectProposal(decision).state;
+console.log(doc.renderMarkdown({ state: accepted }));
+console.log(doc.renderMarkdown({ state: rejected }));
+```
+
+Only `accepted` says “Final review”. Pending and rejected states still
+publish “Pending review”. The optional `doc_review` relation stores proposal
+groups, decisions, active point comments and offset history. A proposal-only
+change invalidates the `review` selector, not the published blocks. Replacing
+text can also be expressed as a deletion (`text: ""`) followed by an
+insertion at its start. `direct` takes `actor` and `ops` without a proposal ID.
+All these verbs are also `apply` edits, including for durable clients.
+
+- Use `baseTx` for optimistic concurrency and `range.baseRev` for the
+  accepted content version (`doc_review.rev`, initially the snapshot `tx`).
+  Physical operations advance the latter; proposing and rejecting do not.
+  Keep handles on the same document lineage. Use `doc.remap({ state, range })`
+  to inspect a handle before submitting it. A disjoint edit shifts a
+  handle; a changed target or unknown version gives `RangeConflict` with
+  `details.blockId`, never a match elsewhere. A point with `affinity: "before"`
+  stays before a concurrent insertion; `"after"` is the default.
+- `replace` addresses concatenated literal runs in paragraphs, headings
+  and callouts. Offsets cannot bisect a surrogate pair. `split` at a point
+  creates a paragraph with the supplied `rightId`; `join` at the left
+  paragraph's end requires that exact next paragraph in the same section.
+  `addAnchor` and `removeAnchor` address a point and `threadId` (the
+  resulting anchor's `commentId`); neither inserts a text character.
+- Set the template before tracking. `requireProposals` locks the document
+  to that reviewer for decisions and refuses direct edits, slot changes,
+  policy replacement and historical transitions with `ProposalRequired`.
+  The host must authenticate actors and authorize enabling review. Durable
+  writes verify the edit actor against `store.actor`. A caller controlling
+  a stateless snapshot is **not** constrained by an authorization service.
+- A group has 1–64 operations. A snapshot supports 256 proposals, 256
+  active anchors, 1,024 stored proposal operations and 1,024 history
+  steps. Limits refuse rather than silently discarding history.
+
 ## Worked Edge-Case Examples
 
 ### Ten investor decks, one brand token and one live revenue figure
@@ -151,7 +206,7 @@ exports `docxWasmUrl` for package-relative asset loaders. Neither the Doc root
 nor the browser codec reads files or makes network requests.
 
 Strict mode refuses unsupported conversions with `DocxError` (`Unsupported`).
-For example, comments require `codec.import(bytes, { partial: true })` and an
+For example, foreign comments require `codec.import(bytes, { partial: true })` and an
 `asset_ref` requires `codec.export(state, { partial: true })`, which writes the
 identifier as inert text rather than fetching the asset. Review every
 `{ code, location, detail }` loss before accepting the result. Partial mode
@@ -171,6 +226,12 @@ title, `Heading1` starts a section, deeper headings become `heading` blocks
 and `Quote` becomes a `callout`. Table cells import as plain text. Do not rely
 on preserving page layout, templates, fonts, package metadata, table styling,
 or automatic numbering policies and counters.
+
+Pending review exports use tracked insertions, deletions, paragraph marks
+and comment references. Resolved proposals leave no tracked markup. Stale
+or overlapping proposals require partial export: a `Revisions` loss names
+the whole group omitted from the body. Native metadata still includes the
+review record, including rejected proposals; this is **not redaction**.
 
 Exports include `word/mayotray.json` so an unchanged file can restore the
 native snapshot. Import checks that re-exporting the snapshot reproduces

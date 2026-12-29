@@ -1,0 +1,74 @@
+namespace mayotray.doc
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Affinity { Before, After }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct RangeHandle {
+    pub affinity: Affinity
+    pub base_rev: str
+    pub block_id: str
+    pub end: u32
+    pub start: u32
+}
+
+@derive(Eq, std.Json)
+@std.Json(tag: "op", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
+pub enum RevisionOp {
+    Replace { range: RangeHandle, text: str }
+    Join { range: RangeHandle, right_id: str }
+    Split { range: RangeHandle, right_id: str }
+    AddAnchor { range: RangeHandle, text: str, thread_id: str }
+    RemoveAnchor { range: RangeHandle, thread_id: str }
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Decision { Pending, Accepted, Rejected }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct Proposal {
+    pub actor: str
+    pub ops: Vec<RevisionOp>
+    pub proposal_id: str
+    @std.Json(omit_empty) pub resolved_by: Option<str> = .None
+    pub status: Decision = .Pending
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct Anchor {
+    pub actor: str
+    pub affinity: Affinity
+    pub block_id: str
+    pub comment_id: str
+    pub offset: u32
+    pub text: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct Review {
+    pub anchors: Vec<Anchor> = []
+    pub history: Vec<Step> = []
+    pub proposals: Vec<Proposal> = []
+    pub rev: str
+    @std.Json(omit_empty) pub reviewer: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct Step {
+    pub actor: str
+    @std.Json(omit_empty) pub added_anchor: Option<str> = .None
+    pub block_id: str
+    pub end: u32
+    pub inserted: u32
+    @std.Json(omit_empty) pub joined: Option<str> = .None
+    @std.Json(omit_empty) pub removed_anchor: Option<str> = .None
+    @std.Json(omit_empty) pub split: Option<str> = .None
+    pub start: u32
+}

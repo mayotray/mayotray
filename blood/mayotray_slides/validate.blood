@@ -170,7 +170,10 @@ priv fn validate_draft(state: Snapshot) -> u64 fails { Refusal } {
         for e in slide.elements {
             check_id(e.id)?
             if !e.placeholder.is_empty() { check_id(e.placeholder)? }
-            check_bounds(e.bounds)?
+            if e.bounds == UNPLACED {
+                if e.slot.is_none() { fail .InvalidRequest }
+            } else { check_bounds(e.bounds)? }
+            if e.slot.is_some() && slide.flow.is_none() { fail .InvalidRequest }
             check_content(e.content)?
         }
     }
@@ -182,7 +185,7 @@ priv fn validate_draft(state: Snapshot) -> u64 fails { Refusal } {
     unsigned(state.tx)?
 }
 
-pub fn validate(state: Snapshot) -> u64 fails { Refusal } {
+priv fn validate_structure(state: Snapshot) -> u64 fails { Refusal } {
     let tx = validate_draft(state)?
     let ids: Set<str> = Set.new()
     for token in state.deck.theme {
@@ -207,6 +210,19 @@ pub fn validate(state: Snapshot) -> u64 fails { Refusal } {
     for slot in state.slots {
         if !(std.text.cmp(previous, slot.slot_key) is .Less) { fail .InvalidRequest }
         previous = slot.slot_key.clone()
+    }
+    tx
+}
+
+pub fn validate(state: Snapshot) -> u64 fails { Refusal } {
+    let tx = validate_structure(state)?
+    let bytes: u64 = 0
+    for slide in state.slides {
+        if slide.flow is .Some(flow) {
+            for placement in solve(state, slide, flow, mut bytes)? {
+                if slide.elements[placement.index].bounds != placement.bounds { fail .InvalidRequest }
+            }
+        }
     }
     tx
 }

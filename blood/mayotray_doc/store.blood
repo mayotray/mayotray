@@ -97,12 +97,17 @@ pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Mutation fails 
     let before = render_resolved_ast(state)?
     let next = state.clone()
     next.tx = next_tx(state, base_tx)?
+    let review = next.doc_review.clone().unwrap_or(Review { rev: state.tx.clone() })
+    let tracking = state.doc_review.is_some()
     let template = false
     let touched: Set<str> = Set.new()
     for edit in edits {
+        if review.reviewer.is_some() && edit is .SetTemplate { .. } | .Bind { .. } | .Unbind { .. } {
+            fail .ProposalRequired
+        }
         match edit {
             .SetTemplate { root, nodes } => {
-                if template { fail .InvalidRequest }
+                if template || tracking { fail .InvalidRequest }
                 template = true
                 next.doc_root = root.clone()
                 next.doc_root.theme.sort_by { a, b => std.text.cmp(a.key, b.key) }
@@ -118,15 +123,29 @@ pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Mutation fails 
                 if i >= next.doc_slots.len() || next.doc_slots[i].slot_key != slot_key { fail .InvalidRequest }
                 let _ = next.doc_slots.remove(i) catch { _ => fail .InvalidRequest }
             }
+            _ => {
+                if template {
+                    if !(edit is .RequireProposals { .. }) { fail .InvalidRequest }
+                    review.rev = next.tx.clone()
+                }
+                tracking = true
+                review_edit(mut next.doc_nodes, mut review, edit)?
+            }
         }
     }
+    if tracking { next.doc_review = .Some(review) }
     let after = render_resolved_ast(next)?
     Mutation { diff: compare(state, next, before, after), state: next }
 }
 
 pub fn transition(state: Snapshot, base_tx: u64, target: Snapshot) -> Mutation fails { Refusal } {
+    if state.doc_review is .Some(review) && review.reviewer.is_some() { fail .ProposalRequired }
     let _ = validate(target)?
     let next = target.clone()
     next.tx = next_tx(state, base_tx)?
+    if state.doc_review.is_some() || target.doc_review.is_some() {
+        let latest = if state.doc_review is .Some(review) { unsigned(review.rev)? } else { base_tx }
+        next.doc_review = .Some(restored_review(target, std.num.max(latest, base_tx))?)
+    }
     Mutation { diff: diff_revisions(state, next)?, state: next }
 }
