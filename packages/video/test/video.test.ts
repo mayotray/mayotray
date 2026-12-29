@@ -211,3 +211,13 @@ it("prepares a detached curve only after validating the entire snapshot", () => 
   for (const at of [-1, 1001]) expect(() => sample(at)).toThrowError(expect.objectContaining({ code: "InvalidCurve" }));
   expect(() => sample(1.5)).toThrowError(expect.objectContaining({ code: "InvalidRequest" }));
 });
+
+it("refuses noncanonical render plans with a typed error instead of a raw TypeError", async () => {
+  const cyclic: Record<string, unknown> = {};
+  cyclic.self = cyclic;
+  for (const value of [{ bad: 1n }, undefined, cyclic, { text: "\ud800" }, new Date(0), { at: NaN }, {}]) {
+    const error = await renderCacheKey(value as never).catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(VideoError);
+    expect(error).toMatchObject({ code: "InvalidRequest" });
+  }
+});
