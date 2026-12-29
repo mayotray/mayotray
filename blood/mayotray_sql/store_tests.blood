@@ -1,0 +1,158 @@
+namespace mayotray.sql
+
+priv fn store_row(id: str, n: str) -> Row {
+    Row { id: id.clone(), values: [.I64Decimal { value: n.clone() }] }
+}
+
+priv fn store_table(name: str, move rows: Vec<Row>) -> Table {
+    Table { columns: [Column { name: "n", r#type: "i64" }], name: name.clone(), rows }
+}
+
+priv fn store_fixture() -> Snapshot fails { Refusal } {
+    apply(init(), 0, [
+        .PutTable { table: store_table("stock", [store_row("b", "2"), store_row("a/1", "1")]) },
+        .PutTable { table: store_table("other", []) },
+        .SaveView { name: "downstream", sql: "SELECT n FROM upstream" },
+        .SaveView { name: "unrelated", sql: "SELECT n FROM other" },
+        .SaveView { name: "upstream", sql: "SELECT n FROM stock" }
+    ])?.state
+}
+
+priv fn store_keys(changes: Vec<Change>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for change in changes {
+        keys.push(change.element.named.key.clone())
+    }
+    keys
+}
+
+test "topological view refresh is transitive and limited to the affected branch" {
+    let state = store_fixture()?
+    assert validate(state)? == 1
+    assert state.sql_tables[0].name == "other"
+    assert state.sql_tables[1].rows[0].id == "a/1"
+    assert state.sql_views[0].name == "downstream"
+    assert state.sql_views[0].dependencies == ["upstream"]
+    assert state.sql_views[0].rows == [store_row("", "1").values, store_row("", "2").values]
+    let mutation = apply(state, 1, [
+        .Delete { table: "stock", id: "a/1" },
+        .Upsert { table: "stock", row: store_row("b", "9") },
+        .Upsert { table: "stock", row: store_row("temp", "3") },
+        .Delete { table: "stock", id: "temp" }
+    ])?
+    assert mutation.diff.base_tx == "1" && mutation.diff.tx == "2"
+    assert store_keys(mutation.diff.changed_inputs) == ["row/stock/a/1", "row/stock/b", "table/stock"]
+    assert store_keys(mutation.diff.recomputed_dependents) == ["view/downstream", "view/upstream"]
+    assert mutation.state.sql_views[0].rows == [store_row("", "9").values]
+    assert mutation.state.sql_views[1] == state.sql_views[1]
+    assert state.sql_views[0].rows.len() == 2
+    let restored = transition(mutation.state, 2, fork(state)?)?
+    assert restored.state.tx == "3" && restored.state.sql_views == state.sql_views
+    assert store_keys(restored.diff.recomputed_dependents) == ["view/downstream", "view/upstream"]
+}
+
+test "net edits to view definitions drive invalidation and no-op batches preserve cached rows" {
+    let state = store_fixture()?
+    let same = apply(state, 1, [
+        .SaveView { name: "upstream", sql: "SELECT n FROM other" },
+        .SaveView { name: "upstream", sql: "SELECT n FROM stock" },
+        .Upsert { table: "stock", row: store_row("b", "2") }
+    ])?
+    assert same.diff.changed_inputs.is_empty() && same.diff.recomputed_dependents.is_empty()
+    assert same.state.sql_views == state.sql_views
+    let changed = apply(state, 1, [.SaveView { name: "upstream", sql: "SELECT n FROM other" }])?
+    assert store_keys(changed.diff.changed_inputs) == ["view/upstream"]
+    assert store_keys(changed.diff.recomputed_dependents) == ["view/downstream"]
+    assert changed.state.sql_views[0].rows.is_empty()
+    let dropped = apply(state, 1, [.Drop { name: "stock" }, .Drop { name: "upstream" }, .Drop { name: "downstream" }])?
+    assert dropped.state.sql_views.len() == 1
+    assert store_keys(dropped.diff.changed_inputs) == ["row/stock/a/1", "row/stock/b", "table/stock", "view/downstream", "view/upstream"]
+}
+
+test "invalid dependencies and namespace collisions fail without committing" {
+    let state = store_fixture()?
+    let cycle = try { apply(state, 1, [.SaveView { name: "upstream", sql: "SELECT n FROM downstream" }])? }
+    assert cycle is .Err(.DependencyCycle)
+    let looped = try { apply(state, 1, [.SaveView { name: "looped", sql: "SELECT n FROM looped" }])? }
+    assert looped is .Err(.DependencyCycle)
+    assert (try { apply(state, 1, [.Drop { name: "stock" }])? }) is .Err(.InvalidQuery)
+    assert (try { apply(state, 1, [.SaveView { name: "stock", sql: "SELECT n FROM other" }])? }).is_err()
+    assert (try { apply(state, 1, [.PutTable { table: store_table("upstream", []) }])? }).is_err()
+    assert state == store_fixture()?
+}
+
+test "restoration and read paths distrust supplied view dependencies, columns, and rows" {
+    let state = store_fixture()?
+    let tampered = state.clone()
+    tampered.sql_views[0].dependencies = ["other"]
+    assert (try { validate(tampered)? }).is_err()
+    tampered = state.clone()
+    tampered.sql_views[0].columns = ["x"]
+    assert (try { transition(state, 1, tampered)? }).is_err()
+    tampered = state.clone()
+    tampered.sql_views[2].rows[0] = []
+    assert (try { query(tampered, "SELECT n FROM stock")? }).is_err()
+    assert (try { explain(tampered, "SELECT n FROM stock")? }).is_err()
+    assert (try { fork(tampered)? }).is_err()
+    assert (try { apply(tampered, 1, [])? }).is_err()
+}
+
+test "base table definitions, IDs, types, shape and canonical order are checked" {
+    let state = apply(init(), 0, [.PutTable { table: store_table("_a1", [store_row("r", "1")]) }])?.state
+    for name in ["", "Capital", "1abc", "qé", "a.b"] {
+        assert (try { apply(state, 1, [.PutTable { table: store_table(name, []) }])? }).is_err()
+    }
+    let bad = store_table("_a1", [])
+    bad.columns.push(Column { name: "n", r#type: "any" })
+    assert (try { apply(state, 1, [.PutTable { table: bad.clone() }])? }).is_err()
+    let duplicate = store_table("bad", [store_row("a", "1"), store_row("a", "2")])
+    assert (try { apply(state, 1, [.PutTable { table: duplicate.clone() }])? }).is_err()
+    for row in [Row { id: "r", values: [] }, Row { id: "r", values: [.Text { value: "1" }] },
+        store_row("r", "01"), store_row("", "2"), store_row("bad\nid", "3")] {
+        assert (try { apply(state, 1, [.Upsert { table: "_a1", row: row.clone() }])? }).is_err()
+    }
+    let unsorted = state.clone()
+    unsorted.sql_tables[0].rows.push(store_row("a", "1"))
+    assert (try { validate(unsorted)? }).is_err()
+    let large = store_table("items", Vec.filled(STORE_ROWS + 1, store_row("a", "1")))
+    assert (try { apply(state, 1, [.PutTable { table: large.clone() }])? }) is .Err(.LimitExceeded)
+}
+
+test "typed rows preserve lossless tags and storage accounting matches canonical JSON" {
+    let table = Table {
+        name: "typed",
+        columns: [
+            Column { name: "a", r#type: "bool" }, Column { name: "b", r#type: "text" },
+            Column { name: "c", r#type: "f64" }, Column { name: "d", r#type: "decimal" },
+            Column { name: "e", r#type: "any" }, Column { name: "f", r#type: "i64" }
+        ],
+        rows: [Row { id: "first", values: [
+            .Bool { value: true }, .Text { value: "a\nb" }, .FloatBits { value: "3ff0000000000000" },
+            .Decimal { value: "1.25" }, .ErrorCode { value: "#N/A" }, .Blank
+        ] }]
+    }
+    let state = apply(store_fixture()?, 1, [.PutTable { table: table.clone() }])?.state
+    assert validate(state)? == 2 && state.sql_tables[2] == table
+    let storage = table_storage(state)?
+    for saved in state.sql_views { count_view(mut storage, saved)? }
+    assert storage.bytes == std.json.encode(state).len()
+    assert storage.cells == 12
+}
+
+test "SQL wire round-trips materialized rows and refuses stale or malformed requests" {
+    let state = store_fixture()?
+    let snapshot = std.json.encode(state)
+    let prefix = r#"{"v":1,"op":"query","sql":"SELECT n FROM downstream","state":"#
+    let end = "}"
+    let expected = query(state, "SELECT n FROM downstream")?
+    assert dispatch("$prefix$snapshot$end") == reply(expected)
+    let conflict = r#"{"v":1,"op":"apply","baseTx":"0","ctx":{"clockMs":"0","seed":"0","timeZone":"UTC","tzVersion":"2026e"},"edits":[],"state":"#
+    assert dispatch("$conflict$snapshot$end") == r#"{"code":"Conflict","details":{"headTx":"1"},"ok":false,"v":1}"#
+    assert dispatch(r#"{"op":"info","v":1,"\u0076":1}"#) == refusal("InvalidRequest")
+    assert dispatch(r#"{"op":"info","v":1,"extra":true}"#) == refusal("InvalidRequest")
+    assert dispatch(r#"{"op":"info","v":2}"#) == refusal("UnsupportedVersion")
+    assert dispatch(r#"{"op":"init","v":1,"ctx":{"clockMs":"-0","seed":"0","timeZone":"UTC","tzVersion":"2026e"}}"#) == refusal("InvalidContext")
+    let exhausted = init()
+    exhausted.tx = "${std.u64.MAX}"
+    assert (try { apply(exhausted, std.u64.MAX, [])? }) is .Err(.LimitExceeded)
+}

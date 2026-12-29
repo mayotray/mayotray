@@ -87,6 +87,7 @@ Each primitive owns one domain and runs without loading another domain engine.
 | [`mayotray.pdf`](blood/mayotray_pdf) | [`@mayotray/pdf`](packages/pdf) | Stateless PDF 1.7 publication from layout blocks or native Doc, Slides, Sheet and Ledger snapshots. |
 | [`mayotray.inventory`](blood/mayotray_inventory) | [`@mayotray/inventory`](packages/inventory) | Stock reservations, lot costing, and material availability. |
 | [`mayotray.search`](blood/mayotray_search) | [`@mayotray/search`](packages/search) | Deterministic document ranking, typed facets, and highlights. |
+| [`mayotray.sql`](blood/mayotray_sql) | [`@mayotray/sql`](packages/sql) | Relational queries, window functions and materialized views over typed snapshots. |
 
 #### Opt-In Boundary Codecs
 

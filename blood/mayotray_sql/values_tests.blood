@@ -1,0 +1,141 @@
+namespace mayotray.sql
+
+test "scalar validation preserves Link values and decimal scale" {
+    let valid: Vec<Cell> = [
+        .Blank, .Text { value: "" }, .Bool { value: true }, .ErrorCode { value: "#DIV/0!" },
+        .FloatBits { value: "fff0000000000000" }, .FloatBits { value: "7ff80000000000ab" },
+        integer_cell(std.i64.MIN), integer_cell(std.i64.MAX), .Decimal { value: "0.00" },
+        .Decimal { value: "-0.0000000000000000000000000001" }
+    ]
+    for c in valid { check_cell(c)? }
+    let invalid: Vec<Cell> = [
+        .I64Decimal { value: "01" }, .I64Decimal { value: "-0" },
+        .I64Decimal { value: "9223372036854775808" }, .ErrorCode { value: " leading" },
+        .ErrorCode { value: "#ERR\n" }, .ErrorCode { value: "" },
+        .FloatBits { value: "7FF80000000000AB" }, .FloatBits { value: "0" },
+        .Decimal { value: "+1.0" }, .Decimal { value: "1e2" }, .Decimal { value: "00.1" },
+        .Decimal { value: "79228162514264337593543950336" }
+    ]
+    for c in invalid { assert (try check_cell(c)) is .Err(.InvalidRequest) }
+}
+
+test "integer math is checked at both signed limits" {
+    let min = numeric("-9223372036854775808")?
+    let max = numeric("9223372036854775807")?
+    assert min == integer_cell(std.i64.MIN)
+    assert max == integer_cell(std.i64.MAX)
+    assert (try numeric("9223372036854775808")) is .Err(.Overflow)
+    assert (try binary("+", max, integer_cell(1))) is .Err(.Overflow)
+    assert (try binary("-", min, integer_cell(1))) is .Err(.Overflow)
+    assert (try binary("*", max, integer_cell(2))) is .Err(.Overflow)
+    assert (try binary("/", min, integer_cell(-1))) is .Err(.Overflow)
+    assert binary("%", min, integer_cell(-1))? == integer_cell(0)
+    assert binary("/", integer_cell(-7), integer_cell(3))? == integer_cell(-2)
+    assert binary("%", integer_cell(-7), integer_cell(3))? == integer_cell(-1)
+    assert binary("/", max, integer_cell(0))? is .Blank
+    assert binary("%", max, integer_cell(0))? is .Blank
+}
+
+test "SQL predicates observe three-valued logic and blank identity" {
+    let yes = integer_cell(1)
+    let no = integer_cell(0)
+    assert !truth(.Blank)?
+    assert truth(.Text { value: "  +1.2e2 USD" })?
+    assert !truth(.Text { value: "NaN" })?
+    assert !truth(.Text { value: "-1e-325" })?
+    assert binary("=", .Blank, .Blank)? is .Blank
+    assert binary("is", .Blank, .Blank)? == yes
+    assert binary("is not", .Blank, no)? == yes
+    assert binary("and", no, .Blank)? == no
+    assert binary("and", .Blank, yes)? is .Blank
+    assert binary("or", .Blank, yes)? == yes
+    assert binary("or", no, .Blank)? is .Blank
+    assert binary("or", .Blank, .Blank)? is .Blank
+    assert binary("and", yes, .Bool { value: true })? == yes
+    assert binary("=", yes, .Bool { value: true })? == yes
+    assert binary("<>", yes, no)? == yes
+    assert binary("!=", no, no)? == no
+    assert binary("<", no, yes)? == yes
+    assert binary(">", yes, no)? == yes
+    assert binary(">=", no, no)? == yes
+    assert binary("<=", yes, no)? == no
+    assert binary("||", .Text { value: "r" }, yes)? == .Text { value: "r1" }
+    assert binary("||", .Text { value: "x" }, .Blank)? is .Blank
+    assert binary("||", numeric("-0.0")?, numeric("1e-5")?)? == .Text { value: "0.01.0e-05" }
+    let full: Cell = .Text { value: std.text.repeat("a", CELL_TEXT_LIMIT) }
+    assert (try binary("||", full, no)) is .Err(.LimitExceeded)
+}
+
+test "numeric ordering distinguishes adjacent exact values and binary rounding collisions" {
+    let i = numeric("9007199254740993")?
+    let f = numeric("9007199254740992.0")?
+    assert compare(i, f) is .Greater
+    assert compare(f, i) is .Less
+    assert compare(f, numeric("9007199254740992")?) is .Equal
+    assert compare(.Decimal { value: "0.1" }, numeric("0.1")?) is .Less
+    assert compare(.Decimal { value: "-0.1" }, numeric("-0.1")?) is .Greater
+    assert compare(.Decimal { value: "0.50" }, numeric("0.5")?) is .Equal
+    assert compare(.Decimal { value: "79228162514264337593543950335" }, numeric("7.922816251426434e28")?) is .Less
+    assert compare(.Blank, numeric("-2.0")?) is .Less
+    assert compare(integer_cell(std.i64.MAX), .Text { value: "-1" }) is .Less
+    assert compare(numeric("-0.0")?, integer_cell(0)) is .Equal
+    assert compare(numeric("1e-100")?, integer_cell(0)) is .Greater
+}
+
+test "decimal math refuses nonterminating division, rounding and overflows" {
+    let d: Cell = .Decimal { value: "1.25" }
+    let tiny: Cell = .Decimal { value: "0.0000000000000000000000000001" }
+    let huge: Cell = .Decimal { value: "79228162514264337593543950335" }
+    assert binary("+", d, .Decimal { value: "0.05" })? == .Decimal { value: "1.30" }
+    assert binary("-", d, integer_cell(1))? == .Decimal { value: "0.25" }
+    assert binary("*", d, integer_cell(2))? == .Decimal { value: "2.50" }
+    assert binary("/", d, integer_cell(2))? == .Decimal { value: "0.625" }
+    assert binary("%", d, integer_cell(1))? == .Decimal { value: "0.25" }
+    assert (try binary("/", d, integer_cell(3))) is .Err(.Overflow)
+    assert (try binary("*", tiny, tiny)) is .Err(.Overflow)
+    assert (try binary("-", huge, tiny)) is .Err(.Overflow)
+    assert (try binary("+", huge, integer_cell(1))) is .Err(.Overflow)
+    assert (try binary("*", d, numeric("0.5")?)) is .Err(.InvalidQuery)
+}
+
+test "real arithmetic preserves payloads only on pass-through" {
+    let nan: Cell = .FloatBits { value: "7ff80000000000ab" }
+    let inf: Cell = .FloatBits { value: "7ff0000000000000" }
+    let error: Cell = .ErrorCode { value: "#N/A" }
+    let half = numeric("5e-1")?
+    assert half == .FloatBits { value: "3fe0000000000000" }
+    assert binary("+", integer_cell(1), half)? == numeric("1.5")?
+    assert binary("%", numeric("7.5")?, integer_cell(2))? == numeric("1.0")?
+    assert binary("/", half, numeric("-0.0")?)? is .Blank
+    assert (try binary("+", nan, half)) is .Err(.InvalidQuery)
+    assert (try numeric("1e309")) is .Err(.Overflow)
+    assert (try binary("-", inf, half)) is .Err(.InvalidQuery)
+    assert (try binary("*", error, half)) is .Err(.InvalidQuery)
+    assert (try binary("||", error, half)) is .Err(.InvalidQuery)
+    assert (try binary("+", .Text { value: "5" }, half)) is .Err(.InvalidQuery)
+    assert (try binary("*", numeric("1e308")?, integer_cell(2))) is .Err(.Overflow)
+    assert aggregate("max", [nan.clone(), inf.clone()])? == nan
+    assert aggregate("min", [error.clone()])? == error
+    assert (try aggregate("sum", [nan.clone()])) is .Err(.InvalidQuery)
+}
+
+test "aggregates skip blanks, preserve exact values and compensate real totals" {
+    assert aggregate("count", [])? == integer_cell(0)
+    for name in ["avg", "min", "max", "sum"] {
+        assert aggregate(name, [])? is .Blank
+        assert aggregate(name, [.Blank])? is .Blank
+    }
+    let group: Vec<Cell> = [integer_cell(5), .Blank, integer_cell(2)]
+    assert aggregate("count", group)? == integer_cell(2)
+    assert aggregate("avg", group)? == numeric("3.5")?
+    assert aggregate("min", group)? == integer_cell(2)
+    assert aggregate("max", group)? == integer_cell(5)
+    assert aggregate("sum", group)? == integer_cell(7)
+    let money: Vec<Cell> = [.Decimal { value: "1.20" }, .Decimal { value: "1.30" }]
+    assert aggregate("sum", money)? == .Decimal { value: "2.50" }
+    assert aggregate("avg", money)? == .Decimal { value: "1.25" }
+    let reals: Vec<Cell> = [numeric("1e24")?, integer_cell(1), numeric("-1e24")?]
+    assert aggregate("sum", reals)? == numeric("1.0")?
+    assert (try aggregate("sum", [integer_cell(std.i64.MAX), integer_cell(1)])) is .Err(.Overflow)
+    assert (try aggregate("avg", [.Text { value: "12" }])) is .Err(.InvalidQuery)
+}

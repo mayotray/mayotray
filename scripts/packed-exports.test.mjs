@@ -11,7 +11,7 @@ describe("installed package exports", () => {
 
   beforeAll(() => {
     cwd = mkdtempSync(join(tmpdir(), "mayotray-packed-exports-"));
-    for (const pkg of ["host", "brain", "sheet", "table"]) {
+    for (const pkg of ["host", "brain", "sheet", "sql", "table"]) {
       execFileSync("pnpm", ["-C", join(root, "packages", pkg), "pack", "--pack-destination", cwd]);
     }
     const tarballs = readdirSync(cwd).filter(file => file.endsWith(".tgz")).map(file => `./${file}`);
@@ -25,7 +25,7 @@ describe("installed package exports", () => {
   it("resolves SDKs, Node loaders and metadata from CommonJS", () => {
     execFileSync(process.execPath, ["--input-type=commonjs", "-e", `
       const assert = require("node:assert/strict");
-      for (const [pkg, factory] of [["brain", "createBrain"], ["sheet", "createWorkbook"], ["table", "createTable"]]) {
+      for (const [pkg, factory] of [["brain", "createBrain"], ["sheet", "createWorkbook"], ["sql", "createSql"], ["table", "createTable"]]) {
         const name = "@mayotray/" + pkg;
         assert.equal(typeof require(name)[factory], "function");
         assert.ok(Object.keys(require(name + "/node")).length > 0);
@@ -44,8 +44,9 @@ describe("installed package exports", () => {
     writeFileSync(worker, `
       import brain from "@mayotray/brain/wasm/mayotray_brain.wasm";
       import calc from "@mayotray/sheet/wasm/tier0_calc.wasm";
+      import sql from "@mayotray/sql/wasm/mayotray_sql.wasm";
       import csv from "@mayotray/table/wasm/csv.wasm";
-      export const modules: WebAssembly.Module[] = [brain, calc, csv];
+      export const modules: WebAssembly.Module[] = [brain, calc, sql, csv];
     `);
     const config = join(cwd, "tsconfig.json");
     writeFileSync(config, JSON.stringify({

@@ -1,0 +1,226 @@
+namespace mayotray.sql
+
+priv const RESULT_LIMIT: u64 = 16384
+
+priv struct Relation { name: str = "", columns: Vec<str> = [], rows: Vec<Vec<Cell>> = [] }
+
+priv fn copy_rows(rows: Vec<Vec<Cell>>, mut budget: Budget) -> Vec<Vec<Cell>> fails { Refusal } {
+    for row in rows { charge(mut budget, row.len(), row_size(row))? }
+    rows.clone()
+}
+
+priv fn scan(state: Snapshot, ctes: Vec<Relation>, name: str, schema_only: bool, mut budget: Budget) -> Relation fails { Refusal } {
+    for cte in ctes {
+        if cte.name == name { return Relation { columns: cte.columns.clone(), rows: copy_rows(cte.rows, mut budget)? } }
+    }
+    for table in state.sql_tables {
+        if table.name == name {
+            let relation = Relation {}
+            for column in table.columns { relation.columns.push(column.name.clone()) }
+            if schema_only { return relation }
+            for row in table.rows {
+                charge(mut budget, row.values.len(), row_size(row.values))?
+                relation.rows.push(row.values.clone())
+            }
+            return relation
+        }
+    }
+    for materialized in state.sql_views {
+        if materialized.name == name {
+            if schema_only { return Relation { columns: materialized.columns.clone() } }
+            return Relation { columns: materialized.columns.clone(), rows: copy_rows(materialized.rows, mut budget)? }
+        }
+    }
+    fail .InvalidQuery
+}
+
+priv fn joined(a: Vec<Cell>, b: Vec<Cell>, mut budget: Budget) -> Vec<Cell> fails { Refusal } {
+    charge(mut budget, a.len() + b.len(), row_size(a) + row_size(b))?
+    let row = a.clone()
+    for cell in b { row.push(cell.clone()) }
+    row
+}
+
+priv fn join_rows(nodes: Vec<Expr>, left: Vec<Vec<Cell>>, right: Relation, source: Source, mut budget: Budget) -> Vec<Vec<Cell>> fails { Refusal } {
+    let output: Vec<Vec<Cell>> = []
+    let empty = Data {}
+    let nulls: Vec<Cell> = Vec.filled(right.columns.len(), .Blank)
+    if left.len() * right.rows.len() > 250000 { fail .LimitExceeded }
+    for a in left {
+        let matches = false
+        for b in right.rows {
+            let row = joined(a, b, mut budget)?
+            if source.on == ABSENT || truth(eval(nodes, source.on, empty, ABSENT, row, mut budget)?)? {
+                output.push(move row)
+                matches = true
+                if output.len() > RESULT_LIMIT { fail .LimitExceeded }
+            }
+        }
+        if !matches && source.join == "left" { output.push(joined(a, nulls, mut budget)?) }
+    }
+    output
+}
+
+priv fn distinct_rows(move rows: Vec<Vec<Cell>>) -> Vec<Vec<Cell>> {
+    let indices: Vec<u64> = []
+    for i in 0..rows.len() { indices.push(i) }
+    indices.sort_by { i, j =>
+        let result = compare_row(rows[i], rows[j], [])
+        if result is .Equal { Ord.cmp(i, j) } else { result }
+    }
+    let keep: Vec<bool> = Vec.filled(rows.len(), true)
+    for i in 1..indices.len() {
+        if compare_row(rows[indices[i - 1]], rows[indices[i]], []) is .Equal { keep[indices[i]] = false }
+    }
+    let unique: Vec<Vec<Cell>> = []
+    for i in 0..rows.len() {
+        if keep[i] { unique.push(std.mem.take(mut rows[i])) }
+    }
+    unique
+}
+
+priv fn project(nodes: Vec<Expr>, b: Binding, part: Select, mut data: Data, mut budget: Budget) -> Relation fails { Refusal } {
+    data.groups = grouped_rows(nodes, data, part, b.grouped, mut budget)?
+    if part.having != ABSENT {
+        let keep: Vec<Vec<u64>> = []
+        for i in 0..data.groups.len() {
+            if truth(evaluate(nodes, part.having, data, i, mut budget)?)? { keep.push(std.mem.take(mut data.groups[i])) }
+        }
+        data.groups = move keep
+    }
+    for id in b.windows {
+        let computed = compute_window(nodes, id, data, mut budget)?
+        data.windows.push(move computed)
+    }
+    let result = Relation {}
+    for field in b.outputs { result.columns.push(field.label.clone()) }
+    let keys: Vec<Keys> = []
+    for i in 0..data.groups.len() {
+        let key = Keys {}
+        for term in part.order { key.order.push(evaluate(nodes, term.expr, data, i, mut budget)?) }
+        keys.push(move key)
+    }
+    for i in sorted_indices(keys, part.order) {
+        let row: Vec<Cell> = []
+        for field in b.outputs { row.push(evaluate(nodes, field.expr, data, i, mut budget)?) }
+        result.rows.push(move row)
+    }
+    if part.distinct { result.rows = distinct_rows(std.mem.take(mut result.rows)) }
+    result
+}
+
+priv fn run_select(state: Snapshot, ctes: Vec<Relation>, mut nodes: Vec<Expr>, mut part: Select, schema_only: bool, mut budget: Budget) -> Relation fails { Refusal } {
+    let b = Binding {}
+    let data = Data { rows: [[]] }
+    for source in part.sources {
+        let right = scan(state, ctes, source.name, schema_only, mut budget)?
+        for name in right.columns {
+            b.fields.push(Field { name: std.text.ascii_lower_str(name), qualifier: source.alias.clone() })
+        }
+        if b.fields.len() > 256 { fail .LimitExceeded }
+        let _ = bind_expr(mut nodes, source.on, mut b, .Input)?
+        if schema_only { continue }
+        if source.join == "scan" {
+            data.rows = right.rows
+        } else {
+            data.rows = join_rows(nodes, data.rows, right, source, mut budget)?
+        }
+    }
+    bind_select(mut nodes, mut part, mut b)?
+    if schema_only {
+        let result = Relation {}
+        for field in b.outputs { result.columns.push(field.label.clone()) }
+        return result
+    }
+    project(nodes, b, part, mut data, mut budget)?
+}
+
+priv fn combine(move lhs: Vec<Vec<Cell>>, move rhs: Vec<Vec<Cell>>, op: str) -> Vec<Vec<Cell>> fails { Refusal } {
+    if lhs.len() + rhs.len() > RESULT_LIMIT { fail .LimitExceeded }
+    if op == "union all" {
+        for row in move rhs { lhs.push(move row) }
+        return lhs
+    }
+    lhs.sort_by { a, b => compare_row(a, b, []) }
+    rhs.sort_by { a, b => compare_row(a, b, []) }
+    let result: Vec<Vec<Cell>> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < lhs.len() || j < rhs.len() {
+        let order: Ordering = if i == lhs.len() { .Greater } else if j == rhs.len() { .Less } else { compare_row(lhs[i], rhs[j], []) }
+        let take_left = !(order is .Greater)
+        let take_right = !(order is .Less)
+        let row = if take_left { std.mem.take(mut lhs[i]) } else { std.mem.take(mut rhs[j]) }
+        if take_left {
+            i += 1
+            while i < lhs.len() && compare_row(row, lhs[i], []) is .Equal { i += 1 }
+        }
+        if take_right {
+            j += 1
+            while j < rhs.len() && compare_row(row, rhs[j], []) is .Equal { j += 1 }
+        }
+        if op == "union" || op == "except" && !take_right || op == "intersect" && take_left && take_right {
+            result.push(move row)
+        }
+    }
+    result
+}
+
+priv fn order_set(mut result: Relation, order: Vec<SortKey>, nodes: Vec<Expr>, mut budget: Budget) fails { Refusal } {
+    let outputs: Vec<Projection> = []
+    for i in 0..result.columns.len() { outputs.push(Projection { expr: i, label: result.columns[i].clone() }) }
+    let columns: Vec<u64> = []
+    for key in order {
+        let index = output_id(nodes[key.expr], outputs, true)?
+        if index == ABSENT { fail .InvalidQuery }
+        columns.push(index)
+    }
+    let keys: Vec<Keys> = []
+    for row in result.rows {
+        let key = Keys {}
+        for column in columns {
+            charge(mut budget, 1, size(row[column]))?
+            key.order.push(row[column].clone())
+        }
+        keys.push(move key)
+    }
+    let rows: Vec<Vec<Cell>> = []
+    for i in sorted_indices(keys, order) { rows.push(std.mem.take(mut result.rows[i])) }
+    result.rows = move rows
+}
+
+priv fn execute(state: Snapshot, sql: str) -> QueryResult fails { Refusal } {
+    run_program(state, parse(sql)?, false)?
+}
+
+priv fn run_program(state: Snapshot, move program: Program, schema_only: bool) -> QueryResult fails { Refusal } {
+    let ctes: Vec<Relation> = []
+    let budget = Budget {}
+    for query in mut program.queries {
+        let result = Relation {}
+        for part in mut query.branches {
+            let branch = run_select(state, ctes, mut program.nodes, mut part, schema_only, mut budget)?
+            if part.combine.is_empty() {
+                result = move branch
+            } else {
+                if branch.columns.len() != result.columns.len() { fail .InvalidQuery }
+                result.rows = combine(std.mem.take(mut result.rows), branch.rows, part.combine)?
+            }
+        }
+        if !query.order.is_empty() { order_set(mut result, query.order, program.nodes, mut budget)? }
+        let start = std.num.min(query.offset, result.rows.len())
+        let count = std.num.min(query.limit, result.rows.len() - start)
+        if count * result.columns.len() > 131072 { fail .LimitExceeded }
+        let rows: Vec<Vec<Cell>> = []
+        for i in start..start + count { rows.push(std.mem.take(mut result.rows[i])) }
+        if query.name.is_empty() {
+            return QueryResult { columns: result.columns, rows, tx: state.tx.clone() }
+        }
+        if !query.columns.is_empty() {
+            if query.columns.len() != result.columns.len() { fail .InvalidQuery }
+            result.columns = query.columns.clone()
+        }
+        ctes.push(Relation { name: query.name.clone(), columns: result.columns, rows })
+    }
+    fail .InvalidQuery
+}

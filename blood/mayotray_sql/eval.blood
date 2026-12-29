@@ -1,0 +1,180 @@
+namespace mayotray.sql
+
+@derive(Copy)
+priv struct Budget { work: u64 = 2000000, bytes: u64 = 67108864 }
+
+priv fn charge(mut budget: Budget, work: u64, bytes: u64 = 0) fails { Refusal } {
+    if budget.work < work || budget.bytes < bytes { fail .LimitExceeded }
+    budget.work -= work
+    budget.bytes -= bytes
+}
+
+priv fn size(cell: Cell) -> u64 {
+    match cell {
+        .Text { value } | .ErrorCode { value } | .Decimal { value } => 48 + value.len()
+        _ => 48
+    }
+}
+
+priv fn row_size(row: Vec<Cell>) -> u64 {
+    let bytes: u64 = 24
+    for cell in row { bytes += size(cell) }
+    bytes
+}
+
+priv struct Computed { id: u64, values: Vec<Cell> }
+priv struct Data {
+    rows: Vec<Vec<Cell>> = []
+    groups: Vec<Vec<u64>> = []
+    windows: Vec<Computed> = []
+}
+
+priv fn distinct_values(move values: Vec<Cell>) -> Vec<Cell> {
+    values.sort_by(compare)
+    let unique: Vec<Cell> = []
+    for value in move values {
+        if unique.is_empty() || !(compare(unique[unique.len() - 1], value) is .Equal) {
+            unique.push(move value)
+        }
+    }
+    unique
+}
+
+priv fn eval(nodes: Vec<Expr>, id: u64, data: Data, group: u64, row: Vec<Cell>, mut budget: Budget) -> Cell fails { Refusal } {
+    charge(mut budget, 1)?
+    let node = nodes[id]
+    match node.op {
+        "literal" => {
+            charge(mut budget, 0, size(node.literal))?
+            node.literal.clone()
+        }
+        "column" => {
+            if row.is_empty() { return .Blank }
+            if node.column >= row.len() { fail .InvalidQuery }
+            charge(mut budget, 0, size(row[node.column]))?
+            row[node.column].clone()
+        }
+        "unary" => {
+            let value = eval(nodes, node.args[0], data, group, row, mut budget)?
+            if node.name == "+" || value is .Blank { return value }
+            if node.name == "not" {
+                return .I64Decimal { value: if truth(value)? { "0" } else { "1" } }
+            }
+            binary("-", .I64Decimal { value: "0" }, value)?
+        }
+        "binary" => {
+            let a = eval(nodes, node.args[0], data, group, row, mut budget)?
+            let b = eval(nodes, node.args[1], data, group, row, mut budget)?
+            let result = binary(node.name, a, b)?
+            charge(mut budget, 0, size(result))?
+            result
+        }
+        "case" => {
+            let i: u64 = 0
+            while i + 1 < node.args.len() {
+                if truth(eval(nodes, node.args[i], data, group, row, mut budget)?)? {
+                    return eval(nodes, node.args[i + 1], data, group, row, mut budget)?
+                }
+                i += 2
+            }
+            if i < node.args.len() { return eval(nodes, node.args[i], data, group, row, mut budget)? }
+            .Blank
+        }
+        "coalesce" => {
+            for arg in node.args {
+                let value = eval(nodes, arg, data, group, row, mut budget)?
+                if !(value is .Blank) { return value }
+            }
+            .Blank
+        }
+        "nullif" => {
+            let a = eval(nodes, node.args[0], data, group, row, mut budget)?
+            let b = eval(nodes, node.args[1], data, group, row, mut budget)?
+            if compare(a, b) is .Equal { .Blank } else { a }
+        }
+        "aggregate" => {
+            if group >= data.groups.len() { fail .InvalidQuery }
+            let values: Vec<Cell> = []
+            for index in data.groups[group] {
+                values.push(eval(nodes, node.args[0], data, group, data.rows[index], mut budget)?)
+            }
+            if node.distinct { values = distinct_values(move values) }
+            aggregate(node.name, values)?
+        }
+        "window" => {
+            for window in data.windows {
+                if window.id == id {
+                    if group >= window.values.len() { fail .InvalidQuery }
+                    charge(mut budget, 0, size(window.values[group]))?
+                    return window.values[group].clone()
+                }
+            }
+            fail .InvalidQuery
+        }
+        _ => fail .InvalidQuery
+    }
+}
+
+priv fn evaluate(nodes: Vec<Expr>, id: u64, data: Data, group: u64, mut budget: Budget) -> Cell fails { Refusal } {
+    if data.groups[group].is_empty() { return eval(nodes, id, data, group, [], mut budget)? }
+    eval(nodes, id, data, group, data.rows[data.groups[group][0]], mut budget)?
+}
+
+priv fn compare_row(a: Vec<Cell>, b: Vec<Cell>, order: Vec<SortKey>) -> Ordering {
+    for i in 0..a.len() {
+        let result = compare(a[i], b[i])
+        if result is .Equal { continue }
+        if order.is_empty() { return result }
+        if a[i] is .Blank || b[i] is .Blank {
+            if order[i].nulls_first { return result }
+            return result.reverse()
+        }
+        if order[i].descending { return result.reverse() }
+        return result
+    }
+    .Equal
+}
+
+priv struct Keys { partition: Vec<Cell> = [], order: Vec<Cell> = [] }
+
+priv fn sorted_indices(keys: Vec<Keys>, order: Vec<SortKey>) -> Vec<u64> {
+    let indices: Vec<u64> = []
+    for i in 0..keys.len() { indices.push(i) }
+    indices.sort_by { i, j =>
+        let result = compare_row(keys[i].partition, keys[j].partition, [])
+        if result is .Equal { result = compare_row(keys[i].order, keys[j].order, order) }
+        if result is .Equal { Ord.cmp(i, j) } else { result }
+    }
+    indices
+}
+
+priv fn grouped_rows(nodes: Vec<Expr>, data: Data, part: Select, grouped: bool, mut budget: Budget) -> Vec<Vec<u64>> fails { Refusal } {
+    let groups: Vec<Vec<u64>> = []
+    if grouped && part.groups.is_empty() { groups.push([]) }
+    let indices: Vec<u64> = []
+    let keys: Vec<Keys> = []
+    for i in 0..data.rows.len() {
+        let row = data.rows[i]
+        if part.predicate != ABSENT && !truth(eval(nodes, part.predicate, data, ABSENT, row, mut budget)?)? { continue }
+        if !grouped {
+            groups.push([i])
+        } else if part.groups.is_empty() {
+            groups[0].push(i)
+        } else {
+            let key = Keys {}
+            for expr in part.groups { key.partition.push(eval(nodes, expr, data, ABSENT, row, mut budget)?) }
+            indices.push(i)
+            keys.push(move key)
+        }
+    }
+    let last = ABSENT
+    for i in sorted_indices(keys, []) {
+        if last == ABSENT || !(compare_row(keys[last].partition, keys[i].partition, []) is .Equal) {
+            groups.push([])
+        }
+        let index = groups.len() - 1
+        groups[index].push(indices[i])
+        last = i
+    }
+    groups
+}

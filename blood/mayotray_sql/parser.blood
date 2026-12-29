@@ -1,0 +1,205 @@
+namespace mayotray.sql
+
+priv struct Projection { expr: u64, label: str, alias: bool = false }
+priv struct Source { name: str, alias: str, join: str, on: u64 = ABSENT }
+priv struct Select {
+    combine: str
+    distinct: bool
+    start: u64
+    end: u64 = 0
+    fields: Vec<Projection> = []
+    sources: Vec<Source> = []
+    predicate: u64 = ABSENT
+    groups: Vec<u64> = []
+    having: u64 = ABSENT
+    order: Vec<SortKey> = []
+}
+priv struct Query {
+    name: str
+    columns: Vec<str>
+    branches: Vec<Select> = []
+    order: Vec<SortKey> = []
+    limit: u64 = ABSENT
+    offset: u64 = 0
+}
+priv struct Program { nodes: Vec<Expr>, queries: Vec<Query> }
+
+priv fn alias(mut p: Parser) -> str fails { Refusal } {
+    if eat(mut p, "as") { return identifier(mut p)? }
+    match peek(p) {
+        "from" | "join" | "left" | "inner" | "cross" | "right" | "outer" | "full" | "natural" |
+        "on" | "where" | "group" | "having" | "order" | "limit" | "offset" | "union" | "intersect" | "except" => ""
+        word if is_name(word) => identifier(mut p)?
+        _ => ""
+    }
+}
+
+priv fn sources(mut p: Parser) -> Vec<Source> fails { Refusal } {
+    let inputs: Vec<Source> = []
+    if !eat(mut p, "from") { return inputs }
+    let join = "scan"
+    loop {
+        let name = identifier(mut p)?
+        let label = alias(mut p)?
+        if label.is_empty() { label = name.clone() }
+        for source in inputs {
+            if source.alias == label { fail .InvalidQuery }
+        }
+        let on = ABSENT
+        if join == "inner" || join == "left" {
+            expect(mut p, "on")?
+            on = expression(mut p)?
+        }
+        inputs.push(Source { name, alias: label, join: join.clone(), on })
+        if eat(mut p, ",") {
+            join = "cross"
+        } else {
+            if eat(mut p, "left") {
+                join = "left"
+                let _ = eat(mut p, "outer")
+            } else if eat(mut p, "cross") {
+                join = "cross"
+            } else if eat(mut p, "inner") || peek(p) == "join" {
+                join = "inner"
+            } else { break }
+            expect(mut p, "join")?
+        }
+    }
+    inputs
+}
+
+priv fn select_branch(mut p: Parser, combine: str) -> Select fails { Refusal } {
+    expect(mut p, "select")?
+    let distinct = eat(mut p, "distinct")
+    if !distinct { let _ = eat(mut p, "all") }
+    let part = Select { combine: combine.clone(), distinct, start: p.nodes.len() }
+    loop {
+        let start = p.words[p.at].start
+        let expr = expression(mut p)?
+        let end = p.words[p.at - 1].end
+        let label = alias(mut p)?
+        let named = !label.is_empty()
+        if !named {
+            label = if p.nodes[expr].op == "column" { p.nodes[expr].name.clone() } else { p.sql[start..end].clone() }
+        }
+        part.fields.push(Projection { expr, label, alias: named })
+        if !eat(mut p, ",") { break }
+    }
+    part.sources = sources(mut p)?
+    if eat(mut p, "where") { part.predicate = expression(mut p)? }
+    if eat(mut p, "group") {
+        expect(mut p, "by")?
+        part.groups = expression_list(mut p, 0)?
+    }
+    if eat(mut p, "having") { part.having = expression(mut p)? }
+    part.end = p.nodes.len()
+    part
+}
+
+priv fn page_number(mut p: Parser, fallback: u64) -> u64 fails { Refusal } {
+    let negative = eat(mut p, "-")
+    let value = std.num.parse_u64(peek(p)) catch { _ => fail .InvalidQuery }
+    p.at += 1
+    if value > std.i64.MAX.to_u64() { fail .InvalidQuery }
+    if negative && value != 0 { fallback } else { value }
+}
+
+priv fn parse_query(mut p: Parser, name: str, move columns: Vec<str>) -> Query fails { Refusal } {
+    let q = Query { name: name.clone(), columns }
+    let combine = ""
+    loop {
+        q.branches.push(select_branch(mut p, combine)?)
+        if eat(mut p, "union") {
+            combine = if eat(mut p, "all") { "union all" } else { "union" }
+        } else if eat(mut p, "intersect") {
+            combine = "intersect"
+        } else if eat(mut p, "except") {
+            combine = "except"
+        } else { break }
+    }
+    if q.branches.len() == 1 {
+        q.branches[0].order = order_by(mut p, 0)?
+        q.branches[0].end = p.nodes.len()
+    } else {
+        q.order = order_by(mut p, 0)?
+    }
+    if eat(mut p, "limit") {
+        q.limit = page_number(mut p, ABSENT)?
+        if eat(mut p, "offset") {
+            q.offset = page_number(mut p, 0)?
+        } else if eat(mut p, ",") {
+            q.offset = if q.limit == ABSENT { 0 } else { q.limit }
+            q.limit = page_number(mut p, ABSENT)?
+        }
+    }
+    q
+}
+
+priv fn parse(sql: str) -> Program fails { Refusal } {
+    let p = Parser { sql: sql.clone(), words: tokens(sql)? }
+    let queries: Vec<Query> = []
+    if eat(mut p, "with") {
+        loop {
+            let name = identifier(mut p)?
+            for q in queries { if name == q.name { fail .InvalidQuery } }
+            let columns: Vec<str> = []
+            if eat(mut p, "(") {
+                loop {
+                    columns.push(identifier(mut p)?)
+                    if !eat(mut p, ",") { break }
+                }
+                expect(mut p, ")")?
+            }
+            expect(mut p, "as")?
+            expect(mut p, "(")?
+            queries.push(parse_query(mut p, name, move columns)?)
+            expect(mut p, ")")?
+            if !eat(mut p, ",") { break }
+        }
+    }
+    queries.push(parse_query(mut p, "", [])?)
+    let _ = eat(mut p, ";")
+    if !peek(p).is_empty() { fail .InvalidQuery }
+    Program { nodes: p.nodes, queries }
+}
+
+priv fn plan(state: Snapshot, sql: str) -> Plan fails { Refusal } {
+    describe_plan(state, parse(sql)?)
+}
+
+priv fn describe_plan(state: Snapshot, program: Program) -> Plan {
+    let dependencies: Vec<str> = []
+    let steps: Vec<str> = []
+    let ctes: Vec<str> = []
+    for q in program.queries {
+        for part in q.branches {
+            for source in part.sources {
+                if !ctes.contains(source.name) && !dependencies.contains(source.name) {
+                    dependencies.push(source.name.clone())
+                }
+                steps.push("${source.join} ${source.name}")
+            }
+            if part.predicate != ABSENT { steps.push("filter") }
+            if !part.groups.is_empty() { steps.push("group") }
+            for i in part.start..part.end {
+                if program.nodes[i].op == "aggregate" { steps.push("aggregate ${program.nodes[i].name}") }
+            }
+            if part.having != ABSENT { steps.push("having") }
+            for i in part.start..part.end {
+                if program.nodes[i].op == "window" { steps.push("window ${program.nodes[i].name}") }
+            }
+            steps.push("project")
+            if part.distinct { steps.push("distinct") }
+            if !part.combine.is_empty() { steps.push(part.combine.clone()) }
+            if !part.order.is_empty() { steps.push("sort") }
+        }
+        if !q.order.is_empty() { steps.push("sort") }
+        if q.limit != ABSENT || q.offset != 0 { steps.push("page") }
+        if !q.name.is_empty() {
+            steps.push("materialize ${q.name}")
+            ctes.push(q.name.clone())
+        }
+    }
+    dependencies.sort()
+    Plan { tx: state.tx.clone(), dependencies, steps }
+}

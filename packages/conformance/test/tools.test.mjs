@@ -17,6 +17,7 @@ const domains = {
   search: { query: "read" },
   sheet: { read: "read" },
   slides: { renderSlideSvg: "export", renderDeckSvg: "export" },
+  sql: { query: "read", explain: "inspect" },
   table: { query: "read", queryView: "read" },
   workflow: { checkSlas: "read" },
 };
@@ -135,6 +136,26 @@ it("keeps policy references, tagged values and approval edits strict below the r
   expect(impact(edit({ priority: 2147483648 }))).toBe(false);
   expect(impact(edit({ obligations: [{ ...rule.obligations[0], quorum: 0 }] }))).toBe(false);
   expect(impact({ ...batch, requests: Array(129).fill(input.request) })).toBe(false);
+});
+
+it("keeps SQL trace targets exclusive and cells tagged in edits and query results", () => {
+  const tools = parse(new URL("sql/tools.json", packages));
+  const validator = (verb, key) => compile(tools.find(tool => tool.name === `mayotray.sql.${verb}`)[key], verb);
+  const trace = validator("trace", "inputSchema");
+  const [{ input: named }] = fixtures.get("mayotray.sql.trace")();
+  expect(trace({ ...named, sql: "SELECT cents FROM orders" })).toBe(false);
+  const preview = validator("preview", "inputSchema");
+  const [{ input }] = fixtures.get("mayotray.sql.preview")();
+  const query = validator("query", "outputSchema");
+  const [{ output }] = fixtures.get("mayotray.sql.query")();
+  const upsert = cell => ({ ...input, edits: [{ op: "upsert", table: "orders", row: { id: "o1", values: [cell] } }] });
+  expect(preview(upsert({ kind: "i64Decimal", value: "9007199254740993" }))).toBe(true);
+  expect(query({ ...output, rows: [[{ kind: "decimal", value: "-1.25" }]] })).toBe(true);
+  for (const cell of [42, { kind: "decimal", value: 1.25 }, { kind: "bool", value: "false" },
+    { kind: "blank", value: null }, { kind: "i64Decimal", value: 42 }]) {
+    expect(preview(upsert(cell))).toBe(false);
+    expect(query({ ...output, rows: [[cell]] })).toBe(false);
+  }
 });
 
 it("restricts config assignments to tagged values, exact integers and opaque secret handles", () => {

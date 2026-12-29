@@ -19,7 +19,7 @@ try {
   execFileSync("npm", ["install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund", ...tarballs],
     { cwd, env: { ...process.env, npm_config_cache: join(cwd, "cache") } });
   for (const file of ["captures.mjs", "history.mjs", "records.mjs", "planning.mjs", "measured.mjs",
-    "emulate.mjs", "pipeline.mjs", "policy.mjs", "slides.mjs", "config.mjs", "csv.mjs", "transition.pptx", "uncached.xlsx", "uncached-offset.xlsx"]) {
+    "emulate.mjs", "pipeline.mjs", "policy.mjs", "slides.mjs", "sql.mjs", "config.mjs", "csv.mjs", "transition.pptx", "uncached.xlsx", "uncached-offset.xlsx"]) {
     copyFileSync(join(root, "test", file), join(cwd, file));
   }
   const bin = join(cwd, "node_modules/.bin/mayotray");

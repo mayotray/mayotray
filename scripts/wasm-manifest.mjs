@@ -27,6 +27,7 @@ const catalog = {
   search: ["mayotray_search"],
   sheet: ["csv", "sheet_xlsx", "tier0_calc", "tier1_table", "tier2_finance", "tier3_full"],
   slides: ["mayotray_slides", "mayotray_slides_pptx"],
+  sql: ["mayotray_sql"],
   table: ["csv", "table"],
   workflow: ["workflow"],
 };
