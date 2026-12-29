@@ -58,16 +58,23 @@ const { snapshot: imported, losses } = codec.import({ bytes: xlsx, ctx: snapshot
 ```
 
 Import returns a detached snapshot and never commits or recalculates. Both
-`<f>SUM(A1:A5)</f>` and `<f>=SUM(A1:A5)</f>` become `=SUM(A1:A5)`. By default
-it refuses a missing or stale formula cache (`XlsxRefusal` with code
+`<f>SUM(A1:A5)</f>` and `<f>=SUM(A1:A5)</f>` become `=SUM(A1:A5)`.
+Shared formulas expand into ordinary formulas on import. Each worksheet
+has its own `si` indexes. Only explicit followers inside the master's `ref`
+are filled, even if the XML lists them first. For example, copying `=$A2*B$1`
+from B2 to C3 gives `=$A3*C$1`. A reference or range shifted past the grid
+becomes `#REF!`. Export writes the expanded formulas individually.
+
+By default import refuses a missing or stale formula cache (`XlsxRefusal` with code
 `StaleFormulaCache`). With `{ partial: true }`, it retains the formula with a
 blank cache, reports the address in `staleFormulaCells`, and returns a loss
 with `code`, `location` (`sheet:<id>/R<row>C<col>`, one-based), and `detail`.
 Use `kit.transition({ state, baseTx: state.tx, ctx, target: imported })` to
 recalculate the imported sources rather than relying on cached values.
-Malformed archives, resource-limit failures, and unsupported constructs refused
-by the guest (for example, the 1904 date system or shared formula records)
-are never salvaged. Workbook presentation and embedded artifacts are outside
+Malformed archives, invalid shared groups (including a missing or duplicate
+master, a master outside the top-left corner, or a follower outside `ref`),
+resource-limit failures and unsupported constructs such as the 1904 date
+system are never salvaged. Workbook presentation and embedded artifacts are outside
 this calculation snapshot projection. The guest does not expose an inventory
 of ignored parts or worksheet-scoped defined names to the SDK, so `losses`
 cannot report them. This boundary is not a lossless workbook archive.

@@ -16,6 +16,17 @@ priv struct Workbook {
 priv struct Budget {
     seen: Set<mayotray.sheet.Addr>
     text: u64 = 0
+    scanned: u64 = 0
+}
+
+priv struct SharedMaster {
+    area: mayotray.sheet.Spill
+    formula: str
+}
+
+priv struct SharedFormulas {
+    masters: Map<u32, SharedMaster> = []
+    followers: Vec<(u32, u64)> = []
 }
 
 priv fn read_tables(parts: Parts, mut info: Workbook) fails { XlsxError } {
@@ -87,15 +98,82 @@ priv fn read_book(parts: Parts, mut book: mayotray.sheet.Snapshot) -> Workbook f
     info
 }
 
-priv fn array_ref(addr: mayotray.sheet.Addr, reference: str) -> mayotray.sheet.Spill fails { XlsxError } {
-    if reference.len() > 21 { fail .InvalidSpill }
+priv fn formula_area(addr: mayotray.sheet.Addr, reference: str, invalid: XlsxError) -> mayotray.sheet.Spill fails { XlsxError } {
+    if reference.len() > 21 { fail invalid }
     let refs = reference.split(":")
-    if refs.len() < 1 || refs.len() > 2 || parse_ref(addr.sheet_id, refs[0])? != addr { fail .InvalidSpill }
+    if refs.len() < 1 || refs.len() > 2 || parse_ref(addr.sheet_id, refs[0])? != addr { fail invalid }
     let last = parse_ref(addr.sheet_id, refs[refs.len() - 1])?
-    if last.row < addr.row || last.col < addr.col { fail .InvalidSpill }
+    if last.row < addr.row || last.col < addr.col { fail invalid }
     mayotray.sheet.Spill {
         sheet_id: addr.sheet_id, row: addr.row, col: addr.col,
         height: last.row - addr.row + 1, width: last.col - addr.col + 1
+    }
+}
+
+priv fn cell_formula(doc: Document, node: u64) -> str fails { XlsxError } {
+    let formula = read_formula(doc, node)?
+    if !formula.starts_with("=") && !formula.starts_with("+") && !formula.starts_with("-") { fail .InvalidCell }
+    formula
+}
+
+priv fn shared_formula(doc: Document, node: u64, addr: mayotray.sheet.Addr,
+    index: u64, mut shared: SharedFormulas) -> str fails { XlsxError } {
+    let id = unsigned(attr(doc, node, "si") ?? "") catch { _ => fail .InvalidCell }
+    if id > std.u32.MAX.to_u64() { fail .InvalidCell }
+    let si = id.to_u32()
+    let .Some(reference) = attr(doc, node, "ref") else {
+        if !only_text(doc, node)?.is_empty() { fail .InvalidCell }
+        shared.followers.push((si, index))
+        return ""
+    }
+    if shared.masters.contains(si) { fail .InvalidCell }
+    let area = formula_area(addr, reference, .InvalidReference)?
+    let formula = cell_formula(doc, node)?
+    if formula.trim_view() == "=" { fail .InvalidCell }
+    shared.masters.insert(si, SharedMaster { area, formula: formula.clone() })
+    formula
+}
+
+priv fn check_shared_areas(masters: Map<u32, SharedMaster>) fails { XlsxError } {
+    if masters.len() < 2 { return }
+    let areas: Vec<mayotray.sheet.Spill> = []
+    for si in masters.keys_view() {
+        let .Some(master) = masters.get_view(si) else { fail .InvalidCell }
+        areas.push(master.area)
+    }
+    areas.sort_by { a, b => Ord.cmp(origin(a), origin(b)) }
+    let active_ends = std.BitSet.new()
+    let by_end: Map<u64, mayotray.sheet.Spill> = []
+    for area in areas {
+        let last = area.col + area.width - 1
+        while active_ends.next_set(area.col.to_u64()) is .Some(end) {
+            let .Some(previous) = by_end.lookup(end) else { fail .InvalidCell }
+            if previous.row + previous.height > area.row {
+                if previous.col <= last { fail .InvalidReference }
+                break
+            }
+            let _ = active_ends.clear(end)
+        }
+        let _ = active_ends.set(last.to_u64())
+        by_end.insert(last.to_u64(), area)
+    }
+}
+
+priv fn expand_followers(shared: SharedFormulas, mut cells: Vec<mayotray.sheet.Cell>,
+    mut budget: Budget) fails { XlsxError } {
+    check_shared_areas(shared.masters)?
+    for (si, index) in shared.followers {
+        let .Some(master) = shared.masters.get_view(si) else { fail .InvalidCell }
+        let area = master.area
+        let addr = cell_addr(cells[index])
+        if addr.row < area.row || addr.row >= area.row + area.height ||
+            addr.col < area.col || addr.col >= area.col + area.width { fail .InvalidReference }
+        budget.scanned += master.formula.len()
+        if budget.scanned > MAX_TOTAL { fail .LimitExceeded }
+        let input = shift_formula(master.formula, addr.row - area.row, addr.col - area.col)
+        budget.text += input.len()
+        if input.len() > MAX_FORMULA || budget.text > mayotray.sheet.SNAPSHOT_LIMIT { fail .LimitExceeded }
+        cells[index].input = .Some(move input)
     }
 }
 
@@ -153,7 +231,7 @@ priv fn literal_input(doc: Document, i: u64, value: mayotray.sheet.Value, info: 
 }
 
 priv fn read_cell(doc: Document, i: u64, addr: mayotray.sheet.Addr, info: Workbook,
-    mut result: Import, mut budget: Budget) fails { XlsxError } {
+    mut result: Import, mut budget: Budget, mut shared: SharedFormulas) fails { XlsxError } {
     if budget.seen.len() >= MAX_CELLS { fail .LimitExceeded }
     if !budget.seen.insert(addr) { fail .InvalidCell }
     let value = cached_value(doc, i, info)?
@@ -166,17 +244,19 @@ priv fn read_cell(doc: Document, i: u64, addr: mayotray.sheet.Addr, info: Workbo
     let input = if f is .Some(node) {
         let kind = attr(doc, node, "t") ?? "normal"
         if kind == "array" {
-            result.snapshot.spills.push(array_ref(addr, required(doc, node, "ref")?)?)
-        } else if kind != "normal" { fail .Unsupported }
+            result.snapshot.spills.push(formula_area(addr, required(doc, node, "ref")?, .InvalidSpill)?)
+        } else if kind != "normal" && kind != "shared" { fail .Unsupported }
         if value is .Blank {
             if extension(doc, i, "blank") != .Some("1") { result.missing_caches.push(addr) }
         } else if info.recalculate || flag(doc, node, "ca", false)? || flag(doc, node, "aca", false)? {
             result.stale_caches.push(addr)
             value = .Blank
         }
-        let formula = read_formula(doc, node)?
-        if !formula.starts_with("=") && !formula.starts_with("+") && !formula.starts_with("-") { fail .InvalidCell }
-        formula
+        if kind == "shared" {
+            shared_formula(doc, node, addr, result.snapshot.cells.len(), mut shared)?
+        } else {
+            cell_formula(doc, node)?
+        }
     } else {
         if value is .Blank { return }
         literal_input(doc, i, value, info)?
@@ -191,6 +271,7 @@ priv fn read_cell(doc: Document, i: u64, addr: mayotray.sheet.Addr, info: Workbo
 
 priv fn read_sheet(doc: Document, id: u32, info: Workbook, mut result: Import, mut budget: Budget) fails { XlsxError } {
     let .Some(data) = child(doc, 0, "sheetData")? else { fail .InvalidSheet }
+    let shared = SharedFormulas {}
     let row: u32 = 0
     for r in children(doc, data, "row") {
         let cells = children(doc, r, "c")
@@ -211,9 +292,10 @@ priv fn read_sheet(doc: Document, id: u32, info: Workbook, mut result: Import, m
             } else { address(id, row, col + 1)? }
             if addr.row != row { fail .InvalidReference }
             col = addr.col
-            read_cell(doc, c, addr, info, mut result, mut budget)?
+            read_cell(doc, c, addr, info, mut result, mut budget, mut shared)?
         }
     }
+    expand_followers(shared, mut result.snapshot.cells, mut budget)?
 }
 
 priv fn restore_spills(mut book: mayotray.sheet.Snapshot) fails { XlsxError } {

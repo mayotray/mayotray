@@ -89,7 +89,7 @@ priv fn string_value(doc: Document, node: u64) -> str fails { XlsxError } {
 priv fn write_formula(mut out: std.bytes.Bytes, input: str) fails { XlsxError } {
     let offset: u64 = if input.starts_with("=") { 1 } else { 0 }
     if input.len() == offset { fail .InvalidCell }
-    if input.len() > 131072 { fail .LimitExceeded }
+    if input.len() > MAX_FORMULA { fail .LimitExceeded }
     for c in input.chars() {
         if (c < 32 && !(c is '\n' | '\t' | '\r')) || c == 0xfffe || c == 0xffff { fail .InvalidCell }
     }
@@ -99,7 +99,7 @@ priv fn write_formula(mut out: std.bytes.Bytes, input: str) fails { XlsxError } 
 priv fn read_formula(doc: Document, node: u64) -> str fails { XlsxError } {
     let text = only_text(doc, node)?
     if text.is_empty() || text == "=" { fail .InvalidCell }
-    if text.len() > 131072 { fail .LimitExceeded }
+    if text.len() > MAX_FORMULA { fail .LimitExceeded }
     if text.starts_with("=") || extension(doc, node, "bare") == .Some("1") { return text }
     "=$text"
 }
