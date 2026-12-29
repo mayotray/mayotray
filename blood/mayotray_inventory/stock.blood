@@ -21,6 +21,10 @@ priv struct Book {
     recipes: Map<str, Vec<Component>> = []
     recipe_edges: u64 = 0
     ids: Map<str, u64> = []
+    sealed: u64 = 0
+    archived_events: u64 = 0
+    archived_serials: u64 = 0
+    checkpoints: u64 = 0
 }
 
 priv fn add(a: i64, b: i64) -> i64 fails { Refusal } {
@@ -81,13 +85,17 @@ priv fn change(mut bin: Bin, layer: u64, delta: i64) fails { Refusal } {
     else { bin.quantities.insert(layer, next) }
 }
 
+priv fn check_currency(currency: str) fails { Refusal } {
+    if currency.len() != 3 { fail .CurrencyMismatch }
+    for j in 0..3 {
+        if currency.byte(j) < 'A' || currency.byte(j) > 'Z' { fail .CurrencyMismatch }
+    }
+}
+
 priv fn receive(mut book: Book, i: u64, move lot: Lot) fails { Refusal } {
     positive(lot.quantity.value)?
     if lot.unit_cost.value < 0 { fail .InvalidQuantity }
-    if lot.currency.len() != 3 { fail .CurrencyMismatch }
-    for j in 0..3 {
-        if lot.currency.byte(j) < 'A' || lot.currency.byte(j) > 'Z' { fail .CurrencyMismatch }
-    }
+    check_currency(lot.currency)?
     let sku = book.bins[i].sku.clone()
     if book.currencies.get_view(sku) is .Some(currency) && currency != lot.currency { fail .CurrencyMismatch }
     book.currencies.insert(move sku, lot.currency.clone())

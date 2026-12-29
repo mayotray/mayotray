@@ -2,9 +2,9 @@ import { createDurableHost, HostError } from "@mayotray/host";
 import type { DurableHostOptions, Tx } from "@mayotray/host";
 import { createInventory } from "./inventory.js";
 import { diff, engineId } from "./protocol.js";
-import type { Edit, I64, MutationDiff, Snapshot, StockKey, WasmSource } from "./types.js";
+import type { CheckpointOptions, Command, I64, MutationDiff, Snapshot, StockKey, WasmSource } from "./types.js";
 
-type HostOptions = DurableHostOptions<Snapshot, Edit, MutationDiff, never>;
+type HostOptions = DurableHostOptions<Snapshot, Command, MutationDiff, never>;
 export type DurableKitOptions = Omit<HostOptions, "kit" | "engine" | "tier" | "build"> & { build?: string };
 export type DurableInventoryOptions = { wasm: WasmSource; store: DurableKitOptions };
 
@@ -31,6 +31,10 @@ export function createDurableInventory({ wasm, store }: DurableInventoryOptions)
     snapshot: host.read,
     info: inventory.info,
     kit: inventory,
+    async checkpoint({ archive, ...input }: Omit<Parameters<typeof host.apply>[0], "edits"> & CheckpointOptions) {
+      if (!inventory.info().capabilities.includes("checkpoint")) throw new HostError("CapabilityNotInstalled");
+      return host.apply({ ...input, edits: [{ action: "checkpoint", ...(archive === undefined ? {} : { archive }) }] });
+    },
     async stock({ at, ...query }: StockKey & { at?: Tx }) {
       return inventory.stock({ ...query, state: await readAt(at) });
     },

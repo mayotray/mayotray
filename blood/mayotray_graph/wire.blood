@@ -29,6 +29,9 @@ priv struct Success<T> { ok: bool, v: u32, value: T }
 priv struct Details {
     @std.Json(omit_empty) head_tx: Option<str> = .None
     @std.Json(omit_empty) id: Option<str> = .None
+    @std.Json(omit_empty) limit: Option<u64> = .None
+    @std.Json(omit_empty) observed: Option<u64> = .None
+    @std.Json(omit_empty) reason: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -185,8 +188,13 @@ pub fn dispatch(input: [u8]) -> str {
         Refusal.ConstraintViolation { id } => refusal("ConstraintViolation", id: .Some(id))
         Refusal.CycleDetected => refusal("CycleDetected")
         Refusal.NegativeWeight { id } => refusal("NegativeWeight", id: .Some(id))
-        Refusal.LimitExceeded => refusal("LimitExceeded")
+        Refusal.LimitExceeded { reason, observed, limit } => {
+            if reason.is_empty() { return refusal("LimitExceeded") }
+            refusal("LimitExceeded", limit: .Some(limit), observed: .Some(observed), reason: .Some(reason))
+        }
     }
-    if frame.len() > mayotray.abi.FRAME_LIMIT { return refusal("LimitExceeded") }
+    if frame.len() > mayotray.abi.FRAME_LIMIT {
+        return refusal("LimitExceeded", limit: .Some(mayotray.abi.FRAME_LIMIT), observed: .Some(frame.len()), reason: .Some("replyBytes"))
+    }
     frame
 }

@@ -68,9 +68,12 @@ priv fn ics_time(local: LocalDateTime) -> str fails { CalendarError } {
     }, "%Y%m%dT%H%M%S")
 }
 
-priv fn ics_date(mut out: str, property: str, zone: str, local: LocalDateTime) fails { CalendarError } {
+priv fn ics_date(mut out: str, property: str, zone: str, local: LocalDateTime, all_day: bool = false)
+    fails { CalendarError } {
     let time = ics_time(local)?
-    if zone == "UTC" {
+    if all_day {
+        ics_line(mut out, "$property;VALUE=DATE:${time[0..8]}")?
+    } else if zone == "UTC" {
         ics_line(mut out, "$property:${time}Z")?
     } else if zone.contains(":") || zone.contains(";") || zone.contains(",") || zone.contains("\"") ||
         zone.contains("^") {
@@ -81,10 +84,11 @@ priv fn ics_date(mut out: str, property: str, zone: str, local: LocalDateTime) f
     }
 }
 
-priv fn ics_start(mut out: str, zone: str, local: LocalDateTime, duration_ms: i64) fails { CalendarError } {
+priv fn ics_start(mut out: str, event: Event, local: LocalDateTime, duration_ms: i64) fails { CalendarError } {
     if duration_ms % 1000 != 0 { fail .InvalidEvent }
-    ics_date(mut out, "DTSTART", zone, local)?
-    ics_line(mut out, "DURATION:PT${duration_ms / 1000}S")?
+    ics_date(mut out, "DTSTART", event.zone, local, event.all_day)?
+    if event.all_day { ics_line(mut out, "DURATION:P${duration_ms / DAY_MS}D")? }
+    else { ics_line(mut out, "DURATION:PT${duration_ms / 1000}S")? }
 }
 
 priv fn ics_begin(mut out: str, uid: str, stamp: str) fails { CalendarError } {
@@ -95,11 +99,14 @@ priv fn ics_begin(mut out: str, uid: str, stamp: str) fails { CalendarError } {
 
 priv fn ics_finish(mut out: str, event: Event, assertion: Option<StateAssertion>) fails { CalendarError } {
     ics_line(mut out, "SUMMARY:${ics_text(event.title)}")?
+    if !event.description.is_empty() { ics_line(mut out, "DESCRIPTION:${ics_text(event.description)}")? }
+    if !event.location.is_empty() { ics_line(mut out, "LOCATION:${ics_text(event.location)}")? }
     if !event.categories.is_empty() {
         let categories = event.categories.map { value => ics_text(value) }
         ics_line(mut out, "CATEGORIES:${std.text.join(categories, ",")}")?
     }
-    ics_line(mut out, if event.tentative { "STATUS:TENTATIVE" } else { "STATUS:CONFIRMED" })?
+    let status = if event.cancelled { "CANCELLED" } else if event.tentative { "TENTATIVE" } else { "CONFIRMED" }
+    ics_line(mut out, "STATUS:$status")?
     ics_line(mut out, if event.busy { "TRANSP:OPAQUE" } else { "TRANSP:TRANSPARENT" })?
     ics_line(mut out, "X-MAYOTRAY-CALENDAR;VALUE=TEXT:${ics_text(event.calendar_id)}")?
     if assertion is .Some(value) { ics_json(mut out, "X-MAYOTRAY-STATE", value)? }
@@ -109,19 +116,26 @@ priv fn ics_finish(mut out: str, event: Event, assertion: Option<StateAssertion>
 priv fn ics_rule(mut out: str, event: Event, zone: TimeZone, stamp: str, mut work: u64)
     fails { CalendarError } {
     ics_begin(mut out, event.id, stamp)?
-    ics_start(mut out, event.zone, event.start, event.duration_ms)?
+    ics_start(mut out, event, event.start, event.duration_ms)?
     let rule: Option<Rule> = .None
     if event.rrule is .Some(text) {
         let upper = std.text.ascii_upper_str(text)
-        if upper.starts_with("RRULE:") { ics_line(mut out, upper)? }
-        else { ics_line(mut out, "RRULE:$upper")? }
+        if upper.starts_with("RRULE:") { upper = upper[6..upper.len()].clone() }
+        if event.all_day && upper.contains("UNTIL=") {
+            let parts = upper.split(";")
+            for part in mut parts {
+                if part.starts_with("UNTIL=") { part = part[0..14].clone() }
+            }
+            upper = std.text.join(parts, ";")
+        }
+        ics_line(mut out, "RRULE:$upper")?
         if !event.overrides.is_empty() { rule = .Some(parse_rrule(text)?) }
     }
-    for date in event.rdates { ics_date(mut out, "RDATE", event.zone, date)? }
-    for date in event.exdates { ics_date(mut out, "EXDATE", event.zone, date)? }
+    for date in event.rdates { ics_date(mut out, "RDATE", event.zone, date, event.all_day)? }
+    for date in event.exdates { ics_date(mut out, "EXDATE", event.zone, date, event.all_day)? }
     for instance in event.overrides {
         if instance.replacement.is_none() && !has_local_date(event.exdates, instance.recurrence_id) {
-            ics_date(mut out, "EXDATE", event.zone, instance.recurrence_id)?
+            ics_date(mut out, "EXDATE", event.zone, instance.recurrence_id, event.all_day)?
         }
     }
     ics_line(mut out, if event.gap == .Shift { "X-MAYOTRAY-GAP:SHIFT" } else { "X-MAYOTRAY-GAP:SKIP" })?
@@ -134,8 +148,8 @@ priv fn ics_rule(mut out: str, event: Event, zone: TimeZone, stamp: str, mut wor
         if has_local_date(event.exdates, instance.recurrence_id) ||
             !includes_recurrence(event, rule, zone, instance.recurrence_id, mut work)? { continue }
         ics_begin(mut out, event.id, stamp)?
-        ics_date(mut out, "RECURRENCE-ID", event.zone, instance.recurrence_id)?
-        ics_start(mut out, event.zone, moved.start, moved.duration_ms)?
+        ics_date(mut out, "RECURRENCE-ID", event.zone, instance.recurrence_id, event.all_day)?
+        ics_start(mut out, event, moved.start, moved.duration_ms)?
         if instance.state.is_some() { ics_finish(mut out, event, instance.state)? }
         else { ics_finish(mut out, event, event.state)? }
     }

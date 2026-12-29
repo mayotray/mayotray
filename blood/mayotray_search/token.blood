@@ -34,10 +34,10 @@ priv fn next_token(text: str, mut cursor: Scanner) -> Option<Token> {
 }
 
 priv fn normalize_stop_word(text: str) -> str fails { Refusal } {
-    if text.len() > 128 { fail .LimitExceeded }
+    check_limit("stopWordBytes", text.len(), 128)?
     let cursor = Scanner {}
     let .Some(token) = next_token(text, mut cursor) else { fail .InvalidRequest }
     if token.byte_start != 0 || token.byte_end != text.len() { fail .InvalidRequest }
-    if token.key.len() > 128 { fail .LimitExceeded }
+    check_limit("stopWordBytes", token.key.len(), 128)?
     token.key
 }

@@ -1,0 +1,153 @@
+namespace mayotray.inventory
+
+priv fn restore(mut book: Book, opening: Opening) fails { Refusal } {
+    book.sealed = opening.event_ids.len()
+    book.archived_events = unsigned(opening.archived_event_count)?
+    book.archived_serials = unsigned(opening.archived_serial_count)?
+    book.checkpoints = unsigned(opening.checkpoint_count)?
+    let total = unsigned(opening.event_count)?
+    if total < book.sealed || total - book.sealed != book.archived_events || book.archived_serials > book.archived_events ||
+        total == 0 || book.checkpoints > total || book.checkpoints <= (total - 1) / MAX_EVENTS {
+        fail .InvalidRequest
+    }
+    for i in 0..book.sealed {
+        let id = opening.event_ids[i]
+        identify(id)?
+        if book.ids.contains(id) { fail .IdMismatch }
+        book.ids.insert(id.clone(), i)
+    }
+    for i in 0..opening.retired_serials.len() {
+        let serial = opening.retired_serials[i]
+        identify(serial)?
+        if !book.serials.insert(serial.clone()) { fail .DuplicateSerial }
+        if i > 0 && serial < opening.retired_serials[i - 1] { fail .InvalidRequest }
+    }
+    for item in opening.currencies {
+        identify(item.sku)?
+        check_currency(item.currency)?
+        if book.currencies.contains(item.sku) { fail .CurrencyMismatch }
+        book.currencies.insert(item.sku.clone(), item.currency.clone())
+    }
+    let minimum = opening.reservations.len() + opening.recipes.len() + opening.policies.len()
+    let stocked: Set<str> = []
+    let first: u64 = 0
+    for layer in opening.lots {
+        let .Some(index) = book.ids.lookup(layer.lot_id) else { fail .UnknownLot }
+        if index < first || layer.balances.is_empty() { fail .InvalidRequest }
+        first = index + 1
+        minimum += layer.balances.len()
+        let .Some(currency) = book.currencies.lookup(layer.sku) else { fail .CurrencyMismatch }
+        let _ = stocked.insert(layer.sku.clone())
+        if layer.serial.value.is_some() && layer.balances.len() != 1 { fail .InvalidQuantity }
+        let origin = bin_index(mut book, layer.sku, layer.balances[0].location)?
+        let position = book.layers.len()
+        receive(mut book, origin, Lot {
+            currency, expires_utc: layer.expires_utc.value, lot_id: layer.lot_id.clone(),
+            quantity: layer.balances[0].quantity, serial: layer.serial.value.clone(), unit_cost: layer.unit_cost
+        })?
+        for i in 1..layer.balances.len() {
+            let balance = layer.balances[i]
+            if balance.location <= layer.balances[i - 1].location { fail .InvalidRequest }
+            positive(balance.quantity.value)?
+            let bin = bin_index(mut book, layer.sku, balance.location)?
+            change(mut book.bins[bin], position, balance.quantity.value)?
+        }
+    }
+    let retired = book.archived_serials.checked_add(opening.retired_serials.len()) ?? fail .InvalidRequest
+    let depleted = std.num.max(book.currencies.len() - stocked.len(), retired)
+    if minimum > total || depleted > 0 && (depleted >= total - minimum || book.currencies.is_empty()) {
+        fail .InvalidRequest
+    }
+    let details = Details {}
+    first = 0
+    for hold in opening.reservations {
+        let .Some(index) = book.ids.lookup(hold.id) else { fail .UnknownReservation }
+        if index < first || book.origins.contains(hold.id) { fail .IdMismatch }
+        first = index + 1
+        let bin = bin_index(mut book, hold.sku, hold.location)?
+        reserve(mut book.bins[bin], hold.id, hold.quantity.value, true, mut details)?
+        book.orders.insert(hold.id.clone(), bin)
+    }
+    for policy in opening.policies {
+        if book.policies.contains("${policy.sku}/${policy.location}") { fail .InvalidRequest }
+        set_policy(mut book, policy)?
+    }
+    for recipe in opening.recipes {
+        if book.recipes.contains(recipe.sku) { fail .InvalidRecipe }
+        register_recipe(mut book, recipe.sku, recipe.components, mut details)?
+    }
+    if !book.recipes.is_empty() {
+        let _ = projection(book)?.toposort() catch { _ => fail .CycleDetected }
+    }
+}
+
+priv fn close_book(book: Book, archive: Option<Archive>) -> Opening fails { Refusal } {
+    let total = book.archived_events + book.ids.len()
+    let opening = Opening {
+        archived_event_count: "${book.archived_events}", archived_serial_count: "${book.archived_serials}",
+        checkpoint_count: "${book.checkpoints}", currencies: [],
+        event_count: "$total", event_ids: [], lots: [],
+        policies: [], recipes: [], reservations: [], retired_serials: []
+    }
+    let balances: Vec<Vec<Balance>> = Vec.filled(book.layers.len(), [])
+    let holds: Map<str, OpeningReservation> = []
+    for bin in book.bins {
+        for layer in bin.quantities.keys_view() {
+            let .Some(count) = bin.quantities.lookup(layer) else { fail .InvalidRequest }
+            balances[layer].push(Balance { location: bin.location.clone(), quantity: exact(count) })
+        }
+        for hold in bin.holds {
+            if hold.quantity.value > 0 {
+                holds.insert(hold.id.clone(), OpeningReservation {
+                    id: hold.id.clone(), location: bin.location.clone(), quantity: hold.quantity, sku: bin.sku.clone()
+                })
+            }
+        }
+    }
+    for id in book.orders.keys_view() {
+        if holds.remove(id) is .Some(hold) { opening.reservations.push(move hold) }
+    }
+    let retired = book.serials.clone()
+    for i in 0..book.layers.len() {
+        if balances[i].is_empty() { continue }
+        let layer = book.layers[i]
+        let (origin, _) = book.origins.get(layer.lot_id) catch { _ => fail .UnknownLot }
+        if layer.serial is .Some(serial) { let _ = retired.remove(serial) }
+        balances[i].sort_by { a, b => std.text.cmp(a.location, b.location) }
+        opening.lots.push(OpeningLot {
+            balances: std.mem.take(mut balances[i]), expires_utc: Nullable { value: layer.expires_utc },
+            lot_id: layer.lot_id.clone(), serial: Nullable { value: layer.serial.clone() },
+            sku: book.bins[origin].sku.clone(), unit_cost: layer.unit_cost
+        })
+    }
+    if archive.is_some() {
+        let active: Set<str> = []
+        for lot in opening.lots { let _ = active.insert(lot.lot_id.clone()) }
+        for hold in opening.reservations { let _ = active.insert(hold.id.clone()) }
+        for id in book.ids.keys_view() {
+            if active.contains(id) { opening.event_ids.push(id.clone()) }
+        }
+        opening.archived_event_count = "${total - opening.event_ids.len()}"
+    } else {
+        opening.event_ids = book.ids.keys()
+    }
+    if archive is .Some(.EventIdsAndSerials) {
+        opening.archived_serial_count = "${book.archived_serials + retired.len()}"
+    } else {
+        opening.retired_serials = retired.items()
+        opening.retired_serials.sort()
+    }
+    for sku in book.currencies.keys_view() {
+        let .Some(currency) = book.currencies.lookup(sku) else { fail .CurrencyMismatch }
+        opening.currencies.push(SkuCurrency { currency, sku: sku.clone() })
+    }
+    for key in book.policies.keys_view() {
+        let .Some(policy) = book.policies.lookup(key) else { fail .InvalidRequest }
+        opening.policies.push(move policy)
+    }
+    for sku in book.recipes.keys_view() {
+        let .Some(components) = book.recipes.lookup(sku) else { fail .InvalidRecipe }
+        opening.recipes.push(Recipe { components, sku: sku.clone() })
+    }
+    opening
+}

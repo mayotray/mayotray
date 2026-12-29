@@ -159,6 +159,47 @@ priv fn insert_row(mut table: Table, id: str, fields: Vec<Field>) fails { Refusa
     insert_ordered(mut table.rows, Row { id: id.clone(), cells }) { a, b => std.text.cmp(a.id, b.id) }?
 }
 
+pub fn generated_row_id(n: u64) -> str {
+    let digits = "$n"
+    if digits.len() >= 5 { return "r$digits" }
+    "r${std.text.repeat("0", 5 - digits.len())}$digits"
+}
+
+priv fn generated_number(id: str) -> u64 {
+    if id.len() != 6 || !id.starts_with("r") { return 0 }
+    std.num.parse_u64(id[1..]) ?? 0
+}
+
+priv fn append_rows(mut table: Table, columns: Vec<AppendColumn>, rows: Vec<AppendRow>) fails { Refusal } {
+    if rows.is_empty() { fail .InvalidRequest }
+    if columns.len() != table.columns.len() { fail .TypeMismatch { edit_index: .None } }
+    if rows.len() > ROW_LIMIT - table.rows.len() { fail .LimitExceeded { edit_index: .None } }
+    for i in 0..columns.len() {
+        if columns[i].name != table.columns[i].name || columns[i].kind != table.columns[i].kind {
+            fail .TypeMismatch { edit_index: .None }
+        }
+    }
+    let last: u64 = 0
+    for row in table.rows { last = std.num.max(last, generated_number(row.id)) }
+    let ordered = true
+    for row in rows {
+        let id = if row.id is .Some(value) {
+            if !valid_id(value) { fail .InvalidRequest }
+            last = std.num.max(last, generated_number(value))
+            value.clone()
+        } else {
+            if last >= 99999 { fail .LimitExceeded { edit_index: .None } }
+            last += 1
+            generated_row_id(last)
+        }
+        if ordered && !table.rows.is_empty() && std.text.cmp(table.rows[table.rows.len() - 1].id, id) is .Greater {
+            ordered = false
+        }
+        table.rows.push(Row { id, cells: row.cells.clone() })
+    }
+    if !ordered { table.rows.sort_by { a, b => std.text.cmp(a.id, b.id) } }
+}
+
 priv fn update_row(mut table: Table, index: u64, fields: Vec<Field>) fails { Refusal } {
     let ordered = row_fields(table, fields)?
     for field in ordered {
@@ -225,6 +266,10 @@ priv fn stage_edit(mut state: Snapshot, edit: Edit) fails { Refusal } {
         .InsertRow { table, id, values } => {
             let i = table_for(state, table)?
             insert_row(mut state.tables[i], id, values)?
+        }
+        .AppendRows { table, columns, rows } => {
+            let i = table_for(state, table)?
+            append_rows(mut state.tables[i], columns, rows)?
         }
         .UpdateRow { table, id, patch } => {
             let i = table_for(state, table)?

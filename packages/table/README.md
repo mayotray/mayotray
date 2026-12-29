@@ -156,13 +156,51 @@ Import accepts a string, `Uint8Array` or `ArrayBuffer`. The default is comma-del
 
 Use `int64` for signed integers, `decimal` for exact signed 64-bit minor units (scale 0–28, default 0), `bool` for `true`/`false`, `date` for `YYYY-MM-DD`, and `timestamp` for RFC 3339 text with an explicit offset in Blood's timestamp range. No floating-point conversion, rounding or timezone normalization occurs. Keep the column definitions with your data: native Table stores decimals as integers and timestamps as text. Export defaults to native name order and native values; supply `columns` again for the intended order and scale. Generated headerless `C1`…`Cn` columns export in numeric order with `header: false`.
 
+### Map headers and append chunks
+
+Strict CSV import refuses `Order ID` with `InvalidHeader`, the offending value in `detail` and its **one-based** location, e.g. `/rows/1/2`. Direct `createTable` edits remain strict: an invalid or duplicate column gives `InvalidEdit` with `details.column`, `columnIndex` and `editIndex` (both indices **zero-based**, before sorting).
+
+`normalizeHeaders: true` on import or append requires a header. The codec lowercases ASCII letters, joins runs of ASCII letters and digits with `_`, falls back to `column_N` when no such run remains, and limits names to 64 bytes. In source order, the first occurrence keeps its name; later collisions get the first free `_2`, `_3`, … suffix, shortening the base if necessary. For example:
+
+```ts
+const mapped = csv.import("Order ID,Order-ID\n001,002", { normalizeHeaders: true });
+console.log(mapped.headerMapping);
+// [{ column: 1, original: "Order ID", normalized: "order_id", collision: false },
+//  { column: 2, original: "Order-ID", normalized: "order_id_2", collision: true }]
+```
+
+Use the **normalized** names in `columns`. Keep the mapping alongside the source: it is separate from `losses`, and the native snapshot and export use only the normalized names. Review collisions before accepting data.
+
+`csv.appendRows` converts one complete CSV chunk into a native `appendRows` edit; it does not write anything. Split only at **record boundaries**, not arbitrary newlines inside quoted fields. Repeat the same header in each chunk, or use `header: false` and the same explicit columns for headerless chunks. Pass all edits to one `apply` to commit together:
+
+```ts
+const config = { tableName: "orders", normalizeHeaders: true } as const;
+const first = csv.import("Order ID,Note\n001,ready", config);
+const chunks = ["Order ID,Note\n002,\"two\nlines\"", "Order ID,Note\n003,done"];
+const edits = chunks.map(chunk => {
+  const part = csv.appendRows(chunk, config);
+  if (JSON.stringify(part.headerMapping) !== JSON.stringify(first.headerMapping)) {
+    throw new Error("Header mapping changed");
+  }
+  return part.edit;
+});
+const appended = table.apply({
+  state: first.snapshot, baseTx: first.snapshot.tx, ctx: first.snapshot.ctx, edits,
+});
+console.log(appended.diff.rows.map(row => row.id)); // ["r00002", "r00003"]
+```
+
+For an existing durable table, pass the same native edits to `book.apply({ requestId, baseTx, edits })`. The journal contains typed rows, not CSV. One `apply` is atomic; separate successful calls are separate revisions. Each edit must declare the destination's complete native column names and kinds in canonical name order, even for all-empty fields. Rows carry canonical sparse `cells`; an absent cell means null, not a request for a default. The engine validates required, unique and reference constraints across the whole chunk. A rejected edit discards the entire batch.
+
+By default a chunk carries `id: null` for each row. Table assigns `r00001`, `r00002`, … after the largest existing `r` plus five digits, including earlier chunks in the transaction. These IDs reflect the current snapshot, not a permanent counter. Supply `ids: ["order-a", "order-b"]` to `csv.appendRows` for stable host-chosen IDs, one per data record. Invalid or duplicate IDs never overwrite rows. Empty chunks and automatic ID exhaustion after `r99999` refuse.
+
 ### CSV Trust Boundary
 
-CSV carries field values, not a native backup. Keep the canonical snapshot for history, identity and replay. Import assigns ordered row IDs (`r00001`, `r00002`, …). Export selects `tableName` or the first table. By default a `CsvRefusal` stops unrepresentable exports, including extra tables, saved views, constraints, custom row IDs, explicit empty text and formula-injection risks. With `partial: true`, inspect **every** `{ code, location, detail }` in `losses` before using the result. Select labels and reference IDs can be projected as text and float64 values as unsigned bit patterns only with disclosure. Invalid types, inexact amounts, malformed native state and resource limits remain hard refusals. The host owns schema choice, authorization and publication policy.
+CSV carries field values, not a native backup. Keep the canonical snapshot for history, identity and replay. Formula-like text is inert on import and append. Export selects `tableName` or the first table. By default a `CsvRefusal` stops unrepresentable exports, including extra tables, saved views, constraints, custom row IDs, explicit empty text and formula-injection risks. With `partial: true`, inspect **every** `{ code, location, detail }` in `losses` before using the result, including each chunk's losses before applying edits. Select labels and reference IDs can be projected as text and float64 values as unsigned bit patterns only with disclosure. Invalid types, inexact amounts, malformed native state and resource limits remain hard refusals. The host owns schema choice, authorization and publication policy.
 
-CSV is bounded to 1 MiB, 10,000 records (including the header), 256 fields per record and 32,767 decoded UTF-8 bytes per field. Import and export are additionally limited to 32,768 fields and Table's 2 MiB canonical snapshot. A compact CSV can exceed these limits after expansion.
+Each CSV input or output is bounded to 1 MiB, 10,000 records (including the header), 256 fields per record and 32,767 decoded UTF-8 bytes per field. Table import, each append chunk and export allow 64,000 fields including headers. The resulting table still has at most 10,000 rows and the entire snapshot must fit 2 MiB. Chunking does not bypass these bounds, the transaction work and frame budgets, or the 32,768-loss ceiling. A compact CSV can exceed the snapshot limit after expansion; import reports `LimitExceeded` at `/snapshot`.
 
-`csv.scan(bytes, { offset: 100, limit: 10 })` validates every record, but returns only the requested data rows, `header`, `width`, `total` and `losses`. Offset is zero-based and excludes the header; limit is 0–256 (default 50). Scan checks structure, not native column types. Partial mode reports UTF-8 BOM removal and each ragged row padded with empty fields or truncated to the first record's width. Corrections include records outside the window. Malformed quotes, NULs, invalid UTF-8 and empty or duplicate headers always refuse. Export writes CRLF and partial mode prefixes risky fields with an apostrophe. The data-only tool catalog is `@mayotray/table/csv/tools.json`.
+`csv.scan(bytes, { offset: 100, limit: 10 })` validates every record, but returns only the requested data rows, `header`, `width`, `total` and `losses`. Offset is zero-based and excludes the header; limit is 0–256 (default 50). Scan checks structure, not native column types. Partial mode reports UTF-8 BOM removal and each ragged row padded with empty fields or truncated to the first record's width. Corrections include records outside the window. Malformed quotes, NULs and invalid UTF-8 always refuse. Scan and strict import reject empty or duplicate headers. Export writes CRLF and partial mode prefixes risky fields with an apostrophe. The data-only tool catalog is `@mayotray/table/csv/tools.json`.
 
 For a Blood 0.0.26 consumer, once `v0.1.0` is published:
 

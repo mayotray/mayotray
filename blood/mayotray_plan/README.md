@@ -97,7 +97,7 @@ and a validated `target` and restores inputs at a new transaction.
   Conflicts are constant-load, half-open intervals per resource split at each
   working day. Milestones consume no capacity. This is detection, not leveling.
 
-Limits: 512 tasks, 4,096 dependencies, 128 resources, 2,048 assignments,
+Limits: 1,024 tasks, 8,192 dependencies, 128 resources, 2,048 assignments,
 1,024 edits, 16 holiday sets/512 dates, 2,048 working days, 4,096 overload
 intervals, 64 KiB TZif, 2 MiB snapshot and 8 MiB ABI frame. Check `code` and
 `details` on refusal; no failed mutation advances state.

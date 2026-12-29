@@ -236,3 +236,19 @@ test "strict wire checks and canonical state round trip" {
     let text = std.json.encode(state)
     assert dispatch("{\"op\":\"validate\",\"state\":$text,\"v\":1}") == success(Valid { tx: "0" })
 }
+
+test "a dense project schedules at both inclusive caps and refuses the next dependency" {
+    let state = project()?
+    let links: Vec<Dependency> = []
+    for i in 1000..2024 {
+        if i < 1016 { links.push(dependency("$i")) }
+        state.tasks.push(Task {
+            id: "$i", duration_hours: 1, dependencies: if i < 1512 { [] } else { links.clone() }
+        })
+    }
+    let result = schedule(state)?
+    assert result.tasks.len() == 1024 && result.critical_edges.len() == 8192
+    assert result.makespan == 2
+    state.tasks[1023].dependencies.push(dependency("1016"))
+    assert (try schedule(state)) is .Err(.LimitExceeded)
+}

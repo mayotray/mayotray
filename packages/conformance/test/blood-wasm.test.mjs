@@ -198,7 +198,7 @@ describe("mayotray contract: release Wasm ABI v1", () => {
             const variants = wire.match(/enum WireRequest \{([\s\S]*?)\n\}/)[1];
             const operations = [...variants.matchAll(/^\s+(\w+) \{/gm)].map(([, name]) =>
               name[0].toLowerCase() + name.slice(1)).filter(name => name !== "info").sort();
-            expect(operations).toHaveLength(17);
+            expect(operations).toHaveLength(18);
             expect(reply.value.capabilities).toEqual(operations);
           }
         } else if (expected.entry === "mayotray_sheet_run") {

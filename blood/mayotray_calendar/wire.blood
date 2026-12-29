@@ -11,6 +11,7 @@ priv struct WireFailure { code: str, details: WireDetails, ok: bool, v: u32 }
 priv struct WireDetails {
     @std.Json(omit_empty) edit_index: Option<u32> = .None
     @std.Json(omit_empty) head_tx: Option<str> = .None
+    @std.Json(omit_empty) loss: Option<IcsLoss> = .None
     @std.Json(omit_empty) reason: Option<str> = .None
 }
 
@@ -36,13 +37,17 @@ priv struct WireOverride {
 @derive(std.Json)
 @std.Json(deny_unknown_fields, rename_all: "camelCase")
 priv struct WireEvent {
+    @std.Json(omit_empty) all_day: Option<bool> = .None
     busy: bool
     calendar_id: str
+    @std.Json(omit_empty) cancelled: Option<bool> = .None
     @std.Json(omit_empty) categories: Vec<str> = []
+    @std.Json(omit_empty) description: str = ""
     duration_ms: str
     exdates: Vec<LocalDateTime>
     @std.Json(omit_empty) gap: Option<GapPolicy> = .None
     id: str
+    @std.Json(omit_empty) location: str = ""
     overrides: Vec<WireOverride>
     policy: LocalPolicy
     rdates: Vec<LocalDateTime>
@@ -125,6 +130,7 @@ priv enum WireRequest {
     AddBusinessDays { v: u32, state: WireSnapshot, schedule: WireSchedule, start_date: CivilDate, delta: i32 }
     SolarTimes { v: u32, state: WireSnapshot, query: SolarQuery }
     ExportIcs { v: u32, state: WireSnapshot, window: Option<WireInterval> }
+    ImportIcs { v: u32, ctx: WireContext, text: str, partial: bool = false, calendar_id: str = "import", zones: Vec<WireZone> = [] }
     Trace { v: u32, state: WireSnapshot, event_id: str, recurrence_id: LocalDateTime }
     ScheduleNextAfterCompletion { v: u32, state: WireSnapshot, query: CompletionQuery }
     ActiveAt { v: u32, state: WireSnapshot, sources: Vec<WireStateSource>, query: ActiveAtQuery }
@@ -140,6 +146,9 @@ priv struct WireValid { tx: str }
 
 @derive(std.Json)
 priv struct WireState { @std.Json(raw) state: str }
+
+@derive(std.Json)
+priv struct WireImport { losses: Vec<IcsLoss>, @std.Json(raw) snapshot: str }
 
 @derive(std.Json)
 priv struct WireChange<T> { after: Option<T>, before: Option<T>, id: str }
@@ -239,6 +248,8 @@ priv fn from_wire_event(event: WireEvent) -> Event fails { CalendarError, std.js
     let overrides: Vec<Override> = []
     for instance in event.overrides { overrides.push(from_wire_override(instance)?) }
     Event {
+        all_day: event.all_day ?? false, cancelled: event.cancelled ?? false,
+        description: event.description.clone(), location: event.location.clone(),
         busy: event.busy, calendar_id: event.calendar_id.clone(), duration_ms: wire_signed(event.duration_ms)?,
         exdates: event.exdates.clone(), id: event.id.clone(), overrides, policy: event.policy,
         rdates: event.rdates.clone(), rrule: std.json.decode<Option<str>>(event.rrule)?,
@@ -252,6 +263,9 @@ priv fn to_wire_event(event: Event) -> WireEvent {
     let overrides: Vec<WireOverride> = []
     for instance in event.overrides { overrides.push(to_wire_override(instance)) }
     WireEvent {
+        all_day: if event.all_day { .Some(true) } else { .None },
+        cancelled: if event.cancelled { .Some(true) } else { .None },
+        description: event.description.clone(), location: event.location.clone(),
         busy: event.busy, calendar_id: event.calendar_id.clone(), duration_ms: "${event.duration_ms}",
         exdates: event.exdates.clone(), id: event.id.clone(), overrides, policy: event.policy,
         rdates: event.rdates.clone(), rrule: std.json.encode(event.rrule), start: event.start, zone: event.zone.clone(),
@@ -464,6 +478,12 @@ priv fn wire_route(input: [u8]) -> str fails { CalendarError, std.json.Bad } {
             let range = window.map { move item => query_window(wire_signed(item.start_ms)?, wire_signed(item.end_ms)?)? }
             wire_success(export_ics(from_wire_snapshot(state)?, range)?)
         }
+        .ImportIcs { ctx, text, partial, calendar_id, zones, .. } => {
+            let pinned: Vec<ZoneRecord> = []
+            for zone in zones { pinned.push(from_wire_zone(zone)?) }
+            let imported = import_ics(text, from_wire_context(ctx)?, partial, calendar_id, move pinned)?
+            wire_success(WireImport { losses: imported.losses, snapshot: encode_wire_snapshot(imported.snapshot)? })
+        }
         .Trace { state, event_id, recurrence_id, .. } => {
             wire_success(trace(from_wire_snapshot(state)?, event_id, recurrence_id)?)
         }
@@ -486,6 +506,7 @@ priv fn wire_route(input: [u8]) -> str fails { CalendarError, std.json.Bad } {
 pub fn dispatch(input: [u8]) -> str {
     let frame = wire_route(input) catch {
         std.json.Bad { .. } | CalendarError.InvalidRequest => wire_refusal("InvalidRequest")
+        CalendarError.InvalidIcs { loss } => wire_refusal("InvalidIcs", loss: .Some(loss))
         CalendarError.UnsupportedVersion => wire_refusal("UnsupportedVersion")
         CalendarError.EngineMismatch => wire_refusal("EngineMismatch")
         CalendarError.InvalidSnapshot => wire_refusal("InvalidSnapshot")

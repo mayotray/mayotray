@@ -1,0 +1,182 @@
+namespace mayotray.calendar
+
+priv struct IcsRegistry {
+    data: Vec<u8> = []
+    parsed: Vec<TimeZone> = []
+    invalid: Set<str> = Set.new()
+}
+
+priv fn ics_zone_data() -> Vec<u8> fails { CalendarError } {
+    let packed = std.enc.base64_decode_vec_with(ICS_ZONE_ARCHIVE, .Standard, .Strict) catch { _ => fail .InvalidZone }
+    let data = std.compress.gzip.decompress(packed, ICS_ZONE_BYTES) catch { _ => fail .InvalidZone }
+    if data.len() != ICS_ZONE_BYTES { fail .InvalidZone }
+    data
+}
+
+priv fn ics_zone_name_end(data: [u8], row: u64) -> u64 {
+    let start = row * 38
+    let end = start + 32
+    while end > start && data[end - 1] == 0 { end -= 1 }
+    end
+}
+
+priv fn ics_lookup(data: [u8], id: str) -> Option<ZoneSource> {
+    let lo: u64 = 0
+    let hi = ICS_ZONE_COUNT
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match std.bytes.cmp(data[mid * 38..ics_zone_name_end(data, mid)], id) {
+            .Less => { lo = mid + 1 }
+            .Greater => { hi = mid }
+            .Equal => {
+                let pos = mid * 38 + 32
+                let offset = ICS_ZONE_COUNT * 38 + std.bytes.load_u32_be(data, pos).to_u64()
+                let len = std.bytes.load_u16_be(data, pos + 4).to_u64()
+                return .Some(.Tzif { bytes: std.slice.to_vec(data[offset..offset + len]) })
+            }
+        }
+    }
+    .None
+}
+
+priv fn ics_register(mut state: Snapshot, mut registry: IcsRegistry, id: str, at: u64,
+    fixed: str = "") fails { CalendarError } {
+    if registry.invalid.contains(id) { fail ics_error(at, "InvalidZone", "Conflicting VTIMEZONE for $id") }
+    if builtin_zone(id).is_some() { return }
+    let i = zone_index(state.zones, id)
+    if i < state.zones.len() && state.zones[i].id == id { return }
+    if registry.data.is_empty() { registry.data = ics_zone_data()? }
+    let source = ics_lookup(registry.data, id) ?? if !fixed.is_empty() { .Fixed { offset: fixed.clone() } }
+        else { fail ics_error(at, "InvalidZone", "Unknown TZID $id") }
+    let zone = timezone(source)?
+    put_catalog_row(mut state.zones, i, false, ZONE_LIMIT, ZoneRecord { id: id.clone(), source })?
+    put_catalog_row(mut registry.parsed, i, false, ZONE_LIMIT, move zone)?
+}
+
+priv fn ics_offset(line: IcsLine) -> str fails { CalendarError } {
+    let value = line.value
+    if value.len() != 5 || value == "-0000" || !(value.byte(0) is '+' | '-') {
+        fail ics_error(line.at, "InvalidZone", "Invalid ${line.name}")
+    }
+    for i in 1..5 {
+        if !tz_digit(value.byte(i)) { fail ics_error(line.at, "InvalidZone", "Invalid offset digits") }
+    }
+    let offset = "${value[0..3]}:${value[3..5]}"
+    if fixed_offset(offset).is_none() { fail ics_error(line.at, "InvalidZone", "Invalid UTC offset") }
+    offset
+}
+
+priv struct IcsObservance {
+    at: u64
+    daylight: bool
+    start: Option<LocalDateTime> = .None
+    from: str = ""
+    to: str = ""
+    rule: str = ""
+}
+
+priv fn ics_observances(block: IcsBlock, mut report: IcsReport) -> Vec<IcsObservance> fails { CalendarError } {
+    let rows: Vec<IcsObservance> = []
+    let active = false
+    let row = IcsObservance { at: block.at, daylight: false }
+    for line in block.fields {
+        if line.name == "TZID" && !active { continue }
+        if line.name == "BEGIN" {
+            if rows.len() >= 128 { fail .LimitExceeded }
+            active = true
+            row = IcsObservance { at: line.at, daylight: line.value == "DAYLIGHT" }
+        } else if line.name == "END" {
+            if row.start.is_none() || row.from.is_empty() || row.to.is_empty() {
+                fail ics_error(row.at, "InvalidZone", "Incomplete observance")
+            }
+            rows.push(move row)
+            row = IcsObservance { at: line.at, daylight: false }
+            active = false
+        } else if !active || line.name == "TZNAME" {
+            ics_unknown(mut report, line)?
+        } else if !line.params.is_empty() {
+            fail ics_error(line.at, "InvalidZone", "Unsupported observance parameter")
+        } else {
+            match line.name {
+                "DTSTART" if row.start.is_none() => { row.start = .Some(ics_civil(line.value, false, line.at)?) }
+                "TZOFFSETFROM" if row.from.is_empty() => { row.from = ics_offset(line)? }
+                "TZOFFSETTO" if row.to.is_empty() => { row.to = ics_offset(line)? }
+                "RRULE" if row.rule.is_empty() => { row.rule = ics_rule_text(line.value, false, line.at)? }
+                _ => fail ics_error(line.at, "InvalidZone", "Unsupported or duplicate ${line.name} in observance")
+            }
+        }
+    }
+    if rows.is_empty() { fail ics_error(block.at, "InvalidZone", "Missing STANDARD or DAYLIGHT") }
+    rows
+}
+
+priv fn ics_match_zone(zone: TimeZone, rows: Vec<IcsObservance>) fails { CalendarError } {
+    let recurring = Set.new<bool>()
+    for row in rows {
+        let mismatch = ics_error(row.at, "ZoneMismatch", "VTIMEZONE does not match registered offsets or rules")
+        let local = row.start ?? fail mismatch
+        let prior = fixed_offset(row.from) ?? fail mismatch
+        let after = fixed_offset(row.to) ?? fail mismatch
+        let seconds = local_seconds(local)? - prior.to_i64()
+        if prior == after {
+            if row.daylight || rows.len() != 1 || offset_at(zone, seconds) != prior ||
+                zone.transitions.any({ change => change.at >= seconds && change.offset != prior }) {
+                fail mismatch
+            }
+            if zone.footer is .Some(footer) && (footer.daylight.is_some() || footer.standard != prior) { fail mismatch }
+            continue
+        }
+        if offset_at(zone, seconds - 1) != prior || offset_at(zone, seconds) != after { fail mismatch }
+        if row.rule.is_empty() { continue }
+        if !recurring.insert(row.daylight) { fail mismatch }
+        let .Some(footer) = zone.footer else { fail mismatch }
+        let .Some(dst) = footer.daylight else { fail mismatch }
+        let change = if row.daylight { dst.start } else { dst.end }
+        let .MonthWeekday { month, week, weekday } = change.day else { fail mismatch }
+        let rule = parse_rrule(row.rule)?
+        let ordinal: i64 = if week == 5 { -1 } else { week.to_i64() }
+        if rule.frequency != .Yearly || rule.interval != 1 || rule.count.is_some() || rule.until_ms.is_some() ||
+            rule.by_month != [month.to_i64()] || rule.by_day.len() != 1 || rule.by_day[0].ordinal != ordinal ||
+            (weekday_index(rule.by_day[0].day) + 1) % 7 != weekday.to_i64() || !rule.by_set_pos.is_empty() ||
+            !rule.by_month_day.is_empty() || posix_transition(change, local.date.year, prior) != seconds ||
+            prior != posix_offset(footer, !row.daylight) || after != posix_offset(footer, row.daylight) {
+            fail mismatch
+        }
+    }
+    if recurring.len() == 1 { fail ics_error(rows[0].at, "ZoneMismatch", "Incomplete yearly zone rules") }
+}
+
+priv fn ics_read_zones(zones: Vec<IcsBlock>, mut state: Snapshot, mut registry: IcsRegistry,
+    mut report: IcsReport) fails { CalendarError } {
+    let seen = Set.new<str>()
+    for block in zones {
+        let id = ""
+        for line in block.fields {
+            if line.name != "TZID" { continue }
+            if !id.is_empty() { fail ics_error(line.at, "InvalidZone", "Duplicate TZID") }
+            id = ics_scalar(line)?
+            if !store_text(id, 128) { fail ics_error(line.at, "InvalidZone", "Invalid TZID") }
+        }
+        if id.is_empty() || !seen.insert(id.clone()) {
+            fail ics_error(block.at, "InvalidZone", "Missing or duplicate VTIMEZONE identifier")
+        }
+        let prior = state.zones.len()
+        try {
+            let rows = ics_observances(block, mut report)?
+            let fixed = if rows.len() == 1 && rows[0].from == rows[0].to { rows[0].from.clone() } else { "" }
+            ics_register(mut state, mut registry, id, block.at, fixed)?
+            if builtin_zone(id) is .Some(zone) { ics_match_zone(zone, rows)? }
+            else { ics_match_zone(parsed_zone(state, registry.parsed, id)?, rows)? }
+        } catch {
+            error => {
+                ics_recover(mut report, move error)?
+                if state.zones.len() > prior {
+                    let i = catalog_zone(state.zones, id)?
+                    let _ = state.zones.try_remove(i)
+                    let _ = registry.parsed.try_remove(i)
+                }
+                let _ = registry.invalid.insert(move id)
+            }
+        }
+    }
+}

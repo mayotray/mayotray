@@ -41,7 +41,7 @@ const catalog = {
   "slides/pptx": { importPptx: "read", exportPptx: "export" },
   "table/csv": { importCsv: "read", exportCsv: "export", scanCsv: "read" },
   "doc/docx": { importDocx: "read", exportDocx: "export" },
-  "calendar/ics": { exportIcs: "export" },
+  "calendar/ics": { importIcs: "read", exportIcs: "export" },
 };
 const schemaDialect = "https://json-schema.org/draft/2020-12/schema";
 const directory = new URL(".", import.meta.url);
@@ -252,6 +252,12 @@ for (const [kit, verbs] of Object.entries(catalog)) {
           if (kit === "emulate" && verb === "preview") {
             expect(input({ ...fixture.input, edits: [] })).toBe(false);
             expect(input({ ...fixture.input, edits: [...fixture.input.edits, ...fixture.input.edits] })).toBe(false);
+          }
+          if (kit === "inventory" && verb === "preview") {
+            const checkpoint = { action: "checkpoint", archive: "eventIds" };
+            expect(input({ ...fixture.input, edits: [checkpoint] })).toBe(true);
+            expect(input({ ...fixture.input, edits: [...fixture.input.edits, checkpoint] })).toBe(false);
+            expect(input({ ...fixture.input, edits: [{ ...checkpoint, archive: true }] })).toBe(false);
           }
           if (kit.endsWith("/csv")) {
             expect(input({ ...fixture.input, partial: "true" })).toBe(false);

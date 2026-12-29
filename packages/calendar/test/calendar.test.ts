@@ -35,7 +35,7 @@ it("packages a zero-import guest with a stable URL, validated metadata, and a by
 it("advertises every wire operation exposed by the calendar SDK", () => {
   const helpers = new Set(["info", "dryRunProposal", "toRows", "fromRows"]);
   const operations = Object.keys(calendar).filter(op => !helpers.has(op)).sort();
-  expect(operations).toHaveLength(17);
+  expect(operations).toHaveLength(18);
   expect(calendar.info().capabilities).toEqual(operations);
 });
 

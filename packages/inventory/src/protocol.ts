@@ -1,5 +1,5 @@
 import { EngineError } from "@mayotray/host";
-import type { Edit, Explosion, MutationDiff, Reorder, Snapshot, Stock } from "./types.js";
+import type { Edit, Explosion, MutationDiff, Opening, Reorder, Snapshot, Stock } from "./types.js";
 
 export const kitId = "mayotray.inventory";
 export const engineId = "mayotray.inventory/1";
@@ -29,6 +29,7 @@ const stockKey = { location: text, sku: text };
 const policy = shape({ ...stockKey, onOrder: i64, reorderPoint: i64, reorderQuantity: i64, safetyStock: i64 });
 const lot = { quantity: i64, unitCost: i64, currency: text, expiresUtc: nullable(i64), serial: nullable(text) };
 const event = { action: text, id: text };
+const components = list(shape({ sku: text, quantity: i64 }));
 const events: Record<Edit["action"], Guard> = {
   receive: shape({ ...event, ...stockKey, ...lot }),
   transfer: shape({ ...event, lotId: text, from: text, to: text, quantity: i64 }),
@@ -37,7 +38,7 @@ const events: Record<Edit["action"], Guard> = {
   release: shape({ ...event, reservationId: text, quantity: i64 }),
   ship: shape({ ...event, ...stockKey, atUtc: i64, cogsAccount: text, inventoryAccount: text,
     method: x => x === "fifo" || x === "fefo", quantity: i64, reservationId: nullable(text) }),
-  setRecipe: shape({ ...event, sku: text, components: list(shape({ sku: text, quantity: i64 })) }),
+  setRecipe: shape({ ...event, sku: text, components }),
   setReorder: shape({ ...event, policy }),
 };
 
@@ -47,8 +48,22 @@ export function storedEvent(x: unknown): x is Edit {
 }
 
 const meta = { engine: x => x === engineId, schema: x => x === 1, tx } satisfies Record<string, Guard>;
-export const metadata = shape(meta) as (x: unknown) => x is Omit<Snapshot, "events">;
-export const snapshot = shape({ ...meta, events: list(storedEvent) }) as (x: unknown) => x is Snapshot;
+export const metadata = shape(meta) as (x: unknown) => x is Omit<Snapshot, "events" | "opening">;
+export const storedOpening = shape({
+  archivedEventCount: tx, archivedSerialCount: tx,
+  checkpointCount: tx, currencies: list(shape({ sku: text, currency: text })),
+  eventCount: tx, eventIds: list(text),
+  lots: list(shape({
+    balances: list(shape({ location: text, quantity: i64 })), expiresUtc: lot.expiresUtc,
+    lotId: text, serial: lot.serial, sku: text, unitCost: i64,
+  })),
+  policies: list(policy), recipes: list(shape({ sku: text, components })),
+  reservations: list(shape({ ...stockKey, id: text, quantity: i64 })), retiredSerials: list(text),
+}) as (x: unknown) => x is Opening;
+const journal = { ...meta, events: list(storedEvent) };
+const legacy = shape(journal);
+const checkpointed = shape({ ...journal, opening: storedOpening });
+export const snapshot = (x: unknown): x is Snapshot => legacy(x) || checkpointed(x);
 const storedLot = shape({ ...lot, lotId: text });
 const change = shape({ element: shape({ named: shape({ key: text, namespace: x => x === kitId }) }) });
 const shipment = shape({

@@ -35,7 +35,7 @@ priv fn open_axis(ctx: Context, calendar: Calendar) -> Axis fails { PlanError } 
     let names: Vec<str> = []
     for set in calendar.holiday_sets {
         count += set.dates.len()
-        if count > 512 { fail .LimitExceeded }
+        if count > HOLIDAY_LIMIT { fail .LimitExceeded }
         names.push(set.id.clone())
     }
     for i in 1..calendar.workweek.len() {
@@ -57,7 +57,7 @@ priv fn resolve(axis: Axis, date: mayotray.calendar.CivilDate, hour: u8) -> i64 
 priv fn work_hour(axis: Axis, value: WorkDate, finish: bool) -> i64 fails { PlanError } {
     let date = mayotray.calendar.days_from_civil(value.date) catch { _ => fail .InvalidDate }
     let first = mayotray.calendar.days_from_civil(axis.dates[0]) catch { _ => fail .InvalidDate }
-    if date < first || date - first > (DAY_LIMIT + 513) * 7 { fail .InvalidDate }
+    if date < first || date - first > (DAY_LIMIT + HOLIDAY_LIMIT.to_i64() + 1) * 7 { fail .InvalidDate }
     let days = mayotray.calendar.business_days(axis.calendar, axis.schedule, axis.dates[0], value.date) catch {
         _ => fail .InvalidCalendar
     }

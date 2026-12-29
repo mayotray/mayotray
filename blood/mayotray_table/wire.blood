@@ -166,6 +166,19 @@ priv fn wire_row(cursor: std.json.Cursor) -> Row fails { Refusal, std.json.Bad }
     Row { cells: wire_array(cursor.field("cells")?, wire_cell)?, id: cursor.field("id")?.as_str()? }
 }
 
+priv fn wire_append_column(cursor: std.json.Cursor) -> AppendColumn fails { Refusal, std.json.Bad } {
+    wire_shape(cursor, ["kind", "name"])?
+    AppendColumn { name: cursor.field("name")?.as_str()?, kind: wire_column_type(cursor.field("kind")?)? }
+}
+
+priv fn wire_append_row(cursor: std.json.Cursor) -> AppendRow fails { Refusal, std.json.Bad } {
+    wire_shape(cursor, ["cells", "id"])?
+    AppendRow {
+        cells: wire_array(cursor.field("cells")?, wire_cell)?,
+        id: wire_nullable(cursor.field("id")?, wire_string)?
+    }
+}
+
 priv fn wire_predicate(source: std.json.Cursor) -> Predicate fails { Refusal, std.json.Bad } {
     let cursor = source
     let tag = wire_element(mut cursor)?.as_str()?
@@ -290,6 +303,14 @@ priv fn wire_edit(cursor: std.json.Cursor) -> Edit fails { Refusal, std.json.Bad
             let table = cursor.field("table")?.as_str()?
             let values = wire_array(cursor.field("values")?, wire_field)?
             if op == "insertRow" { .InsertRow { id, table, values } } else { .UpsertRow { id, table, values } }
+        }
+        "appendRows" => {
+            wire_shape(cursor, ["columns", "op", "rows", "table"])?
+            .AppendRows {
+                table: cursor.field("table")?.as_str()?,
+                columns: wire_array(cursor.field("columns")?, wire_append_column)?,
+                rows: wire_array(cursor.field("rows")?, wire_append_row)?
+            }
         }
         "updateRow" => {
             wire_shape(cursor, ["id", "op", "patch", "table"])?
@@ -756,7 +777,12 @@ priv fn wire_route(input: [u8]) -> str fails { Refusal, std.json.Bad } {
             let state = wire_snapshot(root.field("state")?)?
             let base_tx = wire_unsigned(root.field("baseTx")?)?
             let ctx = wire_context(root.field("ctx")?)?
-            json_mutation(mut out, apply(state, base_tx, ctx, wire_edits(root.field("edits")?)?)?)?
+            let edits = wire_edits(root.field("edits")?)?
+            let mutation = apply(state, base_tx, ctx, edits) catch {
+                Refusal.InvalidEdit { edit_index } => return invalid_edit(edits[edit_index], edit_index)
+                _ => ?
+            }
+            json_mutation(mut out, mutation)?
         }
         "query" => {
             wire_shape(root, ["op", "spec", "state", "table", "v"])?
@@ -778,6 +804,35 @@ priv fn wire_route(input: [u8]) -> str fails { Refusal, std.json.Bad } {
     }
     out.push_byte('}')
     if out.len() > WIRE_FRAME_LIMIT { fail .LimitExceeded { edit_index: .None } }
+    json_finish(move out)
+}
+
+priv fn invalid_edit(edit: Edit, edit_index: u64) -> str {
+    if edit is .CreateTable { columns, .. } && columns.len() <= COLUMN_LIMIT {
+        let names: Vec<str> = []
+        for i in 0..columns.len() {
+            let name = columns[i].name
+            if !valid_id(name) || names.contains(name) {
+                return invalid_column(name, i, edit_index)
+            }
+            names.push(name.clone())
+        }
+    }
+    if edit is .AddColumn { column, .. } && !valid_id(column.name) {
+        return invalid_column(column.name, 0, edit_index)
+    }
+    wire_failure("InvalidEdit", .Some(edit_index))
+}
+
+priv fn invalid_column(name: str, index: u64, edit_index: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"code":"InvalidEdit","details":{"column":"#)
+    std.json.push_str(mut out, name)
+    out.push_str(r#","columnIndex":"#)
+    out.push_u64(index)
+    out.push_str(r#","editIndex":"#)
+    out.push_u64(edit_index)
+    out.push_str(r#"},"ok":false,"v":1}"#)
     json_finish(move out)
 }
 

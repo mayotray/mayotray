@@ -148,6 +148,14 @@ try {
 }
 ```
 
+### Project limits
+
+A snapshot can hold 1,024 tasks, 8,192 dependencies across all tasks, 128
+resources and 2,048 assignments, subject to the 2 MiB snapshot cap. Send at
+most 1,024 edits per batch. For a project at the task limit, initialize its
+calendar and resources first, then submit the tasks together. Exceeding a
+limit refuses the batch with `LimitExceeded`; no dependencies are discarded.
+
 ## Durable plans
 
 `createDurablePlan({ wasm, store, calendar })` accepts a `store` with a

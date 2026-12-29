@@ -1,0 +1,107 @@
+namespace mayotray.inventory
+
+test "checkpoint preserves global receipt order, split costs, holds, policies and nested recipes" {
+    let d = Details {}
+    let state = apply(init(), 0, [
+        receipt("z", 9, 9007199254740993, .Some(exact(30))),
+        receipt("a", 2, 4, .Some(exact(30))), receipt("fast", 2, 5, .Some(exact(21))),
+        .Transfer { id: "split", lot_id: "z", quantity: exact(3), from: "A", to: "B" },
+        hold("first", 4), hold("later", 9, true),
+        .Release { id: "release", reservation_id: "first", quantity: exact(1) },
+        recipe("wheel", "bolt", 2), recipe("kit", "wheel", 3),
+        .SetReorder { id: "restock", policy: Policy {
+            sku: "bolt", location: "A", safety_stock: exact(2), reorder_point: exact(5),
+            on_order: exact(1), reorder_quantity: exact(20)
+        } }
+    ], mut d)?.state
+    let result = checkpoint(state, 1, mut d)?
+    assert result == apply(state, 1, [.Checkpoint { archive: .None }], mut d)?
+    assert result.state.tx == "2" && result.state.events.is_empty()
+    assert result.diff.shipments.is_empty() && result.diff.recomputed_dependents.is_empty()
+    assert result.diff.changed_inputs[0].element.named.key == "opening"
+    let saved = std.json.decode<Snapshot>(std.json.encode(result.state))?
+    assert saved == result.state && saved.opening is .Some(o) && o.event_count == "10"
+    for location in ["A", "B"] {
+        assert stock(saved, "bolt", location)? == stock(state, "bolt", location)?
+    }
+    assert check_reorders(state)? == check_reorders(saved)?
+    assert explode(state, "kit", "A", exact(1))? == explode(saved, "kit", "A", exact(1))?
+    assert (try apply(saved, 2, [shipment(8, .Fifo, .Some("later"))], mut d)).err() is .Some(.Shortage)
+    assert (try apply(saved, 2, [recipe("bolt", "kit", 1)], mut d)).err() is .Some(.CycleDetected)
+    for method in [Method.Fifo, Method.Fefo] {
+        let sale = shipment(3, method, .Some("first"))
+        let expected = apply(state, 1, [sale.clone()], mut d)?
+        let actual = apply(saved, 2, [sale.clone()], mut d)?
+        assert actual.diff.shipments == expected.diff.shipments
+        let again = checkpoint(actual.state, 3, mut d)?
+        assert stock(again.state, "bolt", "A")? == stock(expected.state, "bolt", "A")?
+        assert again.state.opening is .Some(o) && o.checkpoint_count == "2" && o.event_count == "11"
+        assert fork(again.state)?.opening == again.state.opening
+    }
+}
+
+test "sealed IDs cannot be reused and invalid checkpoint batches are atomic" {
+    let d = Details {}
+    let state = apply(init(), 0, [receipt("lot", 2), shipment(2, .Fifo)], mut d)?.state
+    let saved = checkpoint(state, 1, mut d)?.state
+    assert saved.opening is .Some(o) && o.lots.is_empty() && o.event_ids == ["lot", "sale"]
+    assert (try checkpoint(state, 0, mut d)).err() is .Some(.Conflict)
+    assert d.head_tx is .Some("1")
+    assert (try apply(state, 1, [receipt("next", 2), .Checkpoint { archive: .None }], mut d)).err() is .Some(.InvalidRequest)
+    assert (try apply(saved, 2, [receipt("next", 2), shipment(2, .Fifo)], mut d)).err() is .Some(.IdMismatch)
+    assert d.edit_index is .Some(1)
+    assert (try apply(saved, 2, [receipt("lot", 2)], mut d)).err() is .Some(.IdMismatch)
+    assert stock(saved, "bolt", "A")?.on_hand.value == 0
+    let next = apply(saved, 2, [receipt("next", 2), receipt("next", 2)], mut d)?
+    assert next.state.events.len() == 1
+    assert checkpoint(saved, 2, mut d)?.state.opening == saved.opening
+}
+
+test "opening restoration validates quantities, serial ownership, order and arithmetic" {
+    let missing = r#"{"balances":[{"location":"A","quantity":"1"}],"lotId":"z","sku":"bolt","unitCost":"1"}"#
+    assert (try std.json.decode<OpeningLot>(missing)).is_err()
+    let d = Details {}
+    let state = apply(init(), 0, [receipt("z", 2), receipt("a", 1), hold("held", 1)], mut d)?.state
+    let saved = checkpoint(state, 1, mut d)?.state
+    let .Some(opening) = saved.opening else { fail Refusal.InvalidRequest }
+    let bad = opening.clone()
+    bad.lots[0].balances[0].quantity = exact(std.i64.MAX)
+    saved.opening = .Some(move bad)
+    assert (try validate(saved)).err() is .Some(.Overflow)
+    let wrong = opening.clone()
+    wrong.lots[0].serial.value = .Some("serial")
+    saved.opening = .Some(move wrong)
+    assert (try checkpoint(saved, 2, mut d)).err() is .Some(.InvalidQuantity)
+    let swapped = opening.clone()
+    swapped.lots = [opening.lots[1].clone(), opening.lots[0].clone()]
+    saved.opening = .Some(move swapped)
+    assert (try stock(saved, "bolt", "A")).err() is .Some(.InvalidRequest)
+    let duplicate = opening.clone()
+    duplicate.reservations[0].id = "z"
+    saved.opening = .Some(move duplicate)
+    assert (try apply(saved, 2, [], mut d)).err() is .Some(.IdMismatch)
+}
+
+test "archiving preserves active identities and cumulative counters without growing the closed ID list" {
+    let d = Details {}
+    let state = apply(init(), 0, [receipt("z", 10), hold("first", 1)], mut d)?.state
+    for i in 0..10 {
+        let batch = apply(state, 2 * i + 1, [
+            hold("order-$i", 2),
+            .Release { id: "close-$i", reservation_id: "order-$i", quantity: exact(2) }
+        ], mut d)?
+        state = checkpoint(batch.state, 2 * i + 2, mut d, .Some(.EventIds))?.state
+        assert state.events.is_empty()
+        assert state.opening is .Some(o) && o.event_ids == ["z", "first"] &&
+            o.checkpoint_count == "${i + 1}" && o.event_count == "${2 * i + 4}" && o.archived_event_count == "${2 * i + 2}"
+        assert stock(state, "bolt", "A")?.available == exact(9)
+    }
+    assert (try apply(state, 21, [hold("first", 1)], mut d)).err() is .Some(.IdMismatch)
+    let .Some(opening) = state.opening else { fail Refusal.InvalidRequest }
+    let bad = opening.clone()
+    bad.checkpoint_count = "18446744073709551615"
+    bad.event_count = "18446744073709551615"
+    bad.archived_event_count = "18446744073709551613"
+    state.opening = .Some(move bad)
+    assert (try apply(state, 21, [hold("next", 1)], mut d)).err() is .Some(.LimitExceeded)
+}

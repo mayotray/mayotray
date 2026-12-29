@@ -2,7 +2,7 @@ import { EngineError, HostError, loadEngine } from "@mayotray/host";
 import type { Ctx, EngineInfo } from "@mayotray/host";
 import { check, diff, explosion, fields, kitId, reorders, snapshot, stock } from "./protocol.js";
 import { fromRows, toRows } from "./rows.js";
-import type { Edit, I64, Mutation, MutationInput, StateInput, StockKey, WasmSource } from "./types.js";
+import type { CheckpointOptions, Command, I64, Mutation, MutationInput, StateInput, StockKey, WasmSource } from "./types.js";
 
 export const inventoryWasmUrl = (() => {
   try { return new URL("./wasm/inventory.wasm", import.meta.url); } catch { return undefined; }
@@ -11,7 +11,7 @@ export type InventoryOptions = { wasm: WasmSource };
 export type InventoryInfo = EngineInfo & { kit: "mayotray.inventory"; schema: 1 };
 
 const capabilities = ["apply", "checkReorders", "explode", "fork", "init", "stock", "validate"] as const;
-type Operation = typeof capabilities[number] | "transition";
+type Operation = typeof capabilities[number] | "checkpoint" | "transition";
 
 export function createInventory({ wasm }: InventoryOptions) {
   const engine = loadEngine(wasm, { kit: kitId });
@@ -38,6 +38,14 @@ export function createInventory({ wasm }: InventoryOptions) {
     return { state: result.state };
   }
 
+  function mutate(op: "apply" | "checkpoint", input: MutationInput): Mutation {
+    const result = call(op, input);
+    check(fields(result, "state", "diff") && snapshot(result.state) && diff(result.diff) &&
+      input.baseTx === input.state.tx && result.diff.baseTx === input.baseTx &&
+      result.diff.tx === result.state.tx && BigInt(result.state.tx) === BigInt(input.baseTx) + 1n);
+    return { state: result.state, diff: result.diff };
+  }
+
   return {
     info: () => info as InventoryInfo,
     fromRows,
@@ -49,12 +57,10 @@ export function createInventory({ wasm }: InventoryOptions) {
       check(fields(result, "tx") && result.tx === input.state.tx);
       return { tx: input.state.tx };
     },
-    apply(input: MutationInput & { edits: readonly Edit[] }): Mutation {
-      const result = call("apply", input);
-      check(fields(result, "state", "diff") && snapshot(result.state) && diff(result.diff) &&
-        input.baseTx === input.state.tx && result.diff.baseTx === input.baseTx &&
-        result.diff.tx === result.state.tx && BigInt(result.state.tx) === BigInt(input.baseTx) + 1n);
-      return { state: result.state, diff: result.diff };
+    apply: (input: MutationInput & { edits: readonly Command[] }) => mutate("apply", input),
+    checkpoint(input: MutationInput & CheckpointOptions) {
+      if (!info.capabilities.includes("checkpoint")) throw new HostError("CapabilityNotInstalled");
+      return mutate("checkpoint", input);
     },
     transition(input: MutationInput & { target: StateInput["state"] }): never {
       call("transition", input);

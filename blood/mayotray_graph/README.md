@@ -28,7 +28,9 @@ Every query takes `state`. Omitted or `null` `edgeKinds` selects all edges; an e
 
 Multi-source traversals sort and deduplicate seeds and omit them from impact and ancestor sets; a seed can itself be a root. Every neighbor list is ordered by next node ID, then edge ID. The implementation uses Blood `pkg/graph` for cycle detection, Tarjan SCC, and Dijkstra distances. It uses deterministic Kahn scheduling and reconstructs weighted paths by traversing only distance-preserving edges.
 
-Limits include 1,024 nodes, 4,096 edges and edits, 64 constraints and filter/allowlist entries, 32 properties per record, 96 UTF-8 bytes per ID/kind/key, 4,096 bytes per text value, depth 1,024, and weight `0`–`2,147,483,647`. The snapshot cap is 2 MiB and the ABI frame cap is 8 MiB. Traversal replies share a 24,000-item budget across path node/edge IDs. Exceeding a cap refuses atomically with `LimitExceeded`, not a truncated result. Other errors include `UnknownNode`, `DuplicateNode`, `UnknownEdge`, `DuplicateEdge`, `ConstraintViolation`, `CycleDetected`, `NegativeWeight`, and stale revision `Conflict`.
+Limits include 1,024 nodes, 4,096 edges and edits, 64 constraints and filter/allowlist entries, 32 properties per record, 256 UTF-8 bytes per node or edge ID, 96 bytes per kind or property key, 4,096 bytes per text value, depth 1,024, and weight `0`–`2,147,483,647`. The snapshot cap is 2 MiB and the ABI frame cap is 8 MiB. Traversal replies share a 24,000-item budget across path node/edge IDs, including roots repeated in lineage results.
+
+Exceeding a cap refuses atomically with `LimitExceeded`, not a truncated result. The wire `details` for `identifierBytes`, `maxDepth`, `pathItems` and `replyBytes` give `{reason,observed,limit}`. For paths, `observed` counts through the first visit that would exceed the budget. Other errors include `UnknownNode`, `DuplicateNode`, `UnknownEdge`, `DuplicateEdge`, `ConstraintViolation`, `CycleDetected`, `NegativeWeight`, and stale revision `Conflict`.
 
 ## Build and verify
 

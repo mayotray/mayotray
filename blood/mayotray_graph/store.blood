@@ -21,8 +21,8 @@ priv fn require_node(state: Snapshot, id: str) -> u64 fails { Refusal } {
     i
 }
 
-priv fn check_id(id: str) fails { Refusal } {
-    if id.len() > MAX_ID_BYTES { fail .LimitExceeded }
+priv fn check_id(id: str, limit: u64 = MAX_ID_BYTES) fails { Refusal } {
+    if id.len() > limit { fail .LimitExceeded { reason: "identifierBytes", observed: id.len(), limit } }
     if id.is_empty() { fail .InvalidRequest }
     for i in 0..id.len() {
         if id.byte(i) < 32 || id.byte(i) == 127 { fail .InvalidRequest }
@@ -41,7 +41,7 @@ priv fn check_properties(properties: Vec<Property>, id: str) fails { Refusal } {
     if properties.len() > MAX_PROPERTIES { fail .LimitExceeded }
     for i in 0..properties.len() {
         let property = properties[i]
-        check_id(property.key)?
+        check_id(property.key, MAX_NAME_BYTES)?
         if i > 0 && !(std.text.cmp(properties[i - 1].key, property.key) is .Less) {
             fail .ConstraintViolation { id: id.clone() }
         }
@@ -59,13 +59,13 @@ priv fn check_properties(properties: Vec<Property>, id: str) fails { Refusal } {
 
 priv fn check_node(node: Node) fails { Refusal } {
     check_id(node.id)?
-    check_id(node.kind)?
+    check_id(node.kind, MAX_NAME_BYTES)?
     check_properties(node.properties, node.id)?
 }
 
 priv fn check_edge(edge: Edge) fails { Refusal } {
     check_id(edge.id)?
-    check_id(edge.kind)?
+    check_id(edge.kind, MAX_NAME_BYTES)?
     check_id(edge.from)?
     check_id(edge.to)?
     if edge.weight is .Some(weight) {
@@ -78,13 +78,13 @@ priv fn check_edge(edge: Edge) fails { Refusal } {
 priv fn check_kinds(kinds: Vec<str>, id: str) fails { Refusal } {
     if kinds.len() > MAX_KINDS { fail .LimitExceeded }
     for i in 0..kinds.len() {
-        check_id(kinds[i])?
+        check_id(kinds[i], MAX_NAME_BYTES)?
         if i > 0 && !(std.text.cmp(kinds[i - 1], kinds[i]) is .Less) { fail .ConstraintViolation { id: id.clone() } }
     }
 }
 
 priv fn check_constraint(constraint: EdgeConstraint) fails { Refusal } {
-    check_id(constraint.kind)?
+    check_id(constraint.kind, MAX_NAME_BYTES)?
     check_kinds(constraint.source_kinds, constraint.kind)?
     check_kinds(constraint.target_kinds, constraint.kind)?
 }
@@ -237,7 +237,7 @@ priv fn stage(mut state: Snapshot, move edit: Edit) fails { Refusal } {
             }
         }
         .DeleteConstraint { kind } => {
-            check_id(kind)?
+            check_id(kind, MAX_NAME_BYTES)?
             let i = lower_bound(state.constraints, kind, constraint_key)
             if i == state.constraints.len() || state.constraints[i].kind != kind { fail .ConstraintViolation { id: kind } }
             let _ = state.constraints.remove(i) catch { _ => fail .InvalidRequest }

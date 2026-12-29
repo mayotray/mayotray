@@ -16,7 +16,7 @@ priv fn projection(book: Book) -> graph.CsrDiGraph<(), ()> fails { Refusal } {
     graph.CsrDiGraph.from_edges(keys.len(), edges) catch { _ => fail .LimitExceeded }
 }
 
-priv fn define(mut book: Book, sku: str, components: Vec<Component>, mut details: Details) fails { Refusal } {
+priv fn register_recipe(mut book: Book, sku: str, components: Vec<Component>, mut details: Details) fails { Refusal } {
     identify(sku)?
     if components.is_empty() || components.len() > MAX_COMPONENTS { fail .InvalidRecipe }
     let seen: Set<str> = []
@@ -32,6 +32,10 @@ priv fn define(mut book: Book, sku: str, components: Vec<Component>, mut details
     book.recipe_edges += components.len()
     if book.recipe_edges > 4096 { fail .LimitExceeded }
     book.recipes.insert(sku.clone(), components.clone())
+}
+
+priv fn define(mut book: Book, sku: str, components: Vec<Component>, mut details: Details) fails { Refusal } {
+    register_recipe(mut book, sku, components, mut details)?
     let g = projection(book)?
     let groups = g.tarjan_scc()
     let keys = book.recipes.keys_view()

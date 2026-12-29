@@ -94,10 +94,17 @@ priv fn check_event_interval(zone: TimeZone, local: LocalDateTime, duration: i64
     if start > std.i64.MAX - duration { fail .InvalidEvent }
 }
 
+priv fn check_all_day(local: LocalDateTime, duration: i64 = 0) fails { CalendarError } {
+    if local.hour != 0 || local.minute != 0 || local.second != 0 || local.millisecond != 0 ||
+        duration % DAY_MS != 0 { fail .InvalidEvent }
+}
+
 priv fn check_override_start(zone: TimeZone, event: Event, instance: Override) fails { CalendarError } {
     check_event_date(instance.recurrence_id)?
+    if event.all_day { check_all_day(instance.recurrence_id)? }
     if instance.state is .Some(value) { check_assertion(value)? }
     if instance.replacement is .Some(replacement) {
+        if event.all_day { check_all_day(replacement.start, replacement.duration_ms)? }
         check_event_interval(zone, replacement.start, replacement.duration_ms, event.policy, event.gap)?
     }
 }
@@ -136,7 +143,15 @@ priv fn check_event_shape(state: Snapshot, row: Event) fails { CalendarError } {
     if row.rdates.len() > DATE_LIST_LIMIT || row.exdates.len() > DATE_LIST_LIMIT ||
         row.overrides.len() > EXCEPTION_LIMIT { fail .LimitExceeded }
     if row.rrule is .Some(rule) && rule.len() > 4096 { fail .LimitExceeded }
-    if row.title.len() > 512 || row.categories.len() > 16 { fail .LimitExceeded }
+    if row.title.len() > 512 || row.categories.len() > 16 ||
+        row.description.len() > 32768 || row.location.len() > 1024 { fail .LimitExceeded }
+    if row.cancelled && row.tentative { fail .InvalidEvent }
+    if row.all_day {
+        if row.zone != "UTC" || row.solar.is_some() { fail .InvalidEvent }
+        check_all_day(row.start, row.duration_ms)?
+        for local in row.exdates { check_all_day(local)? }
+        for local in row.rdates { check_all_day(local)? }
+    }
     for category in row.categories {
         if !store_text(category, 128) { fail .InvalidEvent }
     }
@@ -304,6 +319,7 @@ priv fn stage_calendar_edit(mut state: Snapshot, mut catalog: StoreCatalog, edit
         .AddException { event_id, recurrence_id } => {
             let i = existing_event(state.events, event_id)?
             check_event_date(recurrence_id)?
+            if state.events[i].all_day { check_all_day(recurrence_id)? }
             let at = std.slice.partition_point<LocalDateTime>(state.events[i].exdates) { date => date < recurrence_id }
             if at < state.events[i].exdates.len() && state.events[i].exdates[at] == recurrence_id {
                 fail .InvalidEvent

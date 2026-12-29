@@ -53,18 +53,23 @@ priv fn parse_error(error: csv.Error) -> Error {
     }
 }
 
-priv fn read_rows(data: [u8], delimiter: str, header: bool, partial: bool, offset: u64, limit: u64, full: bool) -> Window fails { Error } {
+@derive(Copy)
+priv enum ReadMode { Scan, Grid, Table { normalize: bool } }
+
+priv fn read_rows(data: [u8], options: Options, mode: ReadMode, offset: u64 = 0, limit: u64 = MAX_ROWS) -> Window fails { Error } {
+    let full = !(mode is .Scan)
+    let max_cells = if mode is .Table { .. } { MAX_TABLE_CELLS } else { MAX_CELLS }
     if data.len() > MAX_BYTES || offset > MAX_ROWS || (!full && limit > MAX_WINDOW) { fail invalid("LimitExceeded") }
     std.bytes.validate_utf8(data) catch { _ => fail invalid("InvalidUtf8") }
     for byte in data { if byte == 0 { fail invalid("MalformedCsv") } }
-    let options = dialect(delimiter)?
+    let format = dialect(options.delimiter)?
     let bom = csv.bom_len(data)
     let window = Window { header: [], rows: [], losses: [], total: 0, width: 0 }
-    if bom > 0 { disclose(mut window.losses, partial, "Utf8Bom", "/bytes/1", "Removed UTF-8 BOM")? }
+    if bom > 0 { disclose(mut window.losses, options.partial, "Utf8Bom", "/bytes/1", "Removed UTF-8 BOM")? }
     let cursor = csv.Cursor.new(bom, 1)
     let record = csv.OwnedRecord.new()
     let count: u64 = 0
-    while (cursor.next_record(data, options, mut record) catch { e => fail parse_error(e) }) is .Some(row) {
+    while (cursor.next_record(data, format, mut record) catch { e => fail parse_error(e) }) is .Some(row) {
         count += 1
         if count > MAX_ROWS || row.fields > MAX_COLS { fail invalid("LimitExceeded") }
         for i in 0..row.fields {
@@ -74,16 +79,19 @@ priv fn read_rows(data: [u8], delimiter: str, header: bool, partial: bool, offse
         if count == 1 { window.width = width }
         if width != window.width {
             let action = if width < window.width { "Padded" } else { "Truncated" }
-            disclose(mut window.losses, partial, "RaggedRow", "/rows/$count", "$action from $width to ${window.width} fields")?
+            disclose(mut window.losses, options.partial, "RaggedRow", "/rows/$count", "$action from $width to ${window.width} fields")?
         }
-        let label = header && count == 1
-        if full && count * window.width > MAX_CELLS { fail invalid("LimitExceeded") }
+        let label = options.header && count == 1
+        if full && count * window.width > max_cells { fail invalid("LimitExceeded") }
         if label || (window.total >= offset && window.total < offset + limit) {
             let fields: Vec<str> = []
             for i in 0..window.width {
                 let value = std.text.from_utf8_slice(record.field(i)) catch { _ => fail invalid("InvalidUtf8") }
-                if label && (value.trim().is_empty() || fields.contains(value)) {
-                    fail Error { code: "InvalidHeader", location: "/rows/1/${i + 1}", detail: "Empty or duplicate header" }
+                if label && !(mode is .Table { normalize: true }) {
+                    if mode is .Table { .. } && !mayotray.table.valid_id(value) { fail bad_header(value, i + 1) }
+                    if value.trim().is_empty() || fields.contains(value) {
+                        fail Error { code: "InvalidHeader", location: "/rows/1/${i + 1}", detail: "Empty or duplicate header ${std.json.encode(value)} at column ${i + 1}" }
+                    }
                 }
                 fields.push(move value)
             }
@@ -96,11 +104,11 @@ priv fn read_rows(data: [u8], delimiter: str, header: bool, partial: bool, offse
 }
 
 pub fn scan(data: [u8], options: Options, offset: u64, limit: u64) -> Window fails { Error } {
-    read_rows(data, options.delimiter, options.header, options.partial, offset, limit, false)?
+    read_rows(data, options, .Scan, offset, limit)?
 }
 
 pub fn parse(data: [u8], options: Options) -> Grid fails { Error } {
-    let window = read_rows(data, options.delimiter, options.header, options.partial, 0, MAX_ROWS, true)?
+    let window = read_rows(data, options, .Grid)?
     Grid { rows: window.rows, losses: window.losses }
 }
 
@@ -139,10 +147,14 @@ priv fn unsafe_prefix(text: str) -> bool {
 }
 
 pub fn emit(rows: Vec<Vec<str>>, delimiter: str, partial: bool, mut losses: Vec<Loss>) -> str fails { Error } {
+    emit_bounded(rows, delimiter, partial, mut losses, MAX_CELLS)?
+}
+
+priv fn emit_bounded(rows: Vec<Vec<str>>, delimiter: str, partial: bool, mut losses: Vec<Loss>, max_cells: u64) -> str fails { Error } {
     let options = dialect(delimiter)?
     if rows.is_empty() || rows[0].is_empty() { fail invalid("MalformedCsv") }
     let width = rows[0].len()
-    if width > MAX_COLS || rows.len() > MAX_ROWS || width * rows.len() > MAX_CELLS { fail invalid("LimitExceeded") }
+    if width > MAX_COLS || rows.len() > MAX_ROWS || width * rows.len() > max_cells { fail invalid("LimitExceeded") }
     let out = std.bytes.Bytes.new()
     for r in 0..rows.len() {
         if rows[r].len() != width { fail invalid("RaggedRow") }

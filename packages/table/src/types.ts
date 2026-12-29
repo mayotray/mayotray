@@ -67,12 +67,20 @@ export type QueryResult = { tx: Tx } & ({ rows: readonly TableRow[] } | { groups
 export type Table = { name: string; columns: readonly Column[]; rows: readonly TableRow[]; views: readonly ViewSpec[] };
 export type Snapshot = { schema: 1; engine: "mayotray.table/1"; tx: Tx; ctx: Ctx; tables: readonly Table[] };
 
+export type AppendRowsEdit = {
+  op: "appendRows";
+  table: string;
+  columns: readonly Pick<Column, "name" | "kind">[];
+  rows: readonly { id: string | null; cells: readonly Cell[] }[];
+};
+
 export type Edit =
   | { op: "createTable"; name: string; columns: readonly ColumnInput[] }
   | { op: "dropTable"; name: string }
   | { op: "addColumn"; table: string; column: ColumnInput }
   | { op: "dropColumn"; table: string; column: string }
   | { op: "insertRow" | "upsertRow"; table: string; id: string; values: Fields }
+  | AppendRowsEdit
   | { op: "updateRow"; table: string; id: string; patch: Fields }
   | { op: "deleteRow"; table: string; id: string }
   | { op: "defineView"; table: string; view: ViewInput }

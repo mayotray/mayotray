@@ -196,3 +196,33 @@ it("preserves decimal context and transaction values and round-trips sparse rows
   expect(() => plan.fromRows(rows.map(row => row.relation === "task" ? { ...row, key: "[]" } : row))).toThrow(TypeError);
   expect(plan.fork({ state }).state).toEqual({ ...state, tx: "0" });
 });
+
+it("compares two fully populated schedules at 1,024 tasks and 8,192 dependencies", () => {
+  const resources = ["a", "b"].map(id => ({ id, capacity: 1024 }));
+  const base = apply(genesis(), ...resources.map((resource): Edit => ({ op: "upsertResource", resource }))).state;
+  const dependencies = Array.from({ length: 16 }, (_, i) => ({ from: `t${i}`, kind: "SS" as const }));
+  const start = { date: date(6), hour: 9 };
+  const tasks = Array.from({ length: 1024 }, (_, i): TaskInput => ({
+    id: `t${i}`, durationHours: 1, actualStart: start, actualFinish: { ...start, hour: 10 },
+    constraint: { kind: "MSO", at: start }, dependencies: i < 512 ? [] : dependencies,
+    assignments: resources.map(({ id }) => ({ resource: id, units: 1 })),
+  }));
+  const { state } = apply(base, ...tasks.map(upsert));
+  expect(state.tasks).toHaveLength(1024);
+  expect(Buffer.byteLength(JSON.stringify(state))).toBeLessThan(2 ** 21);
+  const result = plan.compare({ baseline: state, state });
+  expect(result.current.criticalEdges).toHaveLength(8192);
+  expect(result.current.makespan).toBe(1);
+  expect(result.shifts).toEqual([]);
+  for (const task of [{ id: "extra" }, { ...tasks[0]!, dependencies: [{ kind: "SS" as const, from: "t16" }] }]) {
+    expect(() => apply(state, upsert(task))).toThrowError(expect.objectContaining({ code: "LimitExceeded" }));
+  }
+});
+
+it("returns the complete closed witness for a cycle through every task", () => {
+  const ids = Array.from({ length: 1024 }, (_, i) => `t${i}`);
+  const cycle = ids.map((id, i) => upsert({ id, dependencies: [{ from: ids.at(i - 1)!, kind: "FS" }] }));
+  expect(() => apply(genesis(), ...cycle)).toThrowError(expect.objectContaining({
+    code: "CycleDetected", details: { witness: [...ids, "t0"] },
+  }));
+});

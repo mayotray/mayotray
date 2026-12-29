@@ -4,7 +4,6 @@ priv const SCORE_SCALE: u64 = 1000000
 priv const LOG_SCALE: u64 = 1000000000
 priv const LN_TWO: u64 = 693147180
 priv const PHRASE_BOOST: u64 = 250000
-priv const MAX_HIGHLIGHTS: u64 = 16384
 
 priv struct Term { key: str, chars: u64, positions: u64, active: bool }
 
@@ -25,11 +24,11 @@ priv fn is_stopped(stop_words: Vec<str>, key: str) -> bool {
 }
 
 priv fn make_terms(spec: Query, stop_words: Vec<str>) -> Terms fails { Refusal } {
-    if spec.text.len() > 1024 { fail .LimitExceeded }
+    check_limit("queryBytes", spec.text.len(), 1024)?
     let terms = Terms { words: [], count: 0, active: 0, prefix: spec.mode is .Prefix }
     let cursor = Scanner {}
     while next_token(spec.text, mut cursor) is .Some(token) {
-        if terms.count >= MAX_QUERY_TERMS { fail .LimitExceeded }
+        check_limit("queryTerms", terms.count + 1, MAX_QUERY_TERMS)?
         let bit: u64 = 1u64 << terms.count
         terms.count += 1
         let at: u64 = 0
@@ -50,7 +49,7 @@ priv fn matches_term(token: Token, term: Term, prefix: bool) -> bool {
     if prefix && term.active { token.key.starts_with(term.key) } else { token.key == term.key }
 }
 
-priv struct FieldStats { length: u64, frequency: Vec<u64>, phrase: bool }
+priv struct FieldStats { length: u64, frequency: Vec<u64>, phrase: bool, matches: u64 = 0 }
 
 priv fn field_stats(text: str, terms: Terms, stop_words: Vec<str>) -> FieldStats {
     let stats = FieldStats { length: 0, frequency: Vec.filled(terms.words.len(), 0u64), phrase: false }
@@ -69,6 +68,7 @@ priv fn field_stats(text: str, terms: Terms, stop_words: Vec<str>) -> FieldStats
                 if term.active { stats.frequency[i] += 1 }
             }
         }
+        if mask != 0 && !stopped { stats.matches += 1 }
         positions = ((positions << 1u64) | 1u64) & mask
         if terms.active > 1 && (positions & last) != 0 { stats.phrase = true }
     }
@@ -79,7 +79,7 @@ priv struct MatchStats { at: u64, title: FieldStats, body: FieldStats, tags: Fie
 @derive(Copy)
 priv struct FieldLengths { title: u64 = 0, body: u64 = 0, tags: u64 = 0 }
 @derive(Copy)
-priv struct Ranked { at: u64, score: u64 }
+priv struct Ranked { at: u64, score: u64, matches: u64 = 0 }
 
 priv fn compare_hits(left: Ranked, right: Ranked) -> Ordering {
     if left.score != right.score { return if left.score > right.score { .Less } else { .Greater } }
@@ -158,37 +158,49 @@ priv fn rank(state: Snapshot, spec: Query, terms: Terms) -> Vec<Ranked> {
         let score = field_score(stats.title, idf, lengths.title, documents.len(), config.weights.title)
             + field_score(stats.body, idf, lengths.body, documents.len(), config.weights.body)
             + field_score(stats.tags, idf, lengths.tags, documents.len(), config.weights.tags)
-        hits.push(Ranked { at: stats.at, score })
+        let matches = stats.title.matches + stats.body.matches + stats.tags.matches
+        hits.push(Ranked { at: stats.at, score, matches })
     }
     hits.sort_by(compare_hits)
     hits
 }
 
-priv fn highlight_field(text: str, field: Field, terms: Terms, stop_words: Vec<str>,
-    mut result: Vec<Highlight>, mut budget: u64) fails { Refusal } {
+priv struct HighlightPage { skip: u64, limit: u64, spans: Vec<Highlight> = [] }
+
+priv fn highlight_field(text: str, field: Field, terms: Terms, stop_words: Vec<str>, mut page: HighlightPage) {
     let cursor = Scanner {}
-    while next_token(text, mut cursor) is .Some(token) {
+    while page.spans.len() < page.limit {
+        let .Some(token) = next_token(text, mut cursor) else { break }
         if is_stopped(stop_words, token.key) { continue }
         let chars: u64 = 0
         for term in terms.words {
             if term.active && term.chars > chars && matches_term(token, term, terms.prefix) { chars = term.chars }
         }
         if chars == 0 { continue }
-        if budget == 0 { fail .LimitExceeded }
-        budget -= 1
+        if page.skip > 0 {
+            page.skip -= 1
+            continue
+        }
         let byte_end = token.byte_end
         if chars < token.char_end - token.char_start {
             byte_end = token.byte_start
             for _i in 0..chars { byte_end += std.text.decode_char(text, byte_end).len }
         }
-        result.push(Highlight { byte_end, byte_start: token.byte_start, char_end: token.char_start + chars,
+        page.spans.push(Highlight { byte_end, byte_start: token.byte_start, char_end: token.char_start + chars,
             char_start: token.char_start, field })
     }
 }
 
+priv fn omitted(count: u64) -> Option<u64> {
+    if count == 0 { .None } else { .Some(count) }
+}
+
 pub fn query(state: Snapshot, spec: Query) -> Results fails { Refusal } {
     let _ = validate(state)?
-    if spec.limit > 100 || spec.facets.len() > MAX_FACETS { fail .LimitExceeded }
+    check_limit("queryLimit", spec.limit.to_u64(), 100)?
+    check_limit("facets", spec.facets.len(), MAX_FACETS)?
+    check_limit("maxHighlights", spec.max_highlights.to_u64(), MAX_HIGHLIGHTS)?
+    check_limit("maxHighlightsPerDoc", spec.max_highlights_per_doc.to_u64(), MAX_HIGHLIGHTS)?
     let names = spec.facets.clone()
     names.sort()
     let previous = ""
@@ -204,26 +216,33 @@ pub fn query(state: Snapshot, spec: Query) -> Results fails { Refusal } {
     let terms = make_terms(spec, state.search_config.stop_words)?
     let ranked = rank(state, spec, terms)
     let hits: Vec<Hit> = []
-    let budget = MAX_HIGHLIGHTS
+    let budget = spec.max_highlights.to_u64()
+    let skipped: u64 = 0
     let start = std.num.min(spec.offset.to_u64(), ranked.len())
     let end = std.num.min(start + spec.limit.to_u64(), ranked.len())
     let documents = state.search_documents
     for i in start..end {
         let entry = ranked[i]
         let document = documents[entry.at]
-        let highlights: Vec<Highlight> = []
-        if terms.active != 0 {
-            let stop_words = state.search_config.stop_words
-            highlight_field(document.title, .Title, terms, stop_words, mut highlights, mut budget)?
-            highlight_field(document.body, .Body, terms, stop_words, mut highlights, mut budget)?
-            highlight_field(document.tags, .Tags, terms, stop_words, mut highlights, mut budget)?
+        let page = HighlightPage {
+            skip: spec.highlight_offset.to_u64(),
+            limit: std.num.min(spec.max_highlights_per_doc.to_u64(), budget)
         }
-        hits.push(Hit { id: document.id.clone(), highlights, score: entry.score })
+        if page.skip < entry.matches && page.limit != 0 {
+            let stop_words = state.search_config.stop_words
+            highlight_field(document.title, .Title, terms, stop_words, mut page)
+            highlight_field(document.body, .Body, terms, stop_words, mut page)
+            highlight_field(document.tags, .Tags, terms, stop_words, mut page)
+        }
+        let missing = entry.matches - page.spans.len()
+        budget -= page.spans.len()
+        skipped += missing
+        hits.push(Hit { id: document.id.clone(), highlights: page.spans, highlights_omitted: omitted(missing), score: entry.score })
     }
     let facets: Vec<FacetCounts> = []
     for name in move names {
         let buckets = facet_buckets(documents, ranked, name)
         facets.push(FacetCounts { buckets, name })
     }
-    Results { facets, hits, total: ranked.len(), tx: state.tx.clone() }
+    Results { facets, highlights_omitted: omitted(skipped), hits, total: ranked.len(), tx: state.tx.clone() }
 }

@@ -1,0 +1,65 @@
+namespace mayotray.table
+
+priv fn chunk(id: Option<str>, value: i64) -> Edit {
+    .AppendRows {
+        table: "items",
+        columns: [AppendColumn { name: "qty", kind: .Int64 }],
+        rows: [AppendRow { id: id.clone(), cells: [Cell { column: "qty", value: .Int64(value) }] }]
+    }
+}
+
+test "appendRows advances generated identities across edits and preserves sparse diffs" {
+    let ctx = test_ctx()
+    let before = apply(init(ctx)?, 0, ctx, [
+        .CreateTable { name: "items", columns: [Column { name: "qty", kind: .Int64, required: true, unique: true }] },
+        chunk(.Some("r00007"), 7)
+    ])?.state
+    let edits: Vec<Edit> = [chunk(.None, 8), chunk(.None, 9), chunk(.Some("early"), 10)]
+    let result = apply(before, 1, ctx, edits)?
+    assert result.state.tx == 2 && result.diff.base_tx == 1
+    assert result.state.tables[0].rows.len() == 4 && result.diff.rows.len() == 3
+    assert result.diff.rows[0].id == "early"
+    assert result.diff.rows[1].id == "r00008"
+    assert result.diff.rows[2].id == "r00009"
+    assert result.diff.rows[2].before.is_none() && result.diff.rows[2].after.is_some()
+    assert result.diff.schemas.is_empty() && result.diff.views.is_empty()
+    assert apply(before, 1, ctx, edits)? == result
+    assert before.tables[0].rows.len() == 1
+}
+
+test "appendRows validates every identity, declared column and value before publishing the batch" {
+    let ctx = test_ctx()
+    let before = apply(init(ctx)?, 0, ctx, [
+        .CreateTable { name: "items", columns: [Column {
+            name: "qty", kind: .Int64, required: true, unique: true, default: .Some(.Int64(13))
+        }] },
+        chunk(.Some("one"), 1)
+    ])?.state
+    let original = encode_snapshot(before)?
+    for id in ["one", "r00001", "", "not valid"] {
+        assert (try apply(before, 1, ctx, [chunk(.None, 2), chunk(.Some(id.clone()), 3)])) ==
+            .Err(.InvalidEdit { edit_index: 1 })
+    }
+    assert (try apply(before, 1, ctx, [chunk(.None, 2), chunk(.None, 2)])) ==
+        .Err(.UniqueViolation { edit_index: .Some(1) })
+    let columns: Vec<AppendColumn> = [AppendColumn { name: "qty", kind: .Int64 }]
+    let missing: Vec<AppendRow> = [AppendRow { cells: [] }]
+    assert (try apply(before, 1, ctx, [.AppendRows { table: "items", columns: columns.clone(), rows: missing.clone() }])) ==
+        .Err(.RequiredViolation { edit_index: .Some(0) })
+    assert (try apply(before, 1, ctx, [.AppendRows {
+        table: "items", columns: [AppendColumn { name: "qty", kind: .Text }], rows: missing.clone()
+    }])) == .Err(.TypeMismatch { edit_index: .Some(0) })
+    assert (try apply(before, 1, ctx, [.AppendRows {
+        table: "items", columns: columns.clone(), rows: [AppendRow { cells: [Cell { column: "qty", value: .Text("2") }] }]
+    }])) == .Err(.TypeMismatch { edit_index: .Some(0) })
+    assert (try apply(before, 1, ctx, [.AppendRows { table: "items", columns: columns.clone(), rows: [] }])).is_err()
+    assert (try apply(before, 1, ctx, [.AppendRows { table: "items", columns: [], rows: missing.clone() }])).is_err()
+    assert encode_snapshot(before)? == original
+}
+
+test "invalid createTable columns report the unsorted source index, value and edit" {
+    let request = wire_test_request(r#"{"baseTx":"0","ctx":@CTX@,"edits":[{"op":"createTable","name":"first","columns":[]},{"op":"createTable","name":"second","columns":[{"default":null,"kind":["text"],"name":"z","onDelete":"restrict","required":false,"unique":false},{"default":null,"kind":["text"],"name":"Order ID","onDelete":"restrict","required":false,"unique":false}]}],"op":"apply","state":@STATE@,"v":1}"#)
+    let expected = r#"{"code":"InvalidEdit","details":{"column":"Order ID","columnIndex":1,"editIndex":1},"ok":false,"v":1}"#
+    assert dispatch(request) == expected
+    assert dispatch(request.replace("Order ID", "z")) == expected.replace("Order ID", "z")
+}

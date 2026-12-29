@@ -52,6 +52,9 @@ export type Query = {
   facets?: readonly string[];
   limit?: number;
   offset?: number;
+  maxHighlightsPerDoc?: number;
+  maxHighlights?: number;
+  highlightOffset?: number;
 };
 export type Highlight = {
   field: SearchField;
@@ -60,7 +63,13 @@ export type Highlight = {
   charStart: number;
   charEnd: number;
 };
-export type Hit = { id: string; score: number; highlights: readonly Highlight[] };
+export type Hit = { id: string; score: number; highlights: readonly Highlight[]; highlightsOmitted?: number };
 export type FacetBucket = { value: FacetValue; count: number };
 export type FacetResult = { name: string; buckets: readonly FacetBucket[] };
-export type QueryResult = { tx: Tx; total: number; hits: readonly Hit[]; facets: readonly FacetResult[] };
+export type QueryResult = {
+  tx: Tx;
+  total: number;
+  hits: readonly Hit[];
+  facets: readonly FacetResult[];
+  highlightsOmitted?: number;
+};

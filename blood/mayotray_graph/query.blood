@@ -8,7 +8,7 @@ priv struct Index { arcs: Vec<Vec<Arc>> }
 priv fn index_graph(state: Snapshot, direction: Direction, kinds: Option<Vec<str>>) -> Index fails { Refusal } {
     if kinds is .Some(values) {
         if values.len() > MAX_KINDS { fail .LimitExceeded }
-        for kind in values { check_id(kind)? }
+        for kind in values { check_id(kind, MAX_NAME_BYTES)? }
     }
     let arcs: Vec<Vec<Arc>> = Vec.with_capacity(state.nodes.len())
     for _ in 0..state.nodes.len() { arcs.push([]) }
@@ -108,7 +108,9 @@ priv fn path_for(state: Snapshot, walk: Walk, node: u64) -> Path {
 priv fn emit_visit(state: Snapshot, walk: Walk, node: u64, mut budget: u64) -> Visit fails { Refusal } {
     let .Some(step) = walk.marks[node] else { fail .InvalidRequest }
     let items = step.depth * 2 + 1
-    if items > budget { fail .LimitExceeded }
+    if items > budget {
+        fail .LimitExceeded { reason: "pathItems", observed: PATH_ITEM_LIMIT - budget + items, limit: PATH_ITEM_LIMIT }
+    }
     budget -= items
     Visit { distance: step.depth, node_id: state.nodes[node].id.clone(), path: path_for(state, walk, node) }
 }
@@ -124,7 +126,8 @@ priv fn visits(state: Snapshot, walk: Walk, include_seeds: bool) -> Vec<Visit> f
 }
 
 priv fn check_depth(depth: u64) fails { Refusal } {
-    if depth > MAX_DEPTH { fail .LimitExceeded }
+    if depth > MAX_SAFE_INTEGER.to_u64() { fail .InvalidRequest }
+    if depth > MAX_DEPTH { fail .LimitExceeded { reason: "maxDepth", observed: depth, limit: MAX_DEPTH } }
 }
 
 pub fn bfs(state: Snapshot, node_id: str, max_depth: u64, direction: Direction,

@@ -1,0 +1,70 @@
+namespace mayotray.search
+
+test "a frequent term keeps all thirteen ranked hits with bounded default highlights" {
+    let edits: Vec<Edit> = []
+    for i in 0..13 {
+        edits.push(.Upsert { document: record("h$i", "alpha", std.text.repeat("alpha ", 1300), "alpha") })
+    }
+    let state = apply(init(), 0, edits)?.state
+    let result = query(state, Query { text: "alpha" })?
+    assert result.total == 13 && result.hits.len() == 13
+    assert result.highlights_omitted is .Some(16510)
+    for hit in result.hits {
+        assert hit.score == 261768
+        assert hit.highlights.len() == 32 && hit.highlights_omitted is .Some(1270)
+    }
+    let expanded = query(state, Query { text: "alpha", max_highlights: 16384, max_highlights_per_doc: 16384 })?
+    assert expanded.hits.len() == 13 && expanded.highlights_omitted is .Some(542)
+    assert expanded.hits[11].highlights.len() == 1302 && expanded.hits[11].highlights_omitted.is_none()
+    assert expanded.hits[12].highlights.len() == 760 && expanded.hits[12].highlights_omitted is .Some(542)
+}
+
+test "highlight windows skip matched tokens across fields without counting stopped or overlapping terms twice" {
+    let state = apply(init(), 0, [
+        .Configure { config: Config { weights: Weights { body: 1, tags: 2, title: 3 }, stop_words: ["cat"] } },
+        .Upsert { document: record("b", "Café cat", "😀 Café café", "Café") },
+        .Upsert { document: record("a", "Café cat", "😀 Café café", "Café") }
+    ])?.state
+    let spec = Query { text: "c ca caf cat", mode: .Prefix, highlight_offset: 1, max_highlights_per_doc: 2, max_highlights: 3 }
+    let page = query(state, spec)?
+    assert page.highlights_omitted is .Some(5)
+    assert page.hits[0].id == "a" && page.hits[0].highlights_omitted is .Some(2)
+    assert page.hits[0].highlights == [
+        Highlight { field: .Body, byte_start: 5, byte_end: 8, char_start: 2, char_end: 5 },
+        Highlight { field: .Body, byte_start: 11, byte_end: 14, char_start: 7, char_end: 10 }
+    ]
+    assert page.hits[1].highlights.len() == 1 && page.hits[1].highlights_omitted is .Some(3)
+    spec.offset = 1
+    spec.highlight_offset = 3
+    let last = query(state, spec)?
+    assert last.total == 2 && last.hits[0].id == "b" && last.hits[0].score == page.hits[1].score
+    assert last.hits[0].highlights == [Highlight { field: .Tags, byte_start: 0, byte_end: 3, char_start: 0, char_end: 3 }]
+    spec.max_highlights = 0
+    let none = query(state, spec)?
+    assert none.highlights_omitted is .Some(4) && none.hits[0].highlights.is_empty()
+}
+
+test "aggregate UTF-8 source has an independent inclusive byte budget" {
+    let state = init()
+    for i in 0..192 {
+        state.search_documents.push(record("${1000 + i}", "", std.text.repeat("é", 4094)))
+    }
+    assert validate(state)? == 0
+    assert (try apply(state, 0, [.Upsert { document: record("z", "") }])) is
+        .Err(.LimitExceeded { reason: "sourceBytes", observed: 1572865, limit: 1572864 })
+    assert validate(state)? == 0 && state.search_documents.len() == 192
+    assert (try query(state, Query { text: "", max_highlights_per_doc: 16385 })) is
+        .Err(.LimitExceeded { reason: "maxHighlightsPerDoc", observed: 16385, limit: 16384 })
+}
+
+test "wire limits name the first disallowed frame item without decoding the request" {
+    let body = std.text.repeat("a", 8193)
+    assert dispatch("{\"body\":\"$body\"}") ==
+        r#"{"code":"LimitExceeded","details":{"limit":8192,"observed":8193,"reason":"frameStringBytes"},"ok":false,"v":1}"#
+    let nested = std.text.repeat("{\"x\":", 33)
+    let end = std.text.repeat("}", 33)
+    assert dispatch("${nested}0$end") ==
+        r#"{"code":"LimitExceeded","details":{"limit":32,"observed":33,"reason":"frameDepth"},"ok":false,"v":1}"#
+    assert dispatch(std.text.repeat(" ", mayotray.abi.FRAME_LIMIT + 1)) ==
+        r#"{"code":"LimitExceeded","details":{"limit":8388608,"observed":8388609,"reason":"frameBytes"},"ok":false,"v":1}"#
+}

@@ -82,13 +82,22 @@ priv struct Success<T> { ok: bool, v: u32, value: T }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct Details { @std.Json(omit_empty) head_tx: Option<str> = .None }
+priv struct Details {
+    @std.Json(omit_empty) head_tx: Option<str> = .None
+    @std.Json(omit_empty) limit: Option<u64> = .None
+    @std.Json(omit_empty) observed: Option<u64> = .None
+    @std.Json(omit_empty) reason: Option<str> = .None
+}
 
 @derive(std.Json)
 priv struct Failure { code: str, details: Details, ok: bool, v: u32 }
 
 priv fn refusal(code: str, move details: Details = Details {}) -> str {
     std.json.encode(Failure { code: code.clone(), details, ok: false, v: mayotray.abi.VERSION })
+}
+
+priv fn limit_reply(move reason: str, observed: u64, limit: u64) -> str {
+    refusal("LimitExceeded", Details { reason: .Some(reason), observed: .Some(observed), limit: .Some(limit) })
 }
 
 priv fn reply<T: std.Json>(move value: T) -> str {
@@ -137,12 +146,53 @@ priv fn frame_kind(_key: str, _depth: u64, kind: std.json.Kind) -> Option<mayotr
     .None
 }
 
+priv fn diagnose_limit(mut parser: std.json.Pull, key: str, depth: u64, mut nodes: u64,
+    mut scratch: std.bytes.Bytes) fails { Refusal, std.json.Bad } {
+    nodes += 1
+    check_limit("frameNodes", nodes, mayotray.abi.MAX_NODES)?
+    check_limit("frameDepth", depth, mayotray.abi.MAX_DEPTH)?
+    match parser.peek_kind()? {
+        .Object => {
+            parser.enter_object()?
+            while parser.next_field_key()? is .Some(raw) {
+                let name = std.json.key_str(raw)?
+                diagnose_limit(mut parser, name, depth + 1, mut nodes, mut scratch)?
+            }
+        }
+        .Array => {
+            let limit = array_limit(key, depth)
+            let reason = match key {
+                "search_documents" => "documents"
+                "filters" => "filterNodes"
+                "values" => "filterValues"
+                _ => key.clone()
+            }
+            parser.enter_array()?
+            let count: u64 = 0
+            while parser.next_elem_kind()?.is_some() {
+                count += 1
+                check_limit(reason, count, limit)?
+                diagnose_limit(mut parser, "", depth + 1, mut nodes, mut scratch)?
+            }
+        }
+        .Str => check_limit("frameStringBytes", parser.read_str_bytes(mut scratch)?.len(), MAX_DOCUMENT_BYTES)?
+        _ => parser.skip_value()?
+    }
+}
+
 priv fn handle(input: [u8]) -> str fails { Refusal, std.json.Bad } {
     mayotray.abi.preflight(input, mayotray.abi.Limits {
-        max_fields: 8, max_string: MAX_DOCUMENT_BYTES, object_frame: false,
+        max_fields: 9, max_string: MAX_DOCUMENT_BYTES, object_frame: false,
         array_limit, check_kind: .Some(frame_kind)
     }) catch {
-        mayotray.abi.FrameError.LimitExceeded { .. } => fail .LimitExceeded
+        mayotray.abi.FrameError.LimitExceeded { .. } => {
+            check_limit("frameBytes", input.len(), mayotray.abi.FRAME_LIMIT)?
+            let parser = std.json.Pull.with_surrogates(input, .Reject)
+            let nodes: u64 = 0
+            let scratch = std.bytes.Bytes.new()
+            diagnose_limit(mut parser, "", 0, mut nodes, mut scratch)?
+            fail .InvalidRequest
+        }
         _ => fail .InvalidRequest
     }
     if std.json.Cursor.new(input).field("v")?.as_u64()? != mayotray.abi.VERSION.to_u64() { fail .UnsupportedVersion }
@@ -156,8 +206,8 @@ pub fn dispatch(input: [u8]) -> str {
         Refusal.InvalidContext => refusal("InvalidContext")
         Refusal.EngineMismatch => refusal("EngineMismatch")
         Refusal.Conflict { head_tx } => refusal("Conflict", Details { head_tx: .Some(head_tx) })
-        Refusal.LimitExceeded => refusal("LimitExceeded")
+        Refusal.LimitExceeded { reason, observed, limit } => limit_reply(reason, observed, limit)
     }
-    if frame.len() > mayotray.abi.FRAME_LIMIT { return refusal("LimitExceeded") }
+    if frame.len() > mayotray.abi.FRAME_LIMIT { return limit_reply("frameBytes", frame.len(), mayotray.abi.FRAME_LIMIT) }
     frame
 }

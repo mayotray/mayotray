@@ -26,6 +26,16 @@ export type InstanceTrace = { solar: SolarTime | null } & (
 );
 export type CompletionQuery = { completedMs: string; days: number; zone: string; policy?: LocalPolicy; gap?: GapPolicy };
 export type ExportIcsQuery = { window?: Interval };
+export type ImportIcsQuery = { text: string; ctx: Ctx; calendarId?: string; zones?: Zone[]; partial?: boolean };
+export type IcsImportLoss = {
+  code: "InvalidComponent" | "InvalidDate" | "InvalidDuration" | "InvalidEvent" | "InvalidLine" |
+    "InvalidOverride" | "InvalidRule" | "InvalidText" | "InvalidZone" | "DuplicateUid" | "FloatingTime" |
+    "OverrideMetadata" | "UnsupportedComponent" | "UnsupportedParameter" | "UnsupportedProperty" |
+    "Utf8Bom" | "ZoneMismatch";
+  detail: string;
+  location: string;
+};
+export type IcsImportResult = { snapshot: Snapshot; losses: IcsImportLoss[] };
 export type Weekday = "mo" | "tu" | "we" | "th" | "fr" | "sa" | "su";
 export type Calendar = { id: string; name: string };
 export type HolidaySet = { id: string; dates: CivilDate[] };
@@ -36,7 +46,11 @@ export type OccurrenceOverride = { recurrenceId: LocalDateTime; replacement: Rep
 
 export type CalendarEvent = {
   id: string;
+  allDay?: boolean;
   calendarId: string;
+  cancelled?: boolean;
+  description?: string;
+  location?: string;
   start: LocalDateTime;
   zone: string;
   durationMs: string;

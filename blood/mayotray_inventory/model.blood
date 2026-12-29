@@ -5,6 +5,7 @@ pub const SCHEMA: u32 = 1
 pub const MAX_EVENTS: u64 = 2048
 pub const MAX_EDITS: u64 = 128
 pub const MAX_COMPONENTS: u64 = 64
+pub const SNAPSHOT_LIMIT: u64 = 2097152
 
 @derive(Copy, Eq, Show, std.Json)
 pub enum Refusal {
@@ -36,6 +37,10 @@ pub fn exact(value: i64) -> Exact { Exact { value } }
 @std.Json(rename_all: "camelCase")
 pub enum Method { Fifo, Fefo }
 
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Archive { EventIds, EventIdsAndSerials }
+
 @derive(Eq, Show, std.Json)
 @std.Json(deny_unknown_fields)
 pub struct Component { pub quantity: Exact, pub sku: str }
@@ -54,6 +59,7 @@ pub struct Policy {
 @derive(Eq, Show, std.Json)
 @std.Json(tag: "action", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
 pub enum Edit {
+    Checkpoint { archive: Option<Archive> }
     Receive { currency: str, expires_utc: Option<Exact>, id: str, location: str, quantity: Exact, serial: Option<str>, sku: str, unit_cost: Exact }
     Transfer { from: str, id: str, lot_id: str, quantity: Exact, to: str }
     Adjust { delta: Exact, id: str, location: str, lot_id: str }
@@ -66,9 +72,57 @@ pub enum Edit {
 
 @derive(Eq, Show, std.Json)
 @std.Json(deny_unknown_fields)
+pub struct Balance { pub location: str, pub quantity: Exact }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(transparent)
+pub struct Nullable<T> { pub value: Option<T> }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct OpeningLot {
+    pub balances: Vec<Balance>
+    pub expires_utc: Nullable<Exact>
+    pub lot_id: str
+    pub serial: Nullable<str>
+    pub sku: str
+    pub unit_cost: Exact
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct OpeningReservation { pub id: str, pub location: str, pub quantity: Exact, pub sku: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SkuCurrency { pub currency: str, pub sku: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Recipe { pub components: Vec<Component>, pub sku: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Opening {
+    pub archived_event_count: str
+    pub archived_serial_count: str
+    pub checkpoint_count: str
+    pub currencies: Vec<SkuCurrency>
+    pub event_count: str
+    pub event_ids: Vec<str>
+    pub lots: Vec<OpeningLot>
+    pub policies: Vec<Policy>
+    pub recipes: Vec<Recipe>
+    pub reservations: Vec<OpeningReservation>
+    pub retired_serials: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
 pub struct Snapshot {
     pub engine: str
     pub events: Vec<Edit>
+    @std.Json(omit_empty) pub opening: Option<Opening> = .None
     pub schema: u32
     pub tx: str
 }

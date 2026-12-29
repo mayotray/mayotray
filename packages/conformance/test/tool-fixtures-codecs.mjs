@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { crc32 } from "node:zlib";
 import { calendarEvent, createCalendar, localDateTime } from "@mayotray/calendar";
-import { exportIcs } from "@mayotray/calendar/ics";
+import { exportIcs, importIcs } from "@mayotray/calendar/ics";
 import { loadCalendarWasm } from "@mayotray/calendar/node";
 import { createDoc } from "@mayotray/doc";
 import { loadDocWasm } from "@mayotray/doc/node";
@@ -240,6 +240,18 @@ export const fixtures = {
       input: { source: { kind: "snapshot", snapshot: sheetState }, ...page },
       output: { bytesRef: ref("xlsx", Buffer.from(bytes)), ...outputPage(losses, page) },
     }];
+  },
+  "mayotray.calendar.ics.importIcs": () => {
+    const { calendar, calendarState } = codecSetup();
+    const clean = exportIcs(calendar, { state: calendarState }).bytes;
+    const extended = Buffer.from(new TextDecoder().decode(clean).replace("END:VEVENT", "X-TEST:unsupported\r\nEND:VEVENT"));
+    return [[clean, {}], [extended, { partial: true }]].map(([bytes, options]) => {
+      const { snapshot, losses } = importIcs(calendar, { bytes, ctx: calendarCtx, ...options });
+      return {
+        input: { bytesRef: ref("ics", bytes), ctx: calendarCtx, ...options, ...page },
+        output: { snapshotRef: ref("snapshot", canonical(snapshot)), ...outputPage(losses, page) },
+      };
+    });
   },
   "mayotray.calendar.ics.exportIcs": async () => {
     const { calendar, calendarState } = codecSetup();

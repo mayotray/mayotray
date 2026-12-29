@@ -5,13 +5,14 @@ pub const ENGINE: str = "mayotray.search/1"
 pub const SCHEMA: u32 = 1
 pub const MAX_DOCUMENTS: u64 = 4096
 pub const MAX_DOCUMENT_BYTES: u64 = 8192
-pub const MAX_SOURCE_BYTES: u64 = 1048576
+pub const MAX_SOURCE_BYTES: u64 = 1572864
 pub const MAX_SNAPSHOT_BYTES: u64 = 3145728
 pub const MAX_EDITS: u64 = 4096
 pub const MAX_FACETS: u64 = 16
 pub const MAX_FACET_ENTRIES: u64 = 32768
 pub const MAX_STOP_WORDS: u64 = 128
 pub const MAX_QUERY_TERMS: u64 = 16
+pub const MAX_HIGHLIGHTS: u64 = 16384
 pub const MAX_FILTER_DEPTH: u64 = 8
 pub const MAX_FILTER_NODES: u64 = 64
 
@@ -86,11 +87,14 @@ pub enum Filter {
 }
 
 @derive(std.Json)
-@std.Json(deny_unknown_fields)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
 pub struct Query {
     pub facets: Vec<str> = []
     @std.Json(omit_empty) pub filter: Option<Filter> = .None
+    pub highlight_offset: u32 = 0
     pub limit: u32 = 20
+    pub max_highlights: u32 = 1024
+    pub max_highlights_per_doc: u32 = 32
     pub mode: Mode = .Exact
     pub offset: u32 = 0
     pub text: str
@@ -111,7 +115,13 @@ pub struct Highlight {
 }
 
 @derive(std.Json)
-pub struct Hit { pub highlights: Vec<Highlight>, pub id: str, pub score: u64 }
+@std.Json(rename_all: "camelCase")
+pub struct Hit {
+    pub highlights: Vec<Highlight>
+    @std.Json(omit_empty) pub highlights_omitted: Option<u64> = .None
+    pub id: str
+    pub score: u64
+}
 
 @derive(std.Json)
 pub struct Bucket { pub count: u64, pub value: FacetValue }
@@ -120,7 +130,14 @@ pub struct Bucket { pub count: u64, pub value: FacetValue }
 pub struct FacetCounts { pub buckets: Vec<Bucket>, pub name: str }
 
 @derive(std.Json)
-pub struct Results { pub facets: Vec<FacetCounts>, pub hits: Vec<Hit>, pub total: u64, pub tx: str }
+@std.Json(rename_all: "camelCase")
+pub struct Results {
+    pub facets: Vec<FacetCounts>
+    @std.Json(omit_empty) pub highlights_omitted: Option<u64> = .None
+    pub hits: Vec<Hit>
+    pub total: u64
+    pub tx: str
+}
 
 @derive(std.Json)
 pub struct Named { pub key: str, pub r#namespace: str }
@@ -149,6 +166,10 @@ pub enum Refusal {
     UnsupportedVersion
     InvalidContext
     EngineMismatch
-    LimitExceeded
+    LimitExceeded { reason: str, observed: u64, limit: u64 }
     Conflict { head_tx: str }
+}
+
+priv fn check_limit(reason: str, observed: u64, limit: u64) fails { Refusal } {
+    if observed > limit { fail .LimitExceeded { reason: reason.clone(), observed, limit } }
 }
