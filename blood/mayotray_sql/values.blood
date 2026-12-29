@@ -194,7 +194,7 @@ priv fn exact_decimal(op: str, a: decimal.Decimal, b: decimal.Decimal) -> decima
 priv fn decimal_operation(op: str, a: decimal.Decimal, b: decimal.Decimal) -> Cell fails { Refusal } {
     if (op == "/" || op == "%") && b.is_zero() { return .Blank }
     let result = match op {
-        "/" => a.div_exact(b) ?? fail .Overflow
+        "/" => a.div_with(b, .HalfEven) ?? fail .Overflow
         "%" => a.checked_rem(b) ?? fail .Overflow
         _ => exact_decimal(op, a, b)?
     }
@@ -293,57 +293,83 @@ priv fn FloatTotal.include(mut total: FloatTotal, x: f64) {
     total.sum = next
 }
 
-priv fn float_aggregate(values: Vec<Cell>, average: bool, count: i64) -> Cell fails { Refusal } {
-    let total = FloatTotal {}
-    for c in values {
-        if c is .Blank { continue }
-        if c is .FloatBits { .. } {
-            total.include(finite_number(c)?)
-        } else {
-            let n = cell_integer(c)?
-            let low = n % 16384
-            total.include((n - low).to_f64())
-            total.include(low.to_f64())
-        }
+@derive(Copy)
+priv enum TotalKind { Integer, WideInteger, Decimal, Real }
+
+priv struct Aggregate {
+    count: i64 = 0
+    best: Cell = .Blank
+    kind: TotalKind = .Integer
+    integer: i64 = 0
+    wide: decimal.Decimal = decimal.Decimal.ZERO
+    real: FloatTotal = FloatTotal {}
+}
+
+priv fn Aggregate.add_number(mut total: Aggregate, c: Cell) fails { Refusal } {
+    if c is .Decimal { .. } || total.kind is .Decimal {
+        if total.kind is .Real { fail .InvalidQuery }
+        if total.kind is .Integer { total.wide = decimal.Decimal.from_i64(total.integer) }
+        total.wide = exact_decimal("+", total.wide, cell_decimal(c)?)?
+        total.kind = .Decimal
+        return
     }
-    let sum = total.sum + total.correction
-    float_cell(if average { sum / count.to_f64() } else { sum })?
+    if c is .FloatBits { .. } {
+        total.real.include(finite_number(c)?)
+        total.kind = .Real
+        return
+    }
+    let n = cell_integer(c)?
+    let low = n % 16384
+    total.real.include((n - low).to_f64())
+    total.real.include(low.to_f64())
+    if total.kind is .Real { return }
+    if total.kind is .Integer {
+        if (try total.integer.checked_add(n)) is .Ok(sum) {
+            total.integer = sum
+            return
+        }
+        total.kind = .WideInteger
+        total.wide = decimal.Decimal.from_i64(total.integer)
+    }
+    total.wide = exact_decimal("+", total.wide, decimal.Decimal.from_i64(n))?
+}
+
+priv fn include_value(mut total: Aggregate, name: str, c: Cell) fails { Refusal } {
+    if c is .Blank { return }
+    total.count += 1
+    match name {
+        "count" => {}
+        "min" | "max" => {
+            if total.best is .Blank || compare(c, total.best) == (if name == "min" { .Less } else { .Greater }) {
+                total.best = c.clone()
+            }
+        }
+        "sum" | "avg" => total.add_number(c)?
+        _ => fail .InvalidQuery
+    }
+}
+
+priv fn aggregate_result(total: Aggregate, name: str) -> Cell fails { Refusal } {
+    match name {
+        "count" => return integer_cell(total.count)
+        "min" | "max" => return total.best.clone()
+        "sum" | "avg" => if total.count == 0 { return .Blank }
+        _ => fail .InvalidQuery
+    }
+    if total.kind is .Decimal {
+        if name == "avg" { return decimal_operation("/", total.wide, decimal.Decimal.from_i64(total.count))? }
+        return .Decimal { value: total.wide.to_str() }
+    }
+    if total.kind is .Real || name == "avg" {
+        let sum = total.real.sum + total.real.correction
+        return float_cell(if name == "avg" { sum / total.count.to_f64() } else { sum })?
+    }
+    if total.kind is .WideInteger { fail .Overflow }
+    integer_cell(total.integer)
 }
 
 priv fn aggregate(name: str, values: Vec<Cell>) -> Cell fails { Refusal } {
-    let count: i64 = 0
-    let best: Cell = .Blank
-    let exact = false
-    let real = false
-    for c in values {
-        if c is .Blank { continue }
-        count += 1
-        if name == "min" || name == "max" {
-            if best is .Blank || compare(c, best) == (if name == "min" { .Less } else { .Greater }) {
-                best = c.clone()
-            }
-        }
-        if c is .Decimal { .. } { exact = true }
-        if c is .FloatBits { .. } { real = true }
-    }
-    match name {
-        "count" => return integer_cell(count)
-        "min" | "max" => return best
-        "sum" | "avg" => if count == 0 { return .Blank }
-        _ => fail .InvalidQuery
-    }
-    if !exact && (real || name == "avg") { return float_aggregate(values, name == "avg", count)? }
-    if exact {
-        let total = decimal.Decimal.ZERO
-        for c in values {
-            if !(c is .Blank) { total = exact_decimal("+", total, cell_decimal(c)?)? }
-        }
-        if name == "avg" { return decimal_operation("/", total, decimal.Decimal.from_i64(count))? }
-        return .Decimal { value: total.to_str() }
-    }
-    let sum: i64 = 0
-    for c in values {
-        if !(c is .Blank) { sum = sum.checked_add(cell_integer(c)?) ?? fail .Overflow }
-    }
-    integer_cell(sum)
+    let total = Aggregate {}
+    for c in values { include_value(mut total, name, c)? }
+    aggregate_result(total, name)?
 }

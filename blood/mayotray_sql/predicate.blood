@@ -1,0 +1,78 @@
+namespace mayotray.sql
+
+priv fn predicate_expr(mut p: Parser, lhs: u64, op: str, depth: u64) -> u64 fails { Refusal } {
+    let args: Vec<u64> = [lhs]
+    if op == "in" {
+        expect(mut p, "(")?
+        if peek(p) is "select" | "with" { return subquery_expr(mut p, lhs)? }
+        if !eat(mut p, ")") {
+            loop {
+                args.push(expression(mut p, 1, depth)?)
+                if !eat(mut p, ",") { break }
+            }
+            expect(mut p, ")")?
+        }
+        return emit(mut p, Expr { op: "in", args })?
+    }
+    if op == "between" {
+        args.push(expression(mut p, 3, depth)?)
+        expect(mut p, "and")?
+        args.push(expression(mut p, 5, depth)?)
+        return emit(mut p, Expr { op: "between", args })?
+    }
+    args.push(expression(mut p, 5, depth)?)
+    if eat(mut p, "escape") { args.push(expression(mut p, 6, depth)?) }
+    emit(mut p, Expr { op: "like", args })?
+}
+
+priv fn like_matches(text: str, pattern: str, escape: Option<std.text.Char>, mut budget: Budget) -> bool fails { Refusal } {
+    let at: u64 = 0
+    let p: u64 = 0
+    let after_percent = ABSENT
+    let retry: u64 = 0
+    loop {
+        charge(mut budget, 1)?
+        if p < pattern.len() {
+            let token = std.text.decode_char(pattern, p)
+            p += token.len
+            let escaped = escape is .Some(c) && token.c == c
+            if escaped {
+                if p == pattern.len() { return false }
+                token = std.text.decode_char(pattern, p)
+                p += token.len
+            } else if token.c == '%' {
+                if p == pattern.len() { return true }
+                after_percent = p
+                retry = at
+                continue
+            }
+            if at == text.len() { return false }
+            let actual = std.text.decode_char(text, at)
+            if !escaped && token.c == '_' || token.c == actual.c ||
+                token.c < 128 && actual.c < 128 && std.text.ascii_lower(token.c.to_u8()) == std.text.ascii_lower(actual.c.to_u8()) {
+                at += actual.len
+                continue
+            }
+        } else if at == text.len() { return true }
+        if after_percent == ABSENT || retry == text.len() { return false }
+        retry += std.text.decode_char(text, retry).len
+        at = retry
+        p = after_percent
+    }
+}
+
+priv fn like_predicate(args: Vec<Cell>, mut budget: Budget) -> Cell fails { Refusal } {
+    let escape: Option<std.text.Char> = .None
+    if args.len() == 3 {
+        if args[2] is .Blank { return .Blank }
+        charge(mut budget, 0, size(args[2]))?
+        let value = concat_text(args[2])?
+        if value.is_empty() { fail .InvalidQuery }
+        let ch = std.text.decode_char(value, 0)
+        if ch.len != value.len() { fail .InvalidQuery }
+        escape = .Some(ch.c)
+    }
+    if args[0] is .Blank || args[1] is .Blank { return .Blank }
+    charge(mut budget, 0, size(args[0]) + size(args[1]))?
+    predicate_cell(like_matches(concat_text(args[0])?, concat_text(args[1])?, escape, mut budget)?)
+}

@@ -91,8 +91,9 @@ it("validates consecutive revisions, ordered selectors and view-only refreshes",
   expect(validateDiff({ ...diff, tx: "9007199254740994" })).toBe(false);
   expect(validateDiff({ ...diff, recomputedDependents: [change("row/source/a")] })).toBe(false);
   expect(validateDiff({ ...diff, recomputedDependents: [change("view/result")] })).toBe(false);
+  expect(validateDiff({ ...diff, changedInputs: ["row/A/a", "table/A", "view/Sales Report"].map(change) })).toBe(true);
   for (const keys of [
-    ["table/A"], ["row/source/"], ["row/source/\n"], ["row/source/x "], ["row/source/" + "é".repeat(65)],
+    ["table/A/"], ["table/A "], ["row/source/"], ["row/source/\n"], ["row/source/x "], ["row/source/" + "é".repeat(65)],
     ["row/source"], ["view/x/y"], ["table/a", "table/a"], ["view/a", "table/b"],
   ]) expect(validateDiff({ ...diff, changedInputs: keys.map(change) })).toBe(false);
 });

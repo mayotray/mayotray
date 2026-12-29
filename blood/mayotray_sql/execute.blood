@@ -2,19 +2,22 @@ namespace mayotray.sql
 
 priv const RESULT_LIMIT: u64 = 16384
 
-priv struct Relation { name: str = "", columns: Vec<str> = [], rows: Vec<Vec<Cell>> = [] }
+priv struct Relation { columns: Vec<str> = [], rows: Vec<Vec<Cell>> = [] }
 
 priv fn copy_rows(rows: Vec<Vec<Cell>>, mut budget: Budget) -> Vec<Vec<Cell>> fails { Refusal } {
     for row in rows { charge(mut budget, row.len(), row_size(row))? }
     rows.clone()
 }
 
-priv fn scan(state: Snapshot, ctes: Vec<Relation>, name: str, schema_only: bool, mut budget: Budget) -> Relation fails { Refusal } {
-    for cte in ctes {
-        if cte.name == name { return Relation { columns: cte.columns.clone(), rows: copy_rows(cte.rows, mut budget)? } }
+priv fn scan(state: Snapshot, ctes: Vec<Relation>, source: Source, schema_only: bool, mut budget: Budget) -> Relation fails { Refusal } {
+    if source.relation != ABSENT {
+        if source.relation >= ctes.len() { fail .InvalidQuery }
+        let cte = ctes[source.relation]
+        return Relation { columns: cte.columns.clone(), rows: copy_rows(cte.rows, mut budget)? }
     }
+    let name = source.name
     for table in state.sql_tables {
-        if table.name == name {
+        if same_name(table.name, name) {
             let relation = Relation {}
             for column in table.columns { relation.columns.push(column.name.clone()) }
             if schema_only { return relation }
@@ -26,39 +29,12 @@ priv fn scan(state: Snapshot, ctes: Vec<Relation>, name: str, schema_only: bool,
         }
     }
     for materialized in state.sql_views {
-        if materialized.name == name {
+        if same_name(materialized.name, name) {
             if schema_only { return Relation { columns: materialized.columns.clone() } }
             return Relation { columns: materialized.columns.clone(), rows: copy_rows(materialized.rows, mut budget)? }
         }
     }
     fail .InvalidQuery
-}
-
-priv fn joined(a: Vec<Cell>, b: Vec<Cell>, mut budget: Budget) -> Vec<Cell> fails { Refusal } {
-    charge(mut budget, a.len() + b.len(), row_size(a) + row_size(b))?
-    let row = a.clone()
-    for cell in b { row.push(cell.clone()) }
-    row
-}
-
-priv fn join_rows(nodes: Vec<Expr>, left: Vec<Vec<Cell>>, right: Relation, source: Source, mut budget: Budget) -> Vec<Vec<Cell>> fails { Refusal } {
-    let output: Vec<Vec<Cell>> = []
-    let empty = Data {}
-    let nulls: Vec<Cell> = Vec.filled(right.columns.len(), .Blank)
-    if left.len() * right.rows.len() > 250000 { fail .LimitExceeded }
-    for a in left {
-        let matches = false
-        for b in right.rows {
-            let row = joined(a, b, mut budget)?
-            if source.on == ABSENT || truth(eval(nodes, source.on, empty, ABSENT, row, mut budget)?)? {
-                output.push(move row)
-                matches = true
-                if output.len() > RESULT_LIMIT { fail .LimitExceeded }
-            }
-        }
-        if !matches && source.join == "left" { output.push(joined(a, nulls, mut budget)?) }
-    }
-    output
 }
 
 priv fn distinct_rows(move rows: Vec<Vec<Cell>>) -> Vec<Vec<Cell>> {
@@ -79,7 +55,7 @@ priv fn distinct_rows(move rows: Vec<Vec<Cell>>) -> Vec<Vec<Cell>> {
     unique
 }
 
-priv fn project(nodes: Vec<Expr>, b: Binding, part: Select, mut data: Data, mut budget: Budget) -> Relation fails { Refusal } {
+priv fn project(nodes: Vec<Expr>, b: Binding, part: Select, mut data: Data, mut budget: Budget, existence: bool = false, scalar_at: u64 = ABSENT) -> Relation fails { Refusal } {
     data.groups = grouped_rows(nodes, data, part, b.grouped, mut budget)?
     if part.having != ABSENT {
         let keep: Vec<Vec<u64>> = []
@@ -87,6 +63,10 @@ priv fn project(nodes: Vec<Expr>, b: Binding, part: Select, mut data: Data, mut 
             if truth(evaluate(nodes, part.having, data, i, mut budget)?)? { keep.push(std.mem.take(mut data.groups[i])) }
         }
         data.groups = move keep
+    }
+    if existence {
+        charge(mut budget, data.groups.len(), data.groups.len() * 24)?
+        return Relation { rows: Vec.filled(data.groups.len(), []) }
     }
     for id in b.windows {
         let computed = compute_window(nodes, id, data, mut budget)?
@@ -100,7 +80,12 @@ priv fn project(nodes: Vec<Expr>, b: Binding, part: Select, mut data: Data, mut 
         for term in part.order { key.order.push(evaluate(nodes, term.expr, data, i, mut budget)?) }
         keys.push(move key)
     }
-    for i in sorted_indices(keys, part.order) {
+    let indices = sorted_indices(keys, part.order)
+    if scalar_at != ABSENT {
+        if scalar_at >= indices.len() { return result }
+        indices = [indices[scalar_at]]
+    }
+    for i in indices {
         let row: Vec<Cell> = []
         for field in b.outputs { row.push(evaluate(nodes, field.expr, data, i, mut budget)?) }
         result.rows.push(move row)
@@ -109,34 +94,40 @@ priv fn project(nodes: Vec<Expr>, b: Binding, part: Select, mut data: Data, mut 
     result
 }
 
-priv fn run_select(state: Snapshot, ctes: Vec<Relation>, mut nodes: Vec<Expr>, mut part: Select, schema_only: bool, mut budget: Budget) -> Relation fails { Refusal } {
-    let b = Binding {}
-    let data = Data { rows: [[]] }
+priv fn prepare_select(state: Snapshot, ctes: Vec<Relation>, queries: Vec<Query>, mut nodes: Vec<Expr>, mut part: Select, mut b: Binding, schema_only: bool, mut budget: Budget) -> Vec<Vec<Cell>> fails { Refusal } {
+    let relations: Vec<Relation> = []
+    let offsets: Vec<u64> = []
     for source in part.sources {
-        let right = scan(state, ctes, source.name, schema_only, mut budget)?
+        offsets.push(b.fields.len())
+        let right = scan(state, ctes, source, schema_only, mut budget)?
         for name in right.columns {
-            b.fields.push(Field { name: std.text.ascii_lower_str(name), qualifier: source.alias.clone() })
+            b.fields.push(Field { name: name.clone(), qualifier: source.alias.clone() })
         }
-        if b.fields.len() > 256 { fail .LimitExceeded }
+        bound("inputColumns", b.fields.len(), 256)?
         let _ = bind_expr(mut nodes, source.on, mut b, .Input)?
-        if schema_only { continue }
-        if source.join == "scan" {
-            data.rows = right.rows
-        } else {
-            data.rows = join_rows(nodes, data.rows, right, source, mut budget)?
-        }
+        prepare_subqueries(state, ctes, queries, mut nodes, mut b, schema_only, mut budget)?
+        if b.captures != 0 { fail .InvalidQuery }
+        relations.push(move right)
     }
     bind_select(mut nodes, mut part, mut b)?
-    if schema_only {
-        let result = Relation {}
-        for field in b.outputs { result.columns.push(field.label.clone()) }
-        return result
+    prepare_subqueries(state, ctes, queries, mut nodes, mut b, schema_only, mut budget)?
+    if schema_only { return [] }
+    let data = Data { rows: [[]] }
+    if relations.len() > 1 && part.predicate != ABSENT {
+        part.predicate = push_filter(mut nodes, part.predicate, part.sources, offsets, mut relations, mut budget)?
     }
-    project(nodes, b, part, mut data, mut budget)?
+    for i in 0..relations.len() {
+        if i == 0 {
+            data.rows = std.mem.take(mut relations[i].rows)
+        } else {
+            data.rows = join_rows(nodes, data.rows, relations[i], part.sources[i], offsets[i], mut budget)?
+        }
+    }
+    data.rows
 }
 
 priv fn combine(move lhs: Vec<Vec<Cell>>, move rhs: Vec<Vec<Cell>>, op: str) -> Vec<Vec<Cell>> fails { Refusal } {
-    if lhs.len() + rhs.len() > RESULT_LIMIT { fail .LimitExceeded }
+    bound("setRows", lhs.len() + rhs.len(), RESULT_LIMIT)?
     if op == "union all" {
         for row in move rhs { lhs.push(move row) }
         return lhs
@@ -196,31 +187,22 @@ priv fn execute(state: Snapshot, sql: str) -> QueryResult fails { Refusal } {
 priv fn run_program(state: Snapshot, move program: Program, schema_only: bool) -> QueryResult fails { Refusal } {
     let ctes: Vec<Relation> = []
     let budget = Budget {}
-    for query in mut program.queries {
-        let result = Relation {}
-        for part in mut query.branches {
-            let branch = run_select(state, ctes, mut program.nodes, mut part, schema_only, mut budget)?
-            if part.combine.is_empty() {
-                result = move branch
-            } else {
-                if branch.columns.len() != result.columns.len() { fail .InvalidQuery }
-                result.rows = combine(std.mem.take(mut result.rows), branch.rows, part.combine)?
-            }
+    for query in program.queries {
+        if query.kind is "in" | "exists" | "scalar" {
+            ctes.push(Relation {})
+            continue
         }
-        if !query.order.is_empty() { order_set(mut result, query.order, program.nodes, mut budget)? }
-        let start = std.num.min(query.offset, result.rows.len())
-        let count = std.num.min(query.limit, result.rows.len() - start)
-        if count * result.columns.len() > 131072 { fail .LimitExceeded }
-        let rows: Vec<Vec<Cell>> = []
-        for i in start..start + count { rows.push(std.mem.take(mut result.rows[i])) }
-        if query.name.is_empty() {
-            return QueryResult { columns: result.columns, rows, tx: state.tx.clone() }
+        let plan = prepare_query(state, ctes, program.queries, mut program.nodes, query, Binding {}, schema_only, mut budget)?
+        let inputs = std.mem.take(mut plan.inputs)
+        let result = run_query(program.nodes, plan, move inputs, [], schema_only, mut budget)?
+        if query.kind.is_empty() {
+            return QueryResult { columns: result.columns, rows: result.rows, tx: state.tx.clone() }
         }
         if !query.columns.is_empty() {
             if query.columns.len() != result.columns.len() { fail .InvalidQuery }
             result.columns = query.columns.clone()
         }
-        ctes.push(Relation { name: query.name.clone(), columns: result.columns, rows })
+        ctes.push(move result)
     }
     fail .InvalidQuery
 }

@@ -1,0 +1,103 @@
+namespace mayotray.sql
+
+test "derived tables materialize grouped and compound queries in lexical scope" {
+    let state = store_fixture()?
+    let sql = "SELECT t.n, t.total FROM (SELECT n, sum(n) AS total FROM stock GROUP BY n) AS t ORDER BY t.total DESC"
+    assert query(state, sql)?.rows == [[integer_cell(2), integer_cell(2)], [integer_cell(1), integer_cell(1)]]
+    let scoped = "WITH x AS (SELECT 9 AS n) SELECT a.n, x.n FROM (WITH x AS (SELECT n FROM stock) SELECT n FROM x UNION ALL SELECT 3 ORDER BY n LIMIT 1 OFFSET 1) a CROSS JOIN x"
+    assert query(state, scoped)?.rows == [[integer_cell(2), integer_cell(9)]]
+    assert explain(state, scoped)?.dependencies == ["stock"]
+    assert query(state, "SELECT count(*) FROM (WITH t AS (SELECT n FROM stock) SELECT n FROM t)")?.rows == [[integer_cell(2)]]
+    assert query(state, "SELECT a.n FROM stock a JOIN (SELECT max(n) AS m FROM stock) b ON a.n=b.m")?.rows == [[integer_cell(2)]]
+}
+
+test "subquery membership observes SQL null, empty set and numeric comparison semantics" {
+    let state = store_fixture()?
+    let sql = "WITH x AS (SELECT n FROM stock UNION ALL SELECT NULL) SELECT 2.0 IN (SELECT n FROM x), 3 IN (SELECT n FROM x), 3 NOT IN (SELECT n FROM x), NULL IN (SELECT n FROM x), NULL IN (SELECT n FROM other), NULL NOT IN (SELECT n FROM other)"
+    assert query(state, sql)?.rows == [[integer_cell(1), Cell.Blank, Cell.Blank, Cell.Blank, integer_cell(0), integer_cell(1)]]
+    assert query(state, "SELECT n FROM stock WHERE n IN (SELECT n FROM stock ORDER BY n DESC LIMIT 1)")?.rows == [[integer_cell(2)]]
+    assert query(state, "SELECT count(*) FROM stock WHERE n IN (SELECT n FROM stock WHERE n>1)")?.rows == [[integer_cell(1)]]
+    assert query(state, "SELECT n FROM stock a WHERE a.n NOT IN (SELECT b.n FROM stock b WHERE b.n>a.n)")?.rows.len() == 2
+    assert query(state, "SELECT a.n FROM stock a WHERE a.n IN (SELECT n FROM stock WHERE n<=a.n ORDER BY n LIMIT 1)")?.rows == [[integer_cell(1)]]
+}
+
+test "correlated existence respects alias shadowing, projection laziness and group cardinality" {
+    let state = store_fixture()?
+    let sql = "SELECT count(*) FROM stock AS c WHERE EXISTS (SELECT 1 FROM stock AS o WHERE o.n = c.n)"
+    assert query(state, sql)?.rows == [[integer_cell(2)]]
+    assert query(state, "SELECT c.n FROM stock c WHERE NOT EXISTS (SELECT 1 FROM other o WHERE c.n=o.n)")?.rows.len() == 2
+    assert query(state, "SELECT n FROM stock c WHERE NOT EXISTS (SELECT 1 FROM stock o WHERE c.n=o.n AND o.n>1)")?.rows == [[integer_cell(1)]]
+    assert query(state, "SELECT n FROM stock c WHERE EXISTS (SELECT 1 FROM stock c WHERE c.n=2)")?.rows.len() == 2
+    assert query(state, "SELECT n FROM stock a WHERE EXISTS (SELECT 1 WHERE EXISTS (SELECT 1 FROM stock b WHERE b.n=a.n AND b.n=1))")?.rows == [[integer_cell(1)]]
+    assert query(state, "SELECT EXISTS (SELECT 9223372036854775807+1), EXISTS (SELECT sum(n) FROM other), EXISTS (SELECT 1 FROM stock LIMIT 0)")?.rows == [[integer_cell(1), integer_cell(1), integer_cell(0)]]
+    assert query(state, "SELECT EXISTS (SELECT n FROM stock LIMIT 1 OFFSET 2)")?.rows == [[integer_cell(0)]]
+}
+
+test "scalar subqueries expose the first row or a blank, including in grouped filters" {
+    let state = store_fixture()?
+    let sql = "SELECT n, (SELECT count(*) FROM other) AS c FROM stock GROUP BY n HAVING sum(n) > (SELECT avg(n) FROM stock)"
+    assert query(state, sql)?.rows == [[integer_cell(2), integer_cell(0)]]
+    assert query(state, "SELECT (SELECT n FROM other), (SELECT n FROM stock ORDER BY n DESC), (SELECT n FROM stock LIMIT 1 OFFSET 1)")?.rows == [[Cell.Blank, integer_cell(2), integer_cell(2)]]
+    assert query(state, "SELECT (SELECT n+9223372036854775806 FROM stock ORDER BY n), (SELECT 9223372036854775807+1 LIMIT 0)")?.rows == [[integer_cell(9223372036854775807), Cell.Blank]]
+    assert query(state, "SELECT (SELECT min(b.n) FROM stock b WHERE b.n>a.n) FROM stock a ORDER BY a.n")?.rows == [[integer_cell(2)], [Cell.Blank]]
+    assert query(state, "SELECT (WITH x AS (SELECT 9 AS n) SELECT n FROM x)")?.rows == [[integer_cell(9)]]
+    assert explain(state, "SELECT (SELECT n+9223372036854775807 FROM stock)")?.dependencies == ["stock"]
+}
+
+test "explain binds nested scopes and dependencies without evaluating expressions" {
+    let state = store_fixture()?
+    let sql = "SELECT count(*) FROM (SELECT n FROM stock) c WHERE c.n IN (SELECT n+9223372036854775807 FROM upstream) AND EXISTS (SELECT 1 FROM other o WHERE o.n=c.n)"
+    let report = explain(state, sql)?
+    assert report.dependencies == ["other", "stock", "upstream"]
+    assert report.steps.contains("materialize derived") && report.steps.contains("in subquery") && report.steps.contains("exists subquery")
+    assert (try query(state, sql)) is .Err(.Overflow)
+    let aggregate = explain(state, "SELECT EXISTS (SELECT max(n) FROM stock)")?
+    assert aggregate.steps == ["scan stock", "aggregate max", "project", "exists subquery", "project"]
+    for join in ["right", "right outer", "full", "full outer"] {
+        let plan = explain(state, "SELECT * FROM stock a $join JOIN other b ON a.n=b.n")?
+        assert plan.steps.contains(if join.starts_with("right") { "right other" } else { "full other" })
+        assert (try explain(state, "SELECT * FROM stock a $join JOIN other b")) is .Err(.InvalidQuery)
+    }
+}
+
+test "invalid subquery shapes, hidden aliases and leaked CTEs fail before scanning rows" {
+    let state = store_fixture()?
+    for sql in [
+        "SELECT n FROM other WHERE n IN (SELECT n, 2 FROM stock)",
+        "SELECT (SELECT 1, 2) FROM other",
+        "SELECT (SELECT n FROM stock UNION SELECT 1 ORDER BY missing) FROM other",
+        "SELECT n FROM other WHERE EXISTS (SELECT o.bad FROM stock o)",
+        "SELECT n FROM other WHERE EXISTS (SELECT 1 FROM stock x JOIN stock y ON x.n=y.n WHERE n=1)",
+        "SELECT n FROM other o WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS k) o WHERE o.n=1)",
+        "SELECT n FROM other o WHERE EXISTS (SELECT 1 FROM stock b WHERE b.n=o.n ORDER BY absent)",
+        "SELECT 1 FROM stock c, (SELECT c.n) d",
+        "SELECT 1 FROM (WITH x AS (SELECT n FROM stock) SELECT n FROM x) q, x",
+        "SELECT 1 FROM (SELECT n FROM stock",
+        "SELECT 1 FROM (SELECT)",
+        "SELECT EXISTS (SELECT 1",
+        "SELECT 1 IN (SELECT)",
+        "SELECT 1 IN (SELECT 1; SELECT 2)",
+        "SELECT 1 FROM (SELECT 1) d JOIN (SELECT 2) d ON 1"
+    ] {
+        assert (try query(state, sql)) is .Err(.InvalidQuery)
+        assert (try explain(state, sql)) is .Err(.InvalidQuery)
+    }
+    assert (try query(state, "${std.text.repeat("SELECT EXISTS (", 20)}SELECT 1${std.text.repeat(")", 20)}")) is .Err(.LimitExceeded)
+    assert (try query(state, "${std.text.repeat("SELECT * FROM (", 20)}SELECT 1${std.text.repeat(")", 20)}")) is .Err(.LimitExceeded)
+}
+
+test "materialized views track dependencies inside derived and predicate subqueries" {
+    let sql = "SELECT a.n FROM (SELECT n FROM stock) a WHERE NOT EXISTS (SELECT 1 FROM other b WHERE b.n=a.n)"
+    let saved = apply(store_fixture()?, 1, [.SaveView { name: "missing", sql }])?
+    let updated = apply(saved.state, 2, [.Upsert { table: "other", row: store_row("a", "1") }])?
+    assert store_keys(updated.diff.recomputed_dependents).contains("view/missing")
+    assert query(updated.state, "SELECT * FROM missing")?.rows == [[integer_cell(2)]]
+}
+
+test "indexed equality avoids a cartesian probe while dependent work shares one budget" {
+    let rows: Vec<Row> = []
+    for n in 0..1024 { rows.push(store_row("$n", "$n")) }
+    let state = apply(init(), 0, [.PutTable { table: store_table("numbers", move rows) }])?.state
+    assert query(state, "SELECT count(*) FROM numbers a WHERE EXISTS (SELECT 1 FROM numbers b WHERE a.n=b.n)")?.rows == [[integer_cell(1024)]]
+    assert (try query(state, "SELECT count(*) FROM numbers a WHERE EXISTS (SELECT 1 FROM numbers b WHERE b.n>a.n)")) is .Err(.Bound { .. })
+}

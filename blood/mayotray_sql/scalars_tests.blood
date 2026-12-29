@@ -1,0 +1,162 @@
+namespace mayotray.sql
+
+priv fn scalar_test(name: str, args: Vec<Cell>) -> Cell fails { Refusal } {
+    let budget = Budget {}
+    let result = scalar(name, args, mut budget)?
+    check_cell(result)?
+    result
+}
+
+priv fn scalar_text(s: str) -> Cell { .Text { value: s.clone() } }
+
+test "scalar calls validate arity and null behavior before indexing" {
+    for name in ["lower", "upper", "trim", "length", "abs", "round", "floor", "ceil", "ceiling",
+                 "date", "year", "month", "day"] {
+        assert scalar_arity(name, 1)
+        assert scalar_test(name, [.Blank])? is .Blank
+        assert (try scalar_test(name, [])) is .Err(.InvalidQuery)
+        assert (try scalar_test(name, [.Blank, .Blank, .Blank])) is .Err(.InvalidQuery)
+    }
+    for name in ["substr", "substring", "cast", "strftime", "date_trunc", "extract"] {
+        assert scalar_arity(name, 2)
+        assert !scalar_arity(name, 1)
+        assert !scalar_arity(name, 4)
+    }
+    assert scalar_test("cast", [.Blank, scalar_text("integer")])? is .Blank
+    assert (try scalar_test("cast", [.Blank, scalar_text("missing")])) is .Err(.InvalidQuery)
+    assert (try scalar_test("cast", [integer_cell(2), integer_cell(3)])) is .Err(.InvalidQuery)
+    assert scalar_test("trim", [scalar_text("abc"), .Blank])? is .Blank
+    assert scalar_test("replace", [scalar_text("abc"), .Blank, scalar_text("")])? is .Blank
+    assert (try scalar_test("replace", [integer_cell(1)])) is .Err(.InvalidQuery)
+    assert (try scalar_test("concat", [])) is .Err(.InvalidQuery)
+    assert (try scalar_test("missing", [integer_cell(1)])) is .Err(.InvalidQuery)
+}
+
+test "text scalars fold ASCII only and trim a set of Unicode scalars" {
+    assert scalar_test("lower", [scalar_text("ÆXÉy")])? == scalar_text("ÆxÉy")
+    assert scalar_test("upper", [scalar_text("ëβaz")])? == scalar_text("ëβAZ")
+    assert scalar_test("trim", [scalar_text("  \tX\n  ")])? == scalar_text("\tX\n")
+    assert scalar_test("trim", [scalar_text("abébxéba"), scalar_text("béa")])? == scalar_text("x")
+    assert scalar_test("trim", [scalar_text(" a "), scalar_text("")])? == scalar_text(" a ")
+    assert scalar_test("length", [scalar_text("ée\u{301}𐀀\0abc")])? == integer_cell(4)
+    assert scalar_test("length", [integer_cell(-123)])? == integer_cell(4)
+    assert scalar_test("replace", [scalar_text("ééé"), scalar_text("éé"), scalar_text("x")])? == scalar_text("xé")
+    assert scalar_test("replace", [scalar_text("ab"), scalar_text(""), scalar_text("x")])? == scalar_text("ab")
+    assert scalar_test("concat", [.Blank, scalar_text("x"), integer_cell(2), numeric("1.5")?])? == scalar_text("x21.5")
+    assert scalar_test("concat", [.Blank, .Blank])? == scalar_text("")
+}
+
+test "substring uses code points and clips signed positions without arithmetic overflow" {
+    for name in ["substr", "substring"] {
+        assert scalar_test(name, [scalar_text("aé𐀀z"), integer_cell(2), integer_cell(2)])? == scalar_text("é𐀀")
+        assert scalar_test(name, [scalar_text("aé𐀀z"), integer_cell(-2)])? == scalar_text("𐀀z")
+        assert scalar_test(name, [scalar_text("abc"), integer_cell(0), integer_cell(2)])? == scalar_text("a")
+        assert scalar_test(name, [scalar_text("abc"), integer_cell(-6), integer_cell(4)])? == scalar_text("a")
+        assert scalar_test(name, [scalar_text("abc"), integer_cell(6), integer_cell(-4)])? == scalar_text("bc")
+        assert scalar_test(name, [scalar_text("abc"), integer_cell(-1), integer_cell(-1)])? == scalar_text("b")
+        assert scalar_test(name, [scalar_text("a\0bc"), integer_cell(1)])? == scalar_text("a")
+        assert scalar_test(name, [scalar_text("abc"), integer_cell(2), integer_cell(std.i64.MAX)])? == scalar_text("bc")
+        assert scalar_test(name, [scalar_text("abc"), integer_cell(std.i64.MIN), integer_cell(std.i64.MIN)])? == scalar_text("")
+        assert scalar_test(name, [scalar_text("abc"), integer_cell(std.i64.MAX), integer_cell(2)])? == scalar_text("")
+    }
+}
+
+test "scalar strings refuse amplification and charge input work and output bytes" {
+    let full = std.text.repeat("x", CELL_TEXT_LIMIT)
+    assert scalar_test("length", [scalar_text(full)])? == integer_cell(CELL_TEXT_LIMIT.to_i64())
+    assert (try scalar_test("concat", [scalar_text(full), scalar_text("x")])) is .Err(.LimitExceeded)
+    assert (try scalar_test("replace", [scalar_text(full), scalar_text("x"), scalar_text(full)])) is .Err(.LimitExceeded)
+    let malformed: Cell = .I64Decimal { value: "${full}x" }
+    assert (try scalar_test("replace", [malformed, scalar_text("x"), scalar_text("xx")])) is .Err(.InvalidRequest)
+    let fmt = std.text.repeat("%F", 6554)
+    assert (try scalar_test("strftime", [scalar_text(fmt), integer_cell(20250101)])) is .Err(.LimitExceeded)
+    let work = Budget { work: 3 }
+    assert (try scalar("length", [scalar_text(full)], mut work)) is .Err(.Bound { reason: "work", .. })
+    let memory = Budget { bytes: 56 }
+    assert (try scalar("upper", [scalar_text("abcdef")], mut memory)) is .Err(.Bound { reason: "workingBytes", .. })
+    let repeated = std.text.repeat("x", 32768)
+    assert (try scalar_test("replace", [scalar_text(full), scalar_text(repeated), scalar_text("/")])) is .Err(.Bound { reason: "work", .. })
+}
+
+test "scalar math preserves exact integer and decimal tags and rounds halves away from zero" {
+    assert (try scalar_test("abs", [integer_cell(std.i64.MIN)])) is .Err(.Overflow)
+    assert scalar_test("abs", [integer_cell(-9007199254740993)])? == integer_cell(9007199254740993)
+    assert scalar_test("abs", [numeric("-0.0")?])? == numeric("-0.0")?
+    assert scalar_test("abs", [.Decimal { value: "-12.50" }])? == .Decimal { value: "12.50" }
+    assert scalar_test("round", [.Decimal { value: "-1.005" }, integer_cell(2)])? == .Decimal { value: "-1.01" }
+    assert scalar_test("round", [numeric("-2.5")?])? == numeric("-3.0")?
+    assert scalar_test("round", [numeric("-0.0")?, integer_cell(2)])? == numeric("0.0")?
+    assert scalar_test("round", [numeric("2.675")?, integer_cell(2)])? == numeric("2.67")?
+    assert scalar_test("round", [numeric("0.125")?, integer_cell(2)])? == numeric("0.13")?
+    assert scalar_test("round", [numeric("2.3456e-21")?, integer_cell(23)])? == numeric("2.35e-21")?
+    assert scalar_test("round", [integer_cell(23), integer_cell(std.i64.MIN)])? == numeric("23.0")?
+    assert scalar_test("round", [numeric("1.5")?, integer_cell(std.i64.MAX)])? == numeric("1.5")?
+    assert scalar_test("floor", [integer_cell(23)])? == integer_cell(23)
+    assert scalar_test("floor", [numeric("-1.1")?])? == numeric("-2.0")?
+    assert scalar_test("floor", [.Decimal { value: "-1.10" }])? == .Decimal { value: "-2" }
+    for name in ["ceil", "ceiling"] {
+        assert scalar_test(name, [.Decimal { value: "-1.10" }])? == .Decimal { value: "-1" }
+        assert scalar_test(name, [numeric("-1.1")?])? == numeric("-1.0")?
+        assert scalar_test(name, [scalar_text("invalid")])? is .Blank
+    }
+    assert (try scalar_test("abs", [.FloatBits { value: "7ff0000000000000" }])) is .Err(.InvalidQuery)
+}
+
+test "casts distinguish integer prefixes from real exponents and exact decimal conversions" {
+    assert scalar_test("cast", [integer_cell(9007199254740993), scalar_text("text")])? == scalar_text("9007199254740993")
+    assert scalar_test("cast", [scalar_text(" -123e4x"), scalar_text("integer")])? == integer_cell(-123)
+    assert scalar_test("cast", [scalar_text("no digits"), scalar_text("int")])? == integer_cell(0)
+    assert scalar_test("cast", [scalar_text("9223372036854775810"), scalar_text("integer")])? == integer_cell(std.i64.MAX)
+    assert scalar_test("cast", [numeric("-1.9")?, scalar_text("i64")])? == integer_cell(-1)
+    assert scalar_test("cast", [scalar_text(" +.75e-1x"), scalar_text("real")])? == numeric("0.075")?
+    assert scalar_test("cast", [scalar_text("  3e+"), scalar_text("f64")])? == numeric("3.0")?
+    assert scalar_test("cast", [scalar_text("1.20e2"), scalar_text("numeric")])? == integer_cell(120)
+    assert scalar_test("cast", [scalar_text("-1.20"), scalar_text("decimal")])? == .Decimal { value: "-1.20" }
+    assert scalar_test("cast", [.Decimal { value: "9007199254740993.9" }, scalar_text("i64")])? == integer_cell(9007199254740993)
+    assert scalar_test("cast", [integer_cell(1), scalar_text("boolean")])? == .Bool { value: true }
+    assert (try scalar_test("cast", [scalar_text("12x"), scalar_text("decimal")])) is .Err(.InvalidQuery)
+    assert (try scalar_test("cast", [scalar_text("1e999"), scalar_text("real")])) is .Err(.Overflow)
+    assert (try scalar_test("cast", [scalar_text("1e-29"), scalar_text("decimal")])) is .Err(.Overflow)
+}
+
+test "UTC date scalars validate civil dates and normalize offsets across years" {
+    assert scalar_test("year", [integer_cell(20250101)])? == integer_cell(2025)
+    assert scalar_test("month", [scalar_text("2024-02-29")])? == integer_cell(2)
+    assert scalar_test("day", [scalar_text("2024-02-29")])? == integer_cell(29)
+    assert scalar_test("date", [scalar_text("2024-12-31T23:45:00-01:00")])? == scalar_text("2025-01-01")
+    assert scalar_test("date", [scalar_text("2024-12-31 23:45:00 -01:00")])? == scalar_text("2025-01-01")
+    assert scalar_test("cast", [integer_cell(20250115), scalar_text("date")])? == scalar_text("2025-01-15")
+    assert scalar_test("date", [scalar_text("0001-01-01 01:30+02:00")])? == scalar_text("0000-12-31")
+    for bad in ["", "now", "2025-02-29", "2024-02-30", "2024-13-01", "☺☺ø", "2024-01-01 12:60",
+                "2024-01-01T24:00:00Z", "2024-01-01T12:00:00+15:00", "2024-01-01T12:00.1Z",
+                "2024-01-01T12:00:", "9999-12-31 23:59-01:00"] {
+        assert scalar_test("date", [scalar_text(bad)])? is .Blank
+    }
+}
+
+test "date truncation and extraction use ISO weeks and full timestamp precision through seconds" {
+    assert scalar_test("date_trunc", [scalar_text("MONTH"), integer_cell(20250128)])? == scalar_text("2025-01-01")
+    assert scalar_test("date_trunc", [scalar_text("quarter"), integer_cell(20240528)])? == scalar_text("2024-04-01")
+    assert scalar_test("date_trunc", [scalar_text("week"), integer_cell(20250101)])? == scalar_text("2024-12-30")
+    let stamp = scalar_text("2025-01-01 00:12:34.987+01:00")
+    assert scalar_test("date_trunc", [scalar_text("minute"), stamp.clone()])? == scalar_text("2024-12-31T23:12:00Z")
+    assert scalar_test("extract", [scalar_text("minute"), stamp.clone()])? == integer_cell(12)
+    assert scalar_test("extract", [scalar_text("hour"), stamp.clone()])? == integer_cell(23)
+    assert scalar_test("extract", [scalar_text("day"), stamp.clone()])? == integer_cell(31)
+    assert scalar_test("extract", [scalar_text("isoyear"), stamp.clone()])? == integer_cell(2025)
+    assert scalar_test("extract", [scalar_text("doy"), stamp.clone()])? == integer_cell(366)
+    assert scalar_test("extract", [scalar_text("minute"), integer_cell(20250101)])? == integer_cell(0)
+    assert scalar_test("extract", [scalar_text("epoch"), scalar_text("1969-12-31T23:59:59Z")])? == integer_cell(-1)
+    assert (try scalar_test("extract", [scalar_text("bad"), stamp.clone()])) is .Err(.InvalidQuery)
+    assert (try scalar_test("date_trunc", [scalar_text("bad"), stamp.clone()])) is .Err(.InvalidQuery)
+}
+
+test "strftime reports Gregorian and ISO week calendar fields in deterministic UTC" {
+    let stamp = scalar_text("2021-01-01T08:02:03.1238Z")
+    assert scalar_test("strftime", [scalar_text("%Y"), integer_cell(20250101)])? == scalar_text("2025")
+    assert scalar_test("strftime", [scalar_text("%Y-%m-%d %H:%M:%f"), stamp.clone()])? == scalar_text("2021-01-01 08:02:03.124")
+    assert scalar_test("strftime", [scalar_text("é%G-%V-%u %j %w %W %U %%"), stamp.clone()])? == scalar_text("é2020-53-5 001 5 00 00 %")
+    assert scalar_test("strftime", [scalar_text("%F %T %p"), stamp.clone()])? == scalar_text("2021-01-01 08:02:03 AM")
+    assert scalar_test("strftime", [scalar_text("%s"), scalar_text("1970-01-01")])? == scalar_text("0")
+    for bad in ["%Q", "x%", "%é"] { assert scalar_test("strftime", [scalar_text(bad), stamp.clone()])? is .Blank }
+}

@@ -3,10 +3,10 @@ namespace mayotray.sql
 priv const STORE_TABLES: u64 = 64
 priv const STORE_VIEWS: u64 = 32
 priv const STORE_EDITS: u64 = 4096
-priv const STORE_ROWS: u64 = 8192
+priv const STORE_ROWS: u64 = 16384
 priv const STORE_COLUMNS: u64 = 64
-priv const STORE_CELLS: u64 = 32768
-priv const STORE_BYTES: u64 = 3145728
+priv const STORE_CELLS: u64 = 131072
+priv const STORE_BYTES: u64 = 6291456
 
 pub fn init() -> Snapshot {
     Snapshot { engine: ENGINE, schema: SCHEMA, sql_tables: [], sql_views: [], tx: "0" }
@@ -18,18 +18,31 @@ priv fn store_tx(text: str) -> u64 fails { Refusal } {
     number
 }
 
-priv fn check_store_name(name: str) fails { Refusal } {
-    if name.is_empty() { fail .InvalidRequest }
-    if name.len() > 64 { fail .LimitExceeded }
+priv fn same_name(a: str, b: str) -> bool {
+    a == b || std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b)
+}
+
+priv fn relation_name(state: Snapshot, name: str) -> str {
+    for table in state.sql_tables { if same_name(table.name, name) { return table.name.clone() } }
+    for saved in state.sql_views { if same_name(saved.name, name) { return saved.name.clone() } }
+    name.clone()
+}
+
+priv fn check_store_name(name: str, column: bool = false) fails { Refusal } {
+    if name.is_empty() || name.starts_with(" ") || name.ends_with(" ") { fail .InvalidRequest }
+    bound("identifierBytes", name.len(), 64)?
     for i in 0..name.len() {
         let c = name.byte(i)
-        if !(c == '_' || c >= 'a' && c <= 'z' || i != 0 && c >= '0' && c <= '9') { fail .InvalidRequest }
+        if c < 32 || c == 127 { fail .InvalidRequest }
+        if !column && !letter(c) && !(i > 0 && (std.text.is_ascii_digit(c) || c == ' ' || c == '-')) {
+            fail .InvalidRequest
+        }
     }
 }
 
 priv fn check_row_id(id: str) fails { Refusal } {
     if id.is_empty() || id.ends_with(" ") { fail .InvalidRequest }
-    if id.len() > 128 { fail .LimitExceeded }
+    bound("rowIdBytes", id.len(), 128)?
     for i in 0..id.len() {
         if id.byte(i) < 32 || id.byte(i) == 127 { fail .InvalidRequest }
     }
@@ -56,12 +69,13 @@ priv fn check_row(columns: Vec<Column>, row: Row) fails { Refusal } {
 priv fn check_table(table: Table) fails { Refusal } {
     check_store_name(table.name)?
     if table.columns.is_empty() { fail .InvalidRequest }
-    if table.columns.len() > STORE_COLUMNS || table.rows.len() > STORE_ROWS ||
-        table.rows.len() * table.columns.len() > STORE_CELLS { fail .LimitExceeded }
+    bound("columns", table.columns.len(), STORE_COLUMNS)?
+    bound("sourceRows", table.rows.len(), STORE_ROWS)?
+    bound("storedCells", table.rows.len() * table.columns.len(), STORE_CELLS)?
     let names: Set<str> = []
     for column in table.columns {
-        check_store_name(column.name)?
-        if !names.insert(column.name.clone()) || !(column.r#type is "bool" | "decimal" | "f64" | "i64" | "text" | "any") {
+        check_store_name(column.name, true)?
+        if !names.insert(std.text.ascii_lower_str(column.name)) || !(column.r#type is "bool" | "decimal" | "f64" | "i64" | "text" | "any") {
             fail .InvalidRequest
         }
     }
@@ -98,7 +112,7 @@ priv fn store_put<T>(mut items: Vec<T>, move item: T, key_of: T -> view str, lim
     if i < items.len() && key_of(items[i]) == key_of(item) {
         items[i] = move item
     } else {
-        if items.len() >= limit { fail .LimitExceeded }
+        bound("storedItems", items.len() + 1, limit)?
         items.insert(i, move item) catch { _ => fail .InvalidRequest }
     }
 }
@@ -123,7 +137,7 @@ priv fn view_order(state: Snapshot) -> Vec<graph.NodeId> fails { Refusal } {
 }
 
 @derive(Copy)
-priv struct Storage { bytes: u64, cells: u64 = 0 }
+priv struct Storage { bytes: u64, cells: u64 = 0, nodes: u64 = 6 }
 
 priv fn stored_size<T: std.Json>(item: T) -> u64 {
     let empty: [u8; 0] = []
@@ -139,33 +153,48 @@ priv fn table_storage(state: Snapshot) -> Storage fails { Refusal } {
     if !state.sql_views.is_empty() { bytes += state.sql_views.len() - 1 }
     let records: u64 = 0
     let cells: u64 = 0
+    let nodes: u64 = 6
     for table in state.sql_tables {
         records += table.rows.len()
         cells += table.rows.len() * table.columns.len()
+        nodes += 4 + 3 * table.columns.len() + 3 * table.rows.len()
     }
-    if bytes > STORE_BYTES || records > STORE_ROWS || cells > STORE_CELLS { fail .LimitExceeded }
-    Storage { bytes, cells }
+    bound("sourceRows", records, STORE_ROWS)?
+    bound("storedCells", cells, STORE_CELLS)?
+    bound("snapshotBytes", bytes, STORE_BYTES)?
+    Storage { bytes, cells, nodes: nodes + 3 * cells }
 }
 
 priv fn count_view(mut storage: Storage, saved: MaterializedView) fails { Refusal } {
-    if saved.columns.len() > STORE_COLUMNS || saved.rows.len() > STORE_ROWS { fail .LimitExceeded }
+    bound("viewColumns", saved.columns.len(), STORE_COLUMNS)?
+    bound("viewRows", saved.rows.len(), STORE_ROWS)?
     if saved.columns.is_empty() || saved.columns.contains("") { fail .InvalidRequest }
     for row in saved.rows {
         if row.len() != saved.columns.len() { fail .InvalidRequest }
+        for cell in row { check_cell(cell)? }
     }
     storage.bytes += stored_size(saved)
     storage.cells += saved.rows.len() * saved.columns.len()
-    if storage.bytes > STORE_BYTES || storage.cells > STORE_CELLS { fail .LimitExceeded }
+    storage.nodes += 6 + saved.columns.len() + saved.dependencies.len() + saved.rows.len() * (1 + 3 * saved.columns.len())
+    bound("snapshotNodes", storage.nodes, mayotray.abi.MAX_NODES - 16)?
+    bound("storedCells", storage.cells, STORE_CELLS)?
+    bound("snapshotBytes", storage.bytes, STORE_BYTES)?
 }
 
 pub fn validate(state: Snapshot) -> u64 fails { Refusal } {
+    check_snapshot(state, true)?
+}
+
+priv fn check_snapshot(state: Snapshot, verify_rows: bool) -> u64 fails { Refusal } {
     if state.engine != ENGINE { fail .EngineMismatch }
     if state.schema != SCHEMA { fail .UnsupportedVersion }
     let tx = store_tx(state.tx)?
-    if state.sql_tables.len() > STORE_TABLES || state.sql_views.len() > STORE_VIEWS { fail .LimitExceeded }
+    bound("tables", state.sql_tables.len(), STORE_TABLES)?
+    bound("views", state.sql_views.len(), STORE_VIEWS)?
     let previous = ""
+    let names: Set<str> = []
     for table in state.sql_tables {
-        if !(std.text.cmp(previous, table.name) is .Less) { fail .InvalidRequest }
+        if !(std.text.cmp(previous, table.name) is .Less) || !names.insert(std.text.ascii_lower_str(table.name)) { fail .InvalidRequest }
         check_table(table)?
         previous = table.name.clone()
     }
@@ -173,17 +202,18 @@ pub fn validate(state: Snapshot) -> u64 fails { Refusal } {
     previous = ""
     for saved in state.sql_views {
         check_store_name(saved.name)?
-        if !(std.text.cmp(previous, saved.name) is .Less) || store_find(state.sql_tables, saved.name, table_name).is_some() {
+        if !(std.text.cmp(previous, saved.name) is .Less) || !names.insert(std.text.ascii_lower_str(saved.name)) {
             fail .InvalidRequest
         }
         count_view(mut storage, saved)?
-        if plan(state, saved.sql)?.dependencies != saved.dependencies { fail .InvalidRequest }
         previous = saved.name.clone()
     }
     for id in view_order(state)? {
         let saved = state.sql_views[id.index()]
-        let result = execute(state, saved.sql)?
-        if saved.columns != result.columns || saved.rows != result.rows { fail .InvalidRequest }
+        let program = parse(saved.sql)?
+        if describe_plan(state, program).dependencies != saved.dependencies { fail .InvalidRequest }
+        let result = run_program(state, move program, !verify_rows)?
+        if saved.columns != result.columns || verify_rows && saved.rows != result.rows { fail .InvalidRequest }
     }
     tx
 }
@@ -195,23 +225,29 @@ pub fn fork(state: Snapshot) -> Snapshot fails { Refusal } {
     next
 }
 
-pub fn query(state: Snapshot, sql: str) -> QueryResult fails { Refusal } {
-    let _ = validate(state)?
-    execute(state, sql)?
+priv fn read_program(state: Snapshot, sql: str, params: Vec<Cell>, diagnostics: bool) -> Program fails { Refusal } {
+    let _ = check_snapshot(state, false)?
+    parse(sql, params, diagnostics)?
 }
 
-pub fn explain(state: Snapshot, sql: str) -> Plan fails { Refusal } {
-    let _ = validate(state)?
-    let program = parse(sql)?
+pub fn query(state: Snapshot, sql: str, params: Vec<Cell> = []) -> QueryResult fails { Refusal } {
+    run_program(state, read_program(state, sql, params, false)?, false)?
+}
+
+priv fn explain_program(state: Snapshot, move program: Program) -> Plan fails { Refusal } {
     let result = describe_plan(state, program)
     let _ = run_program(state, move program, true)?
     result
 }
 
+pub fn explain(state: Snapshot, sql: str, params: Vec<Cell> = []) -> Plan fails { Refusal } {
+    explain_program(state, read_program(state, sql, params, false)?)?
+}
+
 priv fn stage_edit(mut state: Snapshot, edit: Edit) fails { Refusal } {
     match edit {
         .PutTable { table } => {
-            if store_find(state.sql_views, table.name, view_name).is_some() { fail .InvalidRequest }
+            if relation_name(state, table.name) != table.name || store_find(state.sql_views, table.name, view_name).is_some() { fail .InvalidRequest }
             let sorted = table.clone()
             sorted.rows.sort_by { a, b => std.text.cmp(a.id, b.id) }
             check_table(sorted)?
@@ -229,9 +265,9 @@ priv fn stage_edit(mut state: Snapshot, edit: Edit) fails { Refusal } {
         }
         .SaveView { name, sql } => {
             check_store_name(name)?
-            if store_find(state.sql_tables, name, table_name).is_some() { fail .InvalidRequest }
+            if relation_name(state, name) != name || store_find(state.sql_tables, name, table_name).is_some() { fail .InvalidRequest }
             let saved = MaterializedView {
-                name: name.clone(), sql: sql.clone(), dependencies: plan(state, sql)?.dependencies, columns: [], rows: []
+                name: name.clone(), sql: sql.clone(), dependencies: [], columns: [], rows: []
             }
             store_put(mut state.sql_views, move saved, view_name, STORE_VIEWS)?
         }
@@ -330,17 +366,23 @@ priv fn finish_store(before: Snapshot, move next: Snapshot, restored: bool) -> M
 }
 
 priv fn next_revision(state: Snapshot, base_tx: u64) -> str fails { Refusal } {
-    if validate(state)? != base_tx { fail .Conflict { head_tx: state.tx.clone() } }
+    if check_snapshot(state, false)? != base_tx { fail .Conflict { head_tx: state.tx.clone() } }
     if base_tx == std.u64.MAX { fail .LimitExceeded }
     "${base_tx + 1}"
 }
 
 pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Mutation fails { Refusal } {
     let tx = next_revision(state, base_tx)?
-    if edits.len() > STORE_EDITS { fail .LimitExceeded }
+    bound("edits", edits.len(), STORE_EDITS)?
     let next = state.clone()
     next.tx = move tx
     for edit in edits { stage_edit(mut next, edit)? }
+    for i in 0..next.sql_views.len() {
+        if next.sql_views[i].columns.is_empty() {
+            let dependencies = plan(next, next.sql_views[i].sql)?.dependencies
+            next.sql_views[i].dependencies = move dependencies
+        }
+    }
     finish_store(state, move next, false)?
 }
 

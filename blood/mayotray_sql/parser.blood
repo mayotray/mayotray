@@ -1,11 +1,12 @@
 namespace mayotray.sql
 
 priv struct Projection { expr: u64, label: str, alias: bool = false }
-priv struct Source { name: str, alias: str, join: str, on: u64 = ABSENT }
+priv struct Source { name: str, alias: str, join: str, on: u64 = ABSENT, relation: u64 = ABSENT }
 priv struct Select {
     combine: str
     distinct: bool
     start: u64
+    level: u64
     end: u64 = 0
     fields: Vec<Projection> = []
     sources: Vec<Source> = []
@@ -16,6 +17,7 @@ priv struct Select {
 }
 priv struct Query {
     name: str
+    kind: str
     columns: Vec<str>
     branches: Vec<Select> = []
     order: Vec<SortKey> = []
@@ -39,23 +41,33 @@ priv fn sources(mut p: Parser) -> Vec<Source> fails { Refusal } {
     if !eat(mut p, "from") { return inputs }
     let join = "scan"
     loop {
-        let name = identifier(mut p)?
+        let name = ""
+        let relation = ABSENT
+        if eat(mut p, "(") {
+            relation = nested_query(mut p, "derived", "", [])?
+        } else {
+            name = identifier(mut p)?
+            for id in p.visible {
+                if same_name(p.queries[id].name, name) { relation = id }
+            }
+        }
         let label = alias(mut p)?
         if label.is_empty() { label = name.clone() }
         for source in inputs {
-            if source.alias == label { fail .InvalidQuery }
+            if !label.is_empty() && same_name(source.alias, label) { fail .InvalidQuery }
         }
         let on = ABSENT
-        if join == "inner" || join == "left" {
+        if join != "scan" && join != "cross" {
             expect(mut p, "on")?
             on = expression(mut p)?
         }
-        inputs.push(Source { name, alias: label, join: join.clone(), on })
+        inputs.push(Source { name, alias: label, join: join.clone(), on, relation })
         if eat(mut p, ",") {
             join = "cross"
         } else {
-            if eat(mut p, "left") {
-                join = "left"
+            if peek(p) is "left" | "right" | "full" {
+                join = peek(p).to_owned()
+                p.at += 1
                 let _ = eat(mut p, "outer")
             } else if eat(mut p, "cross") {
                 join = "cross"
@@ -72,7 +84,7 @@ priv fn select_branch(mut p: Parser, combine: str) -> Select fails { Refusal } {
     expect(mut p, "select")?
     let distinct = eat(mut p, "distinct")
     if !distinct { let _ = eat(mut p, "all") }
-    let part = Select { combine: combine.clone(), distinct, start: p.nodes.len() }
+    let part = Select { combine: combine.clone(), distinct, start: p.nodes.len(), level: p.level }
     loop {
         let start = p.words[p.at].start
         let expr = expression(mut p)?
@@ -98,14 +110,20 @@ priv fn select_branch(mut p: Parser, combine: str) -> Select fails { Refusal } {
 
 priv fn page_number(mut p: Parser, fallback: u64) -> u64 fails { Refusal } {
     let negative = eat(mut p, "-")
+    if eat(mut p, "?") {
+        let n = cell_integer(parameter(mut p)?)?
+        if negative && n == std.i64.MIN { fail .Overflow }
+        let signed = if negative { -n } else { n }
+        return if signed < 0 { fallback } else { signed.to_u64() }
+    }
     let value = std.num.parse_u64(peek(p)) catch { _ => fail .InvalidQuery }
     p.at += 1
     if value > std.i64.MAX.to_u64() { fail .InvalidQuery }
     if negative && value != 0 { fallback } else { value }
 }
 
-priv fn parse_query(mut p: Parser, name: str, move columns: Vec<str>) -> Query fails { Refusal } {
-    let q = Query { name: name.clone(), columns }
+priv fn parse_query(mut p: Parser, kind: str, name: str, move columns: Vec<str>) -> Query fails { Refusal } {
+    let q = Query { kind: kind.clone(), name: name.clone(), columns }
     let combine = ""
     loop {
         q.branches.push(select_branch(mut p, combine)?)
@@ -135,32 +153,82 @@ priv fn parse_query(mut p: Parser, name: str, move columns: Vec<str>) -> Query f
     q
 }
 
-priv fn parse(sql: str) -> Program fails { Refusal } {
-    let p = Parser { sql: sql.clone(), words: tokens(sql)? }
-    let queries: Vec<Query> = []
+priv fn nested_query(mut p: Parser, kind: str, name: str, move columns: Vec<str>) -> u64 fails { Refusal } {
+    if p.level >= 4 { fail .LimitExceeded }
+    p.level += 1
+    let id = statement(mut p, kind, name, move columns)?
+    expect(mut p, ")")?
+    p.level -= 1
+    id
+}
+
+priv fn subquery_expr(mut p: Parser, lhs: u64) -> u64 fails { Refusal } {
+    nested_expr(mut p, if lhs == ABSENT { "exists" } else { "in" }, lhs)?
+}
+
+priv fn nested_expr(mut p: Parser, kind: str, lhs: u64) -> u64 fails { Refusal } {
+    let start = p.nodes.len()
+    let query = nested_query(mut p, kind, "", [])?
+    let node = Expr { op: "subquery", query }
+    if lhs != ABSENT { node.args.push(lhs) }
+    for i in start..p.nodes.len() { node.depth = std.num.max(node.depth, p.nodes[i].depth + 1) }
+    emit(mut p, move node)?
+}
+
+priv fn statement(mut p: Parser, kind: str, name: str, move columns: Vec<str>) -> u64 fails { Refusal } {
+    let scope = p.visible.len()
     if eat(mut p, "with") {
         loop {
-            let name = identifier(mut p)?
-            for q in queries { if name == q.name { fail .InvalidQuery } }
-            let columns: Vec<str> = []
+            let cte = identifier(mut p)?
+            for i in scope..p.visible.len() { if same_name(cte, p.queries[p.visible[i]].name) { fail .InvalidQuery } }
+            let labels: Vec<str> = []
             if eat(mut p, "(") {
                 loop {
-                    columns.push(identifier(mut p)?)
+                    labels.push(identifier(mut p)?)
                     if !eat(mut p, ",") { break }
                 }
                 expect(mut p, ")")?
             }
             expect(mut p, "as")?
             expect(mut p, "(")?
-            queries.push(parse_query(mut p, name, move columns)?)
-            expect(mut p, ")")?
+            let id = nested_query(mut p, "cte", cte, move labels)?
+            p.visible.push(id)
             if !eat(mut p, ",") { break }
         }
     }
-    queries.push(parse_query(mut p, "", [])?)
+    let query = parse_query(mut p, kind, name, move columns)?
+    while p.visible.len() > scope { let _ = p.visible.pop() ?? fail .InvalidQuery }
+    let id = p.queries.len()
+    p.queries.push(move query)
+    id
+}
+
+priv fn parse(sql: str, params: Vec<Cell> = [], diagnostics: bool = false) -> Program fails { Refusal } {
+    bound("parameters", params.len(), 512)?
+    for cell in params { check_cell(cell)? }
+    let words = tokens(sql) catch {
+        Refusal.InvalidQuery => {
+            if diagnostics { fail .Statement { reason: "token", observed: sql.len(), limit: 16384 } }
+            fail .InvalidQuery
+        }
+        _ => ?
+    }
+    let p = Parser { sql: sql.clone(), words, params: params.clone() }
+    parse_statement(mut p) catch {
+        Refusal.InvalidQuery => {
+            if diagnostics { fail .Statement { reason: "syntax", observed: p.words[p.at].start, limit: sql.len() } }
+            fail .InvalidQuery
+        }
+        _ => ?
+    }
+    if p.used != params.len() { fail .Statement { reason: "parameterCount", observed: params.len(), limit: p.used } }
+    Program { nodes: p.nodes, queries: p.queries }
+}
+
+priv fn parse_statement(mut p: Parser) fails { Refusal } {
+    let _ = statement(mut p, "", "", [])?
     let _ = eat(mut p, ";")
     if !peek(p).is_empty() { fail .InvalidQuery }
-    Program { nodes: p.nodes, queries }
 }
 
 priv fn plan(state: Snapshot, sql: str) -> Plan fails { Refusal } {
@@ -170,23 +238,24 @@ priv fn plan(state: Snapshot, sql: str) -> Plan fails { Refusal } {
 priv fn describe_plan(state: Snapshot, program: Program) -> Plan {
     let dependencies: Vec<str> = []
     let steps: Vec<str> = []
-    let ctes: Vec<str> = []
     for q in program.queries {
         for part in q.branches {
             for source in part.sources {
-                if !ctes.contains(source.name) && !dependencies.contains(source.name) {
-                    dependencies.push(source.name.clone())
+                if source.relation == ABSENT {
+                    let dependency = relation_name(state, source.name)
+                    if !dependencies.contains(dependency) { dependencies.push(move dependency) }
                 }
-                steps.push("${source.join} ${source.name}")
+                let name = if source.name.is_empty() { "derived" } else { source.name.clone() }
+                steps.push("${source.join} $name")
             }
             if part.predicate != ABSENT { steps.push("filter") }
             if !part.groups.is_empty() { steps.push("group") }
             for i in part.start..part.end {
-                if program.nodes[i].op == "aggregate" { steps.push("aggregate ${program.nodes[i].name}") }
+                if program.nodes[i].level == part.level && program.nodes[i].op == "aggregate" { steps.push("aggregate ${program.nodes[i].name}") }
             }
             if part.having != ABSENT { steps.push("having") }
             for i in part.start..part.end {
-                if program.nodes[i].op == "window" { steps.push("window ${program.nodes[i].name}") }
+                if program.nodes[i].level == part.level && program.nodes[i].op == "window" { steps.push("window ${program.nodes[i].name}") }
             }
             steps.push("project")
             if part.distinct { steps.push("distinct") }
@@ -195,9 +264,11 @@ priv fn describe_plan(state: Snapshot, program: Program) -> Plan {
         }
         if !q.order.is_empty() { steps.push("sort") }
         if q.limit != ABSENT || q.offset != 0 { steps.push("page") }
-        if !q.name.is_empty() {
-            steps.push("materialize ${q.name}")
-            ctes.push(q.name.clone())
+        match q.kind {
+            "cte" => steps.push("materialize ${q.name}")
+            "derived" => steps.push("materialize derived")
+            "in" | "exists" | "scalar" => steps.push("${q.kind} subquery")
+            _ => {}
         }
     }
     dependencies.sort()

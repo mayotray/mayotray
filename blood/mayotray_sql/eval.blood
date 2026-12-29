@@ -4,7 +4,8 @@ namespace mayotray.sql
 priv struct Budget { work: u64 = 2000000, bytes: u64 = 67108864 }
 
 priv fn charge(mut budget: Budget, work: u64, bytes: u64 = 0) fails { Refusal } {
-    if budget.work < work || budget.bytes < bytes { fail .LimitExceeded }
+    bound("work", 2000000 - budget.work + work, 2000000)?
+    bound("workingBytes", 67108864 - budget.bytes + bytes, 67108864)?
     budget.work -= work
     budget.bytes -= bytes
 }
@@ -25,6 +26,7 @@ priv fn row_size(row: Vec<Cell>) -> u64 {
 priv struct Computed { id: u64, values: Vec<Cell> }
 priv struct Data {
     rows: Vec<Vec<Cell>> = []
+    outer: Vec<Cell> = []
     groups: Vec<Vec<u64>> = []
     windows: Vec<Computed> = []
 }
@@ -40,22 +42,35 @@ priv fn distinct_values(move values: Vec<Cell>) -> Vec<Cell> {
     unique
 }
 
-priv fn eval(nodes: Vec<Expr>, id: u64, data: Data, group: u64, row: Vec<Cell>, mut budget: Budget) -> Cell fails { Refusal } {
+priv fn eval(nodes: Vec<Expr>, id: u64, data: Data, group: u64, row: Vec<Cell>, mut budget: Budget, right: Vec<Cell> = [], offset: u64 = 0) -> Cell fails { Refusal } {
     charge(mut budget, 1)?
     let node = nodes[id]
     match node.op {
+        "outer" => {
+            if node.column >= data.outer.len() { fail .InvalidQuery }
+            charge(mut budget, 0, size(data.outer[node.column]))?
+            data.outer[node.column].clone()
+        }
+        "subquery" => probe_subquery(nodes, node, data, group, row, mut budget, right, offset)?
         "literal" => {
             charge(mut budget, 0, size(node.literal))?
             node.literal.clone()
         }
         "column" => {
-            if row.is_empty() { return .Blank }
-            if node.column >= row.len() { fail .InvalidQuery }
-            charge(mut budget, 0, size(row[node.column]))?
-            row[node.column].clone()
+            if row.is_empty() && right.is_empty() { return .Blank }
+            if node.column < offset { fail .InvalidQuery }
+            let index = node.column - offset
+            if index < row.len() {
+                charge(mut budget, 0, size(row[index]))?
+                return row[index].clone()
+            }
+            let other = index - row.len()
+            if other >= right.len() { fail .InvalidQuery }
+            charge(mut budget, 0, size(right[other]))?
+            right[other].clone()
         }
         "unary" => {
-            let value = eval(nodes, node.args[0], data, group, row, mut budget)?
+            let value = eval(nodes, node.args[0], data, group, row, mut budget, right, offset)?
             if node.name == "+" || value is .Blank { return value }
             if node.name == "not" {
                 return .I64Decimal { value: if truth(value)? { "0" } else { "1" } }
@@ -63,33 +78,68 @@ priv fn eval(nodes: Vec<Expr>, id: u64, data: Data, group: u64, row: Vec<Cell>, 
             binary("-", .I64Decimal { value: "0" }, value)?
         }
         "binary" => {
-            let a = eval(nodes, node.args[0], data, group, row, mut budget)?
-            let b = eval(nodes, node.args[1], data, group, row, mut budget)?
+            let a = eval(nodes, node.args[0], data, group, row, mut budget, right, offset)?
+            let b = eval(nodes, node.args[1], data, group, row, mut budget, right, offset)?
             let result = binary(node.name, a, b)?
             charge(mut budget, 0, size(result))?
             result
         }
-        "case" => {
+        "in" => {
+            charge(mut budget, 0, 48)?
+            if node.args.len() == 1 { return predicate_cell(false) }
+            let lhs = eval(nodes, node.args[0], data, group, row, mut budget, right, offset)?
+            if lhs is .Blank { return .Blank }
+            let missing = false
+            for i in 1..node.args.len() {
+                let value = eval(nodes, node.args[i], data, group, row, mut budget, right, offset)?
+                if value is .Blank { missing = true }
+                else if compare(lhs, value) is .Equal { return predicate_cell(true) }
+            }
+            if missing { .Blank } else { predicate_cell(false) }
+        }
+        "between" | "like" | "scalar" => {
+            charge(mut budget, 0, 24 + 48 * node.args.len())?
+            let args: Vec<Cell> = Vec.with_capacity(node.args.len())
+            for arg in node.args {
+                args.push(eval(nodes, arg, data, group, row, mut budget, right, offset)?)
+            }
+            let result = match node.op {
+                "between" => binary("and", binary(">=", args[0], args[1])?, binary("<=", args[0], args[2])?)?
+                "like" => like_predicate(args, mut budget)?
+                _ => scalar(node.name, args, mut budget)?
+            }
+            charge(mut budget, 0, size(result))?
+            result
+        }
+        "case" | "simple case" => {
+            let simple = node.op == "simple case"
+            let base: Cell = .Blank
             let i: u64 = 0
+            if simple {
+                base = eval(nodes, node.args[0], data, group, row, mut budget, right, offset)?
+                i = 1
+            }
             while i + 1 < node.args.len() {
-                if truth(eval(nodes, node.args[i], data, group, row, mut budget)?)? {
-                    return eval(nodes, node.args[i + 1], data, group, row, mut budget)?
+                let value = eval(nodes, node.args[i], data, group, row, mut budget, right, offset)?
+                let matched = if simple { !(base is .Blank) && compare(base, value) is .Equal } else { truth(value)? }
+                if matched {
+                    return eval(nodes, node.args[i + 1], data, group, row, mut budget, right, offset)?
                 }
                 i += 2
             }
-            if i < node.args.len() { return eval(nodes, node.args[i], data, group, row, mut budget)? }
+            if i < node.args.len() { return eval(nodes, node.args[i], data, group, row, mut budget, right, offset)? }
             .Blank
         }
         "coalesce" => {
             for arg in node.args {
-                let value = eval(nodes, arg, data, group, row, mut budget)?
+                let value = eval(nodes, arg, data, group, row, mut budget, right, offset)?
                 if !(value is .Blank) { return value }
             }
             .Blank
         }
         "nullif" => {
-            let a = eval(nodes, node.args[0], data, group, row, mut budget)?
-            let b = eval(nodes, node.args[1], data, group, row, mut budget)?
+            let a = eval(nodes, node.args[0], data, group, row, mut budget, right, offset)?
+            let b = eval(nodes, node.args[1], data, group, row, mut budget, right, offset)?
             if compare(a, b) is .Equal { .Blank } else { a }
         }
         "aggregate" => {

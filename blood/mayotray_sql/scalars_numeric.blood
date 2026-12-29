@@ -1,0 +1,154 @@
+namespace mayotray.sql
+
+priv fn scalar_cast_type(name: str) -> bool {
+    match name {
+        "text" | "string" | "varchar" | "int" | "integer" | "bigint" | "i64" |
+        "real" | "float" | "double" | "f64" | "numeric" | "decimal" | "bool" | "boolean" | "date" => true
+        _ => false
+    }
+}
+
+priv fn numeric_prefix(s: str, integer: bool) -> view str from { s } {
+    let text = s.trim_start_view()
+    let start: u64 = if text.starts_with("-") || text.starts_with("+") { 1 } else { 0 }
+    let at = start
+    while at < text.len() && std.text.is_ascii_digit(text.byte(at)) { at += 1 }
+    let digits = at - start
+    if !integer && at < text.len() && text.byte(at) == '.' {
+        at += 1
+        let fraction = at
+        while at < text.len() && std.text.is_ascii_digit(text.byte(at)) { at += 1 }
+        digits += at - fraction
+    }
+    if digits == 0 { return text[0..0] }
+    if !integer && at < text.len() && (text.byte(at) == 'e' || text.byte(at) == 'E') {
+        let end = at + 1
+        if end < text.len() && (text.byte(end) == '-' || text.byte(end) == '+') { end += 1 }
+        let exponent = end
+        while end < text.len() && std.text.is_ascii_digit(text.byte(end)) { end += 1 }
+        if end > exponent { at = end }
+    }
+    text[0..at]
+}
+
+priv fn cast_integer(c: Cell) -> i64 fails { Refusal } {
+    if c is .Text { value } {
+        let s = numeric_prefix(value, true)
+        if s.is_empty() { return 0 }
+        return std.num.parse_i64(s) ?? if s.starts_with("-") { std.i64.MIN } else { std.i64.MAX }
+    }
+    if c is .Decimal { .. } { return cell_decimal(c)?.to_i64_trunc() ?? fail .Overflow }
+    remainder_operand(c)?
+}
+
+priv fn cast_real(c: Cell) -> f64 fails { Refusal } {
+    if c is .Text { value } {
+        let s = numeric_prefix(value, false)
+        if s.is_empty() { return 0.0 }
+        let n = std.num.parse_f64(s) ?? fail .InvalidQuery
+        if !n.is_finite() { fail .Overflow }
+        return n
+    }
+    finite_number(c)?
+}
+
+priv fn cast_numeric(c: Cell) -> Cell fails { Refusal } {
+    if c is .Text { value } {
+        let s = numeric_prefix(value, false)
+        if s.is_empty() { return integer_cell(0) }
+        let integer: Option<i64> = try std.num.parse_i64(s)
+        if integer is .Some(i) { return integer_cell(i) }
+        let n = std.num.parse_f64(s) ?? fail .InvalidQuery
+        if n >= -2251799813685248.0 && n < 2251799813685248.0 && n.trunc() == n {
+            return integer_cell(n.to_i64())
+        }
+        return float_cell(n)?
+    }
+    if c is .Bool { .. } { return integer_cell(cell_integer(c)?) }
+    if c is .ErrorCode { .. } { fail .InvalidQuery }
+    c.clone()
+}
+
+priv fn cast_decimal(c: Cell) -> decimal.Decimal fails { Refusal } {
+    let text = match c {
+        .Text { value } => value.trim()
+        .FloatBits { .. } => std.json.encode(finite_number(c)?)
+        _ => return cell_decimal(c)?
+    }
+    decimal.Decimal.parse_exact(text) catch {
+        std.Malformed { .. } => fail .InvalidQuery
+        _ => fail .Overflow
+    }
+}
+
+priv fn scalar_cast(c: Cell, target: str) -> Cell fails { Refusal } {
+    match target {
+        "text" | "string" | "varchar" => .Text { value: concat_text(c)? }
+        "integer" | "int" | "bigint" | "i64" => integer_cell(cast_integer(c)?)
+        "real" | "float" | "double" | "f64" => float_cell(cast_real(c)?)?
+        "numeric" => cast_numeric(c)?
+        "decimal" => .Decimal { value: cast_decimal(c)?.to_str() }
+        "bool" | "boolean" => .Bool { value: truth(c)? }
+        "date" => scalar_date_value(c)
+        _ => fail .InvalidQuery
+    }
+}
+
+priv fn round_real(n: f64, places: u64) -> f64 fails { Refusal } {
+    if n == 0.0 { return 0.0 }
+    if places == 0 {
+        let rounded = n.round()
+        return if rounded == 0.0 { 0.0 } else { rounded }
+    }
+    if n.trunc() == n { return n }
+    if places <= 18 { return std.num.parse_f64(std.text.fmt_f64_fixed(n, places)) ?? fail .Overflow }
+    let sci = std.text.fmt_f64_sci(n.abs(), 18)
+    let e = sci.find("e") ?? fail .Overflow
+    let exponent = std.num.parse_i64(sci[e + 1..sci.len()]) ?? fail .Overflow
+    let dp = exponent + places.to_i64()
+    if dp > 18 { return n }
+    if dp < 0 {
+        if dp == -1 && sci.byte(0) >= '5' {
+            let unit = std.num.parse_f64("1e-$places") ?? fail .Overflow
+            return unit.copysign(n)
+        }
+        return 0.0f64.copysign(n)
+    }
+    std.num.parse_f64(std.text.fmt_f64_sci(n, dp.to_u64())) ?? fail .Overflow
+}
+
+priv fn scalar_math(name: str, args: Vec<Cell>) -> Cell fails { Refusal } {
+    let c = args[0]
+    let places = if args.len() == 2 { std.num.clamp(cast_integer(args[1])?, 0, 30).to_u64() } else { 0 }
+    if c is .Decimal { .. } {
+        let d = cell_decimal(c)?
+        let result = match name {
+            "abs" => d.abs()
+            "floor" => d.floor() ?? fail .Overflow
+            "round" => d.round_dp_with(places.to_u8(), .HalfAwayFromZero) ?? fail .Overflow
+            _ => d.ceil() ?? fail .Overflow
+        }
+        return .Decimal { value: result.to_str() }
+    }
+    if name == "round" { return float_cell(round_real(cast_real(c)?, places)?)? }
+    if c is .I64Decimal { .. } || c is .Bool { .. } {
+        let n = cell_integer(c)?
+        if name == "abs" && n < 0 {
+            if n == std.i64.MIN { fail .Overflow }
+            return integer_cell(-n)
+        }
+        return integer_cell(n)
+    }
+    if name == "abs" {
+        let n = cast_real(c)?
+        return float_cell(if n < 0.0 { -n } else { n })?
+    }
+    if c is .Text { value } {
+        let s = numeric_prefix(value, false)
+        if s.is_empty() || s.len() != value.trim_view().len() { return .Blank }
+        let integer: Option<i64> = try std.num.parse_i64(s)
+        if integer is .Some(i) { return integer_cell(i) }
+    }
+    let n = cast_real(c)?
+    float_cell(if name == "floor" { n.floor() } else { n.ceil() })?
+}
