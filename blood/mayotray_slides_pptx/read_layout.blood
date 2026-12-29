@@ -15,6 +15,7 @@ priv fn shape_bounds(doc: mayotray.ooxml.Document, i: u64) -> Option<mayotray.sl
         child(doc, need(doc, i, "p:spPr")?, "a:xfrm")?
     }
     let .Some(xfrm) = transform else { return .None }
+    if empty_node(doc, xfrm) { return .None }
     let origin = need(doc, xfrm, "a:off")?
     let size = need(doc, xfrm, "a:ext")?
     let bounds = mayotray.slides.Bounds {
@@ -28,6 +29,7 @@ priv fn shape_bounds(doc: mayotray.ooxml.Document, i: u64) -> Option<mayotray.sl
 priv fn placeholder(doc: mayotray.ooxml.Document, i: u64) -> Option<u64> fails { PptxError } {
     let nonvisual = match doc.nodes[i].name {
         "p:graphicFrame" => "p:nvGraphicFramePr"
+        "p:pic" => "p:nvPicPr"
         "p:cxnSp" => "p:nvCxnSpPr"
         _ => "p:nvSpPr"
     }
@@ -47,7 +49,7 @@ priv fn place_role(doc: mayotray.ooxml.Document, ph: u64) -> str {
     let raw = doc.nodes[ph].attrs.lookup("type") ?? "obj"
     match raw {
         "ctrTitle" => "title"
-        "obj" | "subTitle" | "pic" | "chart" | "tbl" => "body"
+        "obj" | "subTitle" | "pic" | "chart" | "tbl" | "clipArt" | "dgm" | "media" => "body"
         _ => raw.clone()
     }
 }
@@ -67,7 +69,7 @@ priv fn master_info(doc: mayotray.ooxml.Document, common: u64, mut policy: Impor
     let tree = need(doc, common, "p:spTree")?
     for i in children(doc, tree, "") {
         if doc.nodes[i].name is "p:nvGrpSpPr" | "p:grpSpPr" { continue }
-        if doc.nodes[i].name == "p:sp" {
+        if doc.nodes[i].name is "p:sp" | "p:pic" | "p:graphicFrame" {
             if placeholder(doc, i)? is .Some(ph) {
                 if shape_bounds(doc, i)? is .Some(bounds) { info.bounds.insert(place_role(doc, ph), bounds) }
                 continue

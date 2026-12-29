@@ -22,6 +22,24 @@ test "published native metadata is accepted only against identical OpenXML parts
     assert !matches(parts, bytes)?
 }
 
+test "an unchanged minimum height can mask a legacy wrap but not an edited presentation" {
+    let state = mayotray.slides.apply(mayotray.slides.init(), 0, [.SetSlide { slide: mayotray.slides.Slide {
+        id: "cover", flow: .Some(mayotray.slides.Flow {
+            bounds: mayotray.slides.Bounds { x: 0, y: 0, width: 317500, height: 1016000 }
+        }), elements: [mayotray.slides.Element {
+            id: "title", slot: .Some(mayotray.slides.LayoutSlot { id: "heading", min_height_emu: 635000 }),
+            content: .TextBox { text_align: .Left, runs: [mayotray.slides.Run { size: "127000", text: "iii iii iii" }] }
+        }]
+    } }])?.state
+    let old = write_parts(state, false, true)?.bytes
+    assert old != export_pptx(state)?.bytes
+    assert import_pptx(old)?.snapshot == state
+    let file = zip.Archive.from_bytes(old)?
+    let path = "ppt/slides/slide1.xml"
+    file.put(path, exported_text(file, path)?.replace("iii", "new"), .Stored)?
+    assert (try import_pptx(file.to_bytes())) is .Err(.Unsupported)
+}
+
 test "stale native metadata cannot supersede edits made by another presentation editor" {
     let state = export_sample()
     let archive = zip.Archive.from_bytes(export_pptx(state)?.bytes)?

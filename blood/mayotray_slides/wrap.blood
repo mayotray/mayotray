@@ -7,19 +7,62 @@ priv fn append_span(mut line: TextLine, span: Span) {
     } else { line.spans.push(span) }
 }
 
-priv fn glyph(mut word: TextLine, span: Span, c: std.text.Char, italic: bool) {
-    append_span(mut word, span)
+@derive(Copy, Eq)
+priv enum Face { Sans, Serif, Mono, Legacy }
+
+priv fn face(state: Snapshot, run: Run, legacy: bool) -> Face {
+    if legacy { return .Legacy }
+    let name = std.text.ascii_lower_str(resolve(state, run.font, .Font).trim())
+    if name.contains("mono") || name.starts_with("courier") || name is "consolas" | "menlo" { return .Mono }
+    if name.starts_with("times") || name is "serif" | "georgia" | "cambria" | "garamond" ||
+        name.ends_with(" serif") { return .Serif }
+    .Sans
+}
+
+priv fn advance(c: std.text.Char, family: Face, bold: bool, size: i64) -> i64 {
     let cells = std.text.char_width(c)
-    if cells == 0 && c != 9 { return }
+    if cells == 0 && c != 9 { return 0 }
+    let serif = family == .Serif
+    let units: i64 = if family == .Legacy {
+        if c == 9 { 240 } else if c is 'W' | 'M' | 'w' | 'm' || cells == 2 { 100 } else { 60 }
+    } else if family == .Mono {
+        if c == 9 { 240 } else { 60 * cells.to_i64() }
+    } else if cells == 2 { 100 } else {
+        match c {
+            9 => if serif { 100 } else { 112 }
+            ' ' | '.' | ',' | ':' | ';' | '!' | 't' => if serif { 25 } else { 28 }
+            'i' | 'j' | 'l' | '|' | 39 => if serif { 28 } else { 22 }
+            'I' | 'f' => if serif { 33 } else { 28 }
+            'r' | '(' | ')' | '[' | ']' | '-' => 33
+            'W' | '@' | '%' => 94
+            'M' => if serif { 89 } else { 83 }
+            'm' => if serif { 78 } else { 83 }
+            'w' => 72
+            'C' | 'D' | 'H' | 'N' | 'R' | 'U' => 72
+            'G' | 'O' | 'Q' => if serif { 72 } else { 78 }
+            'J' | 'c' | 's' | 'v' | 'x' | 'y' | 'z' => 50
+            'L' | 'T' | 'F' => 61
+            _ if c >= 'A' && c <= 'Z' => 67
+            _ if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' => if serif { 50 } else { 56 }
+            _ => 60
+        }
+    }
+    let weight: i64 = if bold && !(family is .Legacy | .Mono) { 108 } else { 100 }
+    (units * size * weight + 9999) / 10000
+}
+
+priv fn glyph(mut word: TextLine, span: Span, c: std.text.Char, family: Face, run: Run) {
+    append_span(mut word, span)
     let size = span.size
+    let delta = advance(c, family, run.bold, size)
+    if delta == 0 { return }
     let pad = (size + 7) / 8
     let gap = c is ' ' | 9
-    if !gap && (italic || c is 'j' | 'J' | 'f' | '(') {
+    if !gap && (run.italic || c is 'j' | 'J' | 'f' | '(') {
         word.inset = std.num.max(word.inset, pad - word.advance)
     }
-    let units: i64 = if c == 9 { 12 } else if c is 'W' | 'M' | 'w' | 'm' || cells == 2 { 5 } else { 3 }
-    let trailing = if !gap && (italic || c == 'f') { pad } else { 0 }
-    word.advance += (units * size + 4) / 5
+    let trailing = if !gap && (run.italic || c == 'f') { pad } else { 0 }
+    word.advance += delta
     word.width = std.num.max(word.width, word.advance + trailing)
     word.baseline = std.num.max(word.baseline, size)
 }
@@ -38,13 +81,20 @@ priv struct Paragraph {
     space: TextLine = TextLine {}
     word: TextLine = TextLine {}
     width: i64
+    legacy: bool
     top: i64 = 0
+}
+
+priv fn Paragraph.padding(p: Paragraph, size: i64) -> i64 {
+    if p.legacy { 0 } else { (size + 15) / 16 }
 }
 
 priv fn Paragraph.finish(mut p: Paragraph) fails { Refusal } {
     if p.lines.len() > MAX_TEXT { fail .LimitExceeded }
     let line = std.mem.replace(mut p.line, TextLine {})
-    line.width += line.inset
+    let pad = p.padding(line.baseline)
+    line.inset += pad
+    line.width += line.inset + pad
     let descent = (line.baseline + 4) / 5
     line.baseline += p.top
     line.bottom = line.baseline + descent
@@ -56,19 +106,22 @@ priv fn Paragraph.flush_word(mut p: Paragraph) fails { Refusal } {
     if p.word.spans.is_empty() { return }
     let origin = p.line.advance + p.space.advance
     let inset = std.num.max(p.line.inset, p.word.inset - origin)
-    if !p.line.spans.is_empty() && origin + p.word.width + inset > p.width { p.finish()? }
+    let size = std.num.max(p.line.baseline, std.num.max(p.space.baseline, p.word.baseline))
+    if !p.line.spans.is_empty() && origin + p.word.width + inset + 2 * p.padding(size) > p.width { p.finish()? }
     if !p.line.spans.is_empty() { append_part(mut p.line, p.space) }
     append_part(mut p.line, p.word)
     p.word = TextLine {}
     p.space = TextLine {}
 }
 
-priv fn wrapped_lines(state: Snapshot, runs: Vec<Run>, width: i64) -> Vec<TextLine> fails { Refusal } {
-    let p = Paragraph { width }
+priv fn wrapped_lines(state: Snapshot, runs: Vec<Run>, width: i64, legacy: bool = false) -> Vec<TextLine> fails { Refusal } {
+    let p = Paragraph { width, legacy }
     let cr = false
+    let trailing_break: i64 = 0
     for i in 0..runs.len() {
         let run = runs[i]
         let size = std.num.parse_i64(resolve(state, run.size, .Size)) catch { _ => fail .InvalidRequest }
+        let family = face(state, run, legacy)
         let start: u64 = 0
         while start < run.text.len() {
             let ch = std.text.decode_char(run.text, start)
@@ -82,21 +135,25 @@ priv fn wrapped_lines(state: Snapshot, runs: Vec<Run>, width: i64) -> Vec<TextLi
                 p.space = TextLine {}
                 if p.line.spans.is_empty() { p.line.baseline = size }
                 p.finish()?
-                p.line.baseline = size
+                trailing_break = size
+                if legacy { p.line.baseline = size }
+            } else if width <= 0 {
+                glyph(mut p.line, span, ch.c, family, run)
             } else if ch.c is ' ' | 9 {
                 p.flush_word()?
-                glyph(mut p.space, span, ch.c, false)
-            } else { glyph(mut p.word, span, ch.c, run.italic) }
+                glyph(mut p.space, span, ch.c, family, run)
+            } else { glyph(mut p.word, span, ch.c, family, run) }
         }
     }
     p.flush_word()?
+    if p.line.spans.is_empty() { p.line.baseline = trailing_break }
     p.finish()?
     p.lines
 }
 
-pub fn wrapped_runs(state: Snapshot, runs: Vec<Run>, width: i64) -> Vec<Run> fails { Refusal } {
+pub fn wrapped_runs(state: Snapshot, runs: Vec<Run>, width: i64, legacy: bool = false) -> Vec<Run> fails { Refusal } {
     let result: Vec<Run> = []
-    for line in wrapped_lines(state, runs, width)? {
+    for line in wrapped_lines(state, runs, width, legacy)? {
         let n = result.len()
         if n > 0 { result[n - 1].text.push("\n") }
         if line.spans.is_empty() && result.is_empty() { result.push(Run { text: "" }) }

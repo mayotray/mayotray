@@ -54,10 +54,10 @@ it("previews the exact candidate and displaced neighbor, with byte-identical det
   ]);
   expect(elements[1]).toEqual(original[1]);
   expect(elements[3]).toEqual(original[3]);
-  expect(elements[0]!.bounds).toEqual({ x: pt, y: pt, width: 40 * pt, height: 36 * pt });
+  expect(elements[0]!.bounds).toEqual({ x: pt, y: pt, width: 40 * pt, height: 24 * pt });
   expect(elements[1]!.bounds).toEqual({ x: 42 * pt, y: pt, width: 41 * pt, height: 12 * pt });
-  expect(elements[2]!.bounds.y).toBe(38 * pt);
-  expect(client.renderSlideSvg({ state, slideId: "review" }).match(/<text /g)).toHaveLength(6);
+  expect(elements[2]!.bounds.y).toBe(26 * pt);
+  expect(client.renderSlideSvg({ state, slideId: "review" }).match(/<text /g)).toHaveLength(5);
   expect(codec.import(codec.export(state).bytes)).toEqual({ snapshot: state, losses: [] });
   expect(inverseEdits).toEqual([{ ...edit("One"), content: original[0]!.content }]);
   const restored = client.undo({ state, inverseEdits }).state;
@@ -85,7 +85,7 @@ it("gives the same exact height or unbroken width refusal without changing the i
   const prior = canonical(state);
   for (const [value, slotId, axis, neededEmu, availableEmu] of [
     ["a\nb\nc\nd\ne\nf\ng\nh", "body", "height", 12 * pt, 2 * pt],
-    ["a\nb\nc\nd\ne\nf\ng\nh\ni\n" + "a".repeat(100) + ".txt", "title", "width", 104 * 6 * pt, 40 * pt],
+    ["a\nb\nc\nd\ne\nf\ng\nh\ni\n" + "a".repeat(100) + ".txt", "title", "width", 7298056, 40 * pt],
   ] as const) {
     const edits = [edit("Fits"), edit(value)];
     const failure = expect.objectContaining({
@@ -106,23 +106,75 @@ it("gives the same exact height or unbroken width refusal without changing the i
 });
 
 it("checks leading ink, combining marks across runs and rounding-only collisions", () => {
-  const bounds = { x: 0, y: 2 * pt, width: 12 * pt, height: 12 * pt };
+  const bounds = { x: 0, y: 2 * pt, width: 14 * pt, height: 12 * pt };
   const fit: SlideInput = {
     id: "review", flow: { bounds },
-    elements: [{ id: "text", slot: { id: "title" }, content: text("AB") }],
+    elements: [{ id: "text", slot: { id: "title" }, content: text("Aa") }],
   };
   const { state } = apply(empty, { op: "setSlide", slide: fit });
-  const accent = { ...edit(""), content: { ...text(""), runs: [{ text: "A", size: "127000" }, { text: "\u0301B", size: "127000" }] } };
+  const accent = { ...edit(""), content: { ...text(""), runs: [{ text: "A", size: "127000" }, { text: "\u0301a", size: "127000" }] } };
   expect(apply(state, accent).state.slides[0]!.elements[0]!.bounds).toEqual(bounds);
-  expect(() => apply(state, edit("jB"))).toThrow(expect.objectContaining({
+  expect(() => apply(state, edit("jW"))).toThrow(expect.objectContaining({
     code: "LayoutOverflow", details: { slideId: "review", slotId: "title", axis: "width",
-      neededEmu: 168275, availableEmu: 152400, deficitEmu: 15875 },
+      neededEmu: 179071, availableEmu: 177800, deficitEmu: 1271 },
   }));
   const obstacle = { id: "badge", bounds: { ...bounds, y: pt / 2, height: 3 * pt / 2 }, content: text("") };
   expect(() => apply(state, { op: "setSlide", slide: { ...fit, elements: [...fit.elements!, obstacle] } })).toThrow("LayoutOverflow");
   const forged = structuredClone(state);
   forged.slides[0]!.elements[0]!.bounds.y++;
   expect(() => client.validate({ state: forged })).toThrow(SlidesError);
+});
+
+it("uses the same integer advances, font tokens, weight and descent for fixed audits and flow slots", () => {
+  for (const [value, font, bold, width, height, axis] of [
+    ["iiiiii", "sans-serif", false, 20, 12, null],
+    ["WWWWWW", "sans-serif", false, 40, 12, "width"],
+    ["iiiiii", "monospace", false, 37, 12, "width"],
+    ["WWWWWW", "monospace", false, 38, 12, null],
+    ["iiiiii", "serif", false, 17, 12, "width"],
+    ["iiiiii", "sans-serif", false, 17, 12, null],
+    ["KPI", "sans-serif", false, 18, 12, null],
+    ["KPI", "sans-serif", true, 18, 12, "width"],
+    ["• Sales\r\n• Orders\n• Total", "sans-serif", false, 60, 36, null],
+    ["• Sales\r\n• Orders\n• Total", "sans-serif", false, 60, 35, "height"],
+  ] as const) {
+    const bounds = { x: 0, y: 0, width: width * pt, height: height * pt };
+    const content = { ...text(""), runs: [{ text: value, size: "127000", font: "@label", bold }] };
+    const make = (flow: boolean): Edit => ({
+      op: "setDeck", deck: { theme: [{ key: "label", value: font, kind: "font" }] },
+      slides: [{ id: "review", ...(flow && { flow: { bounds } }),
+        elements: [flow ? { id: "metric", content, slot: { id: "title" } } : { id: "metric", bounds, content }] }],
+    });
+    const fixed = apply(empty, make(false)).state;
+    expect(client.audit({ state: fixed }).map(f => f.code)).toEqual(axis ? ["text_overflow"] : []);
+    const result = client.preview({ state: empty, ctx, edits: [make(true)], diagnostics: true });
+    expect(result.overflows.map(item => item.axis)).toEqual(axis ? [axis] : []);
+    if (axis) {
+      expect(() => apply(empty, make(true))).toThrow(expect.objectContaining({ code: "LayoutOverflow", details: result.overflows[0] }));
+    } else {
+      expect(result.diff).toEqual(apply(empty, make(true)).diff);
+      expect(result.audit).toEqual([]);
+    }
+  }
+});
+
+it("previews final batch values and displaced neighbors without returning an invalid snapshot", () => {
+  const { state } = apply(empty, author);
+  const saved = canonical(state);
+  const edits = [edit("superseded"), edit("WWWWWW\na\nb\nc\nd\ne\nf\ng"), { ...edit("WWWWWW"), slotId: "aside" }];
+  const result = client.preview({ state, ctx, edits, diagnostics: true });
+  expect(result.overflows).toEqual([
+    { slideId: "review", slotId: "title", axis: "width", neededEmu: 732156, availableEmu: 40 * pt, deficitEmu: 224156 },
+    { slideId: "review", slotId: "aside", axis: "width", neededEmu: 732156, availableEmu: 41 * pt, deficitEmu: 211456 },
+    { slideId: "review", slotId: "body", axis: "height", neededEmu: 12 * pt, availableEmu: 2 * pt, deficitEmu: 10 * pt },
+  ]);
+  expect(result.diff.slotChanges?.map(change => change.authored)).toEqual([true, true, false]);
+  expect(result.audit.map(f => f.code)).toEqual(["text_overflow", "text_overflow"]);
+  expect(Object.keys(result).sort()).toEqual(["audit", "diff", "overflows"]);
+  expect(client.preview({ state, ctx, edits: [...edits, edit("Fits")], diagnostics: true }).overflows).toEqual([result.overflows[1]]);
+  expect(() => client.preview({ state, ctx, edits: [...edits, { ...edit("bad"), slotId: "unknown" }], diagnostics: true }))
+    .toThrow(new SlidesError("InvalidRequest"));
+  expect(canonical(state)).toBe(saved);
 });
 
 it("preserves stable slot metadata in sparse history and writes nothing on refusal", async () => {
@@ -136,6 +188,9 @@ it("preserves stable slot metadata in sparse history and writes nothing on refus
   const start = await deck.pin();
   await deck.apply({ requestId: "author", baseTx: "0", edits: [author] });
   const saved = storage.exportBytes();
+  const diagnostics = await deck.preview({ ctx, edits: [edit("W".repeat(200))], diagnostics: true });
+  expect(diagnostics.overflows).toMatchObject([{ slotId: "title", axis: "width" }]);
+  expect(storage.exportBytes()).toEqual(saved);
   await expect(deck.apply({ requestId: "over", baseTx: "1", edits: [edit("a".repeat(200))] }))
     .rejects.toMatchObject({ code: "LayoutOverflow" });
   expect(storage.exportBytes()).toEqual(saved);

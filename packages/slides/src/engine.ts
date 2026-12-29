@@ -43,8 +43,7 @@ export function openEngine<Kit extends string, Op extends string, Extra extends 
     const { code, details } = reply;
     switch (code) {
       case "LayoutOverflow":
-        check(overflow(details) && details.availableEmu >= 0 && details.deficitEmu > 0 &&
-          details.neededEmu - details.availableEmu === details.deficitEmu);
+        check(overflow(details));
         throw new Refusal(code, details);
       case "Conflict":
         check(fields(details, "headTx") && tx(details.headTx));

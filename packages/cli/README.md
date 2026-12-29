@@ -102,6 +102,12 @@ Pass a public SDK snapshot (the `state` object, not its receipt). Detection uses
 
 `--query` on audit also applies to preview. Structural candidates aren't measured runtime reads. Views do not expose individual aggregate contributions. ICS supports `inspect` only: it unfolds iCalendar 2.0 components and lists events and zones without importing or expanding them.
 
+Inventory accepts both journal-only snapshots and a checkpoint `opening` plus an active journal. `inspect` shows current `onHand`, `reserved` and `available` for bins referenced by opening lots, holds, policies or active events. Its `events` counts cover only the active journal. `audit` checks opening holds as well as new backorders; `impact` uses opening recipes until replaced. Try `mayotray preview warehouse.json --set '{"action":"checkpoint"}'` without changing the file.
+
+Inventory `trace` replays active shipments from the opening, preserving lot costs and posting lines. A live `lotId` can return stock alone. A sealed `eventId` cannot supply an event or valuation (exit 2), even if its ID was retained. For that evidence, select a pre-checkpoint snapshot in retained history with `--at REV --pins FILE`.
+
+Slides `preview --set` accepts one edit or a batch object `{"edits":[...]}`. Flow overflow exits 2 with a projected diff and `LayoutOverflow` rows in `audit.items`, including the slide, slot, axis and EMU deficit. No candidate is committed. Partial PPTX reports include category counts such as `counts["losses.tables"]` alongside the detailed losses.
+
 Config `inspect` lists key names and types without assignment values. `impact` takes the edit in `--target`, not `--set`. If `org` has sealed `finance.margin_bps`, the app override above still previews the effective diff and post-change findings. An error in the proposed configuration exits 2 and leaves `audit.digest` null because there is no committable snapshot. Deprecated enum references are warnings (exit 0). Use only opaque `secret_ref` handles, never credentials. The CLI does not resolve handles; trace and diff output can include their key and scope.
 
 For a `policy` snapshot with an `approve` permit rule and an `i64` attribute `sheet_margin`, compare the same request before and after removing the rule:

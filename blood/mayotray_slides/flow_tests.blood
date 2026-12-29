@@ -26,7 +26,7 @@ test "integer column boundaries and reversible displacement have exact selector 
     let before = first.state
     let edited = apply(before, 1, [change_title("One two three")])?
     let items = edited.state.slides[0].elements
-    assert items[0].bounds == Bounds { x: 12700, y: 12700, width: 508000, height: 457200 }
+    assert items[0].bounds == Bounds { x: 12700, y: 12700, width: 508000, height: 304800 }
     assert items[1] == before.slides[0].elements[1] && items[1].bounds.x == 533400
     assert items[2].bounds.y == items[0].bounds.y + items[0].bounds.height + 12700
     assert audit(edited.state)?.is_empty()
@@ -44,13 +44,51 @@ test "integer column boundaries and reversible displacement have exact selector 
 test "width includes leading ink and zero-advance marks never split unbroken text" {
     let before = apply(init(), 0, [.SetSlide { slide: stack() }])?.state
     let wrapped = wrapped_lines(before, [Run { text: "j", size: "127000" }, Run { text: "́A", size: "127000" }], 152400)?
-    assert wrapped.len() == 1 && wrapped[0].width == 168275 && wrapped[0].inset == 15875
+    assert wrapped.len() == 1 && wrapped[0].width == 144781 && wrapped[0].inset == 23813
+    let legacy = wrapped_lines(before, [Run { text: "j́A", size: "127000" }], 152400, true)?
+    assert legacy[0].width == 168275 && legacy[0].inset == 15875
     match try apply(before, 1, [change_title("abcd\nefg\nlong_unbroken_filename.txt")]) {
         .Err(.LayoutOverflow(details)) => {
             assert details.slide_id == "review" && details.slot_id == "title" && details.axis == .Width
             assert details.available_emu == 508000 && details.needed_emu == details.available_emu + details.deficit_emu
         }
         _ => assert false
+    }
+}
+
+test "diagnostic layout records each failing axis and never mutates or validates an overflowing candidate" {
+    let before = apply(init(), 0, [.SetSlide { slide: stack() }])?.state
+    let edits: Vec<Edit> = [change_title("WWWWWW\nWWWWWWW\na\nb\nc\nd\ne\nf\ng")]
+    let result = preview(before, edits)?
+    assert result.overflows.len() == 3 && result.diff.elements == ["body", "heading"]
+    assert result.overflows[0] == Overflow { slide_id: "review", slot_id: "title", axis: .Width,
+        needed_emu: 851536, available_emu: 508000, deficit_emu: 343536 }
+    assert result.overflows[1].axis == .Height && result.overflows[1].slot_id == "title"
+    assert result.overflows[2].slot_id == "body" && result.overflows[2].available_emu == 0
+    assert result.audit[0].code == "text_overflow"
+    assert (try apply(before, 1, edits)) is .Err(.LayoutOverflow(_))
+    assert preview(before, [change_title("iiiiii")])?.overflows.is_empty()
+    assert before == apply(init(), 0, [.SetSlide { slide: stack() }])?.state
+}
+
+test "legacy solved decks can be opened, reflowed and restored exactly" {
+    let old = apply(init(), 0, [.SetSlide { slide: stack() }])?.state
+    let pass = LayoutPass { legacy: true }
+    old.slides[0].elements[0].content = label("One two three")
+    reflow(mut old, mut pass)?
+    assert old.slides[0].elements[0].bounds.height == 457200
+    assert validate(old)? == 1 && publication_layout(old)?
+    let change = apply(old, 1, [change_title("iiiiii")])?
+    assert !publication_layout(change.state)?
+    assert undo(change.state, change.inverse_edits ?? [])? == old
+}
+
+test "line height follows ink on the new line and preserves trailing blanks across split breaks" {
+    let runs: Vec<Run> = [Run { text: "KPI\r", size: "200" }, Run { text: "\n• Total\n", size: "100" }]
+    let widths: [i64; 2] = [0, 2000]
+    for width in widths {
+        let lines = wrapped_lines(init(), runs, width)?
+        assert lines.len() == 3 && lines[0].bottom == 240 && lines[1].bottom == 360 && lines[2].bottom == 480
     }
 }
 

@@ -1,0 +1,90 @@
+namespace mayotray.slides.pptx
+
+priv fn with_templates(objects: str, metadata: str) -> zip.Archive fails { zip.Error, std.Malformed } {
+    let file = foreign_archive(objects, "")?
+    let types = exported_text(file, "[Content_Types].xml")?.replace("</Types>", """
+        <Override PartName="/ppt/master.xml" ContentType="$OFFICE_MIME.presentationml.slideMaster+xml"/>
+        <Override PartName="/ppt/layout.xml" ContentType="$OFFICE_MIME.presentationml.slideLayout+xml"/></Types>
+    """)
+    file.put("[Content_Types].xml", types, .Stored)?
+    file.put("ppt/presentation.xml", """
+        <p:presentation $WRITE_NAMESPACES>
+          <p:sldMasterIdLst><p:sldMasterId id="1" r:id="m"/></p:sldMasterIdLst>
+          <p:sldIdLst><p:sldId id="256" r:id="s"/></p:sldIdLst>$metadata
+        </p:presentation>
+    """, .Stored)?
+    file.put("ppt/_rels/presentation.xml.rels", """
+        $WRITE_RELS<Relationship Id="m" Type="$OFFICE_REL/slideMaster" Target="master.xml"/>
+        <Relationship Id="s" Type="$OFFICE_REL/slide" Target="slides/custom.xml"/></Relationships>
+    """, .Stored)?
+    file.put("ppt/master.xml", """
+        <p:sldMaster $WRITE_NAMESPACES><p:cSld><p:spTree>
+          <p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>
+            <p:spPr>$TEST_TRANSFORM</p:spPr></p:sp>
+        </p:spTree></p:cSld><p:sldLayoutIdLst><p:sldLayoutId id="1" r:id="l"/></p:sldLayoutIdLst></p:sldMaster>
+    """, .Stored)?
+    file.put("ppt/_rels/master.xml.rels", """
+        $WRITE_RELS<Relationship Id="l" Type="$OFFICE_REL/slideLayout" Target="layout.xml"/></Relationships>
+    """, .Stored)?
+    file.put("ppt/layout.xml", """
+        <p:sldLayout $WRITE_NAMESPACES><p:cSld name="Summary"><p:spTree>
+          <p:sp><p:nvSpPr><p:nvPr><p:ph idx="2" type="tbl"/></p:nvPr></p:nvSpPr><p:spPr/></p:sp>
+          <p:sp><p:nvSpPr><p:nvPr><p:ph idx="3"/></p:nvPr></p:nvSpPr><p:spPr/></p:sp>
+        </p:spTree></p:cSld></p:sldLayout>
+    """, .Stored)?
+    file.put("ppt/slides/_rels/custom.xml.rels", """
+        $WRITE_RELS<Relationship Id="l" Type="$OFFICE_REL/slideLayout" Target="../layout.xml"/>
+        <Relationship Id="n" Type="$OFFICE_REL/notesSlide" Target="../notesSlides/notes.xml"/></Relationships>
+    """, .Stored)?
+    file
+}
+
+priv const GRID: str = """
+    <p:sp><p:nvSpPr><p:nvPr><p:ph idx="3" hasCustomPrompt="0"/><p:extLst/></p:nvPr></p:nvSpPr>
+      <p:spPr bwMode="auto"><a:xfrm/></p:spPr></p:sp>
+    <p:graphicFrame><p:nvGraphicFramePr><p:nvPr><p:ph idx="2"/></p:nvPr></p:nvGraphicFramePr>
+      <p:xfrm rot="0" flipV="false"><a:off x="300" y="500"/><a:ext cx="40000" cy="20000"/></p:xfrm>
+      <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl>
+        <a:tblPr firstRow="0"><a:tableStyleId/></a:tblPr>
+        <a:tblGrid><a:gridCol w="20000"/><a:gridCol w="20000"/></a:tblGrid>
+        <a:tr h="10000"><a:tc gridSpan="1"/><a:tc hMerge="0"><a:txBody><a:p>
+          <a:r><a:rPr baseline="0"><a:effectLst/></a:rPr><a:t>Rate</a:t></a:r>
+        </a:p></a:txBody></a:tc></a:tr>
+        <a:tr h="10000"><a:tc><a:txBody><a:p><a:r><a:t>6%</a:t></a:r></a:p></a:txBody></a:tc><a:tc/></a:tr>
+      </a:tbl></a:graphicData></a:graphic></p:graphicFrame>
+"""
+
+test "strict import accepts only inert metadata while keeping inherited and explicit placeholder bounds" {
+    let file = with_templates(GRID, "<p:embeddedFontLst/><p:custShowLst/><p:extLst/>")?
+    let result = foreign_result(file, false)?
+    let state = result.snapshot
+    assert result.losses.is_empty() && state.deck.layouts[0].placeholders.len() == 3
+    let slide = state.slides[0]
+    assert slide.layout_id == "layout1" && slide.elements[0].placeholder == "ph3"
+    assert mayotray.slides.geometry(state, slide, slide.elements[0]).x == -700
+    assert slide.elements[1].placeholder == "ph2:slide1:e2"
+    assert mayotray.slides.geometry(state, slide, slide.elements[1]).x == 300
+    assert state.deck.layouts[0].placeholders[0].bounds.x == -700
+    let .Table { rows } = slide.elements[1].content else { fail PptxError.InvalidPresentation }
+    assert rows.len() == 2 && rows[0][0] is .Blank && rows[1][1] is .Blank
+    assert rows[0][1] == .Text { value: "Rate" } && rows[1][0] == .Text { value: "6%" }
+    assert import_pptx(export_pptx(state)?.bytes)?.snapshot == state
+}
+
+test "table styles, spans, template content and real effects are never silently discarded" {
+    let styled = GRID.replace("<a:tableStyleId/>", "<a:tableStyleId>{00000000-0000-0000-0000-000000000001}</a:tableStyleId>")
+        .replace("gridSpan=\"1\"", "gridSpan=\"2\"").replace("hMerge=\"0\"", "hMerge=\"1\"")
+    let file = with_templates(styled, "")?
+    assert (try foreign_result(file, false)) is .Err(.Unsupported)
+    let partial = foreign_result(file, true)?
+    assert partial.losses.len() == 3 && partial.losses[0].code == "TableMerge" && partial.losses[2].code == "TableStyle"
+    assert partial.snapshot == foreign_result(with_templates(GRID, "")?, false)?.snapshot
+    for changed in [GRID.replace("<a:effectLst/>", "<a:effectLst><a:glow/></a:effectLst>"),
+        GRID.replace("flipV=\"false\"", "flipV=\"true\"")] {
+        assert (try foreign_result(with_templates(changed, "")?, false)) is .Err(.Unsupported)
+    }
+    let embedded = with_templates(GRID, "<p:embeddedFontLst><p:embeddedFont/></p:embeddedFontLst>")?
+    assert (try foreign_result(embedded, false)) is .Err(.Unsupported)
+    let bad = with_templates(GRID.replace("gridSpan=\"1\"", "gridSpan=\"0\""), "")?
+    assert (try foreign_result(bad, true)) is .Err(.InvalidPresentation)
+}

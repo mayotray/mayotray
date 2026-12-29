@@ -23,39 +23,11 @@ priv fn font_size(emu: i64) -> str {
     "${emu / 10000}.${fraction[1..5]}"
 }
 
-priv fn text_lines(state: Snapshot, runs: Vec<Run>, wrap: i64 = 0) -> Vec<TextLine> fails { Refusal } {
-    if wrap > 0 { return wrapped_lines(state, runs, wrap)? }
-    let lines: Vec<TextLine> = []
-    let line = TextLine {}
-    let top: i64 = 0
-    for i in 0..runs.len() {
-        let run = runs[i]
-        let size = std.num.parse_i64(resolve(state, run.size, .Size)) catch { _ => fail .InvalidRequest }
-        if run.text.is_empty() { continue }
-        let start: u64 = 0
-        loop {
-            let end = run.text.find_from("\n", start) ?? run.text.len()
-            let chars = std.text.char_count(run.text[start..end]).to_i64()
-            line.width += chars * std.num.max(1, size * 3 / 5)
-            line.baseline = std.num.max(line.baseline, top + size)
-            if start < end { line.spans.push(Span { run: i, start, end, size }) }
-            if end == run.text.len() { break }
-            if lines.len() >= MAX_TEXT { fail .LimitExceeded }
-            top = line.baseline + (line.baseline - top) / 5
-            lines.push(move line)
-            line = TextLine {}
-            start = end + 1
-        }
-    }
-    lines.push(move line)
-    lines
-}
-
 priv fn draw_text(mut out: std.bytes.Bytes, state: Snapshot, b: Bounds, runs: Vec<Run>, align: Align,
-    flow: bool) fails { Refusal } {
+    flow: bool, legacy: bool) fails { Refusal } {
     let x = match align { .Left => 0, .Center => b.width / 2, .Right => b.width }
     let anchor = match align { .Left => "start", .Center => "middle", .Right => "end" }
-    for line in text_lines(state, runs, if flow { b.width } else { 0 })? {
+    for line in wrapped_lines(state, runs, if flow { b.width } else { 0 }, legacy && flow)? {
         if line.spans.is_empty() { continue }
         let end = line.width - line.advance - line.inset
         let dx = if !flow { 0 } else {
@@ -138,26 +110,26 @@ priv fn draw_asset(mut out: std.bytes.Bytes, b: Bounds, key: str) {
     out.push_str("<path d=\"M0 $h L${w / 3} ${h / 3} L${w * 3 / 5} ${h * 2 / 3} L${w * 4 / 5} ${h / 2} L$w $h Z\" fill=\"#64748b\"/>")
 }
 
-priv fn draw_element(mut out: std.bytes.Bytes, state: Snapshot, slide: Slide, e: Element) fails { Refusal } {
+priv fn draw_element(mut out: std.bytes.Bytes, state: Snapshot, slide: Slide, e: Element, legacy: bool) fails { Refusal } {
     let b = geometry(state, slide, e)
     if b.width < 0 || b.height < 0 { return }
     if (b.width == 0 || b.height == 0) && !(e.content is .Shape { shape: .Line, .. }) { return }
     out.push_str("<g data-element-id=\"${e.id}\" transform=\"translate(${b.x} ${b.y})\">")
     match e.content {
-        .TextBox { runs, text_align } => draw_text(mut out, state, b, runs, text_align, e.slot.is_some())?
+        .TextBox { runs, text_align } => draw_text(mut out, state, b, runs, text_align, e.slot.is_some(), legacy)?
         .Shape { paint, shape } => draw_shape(mut out, state, b, paint, shape)
         .Table { rows } => draw_table(mut out, b, rows)?
         .ChartSpec { plot, series } => draw_chart(mut out, b, plot, series)?
         .AssetSlot { slot_key } => draw_asset(mut out, b, slot_key)
         .LinkSlot { slot_key } => {
             let .Some(value) = slot_value(state, slot_key) else { fail .UnboundSlot { slot_key: slot_key.clone() } }
-            draw_text(mut out, state, b, [Run { text: scalar_text(value) }], .Left, e.slot.is_some())?
+            draw_text(mut out, state, b, [Run { text: scalar_text(value) }], .Left, e.slot.is_some(), legacy)?
         }
     }
     out.push_str("</g>")
 }
 
-priv fn slide_svg(state: Snapshot, slide: Slide) -> str fails { Refusal } {
+priv fn slide_svg(state: Snapshot, slide: Slide, legacy: bool) -> str fails { Refusal } {
     let out = std.bytes.Bytes.new()
     let w = state.deck.width
     let h = state.deck.height
@@ -166,7 +138,7 @@ priv fn slide_svg(state: Snapshot, slide: Slide) -> str fails { Refusal } {
     xml.escape_text(mut out, state.deck.title)
     out.push_str(" · ${slide.id}</title><rect width=\"$w\" height=\"$h\" fill=\"${background(state, slide)}\"/>")
     for e in slide.elements {
-        draw_element(mut out, state, slide, e)?
+        draw_element(mut out, state, slide, e, legacy)?
         if out.len() > SVG_LIMIT { fail .LimitExceeded }
     }
     out.push_str("</svg>")
@@ -174,19 +146,19 @@ priv fn slide_svg(state: Snapshot, slide: Slide) -> str fails { Refusal } {
 }
 
 pub fn render_slide_svg(state: Snapshot, slide_id: str) -> str fails { Refusal } {
-    publication(state)?
+    let legacy = publication_layout(state)?
     for slide in state.slides {
-        if slide.id == slide_id { return slide_svg(state, slide)? }
+        if slide.id == slide_id { return slide_svg(state, slide, legacy)? }
     }
     fail .InvalidRequest
 }
 
 pub fn render_deck_svg(state: Snapshot) -> Vec<str> fails { Refusal } {
-    publication(state)?
+    let legacy = publication_layout(state)?
     let previews: Vec<str> = []
     let total: u64 = 0
     for slide in state.slides {
-        let svg = slide_svg(state, slide)?
+        let svg = slide_svg(state, slide, legacy)?
         total += svg.len()
         if total > SVG_LIMIT { fail .LimitExceeded }
         previews.push(move svg)

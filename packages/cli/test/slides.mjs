@@ -78,6 +78,15 @@ export async function slides(run, save) {
   assert.ok(run(["audit", "-"], duplicate, 2).items.some(item => item.code === "duplicate_id"));
   run(["inspect", "-", "--partial"], state, 1);
   run(["preview", "-", "--set", '{"op":"unknown"}'], state, 2);
+  const flow = { op: "setSlide", slide: { id: "cover", flow: { bounds },
+    elements: [{ ...title, slot: { id: "title" } }] } };
+  const wide = { op: "setSlot", slotId: "title", slideId: "cover",
+    content: { ...title.content, runs: [{ text: "W".repeat(80) }] } };
+  const projected = kit.preview({ state, ctx, edits: [flow, wide], diagnostics: true });
+  const blocked = run(["preview", "-", "--set", canonical({ edits: [flow, wide] })], state, 2);
+  assert.deepEqual(blocked.diff, projected.diff);
+  assert.equal(blocked.audit.counts.overflows, 1);
+  assert.deepEqual(blocked.audit.items, [{ code: "LayoutOverflow", ...projected.overflows[0] }, ...projected.audit]);
   const codec = createPptxCodec({ wasm: loadSlidesPptxWasm() });
   const bytes = Buffer.from(codec.export(state).bytes);
   const { snapshot } = codec.import(bytes);
@@ -93,5 +102,7 @@ export async function slides(run, save) {
     const report = run([verb, "-", "--partial"], transition);
     assert.equal(report.severity, "warning");
     assert.deepEqual(report.losses, losses);
+    assert.equal(report.counts.losses, losses.length);
+    assert.equal(report.counts["losses.markup"], codec.summarizeLosses(losses).categories.markup);
   }
 }

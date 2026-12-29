@@ -7,8 +7,8 @@ pub fn fork(state: Snapshot) -> Snapshot fails { Refusal } {
     next
 }
 
-priv fn next_tx(state: Snapshot, base_tx: u64) -> str fails { Refusal } {
-    if validate(state)? != base_tx { fail .Conflict { head_tx: state.tx.clone() } }
+priv fn next_tx(state: Snapshot, base_tx: u64, prior: Checked) -> str fails { Refusal } {
+    if prior.tx != base_tx { fail .Conflict { head_tx: state.tx.clone() } }
     if base_tx == std.u64.MAX { fail .LimitExceeded }
     "${base_tx + 1}"
 }
@@ -50,7 +50,7 @@ priv fn slot_index(slide: Slide, id: str) -> u64 fails { Refusal } {
     index
 }
 
-priv fn candidate(state: Snapshot, move tx: str, edits: Vec<Edit>, restore: bool) -> Snapshot fails { Refusal } {
+priv fn candidate(state: Snapshot, move tx: str, edits: Vec<Edit>, restore: bool, mut pass: LayoutPass) -> Snapshot fails { Refusal } {
     if edits.is_empty() { fail .InvalidRequest }
     if edits.len() > MAX_EDITS { fail .LimitExceeded }
     let next = state.clone()
@@ -92,7 +92,7 @@ priv fn candidate(state: Snapshot, move tx: str, edits: Vec<Edit>, restore: bool
             }
         }
     }
-    if has_flow(next) { reflow(mut next)? }
+    if has_flow(next) && !(restore && touched.contains("deck")) { reflow(mut next, mut pass)? }
     next
 }
 
@@ -101,10 +101,10 @@ priv fn has_flow(state: Snapshot) -> bool {
     false
 }
 
-priv fn inverse(state: Snapshot, next: Snapshot, edits: Vec<Edit>) -> Option<Vec<Edit>> fails { Refusal } {
+priv fn inverse(state: Snapshot, next: Snapshot, edits: Vec<Edit>, legacy: bool) -> Option<Vec<Edit>> fails { Refusal } {
     if !has_flow(state) && !has_flow(next) { return .None }
     let result: Vec<Edit> = []
-    let structural = false
+    let structural = legacy
     for edit in edits {
         if edit is .SetDeck { .. } | .SetSlide { .. } | .RemoveSlide { .. } { structural = true }
     }
@@ -132,16 +132,35 @@ priv fn inverse(state: Snapshot, next: Snapshot, edits: Vec<Edit>) -> Option<Vec
 }
 
 pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Mutation fails { Refusal } {
-    let next = candidate(state, next_tx(state, base_tx)?, edits, false)?
+    let prior = checked(state)?
+    let pass = LayoutPass {}
+    let next = candidate(state, next_tx(state, base_tx, prior)?, edits, false, mut pass)?
+    let _ = validate_structure(next)?
     Mutation {
-        diff: diff_revisions(state, next)?, inverse_edits: inverse(state, next, edits)?, state: next
+        diff: collect_diff(state, next)?, inverse_edits: inverse(state, next, edits, prior.legacy)?, state: next
     }
+}
+
+@derive(std.Json)
+pub struct Preview {
+    pub audit: Vec<Finding>
+    pub diff: MutationDiff
+    pub overflows: Vec<Overflow>
+}
+
+pub fn preview(state: Snapshot, edits: Vec<Edit>) -> Preview fails { Refusal } {
+    let prior = checked(state)?
+    let pass = LayoutPass { diagnostics: true }
+    let next = candidate(state, next_tx(state, prior.tx, prior)?, edits, false, mut pass)?
+    if !has_flow(next) { let _ = validate_structure(next)? }
+    Preview { audit: audit(next)?, diff: collect_diff(state, next)?, overflows: pass.overflows }
 }
 
 pub fn undo(state: Snapshot, edits: Vec<Edit>) -> Snapshot fails { Refusal } {
     let tx = validate(state)?
     if tx == 0 { fail .InvalidRequest }
-    let prior = candidate(state, "${tx - 1}", edits, true)?
+    let pass = LayoutPass {}
+    let prior = candidate(state, "${tx - 1}", edits, true, mut pass)?
     let _ = validate(prior)?
     prior
 }
@@ -149,6 +168,6 @@ pub fn undo(state: Snapshot, edits: Vec<Edit>) -> Snapshot fails { Refusal } {
 pub fn transition(state: Snapshot, base_tx: u64, target: Snapshot) -> Mutation fails { Refusal } {
     let _ = validate(target)?
     let next = target.clone()
-    next.tx = next_tx(state, base_tx)?
+    next.tx = next_tx(state, base_tx, checked(state)?)?
     Mutation { diff: diff_revisions(state, next)?, state: next }
 }

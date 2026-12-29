@@ -2,7 +2,7 @@ namespace mayotray.slides.pptx
 
 priv fn child_names(name: str) -> str {
     match name {
-        "p:presentation" => "p:sldMasterIdLst p:notesMasterIdLst p:sldIdLst p:sldSz p:notesSz p:defaultTextStyle"
+        "p:presentation" => "p:sldMasterIdLst p:notesMasterIdLst p:sldIdLst p:sldSz p:notesSz p:defaultTextStyle p:extLst"
         "p:sldMasterIdLst" => "p:sldMasterId"
         "p:notesMasterIdLst" => "p:notesMasterId"
         "p:sldIdLst" => "p:sldId"
@@ -13,7 +13,7 @@ priv fn child_names(name: str) -> str {
         "p:cSld" => "p:bg p:spTree p:extLst"
         "p:clrMapOvr" => "a:masterClrMapping"
         "p:extLst" => "p:ext"
-        "p:ext" => "p14:creationId"
+        "p:ext" => "p14:creationId p14:modId"
         "p:bg" => "p:bgPr p:bgRef"
         "p:bgPr" => "a:solidFill a:effectLst"
         "p:spTree" => "p:nvGrpSpPr p:grpSpPr p:sp p:cxnSp p:graphicFrame"
@@ -25,7 +25,7 @@ priv fn child_names(name: str) -> str {
         "p:nvCxnSpPr" => "p:cNvPr p:cNvCxnSpPr p:nvPr"
         "p:cNvSpPr" => "a:spLocks"
         "p:cNvCxnSpPr" => "a:cxnSpLocks"
-        "p:nvPr" => "p:ph"
+        "p:nvPr" => "p:ph p:extLst"
         "p:spPr" => "a:xfrm a:prstGeom a:solidFill a:noFill a:ln a:effectLst"
         "p:xfrm" | "a:xfrm" => "a:off a:ext a:chOff a:chExt"
         "a:prstGeom" => "a:avLst"
@@ -64,7 +64,7 @@ priv fn attr_names(name: str) -> str {
         "p:cSld" => "name"
         "p:clrMap" => "bg1 bg2 tx1 tx2 accent1 accent2 accent3 accent4 accent5 accent6 hlink folHlink"
         "p:ext" => "uri"
-        "p14:creationId" => "val"
+        "p14:creationId" | "p14:modId" => "val"
         "p:cNvPr" => "id name"
         "p:cNvSpPr" => "txBox"
         "a:spLocks" | "a:graphicFrameLocks" | "a:cxnSpLocks" => "noGrp noChangeAspect noRot"
@@ -93,6 +93,37 @@ priv fn member(list: str, value: str) -> bool {
     " $list ".contains(" $value ")
 }
 
+priv fn empty_node(doc: mayotray.ooxml.Document, i: u64) -> bool {
+    let node = doc.nodes[i]
+    node.after == i + 1 && node.attrs.is_empty() && node.text.trim().is_empty()
+}
+
+priv fn empty_metadata(doc: mayotray.ooxml.Document, i: u64, parent: str) -> bool {
+    let name = doc.nodes[i].name
+    if parent == "p:presentation" && (name is "p:embeddedFontLst" | "p:custShowLst" | "p:custDataLst") {
+        return empty_node(doc, i)
+    }
+    if parent is "a:rPr" | "a:defRPr" | "a:endParaRPr" | "a:tcPr" | "a:tblPr" {
+        return (name is "a:effectLst" | "a:extLst") && empty_node(doc, i)
+    }
+    name == "a:extLst" && (parent is "a:tbl" | "a:tr" | "a:tc" | "a:gridCol" | "a:bodyPr") && empty_node(doc, i)
+}
+
+priv fn no_op_attribute(doc: mayotray.ooxml.Document, i: u64, key: str) -> bool fails { PptxError } {
+    let node = doc.nodes[i]
+    match node.name {
+        "a:bodyPr" => (key is "lIns" | "tIns" | "rIns" | "bIns" | "rot") && numeric(doc, i, key)? == 0
+        "a:xfrm" | "p:xfrm" => key == "rot" && numeric(doc, i, key)? == 0 ||
+            (key is "flipH" | "flipV") && !flag(doc, i, key, false)?
+        "a:rPr" | "a:defRPr" | "a:endParaRPr" => key == "baseline" && numeric(doc, i, key)? == 0
+        "a:tc" => (key is "hMerge" | "vMerge") && !flag(doc, i, key, false)? ||
+            (key is "gridSpan" | "rowSpan") && numeric(doc, i, key)? == 1
+        "p:spPr" | "p:grpSpPr" => key == "bwMode" && required(doc, i, key)? == "auto"
+        "p:ph" => key == "hasCustomPrompt" && !flag(doc, i, key, false)?
+        _ => false
+    }
+}
+
 priv fn check_fields(doc: mayotray.ooxml.Document, i: u64, mut ids: Set<u64>) fails { PptxError } {
     let node = doc.nodes[i]
     match node.name {
@@ -109,6 +140,11 @@ priv fn check_fields(doc: mayotray.ooxml.Document, i: u64, mut ids: Set<u64>) fa
         }
         "a:gridCol" => if numeric(doc, i, "w")? <= 0 { fail .InvalidPresentation }
         "a:tr" => if numeric(doc, i, "h")? <= 0 { fail .InvalidPresentation }
+        "a:tc" => {
+            for key in ["gridSpan", "rowSpan"] {
+                if node.attrs.contains(key) && numeric(doc, i, key)? <= 0 { fail .InvalidPresentation }
+            }
+        }
         "a:srgbClr" => { let _ = rgb(required(doc, i, "val")?)? }
         "a:rPr" | "a:endParaRPr" | "a:defRPr" => {
             let _ = flag(doc, i, "b", false)?
@@ -140,7 +176,11 @@ priv fn inspect_markup(doc: mayotray.ooxml.Document, mut policy: ImportPolicy) f
         if !parents.is_empty() {
             let parent = doc.nodes[parents[parents.len() - 1]].name
             if !member(child_names(parent), node.name) {
-                dropped(mut policy, "UnsupportedMarkup", "${doc.path}#$i", "Dropped ${node.name} under $parent")?
+                if !empty_metadata(doc, i, parent) {
+                    let code = if parent == "p:spTree" && (node.name is "p:pic" | "p:grpSp") { "Artwork" }
+                        else { "UnsupportedMarkup" }
+                    dropped(mut policy, code, "${doc.path}#$i", "Dropped ${node.name} under $parent")?
+                }
                 i = node.after
                 continue
             }
@@ -148,6 +188,7 @@ priv fn inspect_markup(doc: mayotray.ooxml.Document, mut policy: ImportPolicy) f
         if node.name is "p:txStyles" | "p:defaultTextStyle" | "p:notesStyle" || template && node.name == "p:txBody" {
             for j in i + 1..node.after {
                 let tag = doc.nodes[j].name
+                if (tag is "a:effectLst" | "a:extLst") && empty_node(doc, j) { continue }
                 if !member("p:titleStyle p:bodyStyle p:otherStyle a:bodyPr a:lstStyle a:p a:fld a:pPr a:defPPr a:r a:rPr a:t a:br a:endParaRPr a:spAutoFit a:normAutofit a:noAutofit a:buNone a:buChar a:buFont a:spcBef a:spcPct a:defRPr a:solidFill a:schemeClr a:srgbClr a:tint a:latin a:ea a:cs a:lvl1pPr a:lvl2pPr a:lvl3pPr a:lvl4pPr a:lvl5pPr a:lvl6pPr a:lvl7pPr a:lvl8pPr a:lvl9pPr", tag) {
                     dropped(mut policy, "UnsupportedMarkup", "${doc.path}#$j", "Dropped $tag in template style")?
                 }
@@ -158,11 +199,12 @@ priv fn inspect_markup(doc: mayotray.ooxml.Document, mut policy: ImportPolicy) f
         if !(node.name is "a:t" | "a:tableStyleId") && !node.text.trim().is_empty() { fail .InvalidXml }
         check_fields(doc, i, mut ids)?
         for key in node.attrs.keys_view() {
-            if node.name == "a:bodyPr" && (key is "lIns" | "tIns" | "rIns" | "bIns") && numeric(doc, i, key)? == 0 {
-                continue
-            }
-            if !member(attr_names(node.name), key) {
-                dropped(mut policy, "UnsupportedAttribute", "${doc.path}#$i", "Dropped ${node.name} attribute $key")?
+            if !member(attr_names(node.name), key) && !no_op_attribute(doc, i, key)? {
+                if node.name == "a:tc" && (key is "hMerge" | "vMerge" | "gridSpan" | "rowSpan") {
+                    dropped(mut policy, "TableMerge", "${doc.path}#$i", "Kept grid cells without $key")?
+                } else {
+                    dropped(mut policy, "UnsupportedAttribute", "${doc.path}#$i", "Dropped ${node.name} attribute $key")?
+                }
             }
         }
         parents.push(i)

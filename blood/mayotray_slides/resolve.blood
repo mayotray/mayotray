@@ -67,7 +67,11 @@ priv fn publishable(value: mayotray.link.Scalar, key: str) fails { Refusal } {
 }
 
 pub fn publication(state: Snapshot) fails { Refusal } {
-    let _ = validate(state)?
+    let _ = publication_layout(state)?
+}
+
+pub fn publication_layout(state: Snapshot) -> bool fails { Refusal } {
+    let legacy = checked(state)?.legacy
     let missing = ""
     let bytes: u64 = 0
     for slide in state.slides {
@@ -94,4 +98,5 @@ pub fn publication(state: Snapshot) fails { Refusal } {
     }
     if !missing.is_empty() { fail .UnboundSlot { slot_key: missing } }
     if bytes > 2097152 { fail .LimitExceeded }
+    legacy
 }

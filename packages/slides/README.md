@@ -87,7 +87,7 @@ and of Link's `slotKey`. Edit by `(slideId, slotId)` even after reordering
 elements. `setSlot` replaces the content, not the slot's constraints.
 
 ```ts
-import { EMU_PER_POINT as pt, isLayoutOverflow, type SlotEdit } from "@mayotray/slides";
+import { EMU_PER_POINT as pt, type SlotEdit } from "@mayotray/slides";
 
 const label = (text: string) => ({
   kind: "text_box", textAlign: "left", runs: [{ text, size: String(16 * pt) }],
@@ -111,18 +111,27 @@ const edits: SlotEdit[] = [{
   op: "setSlot", slideId: "review", slotId: "headline",
   content: label("Forecast and assumptions for the next quarter"),
 }];
-try {
-  const preview = slides.preview({ state: original, ctx, edits });
-  console.log(preview.state, preview.diff.slotChanges, preview.audit);
+const check = slides.preview({ state: original, ctx, edits, diagnostics: true });
+console.log(check.diff.slotChanges, check.audit);
+for (const { slideId, slotId, axis, neededEmu, availableEmu, deficitEmu } of check.overflows) {
+  console.log({ slideId, slotId, axis, neededEmu, availableEmu, deficitEmu });
+}
+if (!check.overflows.length && !check.audit.length) {
   const accepted = slides.apply({ state: original, baseTx: original.tx, ctx, edits });
   const restored = slides.undo({ state: accepted.state, inverseEdits: accepted.inverseEdits });
   console.log(restored.state.tx); // original.tx
-} catch (error) {
-  if (!isLayoutOverflow(error)) throw error;
-  const { slideId, slotId, axis, neededEmu, availableEmu, deficitEmu } = error.details;
-  console.log({ slideId, slotId, axis, neededEmu, availableEmu, deficitEmu });
 }
 ```
+
+`diagnostics: true` checks the final batch, including displaced neighbors,
+without throwing for overflow. It returns the greatest deficit per slot and
+axis in layout order, a projected diff and the draft audit. A height or
+obstacle violation may have no matching audit finding: inspect **both** arrays.
+The projection is not a revision: it returns no state or inverse, uses at
+least one point per column and caps out-of-range bounds at the coordinate
+limit. The EMU deficits are measured before that cap. Other refusals still
+throw. This works with durable `preview` (including `at`) without a write.
+Check `slides.info().capabilities.includes("preview")` for guest support.
 
 One column is a stack. Up to 64 equal columns stack independently in element
 order. `columns` defaults to 1; the zero-based `column`, `gapEmu` and
@@ -135,14 +144,17 @@ overlap exemption. Fixed elements keep their coordinates; unless exempt, they
 block intersecting slots both before and after independent point rounding.
 
 Text and linked scalar labels wrap at spaces and tabs, with explicit line
-breaks preserved. The deterministic estimate uses run sizes, a 3/5-em
-advance (one em for wide glyphs), 1/5-em descent and 1/8-em overhang
-allowances. Common combining marks add no advance. An unbreakable token
+breaks preserved. Fixed boxes honor explicit breaks without soft wrapping.
+Both use integer glyph advances in hundredths of an em, selected from the
+resolved font's sans (fallback), serif or monospace family. Proportional bold
+adds 8%; wide Unicode scalars use a full em (two cells for mono), combining
+marks zero. Each line reserves 1/16 em on each side, 1/5 em below its
+baseline and up to 1/8 em for slanted or overhanging ink. An unbreakable token
 that exceeds a column reports `axis: "width"` rather than inventing lines.
-Both paths refuse atomically with a positive `deficitEmu` on `"width"` or
+Default preview and apply refuse atomically with a positive `deficitEmu` on `"width"` or
 `"height"` overflow. This model is not font shaping or raster measurement.
 
-With flow present before or after an edit, preview and apply share the same
+With flow present before or after an edit, default preview and apply share the same
 candidate, diff and inverse edits. `diff.slotChanges` records only affected
 slots with before/after boxes and an `authored` flag. Displaced neighbors
 are recomputed dependents, not direct edits. Repeated `setSlot` operations
@@ -151,6 +163,9 @@ Apply inverse edits normally for a new transaction (subject to Link revision
 checks). Use `slides.undo` only with the matching detached candidate to
 reconstruct the previous snapshot and export bytes, including the previous
 transaction. It does not authenticate history or rewind a durable host.
+Older ABI v1 placements are accepted only if the entire deck matches the
+old solver. The next edit uses the new metrics; a migration inverse restores
+the prior deck, including its original coordinates.
 The SDK still accepts prior ABI v1 guests for coordinate-only operations;
 check `slides.info().capabilities.includes("undo")` for this extension.
 
@@ -164,6 +179,7 @@ const codec = createPptxCodec({ wasm: loadSlidesPptxWasm() });
 const { bytes, losses } = codec.export(state);
 const imported = codec.import(bytes);
 slides.validate({ state: imported.snapshot });
+console.log(codec.summarizeLosses(imported.losses)); // total, categories, byCode
 ```
 
 `import` accepts `Uint8Array` or `ArrayBuffer`. `export` returns `Uint8Array`
@@ -175,6 +191,15 @@ the presentation. Use `codec.import(bytes, { partial: true })` or
 strict export; partial export substitutes a blank layout and reports
 `MissingLayout` at the slide ID. Partial mode does not authorize releasing
 source errors or accepting malformed archives.
+
+The loss summary counts package, template, table, content, formatting and
+other markup findings; it never replaces the individual `losses`. Foreign
+layout placeholders inherit master geometry. A slide-specific override
+gets a scoped placeholder (for example `ph2:slide1:e3`) so the original
+layout and other slides remain unchanged. Tables retain their rectangular
+grid, literal text and empty cells. Styling and merged-cell semantics require
+partial mode and are reported separately. Empty metadata lists, empty text
+effects and identity transforms alone do not require partial mode.
 
 The writer creates editable text boxes, shapes, tables and inline charts,
 plus themes, masters, layouts and speaker notes. It includes the complete
