@@ -105,7 +105,7 @@ For concurrent writers, use `createDurableInventory({ wasm: compileBuild(bytes),
 
 ## Install the Blood library
 
-Run from a Blood 0.0.25 consumer once `v0.1.0` is published. With repository access, you can substitute an accessible tag or full commit.
+Run from a Blood 0.0.26 consumer once `v0.1.0` is published. With repository access, you can substitute an accessible tag or full commit.
 
 ```sh
 blood pkg add --path blood/mayotray_inventory --name mayotray.inventory github:mayotray/mayotray@v0.1.0

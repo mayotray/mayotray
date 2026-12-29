@@ -110,7 +110,7 @@ backing adapter; retention still requires an adapter such as `SqliteStorage`.
 There is no `mayotray.cloudflare` Blood package. Brain provides the pure
 history kernel; Link handles delivery planning when a caller supplies its
 Wasm module. The optional XLSX asset is the Sheet codec. The SQLite FTS helper
-is not the `mayotray.search` engine. Run from a Blood 0.0.25 consumer once
+is not the `mayotray.search` engine. Run from a Blood 0.0.26 consumer once
 `v0.1.0` is published. With repository access, you can substitute an accessible
 tag or full commit.
 

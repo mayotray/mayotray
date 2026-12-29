@@ -203,7 +203,7 @@ Read back sealed history before compaction.
 
 ## Install the Blood libraries
 
-For a Blood 0.0.25 consumer once `v0.1.0` is published (or substitute an
+For a Blood 0.0.26 consumer once `v0.1.0` is published (or substitute an
 accessible pinned commit). The second package is optional.
 
 ```sh

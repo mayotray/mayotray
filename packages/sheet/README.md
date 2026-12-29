@@ -129,7 +129,7 @@ draw ordinal. They are for workbook replay, not security.
 
 ## Install the Blood libraries
 
-Run from a Blood 0.0.25 consumer once `v0.1.0` is published. With repository
+Run from a Blood 0.0.26 consumer once `v0.1.0` is published. With repository
 access, you can substitute an accessible tag or full commit. Add Sheet for
 calculation and the optional XLSX library when calling its codec. These source
 packages do not install the npm Wasm assets.

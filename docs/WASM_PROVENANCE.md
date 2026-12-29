@@ -21,8 +21,10 @@ pnpm build
 pnpm wasm:manifest
 ```
 
-The workspace pins Blood `0.0.25` (store vintage `#e480e909`); the installer
-and seven upstream package locks use commit `427981f4d5a53da52eaa1f70b75170bd23c2de46`.
+The workspace pins Blood `0.0.26` (`#9278c48e`, store vintage `#33f2e756`).
+CI and release builds use [`scripts/install-blood.sh`](../scripts/install-blood.sh)
+to verify the Linux x86_64 archive's SHA-256 before extraction. The six upstream
+package locks use release commit `5e39bf1df33b6f948a10ad29dc8060682bf0233d`.
 Run the workspace gate once. The Sheet builder runs only the generated dispatch
 test for each tier before producing its native peer and Wasm.
 Sheet and Table share a checkout-local `.blood/csv.cache` keyed by the isolated
@@ -84,7 +86,7 @@ fails and retains the comparison files; a byte mismatch is reported with its
 first differing offset and Wasm section. Without a manifest the verifier
 compares the two fresh rebuilds only.
 The `bloodCommit` value records the short store vintage printed by
-`blood --version`; it is not the release installer script's Git commit.
+`blood --version`; it is not the compiler build ID or release Git commit.
 
 ## Read an artifact entry
 

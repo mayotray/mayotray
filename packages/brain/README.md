@@ -51,7 +51,7 @@ a floor beyond the head raises `CorruptHistory`. The caller can use
 
 ## Blood
 
-With Blood 0.0.25, once `v0.1.0` is published:
+With Blood 0.0.26, once `v0.1.0` is published:
 
 ```sh
 blood pkg add --path blood/mayotray_abi --name mayotray.abi github:mayotray/mayotray@v0.1.0

@@ -32,8 +32,8 @@ const catalog = {
 export const expectedPaths = Object.entries(catalog).flatMap(([pkg, stems]) =>
   stems.map(stem => `packages/${pkg}/dist/wasm/${stem}.wasm`));
 export const toolchain = {
-  blood: "0.0.25",
-  bloodCommit: "e480e909",
+  blood: "0.0.26",
+  bloodCommit: "33f2e756",
   lld: "18.1.3",
   node: "24.22.3",
   pnpm: JSON.parse(readFileSync(join(root, "package.json"), "utf8")).packageManager.slice("pnpm@".length),
