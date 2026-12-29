@@ -8,34 +8,123 @@ priv struct Writer {
 }
 
 priv fn object(mut w: Writer, body: str) fails { Error } {
-    if w.out.len() + body.len() > MAX_PDF { fail .LimitExceeded }
+    bound("pdfBytes", w.out.len() + body.len(), MAX_PDF)?
     w.offsets.push(w.out.len())
     w.out.push_str("${w.offsets.len()} 0 obj\n$body\nendobj\n")
 }
 
-priv fn serialize(pages: Vec<str>, width: u64, height: u64, header: str, footer: str) -> Rendered fails { Error } {
+priv fn binary(mut w: Writer, fields: str, data: [u8]) fails { Error } {
+    bound("pdfBytes", w.out.len() + fields.len() + data.len(), MAX_PDF)?
+    w.offsets.push(w.out.len())
+    w.out.push_str("${w.offsets.len()} 0 obj\n<< /Length ${data.len()} $fields >>\nstream\n")
+    w.out.push_bytes(data)
+    w.out.push_str("\nendstream\nendobj\n")
+}
+
+priv fn to_unicode(used: Vec<UsedGlyph>) -> str {
+    let cmap = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n"
+    cmap.push("/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n")
+    cmap.push("/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n")
+    let start: u64 = 0
+    while start < used.len() {
+        let n = std.num.min(used.len() - start, 100)
+        cmap.push("$n beginbfchar\n")
+        for i in start..start + n {
+            cmap.push("<")
+            std.text.push_hex_u64_upper(mut cmap, i + 1, 4)
+            cmap.push("> <")
+            let cp = used[i].cp.to_u64()
+            if cp <= 65535 { std.text.push_hex_u64_upper(mut cmap, cp, 4) }
+            else {
+                std.text.push_hex_u64_upper(mut cmap, 55296 + (cp - 65536) / 1024, 4)
+                std.text.push_hex_u64_upper(mut cmap, 56320 + (cp - 65536) % 1024, 4)
+            }
+            cmap.push(">\n")
+        }
+        cmap.push("endbfchar\n")
+        start += n
+    }
+    cmap.push("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+    cmap
+}
+
+priv fn embed(mut w: Writer, face: Face) fails { Error } {
+    let id = w.offsets.len() + 1
+    let widths = ""
+    let ids = std.bytes.Bytes.new()
+    ids.push_u16_be(0)
+    for glyph in face.used {
+        widths.push("${glyph.width} ")
+        ids.push_u16_be(glyph.gid.to_u16())
+    }
+    object(mut w, "<< /Type /Font /Subtype /Type0 /BaseFont /${face.ps} /Encoding /Identity-H /DescendantFonts [${id + 1} 0 R] /ToUnicode ${id + 2} 0 R >>")?
+    object(mut w, "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /${face.ps} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor ${id + 3} 0 R /CIDToGIDMap ${id + 4} 0 R /W [1 [$widths]] >>")?
+    binary(mut w, "", to_unicode(face.used))?
+    object(mut w, "<< /Type /FontDescriptor /FontName /${face.ps} ${face.descriptor} /FontFile2 ${id + 5} 0 R >>")?
+    binary(mut w, "", ids)?
+    binary(mut w, "/Filter /FlateDecode /Length1 ${face.data.len()}", std.compress.deflate.deflate_zlib(face.data))?
+}
+
+priv fn image_stream(mut w: Writer, image: Image, mask: bool) fails { Error } {
+    let n = if mask { 1 } else { image.colors }
+    let color = if n == 1 { "DeviceGray" } else { "DeviceRGB" }
+    let filter = if image.jpeg { "/DCTDecode" }
+        else { "/FlateDecode /DecodeParms << /Predictor 15 /Colors $n /BitsPerComponent 8 /Columns ${image.width} >>" }
+    let fields = "/Type /XObject /Subtype /Image /Width ${image.width} /Height ${image.height} /BitsPerComponent 8 /ColorSpace /$color /Filter $filter"
+    if mask { binary(mut w, fields, image.mask)? }
+    else {
+        if !image.mask.is_empty() { fields.push(" /SMask ${w.offsets.len() + 2} 0 R") }
+        binary(mut w, fields, image.data)?
+    }
+}
+
+priv fn serialize(pages: Vec<str>, width: u64, height: u64, title: Line, label: Line,
+    faces: Vec<Face>, images: Vec<Image>) -> Rendered fails { Error } {
     let w = Writer { out: std.bytes.Bytes.new() }
     w.out.push_str("%PDF-1.7\n")
     object(mut w, "<< /Type /Catalog /Pages 2 0 R >>")?
     let kids = ""
     for i in 0..pages.len() { kids.push("${7 + i * 2} 0 R ") }
-    object(mut w, "<< /Type /Pages /Count ${pages.len()} /Kids [$kids] /MediaBox [0 0 $width $height] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R /F4 6 0 R >> >> >>")?
+    let next = 7 + pages.len() * 2
+    let resources = "/Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R /F4 6 0 R"
+    for i in 0..faces.len() {
+        if !faces[i].used.is_empty() {
+            resources.push(" /F${i + 5} $next 0 R")
+            next += 6
+        }
+    }
+    resources.push(" >>")
+    if !images.is_empty() {
+        resources.push(" /XObject <<")
+        for i in 0..images.len() {
+            resources.push(" /Im${i + 1} $next 0 R")
+            next += 1
+            if !images[i].mask.is_empty() { next += 1 }
+        }
+        resources.push(" >>")
+    }
+    object(mut w, "<< /Type /Pages /Count ${pages.len()} /Kids [$kids] /MediaBox [0 0 $width $height] /Resources << $resources >> >>")?
     for font in FONTS {
         object(mut w, "<< /Type /Font /Subtype /Type1 /BaseFont /$font /Encoding /WinAnsiEncoding >>")?
     }
-    let title = single(header, 2, 10, width - 126)?
-    let label = single(footer, 1, 9, width - 196)?
     for i in 0..pages.len() {
         let stream = ""
         let top = height - 44
         stream.push("$TEAL rg 48 $top 20 3 re f\n$EDGE rg 48 54 ${width - 96} 0.75 re f\n")
-        draw_text(mut stream, title, 2, 10, 78, top - 2, width - 126, "left", TEAL)?
-        draw_text(mut stream, label, 1, 9, 48, 36, width - 196, "left", MUTED)?
+        draw_text(mut stream, title, 78, top - 2, width - 126, "left", TEAL)?
+        draw_text(mut stream, label, 48, 36, width - 196, "left", MUTED)?
         let folio = single("Page ${i + 1} of ${pages.len()}", 2, 9, 96)?
-        draw_text(mut stream, folio, 2, 9, width - 144, 36, 96, "right", MUTED)?
+        draw_text(mut stream, folio, width - 144, 36, 96, "right", MUTED)?
         stream.push(pages[i])
         object(mut w, "<< /Type /Page /Parent 2 0 R /Contents ${8 + i * 2} 0 R >>")?
         object(mut w, "<< /Length ${stream.len()} >>\nstream\n${stream}endstream")?
+    }
+    for face in faces { if !face.used.is_empty() { embed(mut w, face)? } }
+    let dct = false
+    for image in images {
+        image_stream(mut w, image, false)?
+        if !image.mask.is_empty() { image_stream(mut w, image, true)? }
+        if image.jpeg { dct = true }
     }
     let xref = w.out.len()
     let count = w.offsets.len() + 1
@@ -45,9 +134,16 @@ priv fn serialize(pages: Vec<str>, width: u64, height: u64, header: str, footer:
         w.out.push_str("${padded[1..11]} 00000 n \n")
     }
     w.out.push_str("trailer\n<< /Size $count /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n")
-    if w.out.len() > MAX_PDF { fail .LimitExceeded }
+    bound("pdfBytes", w.out.len(), MAX_PDF)?
     let doc = pdf.parse_doc(w.out) catch { _ => fail .InvalidRequest }
-    let summary = pdf.check_doc(w.out, mut doc) catch { _ => fail .InvalidRequest }
-    if summary.pages != pages.len() { fail .InvalidRequest }
-    Rendered { pages: summary.pages, bytes: std.bytes.Bytes.into_vec(move w.out) }
+    let count_pages = match try pdf.check_doc(w.out, mut doc) {
+        .Ok(summary) => summary.pages
+        .Err(.Unsupported { what: "stream filter /DCTDecode" }) if dct => {
+            let checked = pdf.collect_pages_strict(w.out, mut doc) catch { _ => fail .InvalidRequest }
+            checked.len()
+        }
+        _ => fail .InvalidRequest
+    }
+    if count_pages != pages.len() { fail .InvalidRequest }
+    Rendered { pages: count_pages, bytes: std.bytes.Bytes.into_vec(move w.out) }
 }

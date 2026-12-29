@@ -3,19 +3,19 @@ namespace mayotray.pdf
 @derive(std.Json)
 @std.Json(tag: "kind", rename_all: "camelCase", deny_unknown_fields)
 priv enum Document {
-    Layout { blocks: Vec<Block>, header: str = "", footer: str = "" }
-    Doc { snapshot: mayotray.doc.Snapshot, header: str = "", footer: str = "" }
-    Slides { snapshot: mayotray.slides.Snapshot, header: str = "", footer: str = "" }
-    Sheet { @std.Json(raw) snapshot: str, header: str = "", footer: str = "" }
-    Ledger { snapshot: mayotray.ledger.Snapshot, header: str = "", footer: str = "" }
+    Layout { blocks: Vec<Block>, header: str = "", footer: str = "", font: str = "" }
+    Doc { snapshot: mayotray.doc.Snapshot, header: str = "", footer: str = "", font: str = "" }
+    Slides { snapshot: mayotray.slides.Snapshot, header: str = "", footer: str = "", font: str = "" }
+    Sheet { @std.Json(raw) snapshot: str, header: str = "", footer: str = "", font: str = "" }
+    Ledger { snapshot: mayotray.ledger.Snapshot, header: str = "", footer: str = "", font: str = "" }
 }
 
 @derive(std.Json)
 @std.Json(tag: "op", rename_all: "camelCase", deny_unknown_fields)
 priv enum Request {
     Info { v: u32 }
-    Inspect { v: u32, document: Document }
-    Render { v: u32, document: Document }
+    Inspect { v: u32, document: Document, fonts: Vec<Font> = [] }
+    Render { v: u32, document: Document, fonts: Vec<Font> = [] }
 }
 
 @derive(Copy, std.Json)
@@ -29,13 +29,13 @@ priv struct Report {
     @std.Json(omit_empty) pdf_base64: Option<str> = .None
 }
 
-priv fn publish(move document: Document, inspect: bool) -> str fails { Error } {
+priv fn publish(move document: Document, fonts: Vec<Font>, inspect: bool) -> str fails { Error } {
     let result = match move document {
-        .Layout { blocks, header, footer } => render(blocks, header, footer)?
-        .Doc { snapshot, header, footer } => render(doc_blocks(snapshot)?, header, footer, snapshot.doc_root.kind == .Deck)?
-        .Slides { snapshot, header, footer } => render(slides_blocks(snapshot)?, header, footer, true)?
-        .Sheet { snapshot, header, footer } => render(sheet_blocks(snapshot)?, header, footer)?
-        .Ledger { snapshot, header, footer } => render(ledger_blocks(snapshot)?, header, footer)?
+        .Layout { blocks, header, footer, font } => render(blocks, header, footer, false, fonts, font)?
+        .Doc { snapshot, header, footer, font } => flow(doc_blocks(snapshot)?, header, footer, snapshot.doc_root.kind == .Deck, fonts, font, true)?
+        .Slides { snapshot, header, footer, font } => flow(slides_blocks(snapshot)?, header, footer, true, fonts, font, true)?
+        .Sheet { snapshot, header, footer, font } => flow(sheet_blocks(snapshot)?, header, footer, false, fonts, font, true)?
+        .Ledger { snapshot, header, footer, font } => flow(ledger_blocks(snapshot)?, header, footer, false, fonts, font, true)?
     }
     let report = Report { bytes: result.bytes.len(), pages: result.pages }
     if !inspect {
@@ -47,15 +47,55 @@ priv fn publish(move document: Document, inspect: bool) -> str fails { Error } {
 
 priv fn array_limit(key: str, depth: u64) -> u64 {
     if key == "blocks" && depth == 2 { return 4096 }
+    if key == "fonts" && depth == 1 { return 8 }
     65536
+}
+
+priv fn diagnose(mut p: std.json.Pull, depth: u64, key: str, mut nodes: u64) fails { Error, std.json.Bad } {
+    if depth > mayotray.abi.MAX_DEPTH || nodes >= mayotray.abi.MAX_NODES { fail .LimitExceeded }
+    nodes += 1
+    match p.peek_kind()? {
+        .Object => {
+            p.enter_object()?
+            let scratch = std.bytes.Bytes.new()
+            while p.next_field_key_bytes(mut scratch)? is .Some(raw) {
+                let field = std.text.from_utf8_slice(raw) catch { _ => fail .InvalidRequest }
+                diagnose(mut p, depth + 1, field, mut nodes)?
+            }
+        }
+        .Array => {
+            p.enter_array()?
+            let count: u64 = 0
+            while p.next_elem_kind()?.is_some() {
+                diagnose(mut p, depth + 1, "", mut nodes)?
+                count += 1
+            }
+            bound(if key.is_empty() { "array" } else { key }, count, array_limit(key, depth))?
+        }
+        .Str => {
+            let scratch = std.bytes.Bytes.new()
+            let bytes = p.read_str_bytes(mut scratch)?
+            if key != "bytes" { bound("stringBytes", bytes.len(), 65536)? }
+        }
+        _ => p.skip_value()?
+    }
 }
 
 priv fn route(input: [u8]) -> str fails { Error } {
     mayotray.abi.preflight(input, mayotray.abi.Limits {
         numbers: .Canonical { min: std.i64.MIN, max: std.i64.MAX },
-        max_fields: 32, decoded_keys: true, max_string: 65536, array_limit
+        max_fields: 32, decoded_keys: true, max_string: 65536, exempt_string_key: "bytes", array_limit
     }) catch {
-        mayotray.abi.FrameError.LimitExceeded { .. } => fail .LimitExceeded
+        mayotray.abi.FrameError.LimitExceeded { .. } => {
+            bound("frameBytes", input.len(), mayotray.abi.FRAME_LIMIT)?
+            let parser = std.json.Pull.with_surrogates(input, .Reject)
+            let nodes: u64 = 0
+            diagnose(mut parser, 0, "", mut nodes) catch {
+                Error.Limit { reason, observed, limit } => fail .Limit { reason, observed, limit }
+                _ => fail .LimitExceeded
+            }
+            fail .LimitExceeded
+        }
         _ => fail .InvalidRequest
     }
     let request = std.json.decode_bytes<Request>(input) catch { _ => fail .InvalidRequest }
@@ -63,8 +103,8 @@ priv fn route(input: [u8]) -> str fails { Error } {
         .Info { v: 1 } => std.json.encode(Success { value: mayotray.abi.Info {
             kit: "mayotray.pdf", schema: 1, capabilities: ["inspect", "render"]
         } })
-        .Inspect { v: 1, document } => publish(move document, true)?
-        .Render { v: 1, document } => publish(move document, false)?
+        .Inspect { v: 1, document, fonts } => publish(move document, fonts, true)?
+        .Render { v: 1, document, fonts } => publish(move document, fonts, false)?
         _ => fail .UnsupportedVersion
     }
 }
@@ -73,14 +113,31 @@ pub fn dispatch(input: [u8]) -> str {
     match try route(input) {
         .Ok(frame) => frame
         .Err(reason) => {
+            let details = "{}"
             let code = match reason {
                 .InvalidRequest => "InvalidRequest"
                 .InvalidSnapshot => "InvalidSnapshot"
                 .Unsupported => "Unsupported"
                 .LimitExceeded => "LimitExceeded"
                 .UnsupportedVersion => "UnsupportedVersion"
+                .Limit { reason: name, observed, limit } => {
+                    details = "{\"limit\":$limit,\"observed\":$observed,\"reason\":${std.json.encode(name)}}"
+                    "LimitExceeded"
+                }
+                .Malformed(name) => {
+                    details = "{\"reason\":${std.json.encode(name)}}"
+                    "InvalidRequest"
+                }
+                .Unavailable(name) => {
+                    details = "{\"reason\":${std.json.encode(name)}}"
+                    "Unsupported"
+                }
+                .MissingGlyph { font, code_point } => {
+                    details = "{\"codePoint\":$code_point,\"font\":${std.json.encode(font)},\"reason\":\"missingGlyph\"}"
+                    "Unsupported"
+                }
             }
-            "{\"code\":\"$code\",\"details\":{},\"ok\":false,\"v\":1}"
+            "{\"code\":\"$code\",\"details\":$details,\"ok\":false,\"v\":1}"
         }
     }
 }

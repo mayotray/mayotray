@@ -1,0 +1,287 @@
+namespace mayotray.pdf
+
+priv fn word(data: [u8], offset: u64) -> u64 { std.bytes.load_u16_be(data, offset).to_u64() }
+priv fn long_word(data: [u8], offset: u64) -> u64 { std.bytes.load_u32_be(data, offset).to_u64() }
+
+priv struct TableEntry { tag: str, start: u64, size: u64 }
+
+priv fn directory(data: [u8]) -> Vec<TableEntry> fails { Error } {
+    if data.len() < 12 { fail .Malformed("fontDirectory") }
+    if long_word(data, 0) != 65536 && long_word(data, 0) != 0x74727565 { fail .Unavailable("fontFormat") }
+    let count = word(data, 4)
+    bound("fontTables", count, 256)?
+    let end = 12 + 16 * count
+    if end > data.len() { fail .Malformed("fontDirectory") }
+    let tables: Vec<TableEntry> = []
+    for i in 0..count {
+        let at = 12 + i * 16
+        let tag = std.text.from_utf8_slice(data[at..at + 4]) catch { _ => fail .Malformed("fontTag") }
+        let start = long_word(data, at + 8)
+        let size = long_word(data, at + 12)
+        if start < end || start % 4 != 0 || start + size > data.len() { fail .Malformed("fontTableBounds") }
+        for other in tables {
+            if other.tag == tag || start < other.start + other.size && other.start < start + size {
+                fail .Malformed("fontTableOverlap")
+            }
+        }
+        let sum: u64 = 0
+        for j in 0..(size / 4) {
+            if tag != "head" || j != 2 { sum += long_word(data, start + j * 4) }
+        }
+        for j in 0..(size % 4) {
+            sum += data[start + size / 4 * 4 + j].to_u64() << (24 - j * 8)
+        }
+        if sum % 4294967296 != long_word(data, at + 4) { fail .Malformed("fontChecksum") }
+        tables.push(TableEntry { tag, start, size })
+    }
+    tables
+}
+
+priv fn required(tables: Vec<TableEntry>, tag: str, min: u64) -> TableEntry fails { Error } {
+    for t in tables {
+        if t.tag == tag && t.size >= min { return t.clone() }
+    }
+    fail .Malformed("fontTable:$tag")
+}
+
+@derive(Copy)
+priv struct Cmap { offset: u64 = 0, count: u64 = 0 }
+
+priv fn format4(b: [u8], at: u64, end: u64, glyphs: u64) -> Cmap fails { Error } {
+    if at + 16 > end { fail .Malformed("cmap4") }
+    let size = word(b, at + 2)
+    let n = word(b, at + 6) / 2
+    if n == 0 || word(b, at + 6) % 2 != 0 || size < 16 + 8 * n || at + size > end {
+        fail .Malformed("cmap4")
+    }
+    let previous: u64 = 0
+    for i in 0..n {
+        let p = at + 14 + 2 * i
+        let last = word(b, p)
+        let first = word(b, p + 2 * n + 2)
+        let slot = p + 6 * n + 2
+        let offset = word(b, slot)
+        let delta = word(b, slot - 2 * n)
+        if first > last || i > 0 && first <= previous { fail .Malformed("cmap4Order") }
+        if offset == 0 {
+            if (first + delta) % 65536 + last - first >= glyphs { fail .Malformed("glyphIndex") }
+        } else {
+            if offset % 2 != 0 || slot + offset < at + 16 + 8 * n ||
+                slot + offset + 2 * (last - first + 1) > at + size { fail .Malformed("cmap4Range") }
+            for j in 0..=(last - first) {
+                let index = word(b, slot + offset + j * 2)
+                if index != 0 && (index + delta) % 65536 >= glyphs { fail .Malformed("glyphIndex") }
+            }
+        }
+        previous = last
+    }
+    if previous != 65535 { fail .Malformed("cmap4End") }
+    Cmap { offset: at + 14, count: n }
+}
+
+priv fn format12(b: [u8], at: u64, end: u64, glyphs: u64) -> Cmap fails { Error } {
+    if at + 16 > end { fail .Malformed("cmap12") }
+    let size = long_word(b, at + 4)
+    let count = long_word(b, at + 12)
+    if count == 0 || size != 16 + count * 12 || at + size > end { fail .Malformed("cmap12") }
+    let previous: u64 = 0
+    for i in 0..count {
+        let p = at + 16 + i * 12
+        let first = long_word(b, p)
+        let last = long_word(b, p + 4)
+        let gid = long_word(b, p + 8)
+        if first > last || last > 1114111 || i > 0 && first <= previous || gid + last - first >= glyphs {
+            fail .Malformed("cmap12Range")
+        }
+        previous = last
+    }
+    Cmap { offset: at + 16, count }
+}
+
+priv fn unicode_maps(b: [u8], table: TableEntry, glyphs: u64) -> (Cmap, Cmap) fails { Error } {
+    let count = word(b, table.start + 2)
+    if word(b, table.start) != 0 || 4 + 8 * count > table.size { fail .Malformed("cmap") }
+    let bmp = Cmap {}
+    let full = Cmap {}
+    let end = table.start + table.size
+    for i in 0..count {
+        let p = table.start + 4 + i * 8
+        let platform = word(b, p)
+        let encoding = word(b, p + 2)
+        let at = table.start + long_word(b, p + 4)
+        if at < table.start + 4 + 8 * count || at + 2 > end { fail .Malformed("cmapOffset") }
+        if platform == 0 || platform == 3 && (encoding == 1 || encoding == 10) {
+            let format = word(b, at)
+            if format == 4 && bmp.count == 0 { bmp = format4(b, at, end, glyphs)? }
+            if format == 12 && full.count == 0 { full = format12(b, at, end, glyphs)? }
+        }
+    }
+    if full.count == 0 && bmp.count == 0 { fail .Unavailable("unicodeCmap") }
+    (bmp, full)
+}
+
+priv fn glyph_id(b: [u8], bmp: Cmap, full: Cmap, cp: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = full.count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let p = full.offset + 12 * mid
+        let first = long_word(b, p)
+        if cp < first { hi = mid }
+        else if cp > long_word(b, p + 4) { lo = mid + 1 }
+        else { return long_word(b, p + 8) + cp - first }
+    }
+    if cp > 65535 { return 0 }
+    lo = 0
+    hi = bmp.count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let p = bmp.offset + 2 * mid
+        let first = word(b, p + 2 * bmp.count + 2)
+        if cp < first { hi = mid }
+        else if cp > word(b, p) { lo = mid + 1 }
+        else {
+            let slot = p + 6 * bmp.count + 2
+            let offset = word(b, slot)
+            let index = if offset == 0 { cp } else { word(b, slot + offset + (cp - first) * 2) }
+            if offset != 0 && index == 0 { return 0 }
+            return (index + word(b, p + 4 * bmp.count + 2)) % 65536
+        }
+    }
+    0
+}
+
+priv fn outline_offsets(b: [u8], tables: Vec<TableEntry>, glyphs: u64, format: u64) -> Vec<u64> fails { Error } {
+    if format > 1 { fail .Malformed("locaFormat") }
+    let step = 2 + format * 2
+    let loca = required(tables, "loca", (glyphs + 1) * step)?
+    let glyf = required(tables, "glyf", 10)?
+    let offsets: Vec<u64> = []
+    for i in 0..=glyphs {
+        let p = loca.start + i * step
+        let value = if format == 0 { word(b, p) * 2 } else { long_word(b, p) }
+        if value > glyf.size || i > 0 && value != offsets[i - 1] && value < offsets[i - 1] + 10 {
+            fail .Malformed("glyphBounds")
+        }
+        offsets.push(value)
+    }
+    offsets
+}
+
+priv fn postscript_name(b: [u8], table: TableEntry) -> str fails { Error } {
+    let count = word(b, table.start + 2)
+    let base = table.start + word(b, table.start + 4)
+    if 6 + count * 12 > table.size { fail .Malformed("fontName") }
+    for i in 0..count {
+        let p = table.start + 6 + i * 12
+        let platform = word(b, p)
+        let start = base + word(b, p + 10)
+        let n = word(b, p + 8)
+        if start + n > table.start + table.size { fail .Malformed("fontName") }
+        let step: u64 = if platform == 1 { 1 } else { 2 }
+        if word(b, p + 6) == 6 && platform is 0 | 1 | 3 && n > 0 && n <= 127 * step && n % step == 0 {
+            let bytes = std.bytes.Bytes.new()
+            for j in 0..(n / step) {
+                let c = if step == 1 { b[start + j].to_u64() } else { word(b, start + 2 * j) }
+                if c < 33 || c > 126 || c is 35 | 37 | 40 | 41 | 47 | 60 | 62 | 91 | 93 | 123 | 125 {
+                    fail .Malformed("postscriptName")
+                }
+                bytes.push_byte(c.to_u8())
+            }
+            return bytes.to_str() catch { _ => fail .Malformed("postscriptName") }
+        }
+    }
+    fail .Unavailable("postscriptName")
+}
+
+@derive(Copy)
+priv struct UsedGlyph { cp: u32, gid: u64, width: u64 }
+
+priv struct Face {
+    name: str
+    ps: str
+    data: Vec<u8>
+    units: u64
+    hmtx: u64
+    metrics: u64
+    bmp: Cmap
+    full: Cmap
+    offsets: Vec<u64>
+    descriptor: str
+    cids: Map<u32, u64> = Map.new()
+    used: Vec<UsedGlyph> = []
+}
+
+priv fn metric(b: [u8], at: u64, units: u64) -> i64 {
+    let value = std.bytes.load_i16_be(b, at).to_i64() * 1000
+    (value + (if value < 0 { -1 } else { 1 }) * units.to_i64() / 2) / units.to_i64()
+}
+
+priv fn parse_face(name: str, move b: Vec<u8>) -> Face fails { Error } {
+    let tables = directory(b)?
+    let head = required(tables, "head", 54)?.start
+    let hhea = required(tables, "hhea", 36)?.start
+    let maxp = required(tables, "maxp", 32)?.start
+    let os = required(tables, "OS/2", 78)?
+    let post = required(tables, "post", 32)?.start
+    let ps = postscript_name(b, required(tables, "name", 6)?)?
+    let units = word(b, head + 18)
+    let glyphs = word(b, maxp + 4)
+    let metrics = word(b, hhea + 34)
+    if long_word(b, head) != 65536 || long_word(b, head + 12) != 0x5F0F3CF5 || units < 16 || units > 16384 ||
+        word(b, head + 52) != 0 || long_word(b, hhea) != 65536 || word(b, hhea + 32) != 0 ||
+        long_word(b, maxp) != 65536 || metrics == 0 || metrics > glyphs { fail .Malformed("fontMetrics") }
+    let hmtx = required(tables, "hmtx", 4 * metrics + 2 * (glyphs - metrics))?.start
+    let offsets = outline_offsets(b, tables, glyphs, word(b, head + 50))?
+    let (bmp, full) = unicode_maps(b, required(tables, "cmap", 4)?, glyphs)?
+    let version = word(b, os.start)
+    if version >= 1 && os.size < 86 || version >= 2 && os.size < 96 || version >= 5 && os.size < 100 {
+        fail .Malformed("fontTable:OS/2")
+    }
+    let rights = word(b, os.start + 8)
+    if rights & 514 != 0 { fail .Unavailable("fontEmbeddingRights") }
+    let angle = std.bytes.load_i32_be(b, post + 4).to_i64() / 65536
+    let flags: u64 = 4
+    if long_word(b, post + 12) != 0 { flags += 1 }
+    if angle != 0 || word(b, os.start + 62) & 1 != 0 { flags += 64 }
+    let ascent = metric(b, hhea + 4, units)
+    let descent = metric(b, hhea + 6, units)
+    let cap = if version >= 2 { metric(b, os.start + 88, units) } else { ascent }
+    let stem = std.num.clamp(word(b, os.start + 4) / 5, 50, 200)
+    let bbox = ""
+    for i in 0..4 { bbox.push(" ${metric(b, head + 36 + i * 2, units)}") }
+    let descriptor = "/Flags $flags /FontBBox [$bbox ] /ItalicAngle $angle /Ascent $ascent /Descent $descent /CapHeight $cap /StemV $stem"
+    Face { name: name.clone(), ps, units, hmtx, metrics, offsets, bmp, full, descriptor, data: move b }
+}
+
+priv fn load_faces(fonts: Vec<Font>) -> Vec<Face> fails { Error } {
+    bound("fonts", fonts.len(), 8)?
+    let faces: Vec<Face> = []
+    for font in fonts {
+        bound("fontNameBytes", font.name.len(), 128)?
+        if font.name.trim().is_empty() { fail .Malformed("fontName") }
+        for standard in FONTS { if standard == font.name { fail .Malformed("duplicateFont") } }
+        for face in faces { if face.name == font.name { fail .Malformed("duplicateFont") } }
+        let data = std.enc.base64_decode_vec_with(font.bytes, .Standard, .Strict) catch { _ => fail .Malformed("fontBase64") }
+        bound("fontBytes", data.len(), 4194304)?
+        faces.push(parse_face(font.name, move data)?)
+    }
+    faces
+}
+
+priv fn encode_glyph(mut face: Face, cp: u32) -> (u64, u64) fails { Error } {
+    if face.cids.lookup(cp) is .Some(cid) { return (cid, face.used[cid - 1].width) }
+    let gid = glyph_id(face.data, face.bmp, face.full, cp.to_u64())
+    if gid + 1 >= face.offsets.len() { fail .Malformed("glyphIndex") }
+    let space = cp is 32 | 160 | 5760 | 8239 | 8287 | 12288 || cp >= 8192 && cp <= 8202
+    if gid == 0 || !space && face.offsets[gid] == face.offsets[gid + 1] {
+        fail .MissingGlyph { font: face.name.clone(), code_point: cp }
+    }
+    let advance = word(face.data, face.hmtx + 4 * std.num.min(gid, face.metrics - 1))
+    let width = (advance * 1000 + face.units / 2) / face.units
+    let cid = face.used.len() + 1
+    bound("fontCharacters", cid, 65535)?
+    face.used.push(UsedGlyph { cp, gid, width })
+    face.cids.insert(cp, cid)
+    (cid, width)
+}
