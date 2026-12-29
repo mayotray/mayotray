@@ -89,18 +89,19 @@ entity IDs or maintain external cursors.
 Canonical JSON is the lossless, replayable snapshot. The [optional codecs](CODECS.md)
 emit deterministic SVG or canonical `flowchart LR` Mermaid. Import also accepts
 `graph`, other directions, common shapes, comments and optional edge labels.
-Use the report form to review ignored presentation before applying edits:
+Use partial mode to review ignored presentation before applying edits, or
+`{ mode: "strict" }` to refuse lossy input:
 
 ```ts
 const { edits: imported, losses } = fromMermaid(`graph TD
   A([Début]) --> B{Ready?}
   B -->|Yes| C[Publish]
-  style C fill:green`, { report: true });
+  style C fill:green`, { mode: "partial" });
 const candidate = diagram.preview({ state: empty, baseTx: empty.tx, ctx, edits: imported });
 ```
 
 Apply imported edits to an empty state. Geometry and history are not exchanged.
-`fromMermaid(text)` still returns the edit array directly.
+`fromMermaid(text)` still returns the edit array directly, without losses.
 `@mayotray/diagram/tools.json` describes inspect, audit, trace, impact and
 preview. The offline CLI also supports log, diff, replay, verify and lineage.
 
