@@ -1,0 +1,158 @@
+namespace mayotray.video
+
+priv fn lower_bound<T>(items: Vec<T>, key: str, key_of: T -> view str) -> u64 {
+    let lo: u64 = 0
+    let hi = items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if std.text.cmp(key_of(items[mid]), key) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn check_context(ctx: Context) fails { Refusal } {
+    if ctx.clock_ms.len() > 20 || ctx.seed.len() > 20 { fail .InvalidContext }
+    let clock = std.num.parse_i64(ctx.clock_ms) catch { _ => fail .InvalidContext }
+    let seed = std.num.parse_u64(ctx.seed) catch { _ => fail .InvalidContext }
+    if "$clock" != ctx.clock_ms || "$seed" != ctx.seed || seed > std.i64.MAX.to_u64() ||
+        ctx.time_zone != "UTC" || ctx.tz_version != "2026e" { fail .InvalidContext }
+}
+
+priv fn asset_key(asset: Asset) -> view str { asset.digest }
+priv fn clip_key(clip: Clip) -> view str { clip.id }
+priv fn marker_key(marker: Marker) -> view str { marker.id }
+
+priv fn ordered<T>(rows: Vec<T>, key: T -> view str) fails { Refusal } {
+    if rows.len() > MAX_ROWS { fail .LimitExceeded }
+    for i in 1..rows.len() {
+        match std.text.cmp(key(rows[i - 1]), key(rows[i])) {
+            .Equal => fail .DuplicateId
+            .Greater => fail .InvalidRequest
+            .Less => {}
+        }
+    }
+}
+
+priv fn require_asset(state: Snapshot, digest: str) -> u64 fails { Refusal } {
+    let i = lower_bound(state.assets, digest, asset_key)
+    if i == state.assets.len() || state.assets[i].digest != digest { fail .UnknownId }
+    i
+}
+
+priv fn require_clip(state: Snapshot, id: str) -> u64 fails { Refusal } {
+    let i = lower_bound(state.clips, id, clip_key)
+    if i == state.clips.len() || state.clips[i].id != id { fail .UnknownId }
+    i
+}
+
+priv fn check_id(id: str) fails { Refusal } {
+    if id.is_empty() || id.len() > 96 { fail .InvalidRequest }
+    for c in id.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+             c == '_' || c == '.' || c == '-') { fail .InvalidRequest }
+    }
+}
+
+priv fn check_asset(asset: Asset) fails { Refusal } {
+    if asset.digest.len() != 71 || !asset.digest.starts_with("sha256:") { fail .InvalidRequest }
+    for i in 7..71 {
+        let c = asset.digest.byte(i)
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { fail .InvalidRequest }
+    }
+    if tick(asset.duration)? == 0 { fail .InvalidSpan }
+    let g = asset.geometry
+    if g.width < 1 || g.width > 65535 || g.height < 1 || g.height > 65535 ||
+        !(g.rotation == 0 || g.rotation == 90 || g.rotation == 180 || g.rotation == 270) { fail .InvalidGeometry }
+    check_rate(g.sar)?
+}
+
+priv fn check_span(state: Snapshot, digest: str, first: i64, last: i64) fails { Refusal } {
+    let i = require_asset(state, digest)?
+    if first < 0 || last <= first || last > state.assets[i].duration { fail .InvalidSpan }
+}
+
+priv fn check_curves(clip: Clip) -> u64 fails { Refusal } {
+    let count: u64 = 0
+    if clip.curves.len() > 4 || clip.offset < 0 || clip.curves.is_empty() && clip.offset != 0 { fail .InvalidCurve }
+    let _ = shift(clip.offset, duration(clip)?)?
+    for i in 0..clip.curves.len() {
+        let curve = clip.curves[i]
+        if curve.points.is_empty() || (curve.property == .Gain) != (clip.track == .Audio) ||
+            i > 0 && !(Ord.cmp(clip.curves[i - 1].property, curve.property) is .Less) { fail .InvalidCurve }
+        count += curve.points.len()
+        if count > MAX_POINTS { fail .LimitExceeded }
+        let previous: i64 = -1
+        for p in curve.points {
+            if p.at <= previous || p.at > MAX_TICK { fail .InvalidCurve }
+            previous = p.at
+            let valid = match curve.property {
+                .Gain => p.value >= 0 && p.value <= 16000000
+                .Opacity => p.value >= 0 && p.value <= 1000000
+                .X | .Y => p.value >= -1000000 && p.value <= 1000000
+            }
+            if !valid { fail .InvalidCurve }
+        }
+    }
+    count
+}
+
+priv fn check_clip(state: Snapshot, clip: Clip) fails { Refusal } {
+    check_id(clip.id)?
+    check_rate(clip.rate)?
+    check_span(state, clip.digest, clip.source_in, clip.source_out)?
+    if clip.lane < 0 || clip.lane > 255 { fail .InvalidRequest }
+    let _ = shift(tick(clip.start)?, duration(clip)?)?
+}
+
+priv fn check_marker(state: Snapshot, marker: Marker) fails { Refusal } {
+    check_id(marker.id)?
+    if marker.label.len() > 512 || marker.at < 0 || marker.at > MAX_TICK { fail .InvalidMarker }
+    match marker.lock {
+        .Source => {
+            if marker.at >= state.assets[require_asset(state, marker.digest)?].duration { fail .InvalidMarker }
+        }
+        .Timeline => {
+            if !marker.digest.is_empty() { fail .InvalidMarker }
+        }
+    }
+}
+
+pub fn init(ctx: Context) -> Snapshot fails { Refusal } {
+    check_context(ctx)?
+    Snapshot { assets: [], clips: [], ctx: ctx.clone(), engine: ENGINE, markers: [], schema: SCHEMA, tx: "0" }
+}
+
+pub fn validate(state: Snapshot) -> u64 fails { Refusal } {
+    if state.engine != ENGINE { fail .EngineMismatch }
+    if state.schema != SCHEMA { fail .UnsupportedVersion }
+    check_context(state.ctx)?
+    ordered(state.assets, asset_key)?
+    ordered(state.clips, clip_key)?
+    ordered(state.markers, marker_key)?
+    for asset in state.assets { check_asset(asset)? }
+    for marker in state.markers { check_marker(state, marker)? }
+    let points: u64 = 0
+    for clip in state.clips {
+        check_clip(state, clip)?
+        points += check_curves(clip)?
+        if points > MAX_POINTS { fail .LimitExceeded }
+    }
+    let order = sequence(state.clips)
+    for i in 1..order.len() {
+        let a = state.clips[order[i - 1]]
+        let b = state.clips[order[i]]
+        if a.track == b.track && a.lane == b.lane && a.start + duration(a)? > b.start { fail .Overlap }
+    }
+    let empty: [u8; 0] = []
+    let size: u64 = 0
+    std.Json.to_json(state, mut empty, mut size)
+    if size > 1048576 { fail .LimitExceeded }
+    unsigned(state.tx)?
+}
+
+pub fn fork(state: Snapshot) -> Snapshot fails { Refusal } {
+    let _ = validate(state)?
+    let next = state.clone()
+    next.tx = "0"
+    next
+}

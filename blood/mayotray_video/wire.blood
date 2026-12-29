@@ -1,0 +1,135 @@
+namespace mayotray.video
+
+@derive(std.Json)
+priv struct Genesis { state: Snapshot }
+
+@derive(std.Json)
+priv struct Valid { tx: str }
+
+@derive(Copy, std.Json)
+priv struct Success<T> { ok: bool, v: u32, value: T }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Details {
+    @std.Json(omit_empty) head_tx: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct Failure { code: str, details: Details, ok: bool, v: u32 }
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
+priv enum Request {
+    Info { v: u32 }
+    Init { v: u32, ctx: Context }
+    Validate { v: u32, state: Snapshot }
+    Fork { v: u32, state: Snapshot }
+    Apply { v: u32, state: Snapshot, base_tx: str, ctx: Context, edits: Vec<Edit> }
+    Transition { v: u32, state: Snapshot, base_tx: str, ctx: Context, target: Snapshot }
+    MapTime { v: u32, state: Snapshot, id: str, from: Lock, at: i64 }
+    SampleCurve { v: u32, state: Snapshot, id: str, property: Property, at: i64 }
+    AffectedRanges { v: u32, state: Snapshot, digest: str, source_in: i64, source_out: i64 }
+    Compile { v: u32, state: Snapshot, profile: Profile }
+}
+
+priv fn unsigned(text: str) -> u64 fails { Refusal } {
+    let n = std.num.parse_u64(text) catch { _ => fail .InvalidRequest }
+    if "$n" != text { fail .InvalidRequest }
+    n
+}
+
+@derive(std.Json)
+priv struct Undo {
+    assets: Vec<Change<Asset>>
+    clips: Vec<Change<Clip>>
+    markers: Vec<Change<Marker>>
+    op: str
+}
+
+@derive(std.Json)
+priv struct WireMutation { diff: MutationDiff, inverse: Vec<Undo>, state: Snapshot }
+
+priv fn reply<T: std.Json>(move value: T) -> str {
+    std.json.encode(Success { ok: true, v: mayotray.abi.VERSION, value })
+}
+
+priv fn mutation_reply(move mutation: Mutation) -> str fails { Refusal } {
+    let inverse: Vec<Undo> = []
+    for edit in move mutation.inverse {
+        let .Restore { assets, clips, markers } = move edit else { fail .InvalidRestore }
+        inverse.push(Undo { assets, clips, markers, op: "restore" })
+    }
+    reply(WireMutation { diff: mutation.diff, inverse, state: mutation.state })
+}
+
+priv fn route(move request: Request) -> str fails { Refusal } {
+    match move request {
+        .Info { .. } => reply(mayotray.abi.Info {
+            kit: "mayotray.video", schema: SCHEMA, capabilities: [
+                "affectedRanges", "apply", "compile", "fork", "init", "mapTime", "sampleCurve", "transition", "validate"
+            ]
+        })
+        .Init { ctx, .. } => reply(Genesis { state: init(ctx)? })
+        .Validate { state, .. } => reply(Valid { tx: "${validate(state)?}" })
+        .Fork { state, .. } => reply(Genesis { state: fork(state)? })
+        .Apply { state, base_tx, ctx, edits, .. } =>
+            mutation_reply(apply(state, unsigned(base_tx)?, ctx, move edits)?)?
+        .Transition { state, base_tx, ctx, target, .. } =>
+            mutation_reply(transition(state, unsigned(base_tx)?, ctx, target)?)?
+        .MapTime { state, id, from, at, .. } => reply(map_time(state, id, from, at)?)
+        .SampleCurve { state, id, property, at, .. } => reply(sample_curve(state, id, property, at)?)
+        .AffectedRanges { state, digest, source_in, source_out, .. } =>
+            reply(affected_ranges(state, digest, source_in, source_out)?)
+        .Compile { state, profile, .. } => reply(compile(state, profile)?)
+    }
+}
+
+priv fn array_limit(key: str, _depth: u64) -> u64 {
+    match key {
+        "edits" => MAX_EDITS
+        "curves" => 4
+        "points" => MAX_POINTS
+        "assets" | "clips" | "markers" => MAX_ROWS * 2
+        _ => MAX_ROWS
+    }
+}
+
+priv fn handle(input: [u8]) -> str fails { Refusal, std.json.Bad } {
+    mayotray.abi.preflight(input, mayotray.abi.Limits {
+        depth: .Containers, max_string: 512, numbers: .Canonical { min: -MAX_TICK, max: MAX_TICK }, array_limit
+    }) catch {
+        mayotray.abi.FrameError.LimitExceeded { .. } => fail .LimitExceeded
+        _ => fail .InvalidRequest
+    }
+    if std.json.Cursor.new(input).field("v")?.as_u64()? != mayotray.abi.VERSION.to_u64() { fail .UnsupportedVersion }
+    route(std.json.decode_bytes<Request>(input)?)?
+}
+
+priv fn refusal(code: str, move details: Details = Details {}) -> str {
+    std.json.encode(Failure { code: code.clone(), details, ok: false, v: mayotray.abi.VERSION })
+}
+
+pub fn dispatch(input: [u8]) -> str {
+    let frame = handle(input) catch {
+        std.json.Bad { .. } | Refusal.InvalidRequest => refusal("InvalidRequest")
+        Refusal.InvalidContext => refusal("InvalidContext")
+        Refusal.UnsupportedVersion => refusal("UnsupportedVersion")
+        Refusal.EngineMismatch => refusal("EngineMismatch")
+        Refusal.Conflict { head_tx } => refusal("Conflict", head_tx: .Some("$head_tx"))
+        Refusal.LimitExceeded => refusal("LimitExceeded")
+        Refusal.InvalidRate => refusal("InvalidRate")
+        Refusal.InvalidSpan => refusal("InvalidSpan")
+        Refusal.InvalidGeometry => refusal("InvalidGeometry")
+        Refusal.InvalidCurve => refusal("InvalidCurve")
+        Refusal.InvalidMarker => refusal("InvalidMarker")
+        Refusal.DuplicateId => refusal("DuplicateId")
+        Refusal.UnknownId => refusal("UnknownId")
+        Refusal.Overlap => refusal("Overlap")
+        Refusal.InexactCut => refusal("InexactCut")
+        Refusal.Overflow => refusal("Overflow")
+        Refusal.InvalidRestore => refusal("InvalidRestore")
+    }
+    if frame.len() > mayotray.abi.FRAME_LIMIT { return refusal("LimitExceeded") }
+    frame
+}

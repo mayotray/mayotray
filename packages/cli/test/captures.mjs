@@ -27,6 +27,7 @@ import { emulate } from "./emulate.mjs";
 import { pipeline } from "./pipeline.mjs";
 import { slides } from "./slides.mjs";
 import { sql } from "./sql.mjs";
+import { video } from "./video.mjs";
 import { config } from "./config.mjs";
 import { csv } from "./csv.mjs";
 
@@ -123,7 +124,7 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
     captures++;
   }
   try {
-    const suite = { history, records, planning, measured, emulate, pipeline, policy, slides, sql, config, csv }[group];
+    const suite = { history, records, planning, measured, emulate, pipeline, policy, slides, sql, video, config, csv }[group];
     if (suite) await suite(run, save, check);
     if (group === "inputs") {
       check(["inspect", join(dir, "absent")], "", 1, { summary: "I/O ENOENT" });
@@ -486,4 +487,4 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
 }
 
 export const groups = ["inputs", "sheet", "walk", "ledger", "calendar", "workflow", "doc", "diagram", "graph", "proof",
-  "records", "planning", "history", "measured", "emulate", "pipeline", "policy", "slides", "sql", "config", "csv", "pdf"];
+  "records", "planning", "history", "measured", "emulate", "pipeline", "policy", "slides", "sql", "video", "config", "csv", "pdf"];

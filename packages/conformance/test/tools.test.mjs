@@ -20,6 +20,7 @@ const domains = {
   slides: { renderSlideSvg: "export", renderDeckSvg: "export" },
   sql: { query: "read", explain: "inspect" },
   table: { query: "read", queryView: "read" },
+  video: { compile: "read" },
   workflow: { checkSlas: "read" },
 };
 const modes = (mode, verbs) => Object.fromEntries(verbs.map(verb => [verb, mode]));
@@ -156,6 +157,27 @@ it("keeps SQL trace targets exclusive and cells tagged in edits and query result
     { kind: "blank", value: null }, { kind: "i64Decimal", value: 42 }]) {
     expect(preview(upsert(cell))).toBe(false);
     expect(query({ ...output, rows: [[cell]] })).toBe(false);
+  }
+});
+
+it("keeps video clocks exact and source references content-addressed", async () => {
+  const tools = parse(new URL("video/tools.json", packages));
+  const validator = (verb, key) => compile(tools.find(tool => tool.name === `mayotray.video.${verb}`)[key], verb);
+  const trace = validator("trace", "inputSchema");
+  const time = validator("trace", "outputSchema");
+  const [{ input, output }] = await fixtures.get("mayotray.video.trace")();
+  for (const at of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1]) expect(trace({ ...input, at })).toBe(false);
+  expect(time({ ...output, time: { num: 3, den: 2 } })).toBe(false);
+  expect(time({ ...output, time: { num: "3", den: "0" } })).toBe(false);
+  const impact = validator("impact", "inputSchema");
+  const [{ input: range }] = await fixtures.get("mayotray.video.impact")();
+  for (const digest of ["local.mov", "a".repeat(64), `sha256:${"A".repeat(64)}`]) {
+    expect(impact({ ...range, digest })).toBe(false);
+  }
+  const render = validator("compile", "inputSchema");
+  const [{ input: job }] = await fixtures.get("mayotray.video.compile")();
+  for (const fields of [{ fps: { num: 24, den: 0 } }, { sampleRate: 0 }, { rounding: "auto" }]) {
+    expect(render({ ...job, profile: { ...job.profile, ...fields } })).toBe(false);
   }
 });
 

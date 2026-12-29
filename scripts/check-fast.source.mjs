@@ -688,6 +688,18 @@ export function checkBlood(ws) {
         "Move the operation to the trusted host or use a pure, approved Blood utility.");
     }
     if (!manifest && !/_tests?\.blood$/.test(file)) {
+      if (dir === "mayotray_video" || dir === "mayotray_video_wasm") {
+        for (const match of code.matchAll(/\bf(?:32|64)\b/g)) {
+          report(match.index, "blood-video-time", `Video core uses floating-point type ${match[0]}`,
+            "Keep time in integer ticks and reduced rational units.");
+        }
+        for (const { text, start } of quoted) {
+          if (/\b(?:ffmpeg|ffprobe)\b|-filter_complex\b/i.test(text)) {
+            report(start, "blood-video-renderer", "Video core embeds renderer commands",
+              "Emit semantic segments and lower the plan in the host adapter.");
+          }
+        }
+      }
       for (const match of code.matchAll(bloodAmbient)) {
         if (peer && match[1] === "Stdio") continue;
         report(match.index, "blood-ambient", `Production Blood code reaches ambient service ${match[0]}`,

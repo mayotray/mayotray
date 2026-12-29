@@ -80,6 +80,7 @@ Each primitive owns one domain and runs without loading another domain engine.
 | [`mayotray.diagram`](blood/mayotray_diagram) | [`@mayotray/diagram`](packages/diagram) | Incremental scene editing, integer layout, orthogonal routes, SVG and a Mermaid subset. |
 | [`mayotray.doc`](blood/mayotray_doc) | [`@mayotray/doc`](packages/doc) | Structured documents, bound values, and publication checks. |
 | [`mayotray.slides`](blood/mayotray_slides) | [`@mayotray/slides`](packages/slides) | Spatial presentations, layout geometry, and bound slide elements. |
+| [`mayotray.video`](blood/mayotray_video) | [`@mayotray/video`](packages/video) | Source spans, multi-track timeline edits, animation curves and exact render plans. |
 | [`mayotray.config`](blood/mayotray_config) | [`@mayotray/config`](packages/config) | Layered settings, sealed guardrails, typed vocabularies and feature flags. |
 | [`mayotray.workflow`](blood/mayotray_workflow) | [`@mayotray/workflow`](packages/workflow) | State transitions, approval quorums, and service deadlines. |
 | [`mayotray.pipeline`](blood/mayotray_pipeline) | [`@mayotray/pipeline`](packages/pipeline) | DAG routing, step results, durable timers, retries, and dead letters. |

@@ -30,6 +30,7 @@ const catalog = {
   slides: ["mayotray_slides", "mayotray_slides_pptx"],
   sql: ["mayotray_sql"],
   table: ["csv", "table"],
+  video: ["video"],
   workflow: ["workflow"],
 };
 export const expectedPaths = Object.entries(catalog).flatMap(([pkg, stems]) =>
@@ -148,6 +149,9 @@ function stageAssets(manifest, destination) {
     }
     if (artifact.mayotray.artifactPath === "packages/table/dist/wasm/csv.wasm") {
       notices.set("NOTICE-table", "packages/table/NOTICE");
+    }
+    if (artifact.mayotray.package === "@mayotray/video") {
+      notices.set("NOTICE-video", "packages/video/NOTICE");
     }
   }
   for (const [name, path] of notices) copyFileSync(join(root, path), join(destination, name));

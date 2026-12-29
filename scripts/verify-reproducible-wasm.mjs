@@ -52,6 +52,7 @@ function build(directory) {
   runBuilder("diagram", output("diagram"));
   runBuilder("pdf", output("pdf"));
   runBuilder("sql", output("sql"));
+  runBuilder("video", output("video"));
   return [
     ...tiers.map(tier => `sheet/${tier}.wasm`),
     ...(values.quick ? [] : ["brain/mayotray_brain.wasm", "table/csv.wasm"]),
@@ -59,6 +60,7 @@ function build(directory) {
     "diagram/diagram.wasm",
     "pdf/mayotray_pdf.wasm",
     "sql/mayotray_sql.wasm",
+    "video/video.wasm",
   ];
 }
 

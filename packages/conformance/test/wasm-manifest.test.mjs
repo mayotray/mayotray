@@ -163,6 +163,7 @@ describe("mayotray Wasm artifact manifest", () => {
       "NOTICE-sheet": "blood/mayotray_sheet/NOTICE",
       "NOTICE-sheet-zone-data": "blood/mayotray_sheet/zone-data/NOTICE",
       "NOTICE-table": "packages/table/NOTICE",
+      "NOTICE-video": "packages/video/NOTICE",
     })) {
       expect(readFileSync(join(directory, "assets", asset))).toEqual(read(source));
     }
