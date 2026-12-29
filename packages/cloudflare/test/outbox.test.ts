@@ -2,7 +2,7 @@ import { canonical, HostError } from "@mayotray/host";
 import type { Proposal, Revision, StorageAdapter } from "@mayotray/host";
 import { loadLinkWasm } from "@mayotray/link/node";
 import { expect, it, vi } from "vitest";
-import { createWasmLinkPort, SqliteStorage } from "../src/index.js";
+import { createWasmLinkPort, SqliteSearchIndex, SqliteStorage, transaction } from "../src/index.js";
 import type { LinkDelivery, SqliteBackend } from "../src/index.js";
 import { drainOutbox, receiveFrozenDelivery, SqliteLinkOutbox } from "../src/outbox.js";
 import type { PlannedDelivery } from "../src/outbox.js";
@@ -98,6 +98,37 @@ function failSecond() {
 
 const stored = "SELECT (SELECT count(*) FROM mayotray_link_outbox) AS envelopes, (SELECT count(*) FROM mayotray_link_command) AS chunks";
 const nothing = { envelopes: 0, chunks: 0 };
+
+it("joins registration, acknowledgment and search rebuilds to the projecting commit", async () => {
+  const { db, backend } = nodeSqlite();
+  const proposal: Proposal = {
+    entry: { base: null, revision: { ...base, tx: "0" }, build: "test", tier: "test",
+      operation: "{}", context: "{}", diff: null, patch: [{ relation: "cell", key: "1", before: null, after: "1" }] },
+    receipt: { ...receipt, requestId: "create", tx: "0" },
+    checkpoint: { revision: { ...base, tx: "0" }, rows: [{ relation: "cell", key: "1", body: "1" }] },
+  };
+  const projection = { element: () => element, text: () => "Café du Nord" };
+  let abort = true;
+  const storage = new SqliteStorage(backend, {
+    project(doc, entry) {
+      const outbox = openOutbox(backend);
+      const [first] = outbox.stage(doc, entry.revision, { changes: [{ element }], freeze });
+      expect(outbox.acknowledge(doc, { ...receipt, requestId: first!.requestId })).toBe("acknowledged");
+      const search = new SqliteSearchIndex(backend, link, projection);
+      search.rebuildSearchIndex(doc, storage);
+      expect(search.search(doc, '"cafe du nord"')).toHaveLength(1);
+      if (abort) throw new Error("abort projection");
+    },
+  });
+  expect(() => transaction(backend, () => storage.commit("board", proposal))).toThrow("abort projection");
+  expect(storage.readHead("board")).toBeNull();
+  expect(db.prepare("SELECT name FROM sqlite_schema WHERE name LIKE 'mayotray_%'").all()).toEqual([]);
+  abort = false;
+  await expect(storage.commit("board", proposal)).resolves.toMatchObject({ kind: "committed" });
+  expect(new SqliteLinkOutbox(backend, link).pending("board").map(item => item.linkId)).toEqual(["second"]);
+  expect(new SqliteSearchIndex(backend, link, projection).search("board", "nor*")).toHaveLength(1);
+  db.close();
+});
 
 it("stages every delivery or none when freezing, validating or writing the second one fails", () => {
   const { db, backend } = nodeSqlite();

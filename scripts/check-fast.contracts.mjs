@@ -1,3 +1,7 @@
+import { spawnSync } from "node:child_process";
+import { existsSync, globSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
 import Ajv2020 from "ajv/dist/2020.js";
 import { parseAst } from "rolldown/parseAst";
 import { nodes, propertyName } from "./check-fast.source.mjs";
@@ -116,16 +120,20 @@ export function readPackages(ws) {
         doc.report([], "pkg-manifest", "Package metadata must be an object", "Use a JSON object for package metadata.");
         continue;
       }
+      const pkg = { ...doc, dir, path, file };
+      checkManifest(ws, pkg);
       const key = parent === "packages" ? `${sdk}${dir}` : doc.data.name;
-      if (!packages.has(key)) packages.set(key, { ...doc, dir, path, file });
+      if (!packages.has(key)) packages.set(key, pkg);
     }
   }
   return packages;
 }
 
-function checkExports(ws, pkg) {
+function checkManifest(ws, pkg) {
   const { data, report } = pkg;
-  if (!record(data.exports) || data.kind !== "cli" && !hasRuntime(data.exports["."])) {
+  if (data.license !== "MIT") report(["license"], "pkg-license", "Workspace package.json must declare MIT", 'Set license to "MIT".');
+  const publicPackage = pkg.path.startsWith("packages/") && data.private !== true;
+  if (publicPackage && (!record(data.exports) || data.kind !== "cli" && !hasRuntime(data.exports["."]))) {
     report(["exports"], "pkg-exports", "SDK is missing a JavaScript root export (.)",
       "Declare exports['.'] with a JavaScript target and its types target.");
   }
@@ -146,9 +154,9 @@ function checkExports(ws, pkg) {
             "Point the export at the runtime or declaration generated from an existing source file.");
         }
       }
-      if (runtime.test(entry) && !inheritedTypes) {
-        report(path, "pkg-export-types", `${path[1]} JavaScript target ${entry} has no declaration target`,
-          "Add a types condition pointing to its .d.ts (or .d.mts/.d.cts) before the JavaScript condition.");
+      if (!inheritedTypes && (runtime.test(entry) || entry.endsWith(".wasm") || path[1].endsWith(".wasm"))) {
+        report(path, "pkg-export-types", `${path[1]} target ${entry} has no declaration target`,
+          "Add a types condition pointing to its .d.ts (or .d.mts/.d.cts) before the runtime condition.");
       }
       return;
     }
@@ -181,11 +189,41 @@ function checkExports(ws, pkg) {
     }
   }
   for (const [key, entry] of Object.entries(data.exports)) {
+    if (!publicPackage && !key.endsWith(".wasm") && ![...exportLeaves(entry)].some(({ target }) =>
+      typeof target === "string" && target.endsWith(".wasm"))) continue;
     if (key !== "." && (!safePath(key) || key.split("*").length > 2)) {
       report(["exports", key], "pkg-exports", `Invalid export subpath ${JSON.stringify(key)}`,
         "Use . or a safe ./ subpath with at most one wildcard.");
     }
     checkTarget(entry, ["exports", key]);
+  }
+}
+
+function checkReleaseNotices(ws) {
+  const notices = globSync("packages/*/NOTICE*", { cwd: ws.root, withFileTypes: true }).filter(file => file.isFile());
+  if (!notices.length) return;
+  const directory = mkdtempSync(join(tmpdir(), "mayotray-release-notices-"));
+  try {
+    const stage = spawnSync(process.execPath, ["--input-type=module", "-e",
+      'import { stageAssets } from "./scripts/wasm-manifest.mjs"; stageAssets({ artifacts: [] }, process.argv[1]);',
+      directory], { cwd: ws.root, encoding: "utf8" });
+    if (stage.status !== 0) {
+      ws.report("scripts/wasm-manifest.mjs", 0, "wasm-release-notice", `Cannot stage notices: ${stage.error ?? stage.stderr}`,
+        "Keep release notice staging independent of generated Wasm.");
+      return;
+    }
+    for (const file of notices) {
+      const dir = basename(file.parentPath);
+      const source = `packages/${dir}/${file.name}`;
+      const asset = file.name.replace(/^NOTICE/, `NOTICE-${dir}`);
+      const staged = join(directory, asset);
+      if (!existsSync(staged) || !readFileSync(staged).equals(readFileSync(join(ws.root, source)))) {
+        ws.report(source, 0, "wasm-release-notice", `Missing or changed release asset ${asset}`,
+          "Stage the original notice alongside the release Wasm in scripts/wasm-manifest.mjs.");
+      }
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
   }
 }
 
@@ -351,6 +389,8 @@ function packedCiCommands(source) {
 
 export function checkContracts(ws, packages) {
   const root = jsonDoc(ws, "package.json");
+  if (root && record(root.data)) checkManifest(ws, { ...root, path: "." });
+  checkReleaseNotices(ws);
   for (const name of Object.keys(root?.data?.devDependencies ?? {})) {
     if (name.startsWith(sdk)) root.report(["devDependencies", name], "pkg-root-sdk-dependency",
       `Root devDependencies declares ${name}`, "Declare it in the workspace package that uses it.");
@@ -378,7 +418,6 @@ export function checkContracts(ws, packages) {
       report(["private"], "pkg-manifest", "private must be a boolean", "Set private to true or false, without quotes.");
     }
     if (data.name !== `${sdk}${dir}`) report(["name"], "pkg-name", `Expected package name ${sdk}${dir}`, `Set name to "${sdk}${dir}".`);
-    if (data.license !== "MIT") report(["license"], "pkg-license", "SDK package.json must declare MIT", 'Set license to "MIT".');
     const nonempty = value => typeof value === "string" && value.trim().length !== 0;
     if (!nonempty(data.repository) && !nonempty(data.repository?.url)) {
       report(["repository"], "pkg-public-contract", "Public package has no repository URL", "Declare repository with a URL.");
@@ -403,7 +442,6 @@ export function checkContracts(ws, packages) {
       report(["kind"], "pkg-kind", `Invalid or missing SDK kind ${JSON.stringify(data.kind)}`,
         "Set kind to primitive, composed, or cli.");
     }
-    checkExports(ws, pkg);
     for (const scope of ["dependencies", "optionalDependencies", "peerDependencies", "devDependencies", "bundledDependencies", "bundleDependencies"]) {
       const dependencies = data[scope];
       const entries = Array.isArray(dependencies) ? dependencies.map((name, index) => [String(index), name]) :

@@ -1,6 +1,7 @@
 export { disposeWasm } from "@mayotray/host";
 export { SqliteStorage } from "./sqlite.js";
 export type { SqliteCommitProjection } from "./sqlite.js";
+export { transaction } from "./schema.js";
 export type { SqliteBackend } from "./schema.js";
 export { createWorkerHost, facetDocuments, routeDocument, routedStorage } from "./facet.js";
 export type { DocumentObjects, FacetWorkerCode } from "./facet.js";

@@ -150,7 +150,7 @@ class Worker extends WorkerEntrypoint { trace() {} }`);
   it("rejects raw SDK Wasm compilation, but not the host ABI compiler or test fixtures", () => {
     const f = fixture();
     const host = "packages/host/src";
-    f.write("packages/host/package.json", { name: "@mayotray/host", private: true });
+    f.write("packages/host/package.json", { name: "@mayotray/host", private: true, license: "MIT" });
     f.write(source, "export const compile = (bytes: ArrayBuffer) => new WebAssembly\n  .Module(bytes);\n");
     for (const file of [`${host}/build.ts`, `${host}/wasm-abi.ts`, `${calc}/test/load.ts`, `${host}/not-abi.ts`]) {
       f.write(file, 'export const compile = (bytes: ArrayBuffer) => new globalThis.WebAssembly["Module"](bytes);\n');
@@ -162,7 +162,7 @@ class Worker extends WorkerEntrypoint { trace() {} }`);
   it("rejects void authorize methods and typed callbacks without examining callback arguments", () => {
     const f = fixture();
     const file = "packages/host/src/options.ts";
-    f.write("packages/host/package.json", { name: "@mayotray/host", private: true });
+    f.write("packages/host/package.json", { name: "@mayotray/host", private: true, license: "MIT" });
     f.write(file, `type Decision = boolean | Promise<void>;
 type Callback = (done: () => void) => Decision;
 export interface Unsafe { authorize?: Callback }
@@ -395,9 +395,9 @@ priv const filter: str = "-filter_complex"
 describe("workspace boundaries", () => {
   it("rejects mayotray dev dependencies in the root manifest", () => {
     const f = fixture();
-    f.write("package.json", { devDependencies: { vitest: "^5.0.0", "@mayotray/calc": "workspace:*" } });
+    f.write("package.json", { devDependencies: { vitest: "^5.0.0", "@mayotray/calc": "workspace:*" }, license: "MIT" });
     hasRule(f, "pkg-root-sdk-dependency", "package.json", 4);
-    f.write("package.json", { devDependencies: { vitest: "^5.0.0" } });
+    f.write("package.json", { devDependencies: { vitest: "^5.0.0" }, license: "MIT" });
     expect(f.check()).toEqual([]);
   });
 
@@ -410,7 +410,7 @@ describe("workspace boundaries", () => {
   ])("rejects an undeclared SDK reference in %s: %s", (dir, code) => {
     const f = fixture();
     const consumer = "packages/example-consumer";
-    f.write(`${consumer}/package.json`, { private: true, name: "@mayotray/example-consumer" });
+    f.write(`${consumer}/package.json`, { private: true, license: "MIT", name: "@mayotray/example-consumer" });
     f.write(`${consumer}/${dir}/probe.ts`, `// check nested references\n${code}\n`);
     hasRule(f, "js-undeclared-sdk-dependency", `${consumer}/${dir}/probe.ts`, 2);
   });
@@ -420,7 +420,7 @@ describe("workspace boundaries", () => {
       const f = fixture();
       const consumer = "packages/example-consumer";
       f.write(`${consumer}/package.json`, {
-        private: true, name: "@mayotray/example-consumer", [field]: { "@mayotray/calc": "workspace:*" },
+        private: true, license: "MIT", name: "@mayotray/example-consumer", [field]: { "@mayotray/calc": "workspace:*" },
       });
       f.write(`${consumer}/test/nested/probe.ts`, 'import "@mayotray/calc/node";\n');
       f.write(`${calc}/test/probe.ts`, 'import "@mayotray/calc";\n');
@@ -512,9 +512,9 @@ export const comment = "new URL('./wasm/calc.wasm', import.meta.url)";
     f.write(`${calc}/dist/index.js`, "process.exit(999);\n");
     f.write(`${cli}/src/main.ts`, "console.log(process.env);\n");
     f.write("examples/demo/src/cli.ts", "console.log('cloudflare');\n");
-    f.write("packages/cloudflare/package.json", { private: true, name: "@mayotray/cloudflare" });
+    f.write("packages/cloudflare/package.json", { private: true, license: "MIT", name: "@mayotray/cloudflare" });
     f.write("packages/cloudflare/src/index.ts", "export const cloud = process.env.cloud;\n");
-    f.write("packages/stress-tear/package.json", { private: true, name: "@mayotray/stress-tear" });
+    f.write("packages/stress-tear/package.json", { private: true, license: "MIT", name: "@mayotray/stress-tear" });
     f.write("packages/stress-tear/src/index.ts", "export const host = 'example-consumer/workerd';\n");
     expect(f.check()).toEqual([]);
     f.update(manifest, data => { data.exports["."] = exportsAt("node"); });
@@ -562,6 +562,49 @@ export const invalid: number = "@ts-nocheck";
 });
 
 describe("package and interface completeness", () => {
+  it.each(["package.json", "examples/demo/package.json", "packages/stress-tear/package.json"])(
+    "checks MIT and typed Wasm even in private %s", file => {
+      const f = fixture();
+      const key = "./wasm/codec.wasm";
+      const target = "./dist/wasm/codec.wasm";
+      f.write(file, { private: true, exports: { [key]: target } });
+      hasRule(f, "pkg-license", file);
+      hasRule(f, "pkg-export-types", file);
+      f.write(join(dirname(file), "wasm-module.d.ts"), "declare const mod: WebAssembly.Module;\nexport default mod;\n");
+      f.write(file, { private: true, license: "MIT", exports: { [key]: { types: "./wasm-module.d.ts", default: target } } });
+      expect(f.check()).toEqual([]);
+    },
+  );
+
+  it("requires declarations before every wildcard and conditional Wasm target", () => {
+    const f = fixture();
+    f.update(manifest, data => {
+      data.exports["./wasm/*.wasm"] = { browser: "./dist/wasm/*.wasm", types: "./dist/index.d.ts", default: "./dist/wasm/*.wasm" };
+      data.exports["./codec"] = { worker: { default: "./dist/codec.wasm" } };
+      data.exports["./hidden.wasm"] = null;
+    });
+    expect(f.check().filter(hit => hit.rule === "pkg-export-types").map(hit => hit.message.split(" ")[0]))
+      .toEqual(["./wasm/*.wasm", "./codec"]);
+  });
+
+  it("checks the release stager against new package notices without a Wasm build", () => {
+    const f = fixture();
+    const script = "scripts/wasm-manifest.mjs";
+    const source = `${calc}/NOTICE`;
+    f.write("package.json", readFileSync(join(workspaceRoot, "package.json"), "utf8"));
+    f.write(source, "Original terms\n");
+    f.write(`${calc}/NOTICE-data`, "Data terms\n");
+    f.write("packages/extra/NOTICE", "Other terms\n");
+    f.write(script, readFileSync(join(workspaceRoot, script), "utf8"));
+    expect(f.check()).toEqual([]);
+    f.write(script, `import { writeFileSync } from "node:fs";
+export function stageAssets(manifest, directory) {
+  writeFileSync(directory + "/NOTICE-calc", "Wrong terms");
+}`);
+    expect(f.check().filter(hit => hit.rule === "wasm-release-notice").map(hit => hit.path))
+      .toEqual([source, `${calc}/NOTICE-data`, "packages/extra/NOTICE"]);
+  });
+
   it.each([
     ["pkg-manifest", data => { data.private = "true"; }],
     ["pkg-name", data => { data.name = "@mayotray/wrong"; }],

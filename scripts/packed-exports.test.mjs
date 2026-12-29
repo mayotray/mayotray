@@ -11,7 +11,7 @@ describe("installed package exports", () => {
 
   beforeAll(() => {
     cwd = mkdtempSync(join(tmpdir(), "mayotray-packed-exports-"));
-    for (const pkg of ["host", "brain", "diagram", "sheet", "sql", "table", "video"]) {
+    for (const pkg of ["host", "brain", "cloudflare", "diagram", "link", "sheet", "sql", "table", "video"]) {
       execFileSync("pnpm", ["-C", join(root, "packages", pkg), "pack", "--pack-destination", cwd]);
     }
     const tarballs = readdirSync(cwd).filter(file => file.endsWith(".tgz")).map(file => `./${file}`);
@@ -44,12 +44,13 @@ describe("installed package exports", () => {
     const worker = join(cwd, "worker.mts");
     writeFileSync(worker, `
       import brain from "@mayotray/brain/wasm/mayotray_brain.wasm";
+      import xlsx from "@mayotray/cloudflare/wasm/sheet_xlsx.wasm";
       import diagram from "@mayotray/diagram/wasm/diagram.wasm";
       import calc from "@mayotray/sheet/wasm/tier0_calc.wasm";
       import sql from "@mayotray/sql/wasm/mayotray_sql.wasm";
       import csv from "@mayotray/table/wasm/csv.wasm";
       import video from "@mayotray/video/wasm/video.wasm";
-      export const modules: WebAssembly.Module[] = [brain, diagram, calc, sql, csv, video];
+      export const modules: WebAssembly.Module[] = [brain, xlsx, diagram, calc, sql, csv, video];
     `);
     const config = join(cwd, "tsconfig.json");
     writeFileSync(config, JSON.stringify({
@@ -57,6 +58,13 @@ describe("installed package exports", () => {
       files: ["worker.mts"],
     }));
     execFileSync("pnpm", ["exec", "tsc", "-p", config], { cwd: root });
+  });
+
+  it("ships the Sheet XLSX module with both original notices in the Worker package", () => {
+    for (const file of ["sheet_xlsx.wasm", "NOTICE", "NOTICE-tzdata"]) {
+      const packed = pkg => readFileSync(join(cwd, "node_modules/@mayotray", pkg, "dist/wasm", file));
+      expect(packed("cloudflare").equals(packed("sheet"))).toBe(true);
+    }
   });
 
   it("packs the Table CSV third-party notice", () => {

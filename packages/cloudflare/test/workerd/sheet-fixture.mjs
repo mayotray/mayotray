@@ -109,7 +109,7 @@ function facetStorage(supervisor, scope, seen = new Set()) {
       compact: (_, floor, checkpoint, digest, options) => call("compact", floor, checkpoint, digest, options),
       commit: (_, proposal) => call("commit", proposal),
     };
-  });
+  }, { supportsReceiptPruning: true });
 }
 
 export class AdapterSuiteRunner extends DurableObject {

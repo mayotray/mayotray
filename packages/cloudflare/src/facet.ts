@@ -54,19 +54,25 @@ export async function routeDocument<Input, Stub, Output>(
   return dispatch(objects.getByName(doc), doc);
 }
 
-export function routedStorage(resolve: (doc: Doc) => StorageAdapter | Promise<StorageAdapter>): StorageAdapter {
-  async function call<T>(doc: Doc, op: (storage: StorageAdapter) => Promise<T>): Promise<T> {
+export function routedStorage(
+  resolve: (doc: Doc) => StorageAdapter | Promise<StorageAdapter>,
+  capabilities: Pick<StorageAdapter, "supportsReceiptPruning"> = {},
+): StorageAdapter {
+  const supportsReceiptPruning = capabilities.supportsReceiptPruning === true;
+  async function call<T>(doc: Doc, op: (storage: StorageAdapter) => T | Promise<T>): Promise<T> {
     return structuredClone(await op(await resolve(doc)));
   }
   return {
     head: doc => call(doc, storage => storage.head(doc)),
+    headCommitDigest: doc => call(doc, storage => storage.headCommitDigest?.(doc) ?? null),
     receipt: (doc, id) => call(doc, storage => storage.receipt(doc, id)),
     load: (doc, at) => call(doc, storage => storage.load(doc, at)),
     range: (doc, after, through, includeCommit) => call(doc, storage => storage.range(doc, after, through, includeCommit)),
     floor: doc => call(doc, storage => storage.floor?.(doc) ?? Promise.resolve("0")),
-    supportsReceiptPruning: true,
+    supportsReceiptPruning,
     compact: (doc, floor, checkpoint, digest, options) => call(doc, storage => {
-      if (!storage.floor || !storage.compact || (options?.pruneReceiptsBeforeTx !== undefined && storage.supportsReceiptPruning !== true)) {
+      const prune = options?.pruneReceiptsBeforeTx !== undefined;
+      if (!storage.floor || !storage.compact || (prune && (!supportsReceiptPruning || storage.supportsReceiptPruning !== true))) {
         throw new HostError("CapabilityNotInstalled");
       }
       return storage.compact(doc, floor, checkpoint, digest, options);

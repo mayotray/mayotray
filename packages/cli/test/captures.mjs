@@ -317,6 +317,27 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
         "SUMMARY:Team", "END:VEVENT", "END:VCALENDAR"];
       check(["inspect", "-"], lines.join("\r\n"), 0, { summary: "calendar · ICS components", digest: hash(lines),
         counts: { events: 1, zones: 0, total: 1 }, items: [{ uid: "a", start: "20240310T083000Z", title: "Team", end: null, rule: null }] });
+      check(["inspect", save("snapshot.ics", state)], "", 1, { summary: "Expected VCALENDAR" });
+      const feed = lines.join("\n").replace("SUMMARY:Team", "DURATION:PT1H\nSUMMARY:Te\n am");
+      assert.equal(run(["inspect", "-", "--kind", "ics"], feed).items[0].title, "Team");
+      const imported = run(["audit", "-"], feed);
+      assert.equal(imported.items[0].durationMs, "3600000");
+      assert.deepEqual(imported.losses, []);
+      for (const bad of [
+        feed.replace("20240310", "20240230"), feed.replace("PT1H", "PT0S"),
+        feed.replace("UID:a", "UID:a\nUID:b"), feed.replace("UID:a", "UID:a\nRRULE:invalid"),
+        feed.replace("BEGIN:VEVENT", "BEGIN;X=1:VEVENT"), feed.replace("END:VEVENT", "END:VTODO"),
+        feed.replace("VERSION:2.0", "VERSION:2.0\nVERSION:2.0"), feed.replace("SUMMARY:Te", "SUMMARY:Te\u0001"),
+        [...lines.slice(0, -1), ...lines.slice(2)].join("\n"),
+      ]) assert.equal(run(["inspect", "-"], bad, 2).summary, "InvalidIcs");
+      check(["inspect", "-"], "BEGIN:VCALENDAR\nVERSION:2.0\nEND:VCALENDAR", 1, { summary: "Expected an iCalendar component" });
+      const mixed = feed.replace("END:VCALENDAR", "BEGIN:VEVENT\nUID:b\nDTSTART:bad\nEND:VEVENT\nEND:VCALENDAR");
+      for (const verb of ["inspect", "audit"]) {
+        assert.equal(run([verb, "-"], mixed, 2).summary, "InvalidIcs");
+        const partial = run([verb, "-", "--partial"], mixed);
+        assert.deepEqual(partial.items, imported.items);
+        assert.deepEqual(partial.losses.map(loss => [loss.code, loss.location]), [["InvalidDate", "/lines/12"]]);
+      }
     }
     if (group === "workflow") {
       const kit = createWorkflow({ wasm: load(workflowWasmUrl) });
