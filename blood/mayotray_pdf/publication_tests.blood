@@ -1,0 +1,152 @@
+namespace mayotray.pdf
+
+test "document publication preserves resolved inline parts, lists, callouts and table cells" {
+    let snapshot = mayotray.doc.init()
+    snapshot.doc_root = mayotray.doc.Root { kind: .Document, title: "Close",
+        theme: [mayotray.doc.Token { key: "period", value: "April" }] }
+    snapshot.doc_nodes = [mayotray.doc.Node { id: "intro", kind: .Section, title: "Summary", blocks: [
+        mayotray.doc.Block { id: "month", kind: .Heading, rows: [[.Token { token: "period" }]] },
+        mayotray.doc.Block { id: "net", kind: .Paragraph, rows: [[.Literal { text: "Net: " },
+            .Slot { slot: mayotray.doc.Binding { slot_key: "net", expected: .CurrencyMinor,
+                format: .Some("USD"), fallback: .Some(.I64Decimal { value: "-9223372036854775808" }) } }]] },
+        mayotray.doc.Block { id: "items", kind: .Bullets, rows: [
+            [.Literal { text: "A" }, .Literal { text: "1" }], [.Literal { text: "B" }]] },
+        mayotray.doc.Block { id: "note", kind: .Callout, rows: [[.Literal { text: "Pending" }]] },
+        mayotray.doc.Block { id: "status", kind: .Table, rows: [
+            [.Literal { text: "Month" }, .Literal { text: "Status" }],
+            [.Token { token: "period" }, .Literal { text: "Open" }]] }
+    ] }]
+    let before = snapshot.clone()
+    let blocks = doc_blocks(snapshot)?
+    assert snapshot == before && blocks.len() == 9
+    assert blocks[0] is .Text { text: "Close", .. } && blocks[1] is .Rule
+    assert blocks[2] is .Text { text: "Summary", .. } && blocks[3] is .Text { text: "April", .. }
+    assert blocks[4] is .Text { text: "Net: USD -92233720368547758.08", .. }
+    assert blocks[5] is .Text { text: "- A1", .. } && blocks[6] is .Text { text: "- B", .. }
+    assert blocks[7] is .Callout { text: "Pending" }
+    let .Table { headers, rows, .. } = blocks[8] else { fail Error.InvalidRequest }
+    assert headers == ["Month", "Status"] && rows == [["April", "Open"]]
+    snapshot.doc_slots = [mayotray.doc.Slot { slot_key: "net", source_doc: "ledger",
+        source_rev: mayotray.doc.Revision { engine: "mayotray.ledger/1", tx: "5",
+            digest: "abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd" },
+        value: .ErrorCode { value: "#N/A" } }]
+    assert (try doc_blocks(snapshot)) is .Err(.InvalidSnapshot)
+}
+
+test "doc deck breaks slides and refuses asset references, wide tables and invalid templates" {
+    let state = mayotray.doc.init()
+    state.doc_root.kind = .Deck
+    state.doc_nodes = [
+        mayotray.doc.Node { id: "a", kind: .Slide, title: "Intro", blocks: [] },
+        mayotray.doc.Node { id: "b", kind: .Slide, title: "End", blocks: [] }
+    ]
+    let blocks = doc_blocks(state)?
+    assert blocks.len() == 3 && blocks[1] is .PageBreak
+    state.doc_nodes[1].blocks = [
+        mayotray.doc.Block { id: "logo", kind: .AssetRef, rows: [[.Literal { text: "brand:logo" }]] }
+    ]
+    assert (try doc_blocks(state)) is .Err(.Unsupported)
+    state.doc_nodes[1].blocks = [
+        mayotray.doc.Block { id: "wide", kind: .Table, rows: [Vec.filled(11, .Literal { text: "x" })] }
+    ]
+    assert (try doc_blocks(state)) is .Err(.LimitExceeded)
+    state.doc_nodes[1].blocks[0].rows = []
+    assert (try doc_blocks(state)) is .Err(.InvalidSnapshot)
+}
+
+priv fn handout_element(id: str, move content: mayotray.slides.Content) -> mayotray.slides.Element {
+    mayotray.slides.Element { id: id.clone(), content, allow_overlap: true,
+        bounds: mayotray.slides.Bounds { x: 0, y: 0, width: 2540000, height: 635000 } }
+}
+
+test "handout reflows visible slides in order and formats native scalars without losing precision" {
+    let state = mayotray.slides.init()
+    state.deck.theme = [mayotray.slides.Token { key: "title", kind: .Size, value: "304800" }]
+    state.slots = [mayotray.slides.Slot { slot_key: "sales", source_doc: "ledger",
+        source_rev: mayotray.slides.Revision { engine: "mayotray.ledger/1", tx: "4",
+            digest: "abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd" },
+        value: .I64Decimal { value: "9007199254740993" } }]
+    state.slides = [
+        mayotray.slides.Slide { id: "a", notes: "Internal", elements: [
+            handout_element("title", .TextBox { text_align: .Center, runs: [
+                mayotray.slides.Run { text: "Cash ", size: "@title", bold: true },
+                mayotray.slides.Run { text: "flow", size: "304800", bold: true }
+            ] }),
+            handout_element("sales", .LinkSlot { slot_key: "sales" }),
+            handout_element("series", .ChartSpec { plot: .Bar, series: [
+                mayotray.slides.Series { name: "Sales", values: ["20", "42"] }
+            ] })
+        ] },
+        mayotray.slides.Slide { id: "draft", hidden: true, elements: [
+            handout_element("private", .TextBox { text_align: .Left, runs: [mayotray.slides.Run { text: "Draft" }] })
+        ] },
+        mayotray.slides.Slide { id: "b", elements: [
+            handout_element("table", .Table { rows: [
+                [.Text { value: "Month" }, .Text { value: "Amount" }],
+                [.Text { value: "June" }, .FloatBits { value: "3ff8000000000000" }],
+                [.Blank, .I64Decimal { value: "-9223372036854775808" }]] }),
+            handout_element("frame", .Shape { shape: .Rect, paint: mayotray.slides.Paint {} })
+        ] }
+    ]
+    let before = state.clone()
+    let blocks = slides_blocks(state)?
+    assert state == before && blocks.len() == 6
+    assert blocks[0] is .Text { text: "Cash flow", font: "Helvetica-Bold", size: 24, align: "center" }
+    assert blocks[1] is .Text { text: "9007199254740993", .. }
+    let .Bars { labels, values } = blocks[2] else { fail Error.InvalidRequest }
+    assert labels == ["Sales (1)", "Sales (2)"] && values == [20, 42]
+    assert blocks[3] is .PageBreak
+    let .Table { headers, rows, right } = blocks[4] else { fail Error.InvalidRequest }
+    assert headers == ["Month", "Amount"] && rows == [["June", "1.5"], ["", "-9223372036854775808"]]
+    assert right == [1] && blocks[5] is .Rect { width: 200, height: 50 }
+    state.slots[0].value = .ErrorCode { value: "#DIV/0!" }
+    assert (try slides_blocks(state)) is .Err(.InvalidSnapshot)
+    state.slots = []
+    assert (try slides_blocks(state)) is .Err(.InvalidSnapshot)
+}
+
+test "handout fails closed on errors, unresolved styles and unsupported graphics" {
+    let state = mayotray.slides.init()
+    state.slides = [mayotray.slides.Slide { id: "draft", elements: [
+        handout_element("e", .Table { rows: [[.ErrorCode { value: "#REF!" }]] })
+    ] }]
+    assert (try slides_blocks(state)) is .Err(.InvalidSnapshot)
+    state.slides[0].elements[0].content = .TextBox { text_align: .Left, runs: [
+        mayotray.slides.Run { text: "Missing", size: "@absent" }
+    ] }
+    assert (try slides_blocks(state)) is .Err(.InvalidSnapshot)
+    state.slides[0].elements[0].content = .TextBox { text_align: .Left, runs: [
+        mayotray.slides.Run { text: "Plain" }, mayotray.slides.Run { text: "Bold", bold: true }
+    ] }
+    assert (try slides_blocks(state)) is .Err(.Unsupported)
+    state.slides[0].elements[0].content = .Shape { paint: mayotray.slides.Paint {}, shape: .Ellipse }
+    assert (try slides_blocks(state)) is .Err(.Unsupported)
+    state.slides[0].elements[0].content = .ChartSpec { plot: .Bar,
+        series: [mayotray.slides.Series { name: "Sales", values: ["0.5"] }] }
+    assert (try slides_blocks(state)) is .Err(.Unsupported)
+    state.slides[0].elements[0].content = .ChartSpec { plot: .Bar,
+        series: [mayotray.slides.Series { name: "Sales", values: Vec.filled(21, "1") }] }
+    assert (try slides_blocks(state)) is .Err(.LimitExceeded)
+    state.slides[0].elements[0].content = .ChartSpec { plot: .Bar,
+        series: [mayotray.slides.Series { name: "Sales", values: ["1000000001"] }] }
+    assert (try slides_blocks(state)) is .Err(.LimitExceeded)
+    state.slides[0].elements[0].content = .Table { rows: [[.FloatBits { value: "7ff8000000000000" }]] }
+    assert (try slides_blocks(state)) is .Err(.Unsupported)
+}
+
+test "handout resolves placeholder geometry and refuses off-canvas or oversized rectangles" {
+    let state = mayotray.slides.init()
+    state.deck.masters = [mayotray.slides.Master { id: "master", name: "Standard" }]
+    state.deck.layouts = [mayotray.slides.Layout { id: "layout", master_id: "master", name: "Detail",
+        placeholders: [mayotray.slides.Placeholder { id: "box",
+            bounds: mayotray.slides.Bounds { x: 0, y: 0, width: 1270000, height: 254000 } }] }]
+    let element = handout_element("frame", .Shape { shape: .Rect, paint: mayotray.slides.Paint {} })
+    element.placeholder = "box"
+    state.slides = [mayotray.slides.Slide { id: "page", layout_id: "layout", elements: [element] }]
+    let blocks = slides_blocks(state)?
+    assert blocks[0] is .Rect { width: 100, height: 20 }
+    state.deck.layouts[0].placeholders[0].bounds.width = state.deck.width
+    assert (try slides_blocks(state)) is .Err(.LimitExceeded)
+    state.deck.layouts[0].placeholders[0].bounds.x = 1
+    assert (try slides_blocks(state)) is .Err(.InvalidSnapshot)
+}

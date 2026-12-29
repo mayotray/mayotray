@@ -1,0 +1,137 @@
+namespace mayotray.pdf
+
+priv fn slide_points(emu: i64) -> u64 fails { Error } {
+    let unit = mayotray.slides.EMU_PER_INCH / 72
+    if emu < unit { fail .Unsupported }
+    ((emu + unit / 2) / unit).to_u64()
+}
+
+priv fn slide_font(snapshot: mayotray.slides.Snapshot, run: mayotray.slides.Run) -> str fails { Error } {
+    if run.italic { fail .Unsupported }
+    match mayotray.slides.resolve(snapshot, run.font, .Font) {
+        "Arial" | "Helvetica" => if run.bold { "Helvetica-Bold" } else { "Helvetica" }
+        "Helvetica-Bold" => "Helvetica-Bold"
+        "Times-Roman" | "Times New Roman" if !run.bold => "Times-Roman"
+        "Courier" | "Courier New" if !run.bold => "Courier"
+        _ => fail .Unsupported
+    }
+}
+
+priv fn slide_text(snapshot: mayotray.slides.Snapshot, runs: Vec<mayotray.slides.Run>,
+    text_align: mayotray.slides.Align) -> Block fails { Error } {
+    let text = ""
+    let font = ""
+    let size: u64 = 0
+    for run in runs {
+        let face = slide_font(snapshot, run)?
+        let emu = std.num.parse_i64(mayotray.slides.resolve(snapshot, run.size, .Size)) catch { _ => fail .InvalidSnapshot }
+        let points = slide_points(emu)?
+        if points < 7 || points > 48 { fail .Unsupported }
+        if size != 0 && (size != points || face != font) { fail .Unsupported }
+        size = points
+        font = face
+        text.push(run.text)
+    }
+    if text.is_empty() { fail .Unsupported }
+    let align = match text_align { .Left => "left", .Center => "center", .Right => "right" }
+    .Text { text, font, size, align }
+}
+
+priv fn slide_value(value: mayotray.link.Scalar) -> str fails { Error } {
+    let text = mayotray.slides.scalar_text(value)
+    if value is .FloatBits { .. } && text.starts_with("0x") { fail .Unsupported }
+    text
+}
+
+priv fn slide_table(rows: Vec<Vec<mayotray.link.Scalar>>) -> Block fails { Error } {
+    if rows[0].len() > 10 { fail .LimitExceeded }
+    let table: Vec<Vec<str>> = []
+    for row in rows {
+        let cells: Vec<str> = []
+        for cell in row { cells.push(slide_value(cell)?) }
+        table.push(move cells)
+    }
+    let headers = table.remove(0) catch { _ => fail .InvalidSnapshot }
+    let right: Vec<u64> = []
+    for col in 0..headers.len() {
+        let numeric = false
+        for i in 1..rows.len() {
+            if rows[i][col] is .Blank { continue }
+            numeric = rows[i][col] is .I64Decimal { .. } | .FloatBits { .. }
+            if !numeric { break }
+        }
+        if numeric { right.push(col) }
+    }
+    .Table { headers, rows: table, right }
+}
+
+priv fn slide_bars(series: Vec<mayotray.slides.Series>, mut total: u64) -> Block fails { Error } {
+    let count = series[0].values.len()
+    let bars = count * series.len()
+    total += bars
+    if bars > 20 || total > 4096 { fail .LimitExceeded }
+    let labels: Vec<str> = []
+    let values: Vec<u64> = []
+    for i in 0..count {
+        for item in series {
+            let value = std.num.parse_u64(item.values[i]) catch { _ => fail .Unsupported }
+            if value > 1000000000 { fail .LimitExceeded }
+            if item.name.trim().is_empty() { fail .Unsupported }
+            labels.push(if count == 1 { item.name.clone() } else { "${item.name} (${i + 1})" })
+            values.push(value)
+        }
+    }
+    .Bars { labels, values }
+}
+
+priv fn slide_element(snapshot: mayotray.slides.Snapshot, slide: mayotray.slides.Slide,
+    element: mayotray.slides.Element, mut bars: u64) -> Block fails { Error } {
+    match element.content {
+        .TextBox { runs, text_align } => slide_text(snapshot, runs, text_align)?
+        .LinkSlot { slot_key } => {
+            let .Some(value) = mayotray.slides.slot_value(snapshot, slot_key) else { fail .InvalidSnapshot }
+            let text = slide_value(value)?
+            if text.is_empty() { fail .Unsupported }
+            .Text { text, size: 18 }
+        }
+        .Table { rows } => slide_table(rows)?
+        .ChartSpec { plot: .Bar, series } => slide_bars(series, mut bars)?
+        .Shape { shape: .Rect, .. } => {
+            let bounds = mayotray.slides.geometry(snapshot, slide, element)
+            let width = slide_points(bounds.width)?
+            let height = slide_points(bounds.height)?
+            if width > 768 || height > 342 { fail .LimitExceeded }
+            .Rect { width, height }
+        }
+        _ => fail .Unsupported
+    }
+}
+
+priv fn slides_blocks(snapshot: mayotray.slides.Snapshot) -> Vec<Block> fails { Error } {
+    mayotray.slides.publication(snapshot) catch {
+        mayotray.slides.Refusal.LimitExceeded => fail .LimitExceeded
+        _ => fail .InvalidSnapshot
+    }
+    for slot in snapshot.slots {
+        if slot.value is .ErrorCode { .. } { fail .InvalidSnapshot }
+    }
+    let findings = mayotray.slides.audit(snapshot) catch {
+        mayotray.slides.Refusal.LimitExceeded => fail .LimitExceeded
+        _ => fail .InvalidSnapshot
+    }
+    for finding in findings {
+        if !(finding.code is "overlap" | "text_overflow") { fail .InvalidSnapshot }
+    }
+    let blocks: Vec<Block> = []
+    let bars: u64 = 0
+    for slide in snapshot.slides {
+        if slide.hidden { continue }
+        if slide.elements.is_empty() { fail .Unsupported }
+        if !blocks.is_empty() { blocks.push(.PageBreak) }
+        for element in slide.elements {
+            blocks.push(slide_element(snapshot, slide, element, mut bars)?)
+        }
+    }
+    if blocks.is_empty() { fail .Unsupported }
+    blocks
+}

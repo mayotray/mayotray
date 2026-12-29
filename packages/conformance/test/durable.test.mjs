@@ -25,7 +25,7 @@ it("classifies every public Wasm SDK, with no missing or stale durable fixtures"
     const shipsWasm = existsSync(dist) && readdirSync(dist, { recursive: true }).some(file => file.endsWith(".wasm"));
     if (wasm.length === 0 && !shipsWasm) continue;
     const kit = manifest.name.slice(scope.length);
-    if (kit === "cloudflare" || kit === "link" || kit === "brain") exceptions.set(kit, wasm);
+    if (kit === "cloudflare" || kit === "link" || kit === "brain" || kit === "pdf") exceptions.set(kit, wasm);
     else discovered.push(kit);
   }
   expect(discovered.sort()).toEqual(Object.keys(durableFixtures).sort());
@@ -33,6 +33,7 @@ it("classifies every public Wasm SDK, with no missing or stale durable fixtures"
     ["brain", ["./wasm/*.wasm"]],
     ["cloudflare", ["./wasm/sheet_xlsx.wasm"]],
     ["link", ["./wasm/*.wasm"]],
+    ["pdf", ["./wasm/*.wasm"]],
   ]));
 });
 
@@ -163,6 +164,41 @@ it("classifies legacy Link as explicit registry orchestration rather than a docu
   expect(recorded.cursors[0]).toMatchObject({ linkId: spec.id, lastApplied: { sourceRev, targetTx: "2" } });
   expect(empty).toEqual({ schema: 1, links: [], cursors: [] });
   expect(state.cursors.every(cursor => cursor.lastApplied === null)).toBe(true);
+});
+
+it("renders byte-identical PDFs from live and detached verified snapshots without a new journal", async () => {
+  const sdk = await import("@mayotray/pdf");
+  const { createDurableDoc } = await import("@mayotray/doc");
+  expect(sdk.createDurablePdf).toBeUndefined();
+  const pdf = sdk.createPdf({ wasm: compileBuild(wasmBytes("pdf", "mayotray_pdf.wasm")) });
+  const wasm = compileBuild(wasmBytes("doc", "mayotray_doc.wasm"));
+  const storage = new MemoryStorage();
+  const open = storage => createDurableDoc({ wasm, store: {
+    storage, doc: "memo", actor: "editor", requireBuild: true, sampleContext: () => ctx,
+    authorize: () => true, brain: createBrain({ wasm: wasmBytes("brain", "mayotray_brain.wasm") }),
+  } });
+  const live = open(storage);
+  await live.create({ requestId: "open" });
+  const start = await live.pin();
+  await live.apply({ requestId: "write", baseTx: "0", edits: [{
+    op: "setTemplate", root: { kind: "document", title: "Status" },
+    nodes: [{ kind: "section", id: "review", title: "Q1", blocks: [
+      { kind: "paragraph", id: "status", rows: [[{ kind: "literal", text: "Reviewed" }]] },
+    ] }],
+  }] });
+  const end = await live.pin();
+  expect(end.tx).toBe("1");
+  const { state } = await live.snapshot();
+  const before = storage.exportBytes();
+  const detached = new MemoryStorage();
+  const empty = detached.exportBytes();
+  const replay = await open(detached).reexecute(await live.slice("0"), { start, end });
+  expect(replay.grade).toBe("re-execute");
+  const expected = pdf.render({ kind: "doc", snapshot: state });
+  expect(pdf.render({ kind: "doc", snapshot: replay.state })).toEqual(expected);
+  expect(pdf.inspect({ kind: "doc", snapshot: state })).toEqual({ pages: 1, bytes: expected.bytes.length });
+  expect(storage.exportBytes()).toEqual(before);
+  expect(detached.exportBytes()).toEqual(empty);
 });
 
 it("classifies Sheet's XLSX subpath as a stateless codec", async () => {

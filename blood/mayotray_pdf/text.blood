@@ -1,0 +1,96 @@
+namespace mayotray.pdf
+
+priv const FONTS: [str; 4] = ["Helvetica", "Helvetica-Bold", "Times-Roman", "Courier"]
+
+priv fn font_number(name: str) -> u64 fails { Error } {
+    for i in 0..4 { if FONTS[i] == name { return i + 1 } }
+    fail .Unsupported
+}
+
+priv fn win_ansi(c: u32) -> u8 fails { Error } {
+    if c == 10 || c >= 32 && c <= 126 || c >= 160 && c <= 255 { return c.to_u8() }
+    let high: [u32; 32] = [
+        8364, 0, 8218, 402, 8222, 8230, 8224, 8225, 710, 8240, 352, 8249, 338, 0, 381, 0,
+        0, 8216, 8217, 8220, 8221, 8226, 8211, 8212, 732, 8482, 353, 8250, 339, 0, 382, 376,
+    ]
+    if c > 255 {
+        for i in 0..32 { if high[i] == c { return (128 + i).to_u8() } }
+    }
+    fail .Unsupported
+}
+
+priv fn advance(font: u64, b: u8) -> u64 {
+    let i = b.to_u64() - 32
+    match font {
+        1 => HELVETICA[i].to_u64()
+        2 => HELVETICA_BOLD[i].to_u64()
+        3 => TIMES_ROMAN[i].to_u64()
+        _ => 600
+    }
+}
+
+priv struct Line { literal: str, width: u64 }
+
+priv fn line(bytes: [u8], font: u64, size: u64) -> Line fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let width: u64 = 0
+    for b in bytes {
+        width += size * advance(font, b)
+        if b >= 128 {
+            out.push_byte(92)
+            out.push_byte(48 + b / 64)
+            out.push_byte(48 + b / 8 % 8)
+            out.push_byte(48 + b % 8)
+        } else {
+            if b is 40 | 41 | 92 { out.push_byte(92) }
+            out.push_byte(b)
+        }
+    }
+    Line { width, literal: out.to_str() catch { _ => fail .Unsupported } }
+}
+
+priv fn wrap(text: str, font: u64, size: u64, width: u64) -> Vec<Line> fails { Error } {
+    if text.len() > 65536 { fail .LimitExceeded }
+    let bytes: Vec<u8> = []
+    for c in text.chars() { bytes.push(win_ansi(c)?) }
+    let lines: Vec<Line> = []
+    let start: u64 = 0
+    while start <= bytes.len() {
+        let stop = start
+        let space = start
+        let used: u64 = 0
+        while stop < bytes.len() && bytes[stop] != 10 {
+            if bytes[stop] == 32 { space = stop }
+            used += size * advance(font, bytes[stop])
+            if used > width * 1000 { break }
+            stop += 1
+        }
+        if stop < bytes.len() && bytes[stop] != 10 {
+            if stop == start { fail .LimitExceeded }
+            if space > start { stop = space }
+        }
+        lines.push(line(bytes.view_of()[start..stop], font, size)?)
+        start = stop
+        if start == bytes.len() || bytes[start] is 10 | 32 { start += 1 }
+    }
+    lines
+}
+
+priv fn single(text: str, font: u64, size: u64, width: u64) -> Line fails { Error } {
+    let lines = wrap(text, font, size, width)?
+    if lines.len() != 1 { fail .LimitExceeded }
+    lines.pop() catch { _ => fail .InvalidRequest }
+}
+
+priv fn draw_text(mut stream: str, text: Line, font: u64, size: u64,
+    x: u64, y: u64, width: u64, align: str, color: str) fails { Error } {
+    let remaining = width * 1000 - text.width
+    let start = x * 2000 + match align {
+        "left" => 0
+        "center" => remaining
+        "right" => remaining * 2
+        _ => fail .InvalidRequest
+    }
+    let digits = "${10000 + start % 2000 * 5}"
+    stream.push("q BT $color rg /F$font $size Tf ${start / 2000}.${digits[1..5]} $y Td (${text.literal}) Tj ET Q\n")
+}

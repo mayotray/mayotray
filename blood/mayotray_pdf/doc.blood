@@ -1,0 +1,55 @@
+namespace mayotray.pdf
+
+priv fn doc_line(row: Vec<mayotray.doc.Resolved>) -> str {
+    let text = ""
+    for part in row { text.push(part.text) }
+    text
+}
+
+priv fn doc_table(rows: Vec<Vec<mayotray.doc.Resolved>>) -> Block fails { Error } {
+    if rows[0].len() > 10 { fail .LimitExceeded }
+    let table: Vec<Vec<str>> = []
+    for row in rows {
+        let cells: Vec<str> = []
+        for cell in row { cells.push(cell.text.clone()) }
+        table.push(move cells)
+    }
+    let headers = table.remove(0) catch { _ => fail .InvalidSnapshot }
+    .Table { headers, rows: table }
+}
+
+priv fn doc_blocks(snapshot: mayotray.doc.Snapshot) -> Vec<Block> fails { Error } {
+    let ast = mayotray.doc.render_resolved_ast(snapshot) catch {
+        mayotray.doc.Refusal.LimitExceeded => fail .LimitExceeded
+        _ => fail .InvalidSnapshot
+    }
+    let blocks: Vec<Block> = []
+    if !ast.root.title.is_empty() {
+        blocks.push(.Text { text: ast.root.title.clone(), font: "Helvetica-Bold", size: 24 })
+        blocks.push(.Rule)
+    }
+    for i in 0..ast.nodes.len() {
+        let node = ast.nodes[i]
+        if node.kind is .Slide {
+            if i > 0 { blocks.push(.PageBreak) }
+            if node.title.is_empty() && node.blocks.is_empty() && (i > 0 || blocks.is_empty()) { fail .Unsupported }
+        }
+        if !node.title.is_empty() {
+            blocks.push(.Text { text: node.title.clone(), font: "Helvetica-Bold", size: 18 })
+        }
+        for block in node.blocks {
+            match block.kind {
+                .Heading => blocks.push(.Text { text: doc_line(block.rows[0]), font: "Helvetica-Bold", size: 14 })
+                .Paragraph => blocks.push(.Text { text: doc_line(block.rows[0]) })
+                .Bullets => {
+                    for row in block.rows { blocks.push(.Text { text: "- ${doc_line(row)}" }) }
+                }
+                .Callout => blocks.push(.Callout { text: doc_line(block.rows[0]) })
+                .Table => blocks.push(doc_table(block.rows)?)
+                .AssetRef => fail .Unsupported
+            }
+        }
+    }
+    if blocks.is_empty() { fail .Unsupported }
+    blocks
+}

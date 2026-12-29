@@ -26,6 +26,7 @@ const catalog = {
   ...Object.fromEntries(Object.entries(domains).map(([kit, extensions]) => [kit, { ...core, ...extensions }])),
   host: modes("inspect", ["log", "diff", "replay", "verify", "lineage"]),
   brain: modes("inspect", ["plan", "window", "verify", "checkRead", "verifyRetained"]),
+  pdf: { inspect: "inspect", render: "export" },
   link: {
     ...modes("inspect", ["plan", "checkCut"]),
     ...modes("read", ["linksFrom", "linksTo", "staleTargets"]),
@@ -93,6 +94,22 @@ function checkFixture(validate, value, label) {
   expect(JSON.parse(JSON.stringify(value)), `${label} is not JSON data`).toStrictEqual(value);
   expect(validate(value), `${label}: ${schemas.errorsText(validate.errors)}`).toBe(true);
 }
+
+it("constrains PDF layout dimensions, content and source tags", () => {
+  for (const tool of parse(new URL("pdf/tools.json", packages))) {
+    const validate = compile(tool.inputSchema, tool.name);
+    const accepts = block => validate({ document: { kind: "layout", blocks: [block] } });
+    expect(accepts({ kind: "text", text: "Page 1", size: 48 })).toBe(true);
+    for (const block of [
+      { kind: "text", text: "Page 1", size: 49 }, { kind: "text", text: "Page 1", font: "Unknown" },
+      { kind: "rule", text: "" }, { kind: "rect", width: 517, height: 1 },
+      { kind: "bars", labels: ["x"], values: [-1] }, { kind: "bars", labels: ["x"], values: [1.5] },
+      { kind: "table", headers: Array(11).fill("Column"), rows: [] },
+    ]) expect(accepts(block)).toBe(false);
+    expect(validate({ document: { kind: "layout", blocks: [], snapshot: {} } })).toBe(false);
+    expect(validate({ document: { kind: "doc", snapshot: { engine: "mayotray.sheet/1" } } })).toBe(false);
+  }
+});
 
 it("keeps policy references, tagged values and approval edits strict below the request envelope", () => {
   const tools = parse(new URL("policy/tools.json", packages));

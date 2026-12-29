@@ -1,0 +1,86 @@
+namespace mayotray.pdf
+
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "camelCase", deny_unknown_fields)
+priv enum Document {
+    Layout { blocks: Vec<Block>, header: str = "", footer: str = "" }
+    Doc { snapshot: mayotray.doc.Snapshot, header: str = "", footer: str = "" }
+    Slides { snapshot: mayotray.slides.Snapshot, header: str = "", footer: str = "" }
+    Sheet { @std.Json(raw) snapshot: str, header: str = "", footer: str = "" }
+    Ledger { snapshot: mayotray.ledger.Snapshot, header: str = "", footer: str = "" }
+}
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "camelCase", deny_unknown_fields)
+priv enum Request {
+    Info { v: u32 }
+    Inspect { v: u32, document: Document }
+    Render { v: u32, document: Document }
+}
+
+@derive(Copy, std.Json)
+priv struct Success<T> { ok: bool = true, v: u32 = 1, value: T }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Report {
+    bytes: u64
+    pages: u64
+    @std.Json(omit_empty) pdf_base64: Option<str> = .None
+}
+
+priv fn publish(move document: Document, inspect: bool) -> str fails { Error } {
+    let result = match move document {
+        .Layout { blocks, header, footer } => render(blocks, header, footer)?
+        .Doc { snapshot, header, footer } => render(doc_blocks(snapshot)?, header, footer, snapshot.doc_root.kind == .Deck)?
+        .Slides { snapshot, header, footer } => render(slides_blocks(snapshot)?, header, footer, true)?
+        .Sheet { snapshot, header, footer } => render(sheet_blocks(snapshot)?, header, footer)?
+        .Ledger { snapshot, header, footer } => render(ledger_blocks(snapshot)?, header, footer)?
+    }
+    let report = Report { bytes: result.bytes.len(), pages: result.pages }
+    if !inspect {
+        if std.enc.base64_encoded_len(report.bytes, .Standard) + 128 > mayotray.abi.FRAME_LIMIT { fail .LimitExceeded }
+        report.pdf_base64 = .Some(std.enc.base64_str(result.bytes, .Standard))
+    }
+    std.json.encode(Success { value: report })
+}
+
+priv fn array_limit(key: str, depth: u64) -> u64 {
+    if key == "blocks" && depth == 2 { return 4096 }
+    65536
+}
+
+priv fn route(input: [u8]) -> str fails { Error } {
+    mayotray.abi.preflight(input, mayotray.abi.Limits {
+        numbers: .Canonical { min: std.i64.MIN, max: std.i64.MAX },
+        max_fields: 32, decoded_keys: true, max_string: 65536, array_limit
+    }) catch {
+        mayotray.abi.FrameError.LimitExceeded { .. } => fail .LimitExceeded
+        _ => fail .InvalidRequest
+    }
+    let request = std.json.decode_bytes<Request>(input) catch { _ => fail .InvalidRequest }
+    match move request {
+        .Info { v: 1 } => std.json.encode(Success { value: mayotray.abi.Info {
+            kit: "mayotray.pdf", schema: 1, capabilities: ["inspect", "render"]
+        } })
+        .Inspect { v: 1, document } => publish(move document, true)?
+        .Render { v: 1, document } => publish(move document, false)?
+        _ => fail .UnsupportedVersion
+    }
+}
+
+pub fn dispatch(input: [u8]) -> str {
+    match try route(input) {
+        .Ok(frame) => frame
+        .Err(reason) => {
+            let code = match reason {
+                .InvalidRequest => "InvalidRequest"
+                .InvalidSnapshot => "InvalidSnapshot"
+                .Unsupported => "Unsupported"
+                .LimitExceeded => "LimitExceeded"
+                .UnsupportedVersion => "UnsupportedVersion"
+            }
+            "{\"code\":\"$code\",\"details\":{},\"ok\":false,\"v\":1}"
+        }
+    }
+}

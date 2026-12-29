@@ -15,6 +15,7 @@ import { loadDocxWasm } from "@mayotray/doc/docx/node";
 import { createGraph, graphWasmUrl } from "@mayotray/graph";
 import { createDurableLedger, createLedger, ledgerWasmUrl } from "@mayotray/ledger";
 import { createLink, linkWasmUrl } from "@mayotray/link";
+import { createPdf, pdfWasmUrl } from "@mayotray/pdf";
 import { createWorkflow, workflowWasmUrl } from "@mayotray/workflow";
 import { history } from "./history.mjs";
 import { records } from "./records.mjs";
@@ -82,7 +83,7 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
     return path;
   };
   let captures = 0;
-  function run(args, input, status = 0) {
+  function run(args, input, status = 0, after) {
     const file = args[0] === "preview" && args[1] !== "-" && args[1];
     const original = file && readFileSync(file);
     let first;
@@ -98,6 +99,7 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
       assert.equal(report.ok, status === 0);
       if (file) assert.deepEqual(readFileSync(file), original);
       if (first) assert.equal(stdout, first);
+      after?.();
       first = stdout;
     }
     captures++;
@@ -133,6 +135,40 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
       const large = save("large", {});
       truncateSync(large, 32 * 1024 * 1024 + 1);
       check(["inspect", large], "", 1, { summary: "Input exceeds 32 MiB" });
+    }
+    if (group === "pdf") {
+      const pdf = createPdf({ wasm: load(pdfWasmUrl) });
+      const document = { kind: "layout", blocks: [{ kind: "text", text: "Quarterly review" }] };
+      const file = save("report.json", document);
+      const out = join(dir, "report.pdf");
+      const result = pdf.render(document);
+      const counts = { pages: result.pages, bytes: result.bytes.length, total: 0 };
+      check(["inspect", "-"], document, 0, { summary: "pdf · inspect", digest: hash(document), counts });
+      const verify = bytes => () => {
+        assert.deepEqual(readFileSync(out), Buffer.from(bytes));
+        rmSync(out);
+      };
+      const report = run(["render", file, "--out", out], "", 0, verify(result.bytes));
+      assert.equal(report.digest, hash(document));
+      assert.deepEqual(report.counts, counts);
+      check(["render", file], "", 1, { summary: "Use render with --out NEW_FILE" });
+      check(["render", file, "--out", file], "", 1, { summary: "I/O EEXIST" });
+      assert.equal(readFileSync(file, "utf8"), canonical(document));
+      run(["render", "-", "--out", out], { ...document, blocks: [{ kind: "unknown" }] }, 2);
+      assert.throws(() => readFileSync(out), { code: "ENOENT" });
+      const host = await book("42", "=A1+1");
+      const { state } = await host.snapshot();
+      const sheetPdf = pdf.render({ kind: "sheet", snapshot: state });
+      const inspected = run(["inspect", "-", "--kind", "pdf"], state);
+      const pins = save("pins.json", { start: await host.pin("0"), end: await host.pin() });
+      const render = ["render", "-", "--at", "1", "--pins", pins, "--out", out];
+      const slice = await host.slice("0");
+      const historical = run(render, slice, 0, verify(sheetPdf.bytes));
+      assert.deepEqual(historical.counts, inspected.counts);
+      assert.equal(historical.digest, hash(state));
+      slice.tail[0].operation = "{}";
+      run(render, slice, 2);
+      assert.throws(() => readFileSync(out), { code: "ENOENT" });
     }
     if (group === "sheet") {
       const inputs = ["=1/0", "=A0", "=missing", '="x"+1', "=NA()", "=F1"];
@@ -416,4 +452,4 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
 }
 
 export const groups = ["inputs", "sheet", "walk", "ledger", "calendar", "workflow", "doc", "graph", "proof",
-  "records", "planning", "history", "measured", "emulate", "pipeline", "policy", "slides", "config", "csv"];
+  "records", "planning", "history", "measured", "emulate", "pipeline", "policy", "slides", "config", "csv", "pdf"];

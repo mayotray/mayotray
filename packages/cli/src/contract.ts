@@ -27,6 +27,7 @@ export function requireDomain(valid: unknown, message: string): asserts valid {
 }
 
 const verbs = {
+  render: "Write a PDF from a layout or native doc, slides, sheet or ledger snapshot --out NEW_FILE",
   inspect: "Summarize a snapshot, XLSX, PPTX, DOCX, CSV, n8n workflow, iCalendar or proof (CSV stdin: --kind csv|sheet.csv)",
   audit: "Check invariants and errors [--partial] [--time UTC]",
   trace: "Explain upstream inputs --target ID|JSON (Sheet: --cell A1)",
@@ -43,7 +44,7 @@ const flags = {
   kind: { type: "string" }, cell: { type: "string" }, target: { type: "string" }, set: { type: "string" },
   pins: { type: "string" }, at: { type: "string" }, depth: { type: "string" },
   time: { type: "string" }, query: { type: "string" }, doc: { type: "string" }, restore: { type: "boolean" },
-  limit: { type: "string" }, skip: { type: "string" }, delimiter: { type: "string" },
+  limit: { type: "string" }, skip: { type: "string" }, delimiter: { type: "string" }, out: { type: "string" },
 } as const;
 export const usage = "mayotray VERB FILE|- [--json] [--kind KIND] [--limit 1..256] [--skip N] [--at REV|CUT|TAG --pins FILE]";
 export const help = Object.entries(verbs).map(([verb, description]) => ({ verb, description }));
@@ -68,6 +69,7 @@ export function options(args: string[]) {
     seen.add(token.name);
   }
   const target = values.target ?? values.cell;
+  requireInput(verb === "render" ? values.out && values.out !== "-" : !seen.has("out"), "Use render with --out NEW_FILE");
   requireInput(!seen.has("cell") || (verb === "trace" && !seen.has("target")), "Use --cell only for Sheet trace");
   requireInput(["trace", "impact", "lineage"].includes(verb) ? target : target === undefined,
     "Use --target with trace, impact or lineage");
@@ -75,8 +77,8 @@ export function options(args: string[]) {
     "Use --set with preview or supported impact");
   requireInput(!seen.has("depth") || verb === "trace" || verb === "impact", "Use --depth with trace or impact");
   requireInput(!seen.has("restore") || verb === "replay", "Use --restore with replay");
-  requireInput(!seen.has("at") || values.at && ["inspect", "audit", "trace", "impact", "preview"].includes(verb),
-    "Use --at REV|CUT|TAG with a primitive verb");
+  requireInput(!seen.has("at") || values.at && ["inspect", "audit", "trace", "impact", "preview", "render"].includes(verb),
+    "Use --at REV|CUT|TAG with a primitive verb or render");
   requireInput(!seen.has("pins") || values.pins && values.pins !== "-" &&
     (values.at || ["verify", "replay", "diff", "log"].includes(verb)), "Expected --pins FILE with history");
   requireInput(!seen.has("doc") || values.doc && (values.at || verb === "diff"), "Use --doc ID with --at or diff");

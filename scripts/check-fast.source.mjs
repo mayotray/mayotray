@@ -419,6 +419,17 @@ export function checkScripts(ws, packages) {
   const checkDurableKits = durableKitCheck(ws);
   for (const pkg of packages.values()) {
     if (!pkg.path.startsWith("packages/")) continue;
+    if (pkg.data.kind === "composed" && Array.isArray(pkg.data.composes)) {
+      const manifest = `blood/mayotray_${pkg.dir}/package.blood`;
+      const production = /\bdeps\s*:\s*\[([\s\S]*?)\]/.exec((ws.read(manifest) ?? "").replace(/\/\/[^\n]*/g, ""))?.[1] ?? "";
+      const deps = new Set([...production.matchAll(/\bDep\s*\{\s*name\s*:\s*"([^"]+)"/g)].map(m => m[1]));
+      for (const id of pkg.data.composes) {
+        if (typeof id === "string" && !deps.has(id) && !pkg.data.dependencies?.[id.replace(/^mayotray\./, "@mayotray/")]) {
+          ws.report(pkg.file, 0, "sdk-composition", `Composed SDK does not depend on ${id}`,
+            `Declare the primitive in ${manifest} or as a runtime SDK dependency.`);
+        }
+      }
+    }
     const exemptions = new Set();
     const browserEntries = new Set();
     for (const [key, entry] of Object.entries(pkg.data.exports ?? {})) {
