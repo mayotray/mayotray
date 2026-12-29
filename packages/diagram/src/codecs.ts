@@ -4,7 +4,7 @@ import { snapshot } from "./protocol.js";
 import { renderSvg } from "./svg.js";
 import type { DiagramState } from "./types.js";
 
-export { fromMermaid } from "./mermaid.js";
+export { fromMermaid, type MermaidImportReport, type MermaidLoss } from "./mermaid.js";
 
 function checkRows(state: DiagramState): void {
   if (!snapshot(state)) throw new TypeError("Invalid diagram snapshot");

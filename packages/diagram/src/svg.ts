@@ -1,3 +1,4 @@
+import { labelWidth } from "./labels.js";
 import type { DiagramState, Point, Rect } from "./types.js";
 
 function escapeText(text: string): string {
@@ -7,7 +8,7 @@ function escapeText(text: string): string {
 
 function text(label: string, x: number, y: number, anchor = "middle"): string {
   return `<text x="${x}" y="${y}" text-anchor="${anchor}" dominant-baseline="central" ` +
-    `textLength="${label.length * 8}" lengthAdjust="spacingAndGlyphs" xml:space="preserve">${escapeText(label)}</text>`;
+    `textLength="${labelWidth(label)}" lengthAdjust="spacingAndGlyphs" xml:space="preserve">${escapeText(label)}</text>`;
 }
 
 function centered(label: string, box: Rect): string {

@@ -57,17 +57,22 @@ new context. `fork` maps a valid scene to transaction zero.
 - Starting from empty without explicit coordinates uses left-to-right layers.
   `relayout` requests fresh placement of the entire batch, overriding pins.
   Otherwise prior coordinates and unrelated routes remain fixed. Search uses
-  bounded local offsets, ports and detours; a refusal is not proof that no
-  drawing exists. `DiagramError` reports e.g. `Collision`, `NoSpace` or
-  `NoRoute` with `details.id`. Move the blocker or request `relayout` explicitly.
-- Coordinates use integer pixels within ±1,000,000. Single-line printable
-  ASCII labels use a fixed table (8 px per character, 14 px type), at most
-  64 characters. Node and group labels are required. Node boxes have 16 px
+  bounded local offsets, ports and detours. On `NoRoute` the engine retries
+  once from clean pending routes with extra lanes and a larger budget. Only
+  fresh layouts and explicit `relayout` may spread the boxes farther apart.
+  `DiagramError` reports e.g. `Collision`, `NoSpace` or `NoRoute` with
+  `details.id`. Move the blocker or request `relayout` explicitly.
+- Coordinates use integer pixels within ±1,000,000. Single-line labels take
+  up to **128 UTF-8 bytes**, not 128 characters. Widths are deterministic:
+  8 px per cell, typically one cell for Latin letters, two for wide characters
+  and emoji, zero for combining marks. No system font is measured. Node and
+  group labels are required; edge captions are optional. Node boxes have 16 px
   horizontal padding, a minimum width of 112 and height 56. The nominal
   208 px column gap leaves room for another node and two exits. Headers,
   captions, arrowheads and exit lanes reserve space. Interior right-angle
-  crossings are permitted, not shared runs. The router spends at most
-  12,000,000 candidate work units per batch. Limits: 128 nodes, 256 edges,
+  crossings are permitted, not shared runs. Search is bounded to 12,000,000
+  candidate work units plus 36,000,000 on retry. It does not minimize crossings
+  globally or prove that a refused graph is unroutable. Limits: 128 nodes, 256 edges,
   32 groups, 16 points per route, 512 edits and the 8 MiB ABI frame cap.
 
 ## Hosting and formats
@@ -82,8 +87,20 @@ are no additional recomputed dependents. The engine does not dereference
 entity IDs or maintain external cursors.
 
 Canonical JSON is the lossless, replayable snapshot. The [optional codecs](CODECS.md)
-emit deterministic SVG or a bounded Mermaid flowchart subset. Import the latter
-by applying `edits` to an empty state; geometry and history are not exchanged.
+emit deterministic SVG or canonical `flowchart LR` Mermaid. Import also accepts
+`graph`, other directions, common shapes, comments and optional edge labels.
+Use the report form to review ignored presentation before applying edits:
+
+```ts
+const { edits: imported, losses } = fromMermaid(`graph TD
+  A([Début]) --> B{Ready?}
+  B -->|Yes| C[Publish]
+  style C fill:green`, { report: true });
+const candidate = diagram.preview({ state: empty, baseTx: empty.tx, ctx, edits: imported });
+```
+
+Apply imported edits to an empty state. Geometry and history are not exchanged.
+`fromMermaid(text)` still returns the edit array directly.
 `@mayotray/diagram/tools.json` describes inspect, audit, trace, impact and
 preview. The offline CLI also supports log, diff, replay, verify and lineage.
 

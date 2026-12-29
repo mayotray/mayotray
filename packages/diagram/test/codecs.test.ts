@@ -116,21 +116,107 @@ n_b e_a@--> n__45`);
   ]);
 });
 
+it("imports both flowchart headers, normalizes direction and reports ignored presentation in source order", () => {
+  for (const keyword of ["graph", "flowchart"]) {
+    for (const direction of ["LR", "TD", "TB", "BT", "RL"]) {
+      const source = `${keyword} ${direction}\nA[Draft] --> B`;
+      const { edits, losses } = fromMermaid(source, { report: true });
+      expect(edits).toEqual(fromMermaid(source));
+      expect(edits).toMatchObject([
+        { node: { nodeId: "A", label: "Draft" } }, { node: { nodeId: "B", label: "B" } },
+        { edge: { from: "A", to: "B", label: "" } },
+      ]);
+      expect(losses).toEqual(direction === "LR" ? [] : [{ code: "NormalizedDirection", line: 1, detail: direction }]);
+    }
+  }
+  const text = `---
+config:
+  layout: ignored
+---
+%%{init: {}}%%
+%% a comment
+graph LR; %% default direction
+classDef accent fill:#369;
+subgraph phase["Résumé"]
+  A([Début])-->B(Ready):::accent
+  B -- next --> C{OK?}
+end
+C -->|yes| D
+C -->|"no"| E[Revise]; %% ordinary comment
+D((Done))
+class A accent;
+style A fill:red
+linkStyle 0 stroke:blue;`;
+  const { edits, losses } = fromMermaid(text.replaceAll("\n", "\r\n"), { report: true });
+  expect(edits).toMatchObject([
+    ...["Début", "Ready", "OK?", "Done", "Revise"].map(label => ({ op: "addNode", node: { label } })),
+    ...["", "next", "yes", "no"].map(label => ({ op: "connect", edge: { label } })),
+    { op: "group", group: { groupId: "phase", label: "Résumé", nodeIds: ["A", "B", "C"] } },
+  ]);
+  expect(losses.map(({ code, line, detail }) => [code, line, detail])).toEqual([
+    ["IgnoredFrontmatter", 1, "YAML"], ["IgnoredDirective", 5, "%%{...}%%"], ["IgnoredStyle", 8, "classDef"],
+    ["FlattenedShape", 10, "([])"], ["FlattenedShape", 10, "()"], ["IgnoredStyle", 10, ":::"],
+    ["FlattenedShape", 11, "{}"], ["FlattenedShape", 15, "(())"], ["IgnoredStyle", 16, "class"],
+    ["IgnoredStyle", 17, "style"], ["IgnoredStyle", 18, "linkStyle"],
+  ]);
+  expect(fromMermaid(toMermaid(scene), { report: true }).losses).toEqual([]);
+});
+
+it("keeps implicit, named and parallel arrows distinct even when names appear later", () => {
+  const { edits, losses } = fromMermaid(`flowchart TD
+  a --> b --> a
+  a e1@-->|again| b
+  b["Later"]
+  b@{ shape: diam}
+  b --> b`, { report: true });
+  expect(edits).toMatchObject([
+    { node: { nodeId: "a" } }, { node: { nodeId: "b", label: "Later" } },
+    { edge: { edgeId: "e1", from: "a", to: "b", label: "again" } },
+    { edge: { edgeId: "e2", from: "a", to: "b", label: "" } },
+    { edge: { edgeId: "e3", from: "b", to: "a", label: "" } },
+    { edge: { edgeId: "e4", from: "b", to: "b", label: "" } },
+  ]);
+  expect(losses.at(-1)).toEqual({ code: "FlattenedShape", line: 5, detail: "diam" });
+});
+
+it("bounds UTF-8 bytes, lines and decoded labels independently", () => {
+  for (const label of ["é", "x".repeat(128), "|".repeat(128), "測".repeat(42) + "é", "🙂".repeat(32)]) {
+    const node = { nodeId: "a", label, entityId: null };
+    const text = toMermaid({ ...empty, nodes: [{ ...node, box: scene.nodes[0]!.box }] });
+    expect(fromMermaid(text)).toEqual([{ op: "addNode", node }]);
+  }
+  for (const label of ["x".repeat(129), "測".repeat(43), "🙂".repeat(33), "\ud800", "\u0000", "\u0085", "\u2028", "\ufffe"]) {
+    expect(() => fromMermaid(`graph TD\nA["${label}"]`)).toThrow(SyntaxError);
+    expect(() => toSvg({ ...empty, nodes: [{ ...scene.nodes[0]!, label }] })).toThrow(TypeError);
+  }
+  const lines = "flowchart TD\n" + "%%\n".repeat(4095);
+  expect(fromMermaid(lines)).toEqual([]);
+  expect(() => fromMermaid(lines + "A")).toThrow(RangeError);
+  const bytes = "graph LR\n%% " + "é".repeat(262138);
+  expect(fromMermaid(bytes)).toEqual([]);
+  expect(() => fromMermaid(bytes + "a")).toThrow(RangeError);
+});
+
 it("rejects unsupported syntax, ambiguous identity and malformed references without partial edits", () => {
   const header = 'flowchart LR\nn_a["A"]\n';
   for (const suffix of [
-    'n_a["B"]', 'n_b[""]', 'n_b["#10;"]', 'n_b["#65;"]', 'n_b["<br>"]', 'n_b["é"]', 'n__65["A"]',
-    `n_b["${"x".repeat(65)}"]`, `n_${"x".repeat(65)}["A"]`, 'n_b["B"]; click n_a "url"',
-    "n_a --> n_a", "n_a e_a@--> n_b", "n_a e_a@--> n_a\nn_a e_a@--> n_a", "end",
+    'n_a["B"]', 'n_b[""]', 'n_b["#10;"]', 'n_b["#65;"]', 'n_b["<br>"]', 'n__65["A"]',
+    `n_b["${"x".repeat(129)}"]`, `n_${"x".repeat(65)}["A"]`, 'n_b["B"]; click n_a "url"',
+    "n_a -->", "n_a e_a@--> n_b", "n_a e_a@--> n_a\nn_a e_a@--> n_a", "end",
     'subgraph g_b ["B"]\nend', 'subgraph g_b ["B"]\nn_b["B"]',
     'subgraph g_b ["B"]\nsubgraph g_c ["C"]\nn_c["C"]\nend\nend',
+    "subgraph jobs\nB\nend\njobs --> B", "jobs --> B\nsubgraph jobs\nC\nend",
     'subgraph g_b ["B"]\nn_a["A"]\nend', "%% entity n_b x", "%% entity n_a x\n%% entity n_a y",
-    "%%{init: {}}%%", "style n_a fill:red", 'click n_a "url"', "%% unknown",
+    "%%{init: {}}", 'click n_a "url"', "a[Alias clash]", "b([Broken]", "b{Broken)", "b -->|empty", "b -->|| c",
   ]) {
     expect(() => fromMermaid(header + suffix), suffix).toThrow(SyntaxError);
   }
-  expect(() => fromMermaid("flowchart TD")).toThrow(SyntaxError);
-  expect(() => fromMermaid(header + "\n".repeat(1024))).toThrow(RangeError);
+  expect(fromMermaid(header + "n_a --> n_a")).toMatchObject([{ node: { nodeId: "a" } }, { edge: { from: "a", to: "a" } }]);
+  expect(fromMermaid("flowchart TD")).toEqual([]);
+  for (const text of ["flowchart XX", "---\ntitle: unfinished\ngraph LR", "erDiagram", "%% only comments"]) {
+    expect(() => fromMermaid(text)).toThrow(SyntaxError);
+  }
+  expect(() => fromMermaid(header + "\n".repeat(4096))).toThrow(RangeError);
   expect(() => fromMermaid(header + " ".repeat(512 * 1024))).toThrow(RangeError);
 });
 

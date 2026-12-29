@@ -32,11 +32,12 @@ priv fn layers(state: Snapshot) -> Vec<u64> fails { Refusal } {
     rank
 }
 
-priv fn layered_boxes(mut state: Snapshot) fails { Refusal } {
+priv fn layered_boxes(mut state: Snapshot, retry: bool) fails { Refusal } {
     let rank = layers(state)?
     let count = state.nodes.len()
+    let pitch = if retry { ROW_PITCH * 2 } else { ROW_PITCH }
     let widths: Vec<i64> = Vec.filled(count, 0)
-    let gaps: Vec<i64> = Vec.filled(count, COLUMN_GAP)
+    let gaps: Vec<i64> = Vec.filled(count, if retry { COLUMN_GAP * 2 } else { COLUMN_GAP })
     let owners: Vec<u64> = Vec.filled(count, state.groups.len())
     for i in 0..count {
         let box = node_box(state.nodes[i].label, Point { x: 0, y: 0 })
@@ -45,14 +46,14 @@ priv fn layered_boxes(mut state: Snapshot) fails { Refusal } {
     }
     for edge in state.edges {
         let layer = rank[require_node(state, edge.from)?]
-        gaps[layer] = std.num.max(gaps[layer], edge.label.len().to_i64() * 8 + 200)
+        gaps[layer] = std.num.max(gaps[layer], label_width(edge.label) + 200)
     }
     for g in 0..state.groups.len() {
         let group = state.groups[g]
         for id in group.node_ids {
             let i = require_node(state, id)?
             owners[i] = g
-            widths[rank[i]] = std.num.max(widths[rank[i]], group.label.len().to_i64() * 8 + 32)
+            widths[rank[i]] = std.num.max(widths[rank[i]], label_width(group.label) + 32)
         }
     }
     let left: i64 = 48
@@ -62,7 +63,7 @@ priv fn layered_boxes(mut state: Snapshot) fails { Refusal } {
         for i in 0..count {
             if rank[i] == col {
                 state.nodes[i].box.x = left + (widths[col] - state.nodes[i].box.width) / 2
-                heights[col] += ROW_PITCH
+                heights[col] += pitch
             }
         }
         tallest = std.num.max(tallest, heights[col])
@@ -77,7 +78,7 @@ priv fn layered_boxes(mut state: Snapshot) fails { Refusal } {
         for i in 0..count {
             if owners[i] != g { continue }
             let col = rank[i]
-            rows[col] += ROW_PITCH
+            rows[col] += pitch
             height = std.num.max(height, rows[col])
             first = std.num.min(first, col)
             last = std.num.max(last, col)
@@ -92,7 +93,7 @@ priv fn layered_boxes(mut state: Snapshot) fails { Refusal } {
             for i in 0..count {
                 if owners[i] == g && rank[i] == col {
                     state.nodes[i].box.y = y
-                    y += ROW_PITCH
+                    y += pitch
                 }
             }
             floors[col] = top + height + 32
@@ -120,7 +121,7 @@ priv fn anchor(state: Snapshot, hints: Vec<Hint>, id: str, width: i64) -> Point 
     for edge in state.edges {
         if edge.to == id && source.is_none() { source = placed_box(state, edge.from) }
         if edge.from == id && target.is_none() { target = placed_box(state, edge.to) }
-        if edge.to == id && !edge.label.is_empty() { before = std.num.max(before, edge.label.len().to_i64() * 8 + 48) }
+        if edge.to == id && !edge.label.is_empty() { before = std.num.max(before, label_width(edge.label) + 48) }
     }
     if source is .Some(a) && target is .Some(b) {
         let x = if mid_x(a) < mid_x(b) { (right(a) + b.x - width) / 2 } else { (right(b) + a.x - width) / 2 }
@@ -194,19 +195,28 @@ priv fn check_pins(state: Snapshot) fails { Refusal } {
 }
 
 priv fn layout(mut state: Snapshot, full: bool, hints: Vec<Hint>) fails { Refusal } {
-    if full {
-        layered_boxes(mut state)?
-        for edge in mut state.edges {
-            edge.points.clear()
-            edge.label_box = .None
-        }
-    } else {
+    if !full {
         check_pins(state)?
         for i in 0..state.nodes.len() {
             if state.nodes[i].box.width == 0 { state.nodes[i].box = place_local(state, hints, state.nodes[i])? }
         }
     }
-    for i in 0..state.groups.len() { state.groups[i].box = group_box(state, state.groups[i])? }
-    route_edges(mut state)?
+    let pending: Vec<u64> = []
+    for i in 0..state.edges.len() {
+        if full || state.edges[i].points.is_empty() { pending.push(i) }
+    }
+    for retry in [false, true] {
+        if full { layered_boxes(mut state, retry)? }
+        for i in 0..state.groups.len() { state.groups[i].box = group_box(state, state.groups[i])? }
+        for i in pending {
+            state.edges[i].points.clear()
+            state.edges[i].label_box = .None
+        }
+        route_edges(mut state, pending, retry) catch {
+            Refusal.NoRoute { .. } if !retry => continue
+            e => fail e
+        }
+        break
+    }
     validate_geometry(state)?
 }
