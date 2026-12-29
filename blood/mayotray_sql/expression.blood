@@ -80,7 +80,8 @@ priv fn emit(mut p: Parser, move node: Expr) -> u64 fails { Refusal } {
     for id in node.args {
         node.depth = std.num.max(node.depth, p.nodes[id].depth + 1)
     }
-    if node.depth > 32 || p.nodes.len() >= 512 { fail .LimitExceeded }
+    bound("expressionDepth", node.depth, 32)?
+    bound("expressionNodes", p.nodes.len() + 1, 512)?
     let id = p.nodes.len()
     node.level = p.level
     p.nodes.push(move node)
@@ -101,7 +102,7 @@ priv fn priority(op: str) -> u64 {
 }
 
 priv fn expression(mut p: Parser, min: u64 = 1, depth: u64 = 0) -> u64 fails { Refusal } {
-    if depth >= 32 || p.expressions >= 32 { fail .LimitExceeded }
+    bound("expressionDepth", std.num.max(depth, p.expressions) + 1, 32)?
     p.expressions += 1
     let left = primary(mut p, depth + 1)?
     while priority(peek(p)) >= min {

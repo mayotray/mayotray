@@ -132,7 +132,8 @@ priv fn view_order(state: Snapshot) -> Vec<graph.NodeId> fails { Refusal } {
             } else if store_find(state.sql_tables, name, table_name).is_none() { fail .InvalidQuery }
         }
     }
-    let g = graph.CsrDiGraph.from_edges(state.sql_views.len(), edges) catch { _ => fail .LimitExceeded }
+    bound("viewDependencies", edges.len(), STORE_VIEWS * (STORE_TABLES + STORE_VIEWS))?
+    let g = graph.CsrDiGraph.from_edges(state.sql_views.len(), edges) catch { _ => fail .InvalidRequest }
     g.toposort() catch { _ => fail .DependencyCycle }
 }
 
@@ -225,13 +226,38 @@ pub fn fork(state: Snapshot) -> Snapshot fails { Refusal } {
     next
 }
 
+priv fn check_view_rows(state: Snapshot, saved: MaterializedView) fails { Refusal } {
+    if execute(state, saved.sql)?.rows != saved.rows { fail .InvalidRequest }
+}
+
+priv fn check_views_read(state: Snapshot, program: Program) fails { Refusal } {
+    let read: Set<str> = []
+    for name in describe_plan(state, program).dependencies { let _ = read.insert(name.clone()) }
+    let order = view_order(state)?
+    for step in 0..order.len() {
+        let saved = state.sql_views[order[order.len() - step - 1].index()]
+        if !read.contains(saved.name) { continue }
+        for name in saved.dependencies { let _ = read.insert(name.clone()) }
+    }
+    for id in order {
+        let saved = state.sql_views[id.index()]
+        if read.contains(saved.name) { check_view_rows(state, saved)? }
+    }
+}
+
 priv fn read_program(state: Snapshot, sql: str, params: Vec<Cell>, diagnostics: bool) -> Program fails { Refusal } {
     let _ = check_snapshot(state, false)?
     parse(sql, params, diagnostics)?
 }
 
+priv fn query_program(state: Snapshot, sql: str, params: Vec<Cell>, diagnostics: bool) -> Program fails { Refusal } {
+    let program = read_program(state, sql, params, diagnostics)?
+    check_views_read(state, program)?
+    program
+}
+
 pub fn query(state: Snapshot, sql: str, params: Vec<Cell> = []) -> QueryResult fails { Refusal } {
-    run_program(state, read_program(state, sql, params, false)?, false)?
+    run_program(state, query_program(state, sql, params, false)?, false)?
 }
 
 priv fn explain_program(state: Snapshot, move program: Program) -> Plan fails { Refusal } {
@@ -353,8 +379,9 @@ priv fn finish_store(before: Snapshot, move next: Snapshot, restored: bool) -> M
                 next.sql_views[i].columns = result.columns
                 next.sql_views[i].rows = result.rows
             }
-        } else if !restored && next.sql_views[i].columns.is_empty() && old is .Some(j) {
-            next.sql_views[i] = before.sql_views[j].clone()
+        } else if !restored {
+            if next.sql_views[i].columns.is_empty() && old is .Some(j) { next.sql_views[i] = before.sql_views[j].clone() }
+            check_view_rows(next, next.sql_views[i])?
         }
         count_view(mut storage, next.sql_views[i])?
     }
@@ -367,7 +394,7 @@ priv fn finish_store(before: Snapshot, move next: Snapshot, restored: bool) -> M
 
 priv fn next_revision(state: Snapshot, base_tx: u64) -> str fails { Refusal } {
     if check_snapshot(state, false)? != base_tx { fail .Conflict { head_tx: state.tx.clone() } }
-    if base_tx == std.u64.MAX { fail .LimitExceeded }
+    if base_tx == std.u64.MAX { fail .Bound { reason: "txBits", observed: 65, limit: 64 } }
     "${base_tx + 1}"
 }
 

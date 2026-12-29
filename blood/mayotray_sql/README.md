@@ -19,12 +19,12 @@ let result = mayotray.sql.query(loaded.state, "SELECT sum(qty) AS units FROM ord
 ```
 
 `query` and `explain` accept an optional vector of `Cell` values for `?`
-parameters. `explain` binds without evaluating the proposed query. Call
-`validate` before using a newly imported snapshot: it recomputes materializations
-and compares their values with the stored rows. Ordinary reads and writes check
-the snapshot structure, saved definitions, dependencies, columns and cell
-encodings without replaying stored queries. `apply` computes net table and row
-deltas, then refreshes affected views once in dependency order. `transition`
+parameters. `explain` binds without evaluating the proposed query. Every call
+checks the snapshot structure, saved definitions, dependencies, columns and cell
+encodings. `query` also recomputes the views it reads and refuses stored rows
+that differ. `apply` computes net table and row deltas, refreshes affected views
+once in dependency order, and recomputes the remaining views to check their
+stored rows. `validate` recomputes every view. `transition`
 verifies the restore target and creates a forward revision; `fork` starts a
 new history. Link cursors and commit proofs remain host-owned.
 

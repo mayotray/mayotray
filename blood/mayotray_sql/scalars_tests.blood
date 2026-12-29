@@ -64,12 +64,12 @@ test "substring uses code points and clips signed positions without arithmetic o
 test "scalar strings refuse amplification and charge input work and output bytes" {
     let full = std.text.repeat("x", CELL_TEXT_LIMIT)
     assert scalar_test("length", [scalar_text(full)])? == integer_cell(CELL_TEXT_LIMIT.to_i64())
-    assert (try scalar_test("concat", [scalar_text(full), scalar_text("x")])) is .Err(.LimitExceeded)
-    assert (try scalar_test("replace", [scalar_text(full), scalar_text("x"), scalar_text(full)])) is .Err(.LimitExceeded)
+    assert (try scalar_test("concat", [scalar_text(full), scalar_text("x")])) is .Err(.Bound { reason: "cellTextBytes", observed: 65537, limit: 65536 })
+    assert (try scalar_test("replace", [scalar_text(full), scalar_text("x"), scalar_text(full)])) is .Err(.Bound { reason: "cellTextBytes", observed: 4294967296, limit: 65536 })
     let malformed: Cell = .I64Decimal { value: "${full}x" }
     assert (try scalar_test("replace", [malformed, scalar_text("x"), scalar_text("xx")])) is .Err(.InvalidRequest)
     let fmt = std.text.repeat("%F", 6554)
-    assert (try scalar_test("strftime", [scalar_text(fmt), integer_cell(20250101)])) is .Err(.LimitExceeded)
+    assert (try scalar_test("strftime", [scalar_text(fmt), integer_cell(20250101)])) is .Err(.Bound { reason: "cellTextBytes", observed: 65540, limit: 65536 })
     let work = Budget { work: 3 }
     assert (try scalar("length", [scalar_text(full)], mut work)) is .Err(.Bound { reason: "work", .. })
     let memory = Budget { bytes: 56 }

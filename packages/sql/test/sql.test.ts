@@ -1,4 +1,4 @@
-import { EngineError, canonical } from "@mayotray/host";
+import { EngineError, canonical, loadEngine } from "@mayotray/host";
 import { createLink } from "@mayotray/link";
 import type { Scalar } from "@mayotray/link";
 import { loadLinkWasm } from "@mayotray/link/node";
@@ -91,4 +91,56 @@ it("rejects malformed requests and refuses cycles and conflicts atomically", () 
     { op: "saveView", name: "loop", sql: "SELECT * FROM loop" },
   )).toThrow(expect.objectContaining({ code: "DependencyCycle" }));
   expect(canonical(state)).toBe(before);
+});
+
+it("refuses forged view rows at the raw ABI instead of returning or saving them", () => {
+  const engine = loadEngine(loadSqlWasm());
+  const { state } = apply(empty,
+    { op: "putTable", table: items },
+    { op: "saveView", name: "listed", sql: "SELECT units FROM items" },
+    { op: "saveView", name: "relisted", sql: "SELECT units FROM listed" },
+  );
+  const refused = { ok: false, v: 1, code: "InvalidRequest", details: {} };
+  const edits = [{ op: "putTable", table: { ...items, name: "other" } }];
+  for (const [i, name] of ["listed", "relisted"].entries()) {
+    const forged = structuredClone(state);
+    Object.assign(forged.sql_views[i]!.rows[0]![0]!, int("999999"));
+    expect(engine.run({ v: 1, op: "query", state: forged, sql: `SELECT * FROM ${name}` })).toEqual(refused);
+    expect(engine.run({ v: 1, op: "query", state: forged, sql: "SELECT * FROM relisted" })).toEqual(refused);
+    expect(engine.run({ v: 1, op: "apply", state: forged, baseTx: "1", ctx, edits })).toEqual(refused);
+    expect(engine.run({ v: 1, op: "transition", state, baseTx: "1", ctx, target: forged })).toEqual(refused);
+  }
+  expect(engine.run({ v: 1, op: "query", state, sql: "SELECT * FROM relisted" })).toMatchObject({
+    ok: true, value: { rows: [[int("2")], [int("7")]] },
+  });
+});
+
+it("reports which limit was exceeded, with an observed value above it", () => {
+  const text = (value: string) => ({ kind: "text", value } as const);
+  const { state } = apply(empty, { op: "putTable", table: {
+    name: "notes", columns: [{ name: "s", type: "text" }], rows: [{ id: "a", values: [text("a".repeat(100))] }],
+  } });
+  const full = text("x".repeat(65536));
+  const grow = (s: string) => `REPLACE(${s}, 'a', 'aaaaaaaaaa')`;
+  const cases = [
+    [`SELECT ${grow(grow(grow("s")))} FROM notes`, [], "cellTextBytes", 100000, 65536],
+    ["SELECT CONCAT(?, 'x')", [full], "cellTextBytes", 65537, 65536],
+    ["SELECT ? || 'xy'", [full], "cellTextBytes", 65538, 65536],
+    ["SELECT STRFTIME(?, DATE '2025-01-01')", [text("%F".repeat(6554))], "cellTextBytes", 65540, 65536],
+    [`${"SELECT * FROM (".repeat(6)}SELECT 1${")".repeat(6)}`, [], "subqueryDepth", 5, 4],
+    [`SELECT ${"(".repeat(64)}1`, [], "expressionDepth", 33, 32],
+    [`SELECT ${"1+".repeat(64)}1`, [], "expressionDepth", 33, 32],
+    [`SELECT ${Array(180).fill("1+1").join()}`, [], "expressionNodes", 513, 512],
+    ["SELECT 1", Array(513).fill(int("1")), "parameters", 513, 512],
+    ["SELECT ?", [text("x".repeat(65537))], "stringBytes", 65537, 65536],
+  ] as const;
+  for (const [sql, params, reason, observed, limit] of cases) {
+    expect(() => client.query({ state, sql, params })).toThrow(expect.objectContaining({
+      code: "LimitExceeded", details: { reason, observed, limit },
+    }));
+  }
+  const last = { ...empty, tx: "18446744073709551615" };
+  expect(() => apply(last)).toThrow(expect.objectContaining({
+    code: "LimitExceeded", details: { reason: "txBits", observed: 65, limit: 64 },
+  }));
 });

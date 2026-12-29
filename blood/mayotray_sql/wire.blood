@@ -84,7 +84,7 @@ priv fn route(move request: Request) -> str fails { Refusal } {
             reply(transition(state, store_tx(base_tx)?, target)?)
         }
         .Query { state, sql, params, .. } => {
-            let program = read_program(state, sql, params ?? [], true)?
+            let program = query_program(state, sql, params ?? [], true)?
             let result = run_program(state, move program, false) catch {
                 Refusal.InvalidQuery => return diagnostic("InvalidQuery", "bindingOrEvaluation", sql.len(), 16384)
                 _ => ?
@@ -121,12 +121,62 @@ priv fn frame_kind(_key: str, _depth: u64, kind: std.json.Kind) -> Option<mayotr
     .None
 }
 
+priv const FRAME_STRING: u64 = 65536
+
+priv fn check_frame(input: [u8]) fails { Refusal, std.json.Bad } {
+    bound("frameBytes", input.len(), mayotray.abi.FRAME_LIMIT)?
+    let parser = std.json.Pull.with_surrogates(input, .Reject)
+    let nodes: u64 = 0
+    let scratch = std.bytes.Bytes.new()
+    check_frame_value(mut parser, mut nodes, mut scratch, 0, "")?
+}
+
+priv fn check_frame_value(
+    mut p: std.json.Pull, mut nodes: u64, mut scratch: std.bytes.Bytes, depth: u64, key: str
+) fails { Refusal, std.json.Bad } {
+    bound("frameNodes", nodes + 1, mayotray.abi.MAX_NODES)?
+    bound("frameDepth", depth, mayotray.abi.MAX_DEPTH)?
+    nodes += 1
+    match p.peek_kind()? {
+        .Object => {
+            p.enter_object()?
+            while p.next_field_key()? is .Some(raw) {
+                let name = std.json.key_str(raw)?
+                check_frame_value(mut p, mut nodes, mut scratch, depth + 1, name)?
+            }
+        }
+        .Array => {
+            let limit = array_limit(key, depth)
+            if limit == 0 { fail .InvalidRequest }
+            let count: u64 = 0
+            p.enter_array()?
+            while p.next_elem_kind()?.is_some() {
+                check_frame_value(mut p, mut nodes, mut scratch, depth + 1, "")?
+                count += 1
+            }
+            match key {
+                "sql_tables" => bound("tables", count, STORE_TABLES)?
+                "sql_views" => bound("views", count, STORE_VIEWS)?
+                "params" => bound("parameters", count, 512)?
+                "rows" => bound("rows", count, STORE_ROWS)?
+                "" => bound("viewColumns", count, limit)?
+                _ => bound(key, count, limit)?
+            }
+        }
+        .Str => bound("stringBytes", p.read_str_bytes(mut scratch)?.len(), FRAME_STRING)?
+        _ => { let _ = p.read_raw()? }
+    }
+}
+
 priv fn handle(input: [u8]) -> str fails { Refusal, std.json.Bad } {
     mayotray.abi.preflight(input, mayotray.abi.Limits {
-        max_fields: 8, max_string: 65536, object_frame: false,
+        max_fields: 8, max_string: FRAME_STRING, object_frame: false,
         array_limit, check_kind: .Some(frame_kind)
     }) catch {
-        mayotray.abi.FrameError.LimitExceeded { .. } => fail .LimitExceeded
+        mayotray.abi.FrameError.LimitExceeded { .. } => {
+            check_frame(input)?
+            fail .InvalidRequest
+        }
         _ => fail .InvalidRequest
     }
     if std.json.Cursor.new(input).field("v")?.as_u64()? != mayotray.abi.VERSION.to_u64() { fail .UnsupportedVersion }
@@ -142,7 +192,6 @@ pub fn dispatch(input: [u8]) -> str {
         Refusal.InvalidContext => refusal("InvalidContext")
         Refusal.EngineMismatch => refusal("EngineMismatch")
         Refusal.Conflict { head_tx } => refusal("Conflict", Details { head_tx: .Some(head_tx) })
-        Refusal.LimitExceeded => diagnostic("LimitExceeded", "frameComplexity", input.len(), mayotray.abi.FRAME_LIMIT)
         Refusal.Bound { reason, observed, limit } => diagnostic("LimitExceeded", reason, observed, limit)
         Refusal.Overflow => refusal("Overflow")
         Refusal.DependencyCycle => refusal("DependencyCycle")
