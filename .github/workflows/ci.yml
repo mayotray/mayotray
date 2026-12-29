@@ -25,7 +25,7 @@ jobs:
       - name: Install Blood and linker
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld poppler-utils qpdf
+          sudo apt-get install -y clang lld poppler-utils qpdf ffmpeg
           sh scripts/install-blood.sh
       - run: blood pkg fetch
       - run: blood check && blood lint && blood test
@@ -54,7 +54,7 @@ jobs:
           ' "$RUNNER_TEMP/tests.json"
       - name: Require all contract-conformance checks
         run: |
-          for suite in blood-wasm.test.mjs boundary-codecs.test.mjs brain-history.test.ts durable.test.mjs link-seams.test.ts sdk.test.mjs tools.test.mjs wasm-manifest.test.mjs; do
+          for suite in blood-wasm.test.mjs boundary-codecs.test.mjs brain-history.test.ts durable.test.mjs link-seams.test.ts sdk.test.mjs tools.test.mjs video-link.test.mjs wasm-manifest.test.mjs; do
             jq -e --arg file "/packages/conformance/test/$suite" \
               'any(.testResults[]; (.name | endswith($file)) and .status == "passed" and (.assertionResults | length > 0))' \
               "$RUNNER_TEMP/tests.json"
@@ -118,7 +118,7 @@ jobs:
         run: MAYOTRAY_BUN="$RUNNER_TEMP/runtimes/node_modules/@oven/bun-linux-x64/bin/bun" pnpm --filter @mayotray/pipeline test:packed
       - name: Verify packed emulate on Node, Bun and in a browser bundle
         run: MAYOTRAY_BUN="$RUNNER_TEMP/runtimes/node_modules/@oven/bun-linux-x64/bin/bun" pnpm --filter @mayotray/emulate test:packed
-      - name: Verify packed CLI, inventory, ledger, search and SQL
+      - name: Verify packed CLI, inventory, ledger, search, SQL and video
         env:
           MAYOTRAY_BUN: ${{ runner.temp }}/runtimes/node_modules/@oven/bun-linux-x64/bin/bun
           MAYOTRAY_WORKERD: ${{ runner.temp }}/runtimes/node_modules/@cloudflare/workerd-linux-64/bin/workerd
@@ -128,6 +128,7 @@ jobs:
           pnpm --filter @mayotray/ledger --fail-if-no-match test:packed
           pnpm --filter @mayotray/search --fail-if-no-match test:packed
           pnpm --filter @mayotray/sql --fail-if-no-match test:packed
+          pnpm --filter @mayotray/video --fail-if-no-match test:packed
       - name: Run all four packed Sheet tiers on Node, Bun and workerd
         run: |
           fixtures="$PWD/packages/sheet/test/m5/fixtures"

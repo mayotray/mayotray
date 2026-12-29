@@ -328,6 +328,21 @@ describe("Blood policies", () => {
     hasRule(f, "blood-ambient", file, 2);
   });
 
+  it.each(["video", "video_wasm"])("keeps %s time exact and renderer commands outside Blood", name => {
+    const f = fixture();
+    const dir = `blood/mayotray_${name}`;
+    f.write(`${dir}/package.blood`, blood(`mayotray.${name}`));
+    const file = `${dir}/plan.blood`;
+    f.write(file, `// ffmpeg and f64 belong outside the core
+pub fn ticks(seconds: f64) {}
+priv const command: str = r#"ffmpeg"#
+priv const filter: str = "-filter_complex"
+`);
+    expect(f.check().filter(item => item.path === file).map(({ rule, line }) => [rule, line])).toEqual([
+      ["blood-video-time", 2], ["blood-video-renderer", 3], ["blood-video-renderer", 4],
+    ]);
+  });
+
   it.each(["#", "##", "#######"])("scans real calls after a raw string delimited with %s", hashes => {
     const f = fixture();
     const file = `${core}/raw.blood`;

@@ -1,0 +1,25 @@
+namespace mayotray.video_peer
+
+priv fn serve() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let chunk = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut chunk)? != 0 {
+        for byte in chunk.view_of() {
+            if byte == '\n' {
+                let reply = mayotray.video.dispatch(line.view_of())
+                reply.push("\n")
+                std.sys.Stdio.write_out(reply)?
+                line.clear()
+            } else {
+                if line.len() >= mayotray.abi.FRAME_LIMIT { return 1 }
+                line.push_byte(byte)
+            }
+        }
+        chunk.clear()
+    }
+    if line.is_empty() { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    serve() catch { err => { std.sys.Stdio.eprintln("mayotray.video_peer: $err"); 1 } }
+}

@@ -1,0 +1,40 @@
+namespace mayotray.video
+
+@derive(Copy, Eq, std.Json)
+pub struct Sample { pub value: i64 }
+
+priv fn interpolate(a: Keyframe, b: Keyframe, at: i64) -> i64 fails { Refusal } {
+    let t = rational.Rational.from_ratio(at - a.at, b.at - a.at) catch { _ => fail .InvalidCurve }
+    let one = rational.Rational.one()
+    let remaining = one.sub(t)
+    let weight = match a.interpolation {
+        .Step => rational.Rational.zero()
+        .Linear => t.clone()
+        .EaseIn => t.mul(t)
+        .EaseOut => one.sub(remaining.mul(remaining))
+        .EaseInOut => {
+            if (at - a.at) * 2 <= b.at - a.at { t.mul(t).mul_i64(2) }
+            else { one.sub(remaining.mul(remaining).mul_i64(2)) }
+        }
+    }
+    let result = weight.mul_i64(b.value - a.value).add_i64(a.value).round()
+    let (num, _) = result.to_ratio_i64() catch { _ => fail .Overflow }
+    num
+}
+
+pub fn sample_curve(state: Snapshot, id: str, property: Property, at: i64) -> Sample fails { Refusal } {
+    let _ = validate(state)?
+    let clip = state.clips[require_clip(state, id)?]
+    if at < 0 || at > duration(clip)? { fail .InvalidCurve }
+    let time = at + clip.offset
+    for curve in clip.curves {
+        if curve.property != property { continue }
+        let points = curve.points
+        if time <= points[0].at { return Sample { value: points[0].value } }
+        for i in 1..points.len() {
+            if time < points[i].at { return Sample { value: interpolate(points[i - 1], points[i], time)? } }
+        }
+        return Sample { value: points[points.len() - 1].value }
+    }
+    fail .InvalidCurve
+}

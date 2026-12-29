@@ -9,8 +9,11 @@ import { loadGraphWasm } from "@mayotray/graph/node";
 import { compileBuild, MemoryStorage } from "@mayotray/host";
 import { createDurableTable } from "@mayotray/table";
 import { loadTableWasm } from "@mayotray/table/node";
+import { createVideo, VideoError } from "@mayotray/video";
+import { loadVideoWasm } from "@mayotray/video/node";
 import { createWorkflow, selectWorkflow, WorkflowError, workflowRef } from "@mayotray/workflow";
 import { loadWorkflowWasm } from "@mayotray/workflow/node";
+import { durableFixtures } from "./durable-fixtures.mjs";
 
 const ctx = { clockMs: "0", seed: "1", timeZone: "UTC", tzVersion: "2026e" };
 const apply = (sdk, state, edits, context = ctx) => sdk.apply({ state, baseTx: state.tx, ctx: context, edits });
@@ -205,6 +208,11 @@ const diagram = cached(() => {
   return { sdk, state, rows };
 });
 const graph = cached(graphSetup);
+const video = cached(() => {
+  const sdk = createVideo({ wasm: loadVideoWasm() });
+  const { state } = apply(sdk, sdk.init({ ctx }).state, durableFixtures.video.edits());
+  return { sdk, state };
+});
 const doc = cached(docSetup);
 const workflow = cached(workflowSetup);
 
@@ -284,6 +292,52 @@ export const fixtures = {
       const rows = result?.path.nodes.map((nodeId, i) => ({ nodeId, viaEdgeId: result.path.edges[i - 1] ?? null })) ?? [];
       return { input, output: { ...page(state.tx, rows, input), cost: result?.cost ?? null } };
     });
+  },
+  "mayotray.video.inspect": async () => {
+    const { sdk, state } = await video();
+    const input = request(state, { limit: 3 });
+    const { tx } = sdk.validate({ state });
+    const counts = { assets: state.assets.length, clips: state.clips.length, markers: state.markers.length };
+    const rows = [
+      ...state.assets.map(asset => ({ kind: "asset", asset })),
+      ...state.clips.map(clip => ({ kind: "clip", clip })),
+      ...state.markers.map(marker => ({ kind: "marker", marker })),
+    ];
+    return [{ input, output: { counts, ...page(tx, rows, input) } }];
+  },
+  "mayotray.video.audit": async () => {
+    const { sdk, state } = await video();
+    return [state, { ...state, assets: [] }].map(candidate => {
+      const input = request(candidate);
+      return { input, output: audit(candidate, input, VideoError, () => validate(sdk, candidate)) };
+    });
+  },
+  "mayotray.video.trace": async () => {
+    const { sdk, state } = await video();
+    return [{ from: "timeline", at: 11 }, { from: "source", at: 31 }].map(fields => {
+      const query = { id: "intro", ...fields };
+      return { input: request(state, query), output: { tx: state.tx, time: sdk.mapTime({ state, ...query }) } };
+    });
+  },
+  "mayotray.video.impact": async () => {
+    const { sdk, state } = await video();
+    const query = { digest: state.assets[0].digest, sourceIn: 31, sourceOut: 331 };
+    const input = request(state, query);
+    return [{ input, output: page(state.tx, sdk.affectedRanges({ state, ...query }), input) }];
+  },
+  "mayotray.video.preview": async () => {
+    const { sdk, state } = await video();
+    return [110, 11].map(at => {
+      const edits = [{ op: "split", id: "intro", rightId: "outro", at }];
+      return preview(request(state, { ctx, edits }), sdk, state, VideoError);
+    });
+  },
+  "mayotray.video.compile": async () => {
+    const { sdk, state } = await video();
+    const profile = { fps: { num: 24000, den: 1001 }, sampleRate: 48000, rounding: "nearest" };
+    const input = request(state, { profile });
+    const { segments, ticksPerSecond } = sdk.compile({ state, profile });
+    return [{ input, output: { ...page(state.tx, segments, input), profile, ticksPerSecond } }];
   },
   "mayotray.doc.inspect": async () => {
     const { sdk, state } = await doc();

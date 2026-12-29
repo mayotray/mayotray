@@ -1,0 +1,83 @@
+namespace mayotray.video
+
+priv const DIGEST: str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const UNIT: Rate = Rate { num: 1, den: 1 }
+
+priv fn context() -> Context {
+    Context { clock_ms: "0", seed: "1", time_zone: "UTC", tz_version: "2026e" }
+}
+
+priv fn seed(rate: Rate = UNIT) -> Snapshot fails { Refusal } {
+    let asset = Asset {
+        digest: DIGEST, duration: 2400,
+        geometry: Geometry { height: 720, width: 1280, rotation: 90, sar: UNIT, mirror_x: false, mirror_y: true }
+    }
+    let clip = Placement {
+        digest: DIGEST, id: "a", lane: 0, rate, source_in: 120, source_out: 1320, start: 10, track: .Video
+    }
+    apply(init(context())?, 0, context(), [.AddAsset { asset }, .PlaceClip { clip }])?.state
+}
+
+test "fractional playback intersects half-open source spans without rounding" {
+    let state = seed(Rate { num: 3, den: 2 })?
+    assert map_time(state, "a", .Source, 121)? == Fraction { num: "32", den: "3" }
+    assert map_time(state, "a", .Timeline, 11)? == Fraction { num: "243", den: "2" }
+    assert (try map_time(state, "a", .Timeline, 810)).err() is .Some(.InvalidSpan)
+    assert (try map_time(state, "a", .Source, 1320)).err() is .Some(.InvalidSpan)
+    assert affected_ranges(state, DIGEST, 1320, 1400)?.is_empty()
+    assert affected_ranges(state, DIGEST, 119, 121)? == [
+        Range { id: "a", start: Fraction { num: "10", den: "1" }, end: Fraction { num: "32", den: "3" } }
+    ]
+    assert (try apply(state, 1, context(), [.Split { id: "a", right_id: "b", at: 11 }])).err() is .Some(.InexactCut)
+}
+
+test "atomic failures and checked integer bounds never rewrite the base" {
+    let state = seed()?
+    let original = std.json.encode(state)
+    let edits: Vec<Edit> = [.Move { id: "a", start: 50, lane: 0 }, .Trim { id: "a", source_in: -1, source_out: 20 }]
+    assert (try apply(state, 1, context(), move edits)).err() is .Some(.InvalidSpan)
+    assert (try apply(state, 0, context(), [])).err() is .Some(.Conflict { head_tx: 1 })
+    assert (try seed(Rate { num: 2, den: 2 })).err() is .Some(.InvalidRate)
+    assert (try seed(Rate { num: 1, den: 0 })).err() is .Some(.InvalidRate)
+    assert (try apply(state, 1, context(), [.Move { id: "a", start: MAX_TICK, lane: 1 }])).err() is .Some(.Overflow)
+    assert (try scale_exact(MAX_TICK, 1000000, 1)).err() is .Some(.Overflow)
+    assert std.json.encode(state) == original
+}
+
+test "a split keeps both curved halves and its inverse restores the parent" {
+    let curve = Curve { property: .Opacity, points: [
+        Keyframe { at: 0, value: 0, interpolation: .EaseInOut },
+        Keyframe { at: 1200, value: 1000000, interpolation: .Step }
+    ] }
+    let state = apply(seed()?, 1, context(), [.SetKeyframes { id: "a", curves: [curve] }])?.state
+    let edit = apply(state, 2, context(), [.Split { id: "a", at: 310, right_id: "b" }])?
+    assert sample_curve(edit.state, "a", .Opacity, 300)?.value == 125000
+    assert sample_curve(edit.state, "b", .Opacity, 0)?.value == 125000
+    assert sample_curve(edit.state, "b", .Opacity, 600)?.value == 875000
+    assert edit.diff.clips.len() == 2 && edit.diff.changed_inputs.len() == 2
+    let undone = apply(edit.state, 3, context(), move edit.inverse)?
+    assert fork(undone.state)? == fork(state)?
+    assert undone.state.tx == "4"
+}
+
+test "ordered tracks reject overlap only at the transaction boundary" {
+    let state = seed()?
+    let conflicting: Vec<Edit> = [
+        .Split { id: "a", right_id: "b", at: 610 }, .Move { id: "b", start: 10, lane: 0 }
+    ]
+    assert (try apply(state, 1, context(), conflicting.clone())).err() is .Some(.Overlap)
+    conflicting.push(.RemoveClip { id: "b" })
+    conflicting.push(.Trim { id: "a", source_in: 120, source_out: 1320 })
+    let noop = apply(state, 1, context(), move conflicting)?
+    assert noop.diff.changed_inputs.is_empty() && noop.diff.recomputed_dependents.is_empty()
+}
+
+test "render positions are absolute and round ties upward" {
+    let rate = Rate { num: 48000, den: 1 }
+    let half = Rate { num: 44100, den: 1 }
+    assert position(1471470, rate, .Nearest)?.rounded == 2002
+    assert position(400, half, .Nearest)?.rounded == 1
+    assert position(400, half, .Floor)?.rounded == 0
+    assert position(400, half, .Ceil)?.exact == Fraction { num: "1", den: "2" }
+    assert position(MAX_TICK, rate, .Nearest)?.rounded == 12254692863593
+}

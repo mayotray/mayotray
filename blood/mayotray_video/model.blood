@@ -1,0 +1,169 @@
+namespace mayotray.video
+
+pub const ENGINE: str = "mayotray.video/1"
+pub const SCHEMA: u32 = 1
+pub const TICKS_PER_SECOND: i64 = 35280000
+priv const MAX_TICK: i64 = 9007199254740991
+priv const MAX_ROWS: u64 = 1024
+priv const MAX_POINTS: u64 = 8192
+priv const MAX_EDITS: u64 = 4096
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Context {
+    pub clock_ms: str
+    pub seed: str
+    pub time_zone: str
+    pub tz_version: str
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Rate { pub den: i64, pub num: i64 }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Geometry {
+    pub height: i64
+    pub mirror_x: bool
+    pub mirror_y: bool
+    pub rotation: i64
+    pub sar: Rate
+    pub width: i64
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Asset { pub digest: str, pub duration: i64, pub geometry: Geometry }
+
+@derive(Copy, Eq, Ord, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Track { Video, Audio, Caption }
+
+@derive(Copy, Eq, Ord, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Property { Gain, Opacity, X, Y }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Interpolation { Step, Linear, EaseIn, EaseOut, EaseInOut }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Keyframe { pub at: i64, pub interpolation: Interpolation, pub value: i64 }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Curve { pub points: Vec<Keyframe>, pub property: Property }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Clip {
+    pub curves: Vec<Curve>
+    pub digest: str
+    pub id: str
+    pub lane: i64
+    pub offset: i64
+    pub rate: Rate
+    pub source_in: i64
+    pub source_out: i64
+    pub start: i64
+    pub track: Track
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Placement {
+    pub digest: str
+    pub id: str
+    pub lane: i64
+    pub rate: Rate
+    pub source_in: i64
+    pub source_out: i64
+    pub start: i64
+    pub track: Track
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Lock { Source, Timeline }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Marker { pub at: i64, pub digest: str, pub id: str, pub label: str, pub lock: Lock }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Snapshot {
+    pub assets: Vec<Asset>
+    pub clips: Vec<Clip>
+    pub ctx: Context
+    pub engine: str
+    pub markers: Vec<Marker>
+    pub schema: u32
+    pub tx: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Change<T> { pub after: Option<T>, pub before: Option<T>, pub id: str }
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
+pub enum Edit {
+    AddAsset { asset: Asset }
+    PlaceClip { clip: Placement }
+    Trim { id: str, source_in: i64, source_out: i64 }
+    Split { id: str, right_id: str, at: i64 }
+    Move { id: str, start: i64, lane: i64 }
+    Ripple { track: Track, lane: i64, at: i64, delta: i64 }
+    SetKeyframes { id: str, curves: Vec<Curve> }
+    AddMarker { marker: Marker }
+    RemoveClip { id: str }
+    Restore { assets: Vec<Change<Asset>>, clips: Vec<Change<Clip>>, markers: Vec<Change<Marker>> }
+}
+
+@derive(Eq, std.Json)
+pub struct Named { pub key: str, pub r#namespace: str }
+
+@derive(Eq, std.Json)
+pub struct Element { pub named: Named }
+
+@derive(Eq, std.Json)
+pub struct Invalidation { pub element: Element }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MutationDiff {
+    pub assets: Vec<Change<Asset>>
+    pub base_tx: str
+    pub changed_inputs: Vec<Invalidation>
+    pub clips: Vec<Change<Clip>>
+    pub markers: Vec<Change<Marker>>
+    pub recomputed_dependents: Vec<Invalidation>
+    pub tx: str
+    pub v: u32
+}
+
+pub struct Mutation { pub diff: MutationDiff, pub inverse: Vec<Edit>, pub state: Snapshot }
+
+@derive(Copy)
+pub enum Refusal {
+    InvalidRequest
+    InvalidContext
+    UnsupportedVersion
+    EngineMismatch
+    Conflict { head_tx: u64 }
+    LimitExceeded
+    InvalidRate
+    InvalidSpan
+    InvalidGeometry
+    InvalidCurve
+    InvalidMarker
+    DuplicateId
+    UnknownId
+    Overlap
+    InexactCut
+    Overflow
+    InvalidRestore
+}

@@ -1,0 +1,136 @@
+namespace mayotray.video
+
+priv fn insert<T: std.Storable>(mut rows: Vec<T>, move row: T, key: T -> view str) fails { Refusal } {
+    let i = lower_bound(rows, key(row), key)
+    if i < rows.len() && key(rows[i]) == key(row) { fail .DuplicateId }
+    if rows.len() >= MAX_ROWS { fail .LimitExceeded }
+    rows.insert(i, move row) catch { _ => fail .InvalidRequest }
+}
+
+priv fn trim(mut state: Snapshot, id: str, first: i64, last: i64) fails { Refusal } {
+    let i = require_clip(state, id)?
+    let clip = state.clips[i].clone()
+    check_span(state, clip.digest, first, last)?
+    if !clip.curves.is_empty() {
+        let delta = scale_exact(first - clip.source_in, clip.rate.den, clip.rate.num)?
+        clip.offset = shift(clip.offset, delta)?
+    }
+    clip.source_in = first
+    clip.source_out = last
+    check_clip(state, clip)?
+    let _ = check_curves(clip)?
+    state.clips[i] = move clip
+}
+
+priv fn split(mut state: Snapshot, id: str, move right_id: str, at: i64) -> u64 fails { Refusal } {
+    let i = require_clip(state, id)?
+    let right = state.clips[i].clone()
+    if at <= right.start || at >= right.start + duration(right)? { fail .InvalidSpan }
+    let local = at - right.start
+    let source = shift(right.source_in, scale_exact(local, right.rate.num, right.rate.den)?)?
+    state.clips[i].source_out = source
+    right.id = right_id
+    right.start = at
+    right.source_in = source
+    if !right.curves.is_empty() { right.offset = shift(right.offset, local)? }
+    check_id(right.id)?
+    let points = check_curves(right)?
+    insert(mut state.clips, move right, clip_key)?
+    points
+}
+
+priv fn stage(mut state: Snapshot, move edit: Edit, mut points: u64) fails { Refusal } {
+    match move edit {
+        .AddAsset { asset } => {
+            check_asset(asset)?
+            insert(mut state.assets, move asset, asset_key)?
+        }
+        .PlaceClip { clip } => {
+            let placed = Clip {
+                curves: [], offset: 0, digest: clip.digest, id: clip.id, lane: clip.lane, rate: clip.rate,
+                source_in: clip.source_in, source_out: clip.source_out, start: clip.start, track: clip.track
+            }
+            check_clip(state, placed)?
+            insert(mut state.clips, move placed, clip_key)?
+        }
+        .Trim { id, source_in, source_out } => trim(mut state, id, source_in, source_out)?
+        .Split { id, right_id, at } => { points += split(mut state, id, move right_id, at)? }
+        .Move { id, start, lane } => {
+            let i = require_clip(state, id)?
+            state.clips[i].start = start
+            state.clips[i].lane = lane
+            check_clip(state, state.clips[i])?
+        }
+        .Ripple { track, lane, at, delta } => {
+            let _ = tick(at)?
+            if lane < 0 || lane > 255 || delta < -MAX_TICK || delta > MAX_TICK { fail .InvalidRequest }
+            for clip in mut state.clips {
+                if clip.track == track && clip.lane == lane && clip.start >= at {
+                    clip.start = shift(clip.start, delta)?
+                    let _ = shift(clip.start, duration(clip)?)?
+                }
+            }
+        }
+        .SetKeyframes { id, curves } => {
+            let i = require_clip(state, id)?
+            points -= check_curves(state.clips[i])?
+            let next = curves
+            next.sort_by { a, b => Ord.cmp(a.property, b.property) }
+            state.clips[i].curves = move next
+            state.clips[i].offset = 0
+            points += check_curves(state.clips[i])?
+            let length = duration(state.clips[i])?
+            for curve in state.clips[i].curves {
+                if curve.points[curve.points.len() - 1].at > length { fail .InvalidCurve }
+            }
+        }
+        .AddMarker { marker } => {
+            check_marker(state, marker)?
+            insert(mut state.markers, move marker, marker_key)?
+        }
+        .RemoveClip { id } => {
+            let i = require_clip(state, id)?
+            points -= check_curves(state.clips[i])?
+            let _ = state.clips.remove(i) catch { _ => fail .UnknownId }
+        }
+        .Restore { .. } => fail .InvalidRestore
+    }
+    if points > MAX_POINTS { fail .LimitExceeded }
+}
+
+priv fn successor(state: Snapshot, base_tx: u64, ctx: Context) -> str fails { Refusal } {
+    let head_tx = validate(state)?
+    if head_tx != base_tx { fail .Conflict { head_tx } }
+    if head_tx == std.u64.MAX { fail .LimitExceeded }
+    check_context(ctx)?
+    "${head_tx + 1}"
+}
+
+pub fn apply(state: Snapshot, base_tx: u64, ctx: Context, move edits: Vec<Edit>) -> Mutation fails { Refusal } {
+    if edits.len() > MAX_EDITS { fail .LimitExceeded }
+    let tx = successor(state, base_tx, ctx)?
+    let next = state.clone()
+    next.tx = tx
+    next.ctx = ctx.clone()
+    if edits.len() == 1 && edits[0] is .Restore { assets, clips, markers } {
+        next.assets = restore(state.assets, assets, asset_key)?
+        next.clips = restore(state.clips, clips, clip_key)?
+        next.markers = restore(state.markers, markers, marker_key)?
+    } else {
+        let points: u64 = 0
+        for clip in state.clips { points += check_curves(clip)? }
+        for edit in move edits { stage(mut next, move edit, mut points)? }
+    }
+    let _ = validate(next)?
+    mutation(state, move next)?
+}
+
+pub fn transition(state: Snapshot, base_tx: u64, ctx: Context, target: Snapshot) -> Mutation fails { Refusal } {
+    let tx = successor(state, base_tx, ctx)?
+    let _ = validate(target)?
+    let next = target.clone()
+    next.tx = tx
+    next.ctx = ctx.clone()
+    let _ = validate(next)?
+    mutation(state, move next)?
+}

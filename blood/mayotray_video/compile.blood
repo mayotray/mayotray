@@ -1,0 +1,142 @@
+namespace mayotray.video
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Rounding { Nearest, Floor, Ceil }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Profile { pub fps: Rate, pub rounding: Rounding, pub sample_rate: i64 }
+
+@derive(Eq, std.Json)
+pub struct Fraction { pub den: str, pub num: str }
+
+@derive(Eq, std.Json)
+pub struct Position { pub exact: Fraction, pub rounded: i64 }
+
+@derive(Eq, std.Json)
+pub struct Boundary { pub frame: Position, pub sample: Position, pub tick: i64 }
+
+@derive(Eq, std.Json)
+pub struct Segment { pub clip: Clip, pub end: Boundary, pub geometry: Geometry, pub start: Boundary }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Plan { pub profile: Profile, pub segments: Vec<Segment>, pub ticks_per_second: i64, pub v: u32 }
+
+@derive(Eq, std.Json)
+pub struct Range { pub end: Fraction, pub id: str, pub start: Fraction }
+
+priv fn check_rate(rate: Rate) fails { Refusal } {
+    if rate.num < 1 || rate.num > 1000000 || rate.den < 1 || rate.den > 1000000 { fail .InvalidRate }
+    let value = rational.Rational.from_ratio(rate.num, rate.den) catch { _ => fail .InvalidRate }
+    let (num, _) = value.to_ratio_i64() catch { _ => fail .Overflow }
+    if num != rate.num { fail .InvalidRate }
+}
+
+priv fn tick(value: i64) -> i64 fails { Refusal } {
+    if value < 0 { fail .InvalidSpan }
+    if value > MAX_TICK { fail .Overflow }
+    value
+}
+
+priv fn shift(base: i64, delta: i64) -> i64 fails { Refusal } {
+    tick(std.i64.checked_add(base, delta) catch { _ => fail .Overflow })?
+}
+
+priv fn scale_exact(delta: i64, num: i64, den: i64) -> i64 fails { Refusal } {
+    if delta % den != 0 { fail .InexactCut }
+    std.i64.checked_mul(delta / den, num) catch { _ => fail .Overflow }
+}
+
+priv fn duration(clip: Clip) -> i64 fails { Refusal } {
+    scale_exact(clip.source_out - clip.source_in, clip.rate.den, clip.rate.num)?
+}
+
+priv fn project(base: i64, delta: i64, num: i64, den: i64) -> Fraction fails { Refusal } {
+    let scale = rational.Rational.from_ratio(num, den) catch { _ => fail .InvalidRate }
+    let (n, d) = scale.mul_i64(delta).add_i64(base).to_ratio_i64() catch { _ => fail .Overflow }
+    Fraction { num: "$n", den: "$d" }
+}
+
+priv fn timeline(clip: Clip, at: i64) -> Fraction fails { Refusal } {
+    project(clip.start, at - clip.source_in, clip.rate.den, clip.rate.num)?
+}
+
+pub fn map_time(state: Snapshot, id: str, from: Lock, at: i64) -> Fraction fails { Refusal } {
+    let _ = validate(state)?
+    let clip = state.clips[require_clip(state, id)?]
+    match from {
+        .Source => {
+            if at < clip.source_in || at >= clip.source_out { fail .InvalidSpan }
+            timeline(clip, at)?
+        }
+        .Timeline => {
+            if at < clip.start || at >= clip.start + duration(clip)? { fail .InvalidSpan }
+            project(clip.source_in, at - clip.start, clip.rate.num, clip.rate.den)?
+        }
+    }
+}
+
+pub fn affected_ranges(state: Snapshot, digest: str, source_in: i64, source_out: i64) -> Vec<Range> fails { Refusal } {
+    let _ = validate(state)?
+    check_span(state, digest, source_in, source_out)?
+    let ranges: Vec<Range> = []
+    for clip in state.clips {
+        if clip.digest != digest { continue }
+        let first = std.num.max(source_in, clip.source_in)
+        let last = std.num.min(source_out, clip.source_out)
+        if first < last {
+            ranges.push(Range { id: clip.id.clone(), start: timeline(clip, first)?, end: timeline(clip, last)? })
+        }
+    }
+    ranges
+}
+
+priv fn position(at: i64, rate: Rate, rounding: Rounding) -> Position fails { Refusal } {
+    let scale = rational.Rational.from_ratio(rate.num, TICKS_PER_SECOND * rate.den) catch { _ => fail .InvalidRate }
+    let (n, d) = scale.mul_i64(at).to_ratio_i64() catch { _ => fail .Overflow }
+    let den = d.to_i64()
+    let remainder = n % den
+    let up = match rounding {
+        .Nearest => remainder * 2 >= den
+        .Floor => false
+        .Ceil => remainder != 0
+    }
+    let rounded = tick(n / den + if up { 1 } else { 0 })?
+    Position { exact: Fraction { den: "$d", num: "$n" }, rounded }
+}
+
+priv fn boundary(at: i64, profile: Profile) -> Boundary fails { Refusal } {
+    Boundary {
+        tick: at, frame: position(at, profile.fps, profile.rounding)?,
+        sample: position(at, Rate { num: profile.sample_rate, den: 1 }, profile.rounding)?
+    }
+}
+
+priv fn sequence(clips: Vec<Clip>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..clips.len() { order.push(i) }
+    order.sort_by { i, j =>
+        let a = clips[i]
+        let b = clips[j]
+        Ord.cmp(a.track, b.track).then(Ord.cmp(a.lane, b.lane)).then(Ord.cmp(a.start, b.start)).then(Ord.cmp(i, j))
+    }
+    order
+}
+
+pub fn compile(state: Snapshot, profile: Profile) -> Plan fails { Refusal } {
+    let _ = validate(state)?
+    check_rate(profile.fps)?
+    if profile.sample_rate < 1 || profile.sample_rate > 1000000 { fail .InvalidRate }
+    let segments: Vec<Segment> = []
+    for i in sequence(state.clips) {
+        let clip = state.clips[i]
+        let geometry = state.assets[require_asset(state, clip.digest)?].geometry
+        segments.push(Segment {
+            clip: clip.clone(), geometry, start: boundary(clip.start, profile)?,
+            end: boundary(clip.start + duration(clip)?, profile)?
+        })
+    }
+    Plan { profile, segments, ticks_per_second: TICKS_PER_SECOND, v: 1 }
+}

@@ -117,6 +117,19 @@ export const durableFixtures = {
       { op: "insertRow", table: "accounts", id: "aster", values: { name: ["text", "Aster"] } },
     ],
   },
+  video: {
+    open: options("createDurableVideo"),
+    edits: () => {
+      const digest = `sha256:${"a".repeat(64)}`;
+      const geometry = { width: 1920, height: 1080, sar: { num: 1, den: 1 }, rotation: 90, mirrorX: true, mirrorY: false };
+      return [
+        { op: "addAsset", asset: { digest, duration: 35_280_000, geometry } },
+        { op: "placeClip", clip: { id: "intro", digest, sourceIn: 30, sourceOut: 330, start: 10,
+          rate: { num: 3, den: 2 }, track: "video", lane: 0 } },
+        { op: "addMarker", marker: { id: "cue", lock: "source", digest, at: 90, label: "Opening" } },
+      ];
+    },
+  },
   workflow: {
     open: options("createDurableWorkflow", {
       blueprint: {

@@ -56,6 +56,9 @@ mayotray trace sales.json --target sales
 mayotray impact sales.json --target orders
 mayotray preview sales.slice.json --at 1 --pins trusted.json --set '{"op":"delete","table":"orders","id":"o1"}' --query '{"sql":"SELECT cents FROM sales"}'
 mayotray impact warehouse.json --target '{"sku":"bolt","location":"east"}'
+mayotray trace timeline.json --target '{"id":"intro","from":"timeline","at":35280000}'
+mayotray impact timeline.json --target '{"digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sourceIn":0,"sourceOut":35280000}'
+mayotray preview timeline.json --set '{"op":"split","id":"intro","rightId":"outro","at":35280000}' --query '{"fps":{"num":24000,"den":1001},"sampleRate":48000,"rounding":"nearest"}'
 mayotray verify close.slice.json --pins trusted.json --json
 mayotray log close.slice.json --pins trusted.json --limit 5
 mayotray diff close.slice.json 0..1 --pins trusted.json
@@ -95,6 +98,7 @@ Pass a public SDK snapshot (the `state` object, not its receipt). Detection uses
 | `inventory` | Negative available stock on backorders, reorders, BOM shortages with `--query '{ "sku":"wheel","location":"east","units":"2" }'` | `{sku,location}` with optional `eventId`/`lotId` → stock, events and replayed shipment effects | `{sku,location}` → direct recipe consumers, BOM, reorders and optional `--set` effects. Recipe demand defaults to one; override with `--query '{"units":"2"}'`. |
 | `search` | Config and documents, optional query check | Document ID plus `--query` Query → returned hit or absence in this window, not score attribution | Document ID or `config` and `--query` → result and facet deltas for `--set` (default deletion or config reset). No claims about other queries. |
 | `sql` | Table and materialized view validation; optional `--query '{"sql":"SELECT ..."}'` returns columns in `header` and tagged cells in each item's `fields` | View name or `{"sql":"SELECT ..."}` → dependencies and plan steps | Table or view name → all directly and transitively dependent views |
+| `video` | Timeline validation; optional `--query` with a render profile compiles ordered segments without opening media | `{id,from,at}` → exact tick on the opposite clock (`from` is `timeline` or `source`) | `{digest,sourceIn,sourceOut}` → intersecting clips with exact timeline ranges. Spans include the start and exclude the end; 35,280,000 ticks per second. |
 
 `--query` on audit also applies to preview. Structural candidates aren't measured runtime reads. Views do not expose individual aggregate contributions. ICS supports `inspect` only: it unfolds iCalendar 2.0 components and lists events and zones without importing or expanding them.
 

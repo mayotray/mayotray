@@ -18,6 +18,7 @@ import { createDurableSearch, searchWasmUrl } from "@mayotray/search";
 import { createDurableSlides, slidesWasmUrl } from "@mayotray/slides";
 import { createDurableSql, sqlWasmUrl } from "@mayotray/sql";
 import { createDurableTable, tableWasmUrl } from "@mayotray/table";
+import { createDurableVideo, videoWasmUrl } from "@mayotray/video";
 import { createDurableWorkflow, workflowWasmUrl } from "@mayotray/workflow";
 import { calendar } from "./calendar.js";
 import { config } from "./config.js";
@@ -31,6 +32,7 @@ import { policy } from "./policy.js";
 import { facts, search, table } from "./records.js";
 import { slides } from "./slides.js";
 import { sql } from "./sql.js";
+import { video } from "./video.js";
 
 export function historyPort() {
   return createBrain({ wasm: wasm(new URL(import.meta.resolve("@mayotray/brain/wasm/mayotray_brain.wasm"))) });
@@ -87,6 +89,7 @@ const engines = {
   slides: adapter(slides, store => createDurableSlides({ store, wasm: wasm(slidesWasmUrl) })),
   sql: adapter(sql, store => createDurableSql({ store, wasm: wasm(sqlWasmUrl) })),
   table: adapter(table, store => createDurableTable({ store, wasm: wasm(tableWasmUrl) })),
+  video: adapter(video, store => createDurableVideo({ store, wasm: wasm(videoWasmUrl) })),
   workflow: adapter(workflow, (store, { blueprint }) => createDurableWorkflow({ store, blueprint, wasm: wasm(workflowWasmUrl) })),
 };
 
@@ -103,7 +106,7 @@ export function primitive(state: Row, args: Options) {
   requireInput(!args.cell || kind === "sheet", "Use --cell only for Sheet trace");
   requireInput(!args.explicitDepth || kind === "sheet" || kind === "graph", "Use --depth with Sheet or Graph");
   requireInput(!args.query || ["table", "inventory", "search"].includes(kind) ||
-    kind === "sql" && ["audit", "preview"].includes(args.verb) ||
+    ["sql", "video"].includes(kind) && ["audit", "preview"].includes(args.verb) ||
     kind === "policy" && args.verb === "preview" ||
     kind === "graph" && ["trace", "impact"].includes(args.verb), `Unsupported --query for ${kind} ${args.verb}`);
   requireInput(args.verb !== "impact" || !args.set ||
