@@ -318,10 +318,10 @@ For strict history, pass `compileBuild(calendarBytes)` from `@mayotray/host` as 
 
 ## Install the Blood library
 
-Run from a Blood 0.0.26 consumer once `v0.1.0` is published. With repository access, you can substitute an accessible tag or full commit.
+From your Blood 0.0.26 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_calendar --name mayotray.calendar github:mayotray/mayotray@v0.1.0
+blood pkg add --path blood/mayotray_calendar --name mayotray.calendar github:mayotray/mayotray@v0.2.0
 blood pkg fetch && blood check
 ```
 

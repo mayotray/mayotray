@@ -50,7 +50,7 @@ export function createDurableFacts(...args: [DurableFactsOptions] | [WasmSource,
 }
 
 function openDurableFacts(wasm: WasmSource, {
-  build = "@mayotray/facts@0.1.0",
+  build = "@mayotray/facts@0.2.0",
   ...options
 }: DurableKitOptions) {
   const facts = createFacts({ wasm });

@@ -45,10 +45,10 @@ const amount = emulateRef("field", "stripe.invoices/inv1#amount");
 console.log(selectEmulate(paid.state, amount)); // { kind: "i64Decimal", value: "2500" }
 ```
 
-Browser hosts pass their own bytes or `WebAssembly.Module` to `createEmulate`; `emulateWasmUrl` locates the packaged binary. The root does not read files. After `v0.1.0` is published, install the Blood source with:
+Browser hosts pass their own bytes or `WebAssembly.Module` to `createEmulate`; `emulateWasmUrl` locates the packaged binary. The root does not read files. Install the Blood source with:
 
 ```sh
-blood pkg add --path blood/mayotray_emulate --name mayotray.emulate github:mayotray/mayotray@v0.1.0
+blood pkg add --path blood/mayotray_emulate --name mayotray.emulate github:mayotray/mayotray@v0.2.0
 ```
 
 ## Author a provider with JSON, not handlers

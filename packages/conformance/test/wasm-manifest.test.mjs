@@ -160,8 +160,10 @@ describe("mayotray Wasm artifact manifest", () => {
   it("stages the original third-party notices and license alongside Wasm", () => {
     for (const [asset, source] of Object.entries({
       LICENSE: "LICENSE",
+      "NOTICE-pdf": "packages/pdf/NOTICE",
       "NOTICE-sheet": "blood/mayotray_sheet/NOTICE",
       "NOTICE-sheet-zone-data": "blood/mayotray_sheet/zone-data/NOTICE",
+      "NOTICE-sql": "packages/sql/NOTICE",
       "NOTICE-table": "packages/table/NOTICE",
       "NOTICE-video": "packages/video/NOTICE",
     })) {
@@ -178,7 +180,7 @@ describe("mayotray Wasm artifact manifest", () => {
     cpSync(script, fixtureScript);
     cpSync(join(root, "package.json"), join(fixture, "package.json"));
     writeFileSync(join(fixture, "packages/brain/package.json"), JSON.stringify({
-      ...packageOf("packages/brain"), version: "0.1.0+build.001",
+      ...packageOf("packages/brain"), version: "0.2.0+build.001",
     }));
     writeFileSync(join(fixture, path), Buffer.from("0061736d01000000", "hex"));
     const commit = "0123456abcdef0123456789abcdef0123456789a";
@@ -190,12 +192,12 @@ describe("mayotray Wasm artifact manifest", () => {
     expect(incomplete.stderr).toContain("packages/sheet/dist/wasm/tier3_full.wasm");
     const dev = partial("--allow-partial");
     expect(dev.status, dev.stderr).toBe(0);
-    expect(JSON.parse(dev.stdout).artifacts).toMatchObject([{ id: "mayotray-brain", version: "0.1.0-dev.g0123456" }]);
-    expect("0.1.0-dev.g0123456").toMatch(strictSemver);
-    expect("0.1.0-dev.0123456").not.toMatch(strictSemver);
+    expect(JSON.parse(dev.stdout).artifacts).toMatchObject([{ id: "mayotray-brain", version: "0.2.0-dev.g0123456" }]);
+    expect("0.2.0-dev.g0123456").toMatch(strictSemver);
+    expect("0.2.0-dev.0123456").not.toMatch(strictSemver);
     const release = partial("--allow-partial", "--release");
     expect(release.status, release.stderr).toBe(0);
-    expect(JSON.parse(release.stdout).artifacts).toMatchObject([{ id: "mayotray-brain", version: "0.1.0+build.001" }]);
+    expect(JSON.parse(release.stdout).artifacts).toMatchObject([{ id: "mayotray-brain", version: "0.2.0+build.001" }]);
   });
 
   it("uses distinct dev versions for different commit overrides without changing digests or sizes", () => {

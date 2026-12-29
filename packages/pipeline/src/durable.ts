@@ -27,7 +27,7 @@ export function createPipelineKit(options: PipelineOptions) {
 
 export function createDurablePipeline({ wasm, store }: DurablePipelineOptions) {
   const kit = createPipelineKit({ wasm });
-  const { build = "@mayotray/pipeline@0.1.0", ...config } = store;
+  const { build = "@mayotray/pipeline@0.2.0", ...config } = store;
   const host = createDurableHost<Snapshot, Edit, MutationDiff, never>({ ...config, engine: engineId, tier: "full", build, kit });
   const stateAt = async (input: Read) => (await host.read(input)).state;
   return {

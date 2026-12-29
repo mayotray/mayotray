@@ -4,7 +4,7 @@ Reserve physical stock without double allocation, value a shipment by lot, and c
 
 **Role:** Inventory is a primitive (`kind: "primitive"` in the MIT npm package manifest) for stock, reservations and lot costs. Ledger postings in this example are caller-side integration, not an engine dependency.
 
-After npm publication, install the SDK with `npm install @mayotray/inventory`.
+Install the SDK with `npm install @mayotray/inventory`.
 Also install `@mayotray/ledger` to run the posting example.
 
 ## Ship five bolts and post their cost
@@ -134,10 +134,10 @@ For concurrent writers, use `createDurableInventory({ wasm: compileBuild(bytes),
 
 ## Install the Blood library
 
-Run from a Blood 0.0.26 consumer once `v0.1.0` is published. With repository access, you can substitute an accessible tag or full commit.
+From your Blood 0.0.26 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_inventory --name mayotray.inventory github:mayotray/mayotray@v0.1.0
+blood pkg add --path blood/mayotray_inventory --name mayotray.inventory github:mayotray/mayotray@v0.2.0
 blood pkg fetch && blood check
 ```
 

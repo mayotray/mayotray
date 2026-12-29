@@ -10,7 +10,7 @@ export type DurableInventoryOptions = { wasm: WasmSource; store: DurableKitOptio
 
 export function createDurableInventory({ wasm, store }: DurableInventoryOptions) {
   const inventory = createInventory({ wasm });
-  const { build = "@mayotray/inventory@0.1.0", ...config } = store;
+  const { build = "@mayotray/inventory@0.2.0", ...config } = store;
   const kit: HostOptions["kit"] = {
     init({ ctx, names }) {
       if (names.length !== 0) throw new HostError("InvalidRequest");

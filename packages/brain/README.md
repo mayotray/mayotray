@@ -51,11 +51,11 @@ a floor beyond the head raises `CorruptHistory`. The caller can use
 
 ## Blood
 
-With Blood 0.0.26, once `v0.1.0` is published:
+From your Blood 0.0.26 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_abi --name mayotray.abi github:mayotray/mayotray@v0.1.0
-blood pkg add --path blood/mayotray_brain --name mayotray.brain github:mayotray/mayotray@v0.1.0
+blood pkg add --path blood/mayotray_abi --name mayotray.abi github:mayotray/mayotray@v0.2.0
+blood pkg add --path blood/mayotray_brain --name mayotray.brain github:mayotray/mayotray@v0.2.0
 blood pkg fetch && blood check
 ```
 

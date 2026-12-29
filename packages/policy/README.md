@@ -5,7 +5,7 @@ an action on a resource. The input is a versioned vocabulary, a set of rules
 and a concrete request. The result is a decision with evidence, not a grant
 of authority. The engine performs no I/O and requires no other domain kit.
 
-After npm publication, install the SDK with `npm install @mayotray/policy`.
+Install the SDK with `npm install @mayotray/policy`.
 For the durable replay example, also install `@mayotray/host` and `@mayotray/brain`
 as direct dependencies.
 
@@ -185,11 +185,10 @@ Text is bounded to 1,024 UTF-8 bytes. A vocabulary supports 32 enums of
 16 predicates and 8 obligations each. Quorums range from 1 to 65,535.
 Batch at most 129 edits or 128 requests at a time.
 
-For a Blood 0.0.26 consumer once `v0.1.0` is published, or substitute an
-accessible pinned commit:
+From your Blood 0.0.26 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_policy --name mayotray.policy github:mayotray/mayotray@v0.1.0
+blood pkg add --path blood/mayotray_policy --name mayotray.policy github:mayotray/mayotray@v0.2.0
 blood pkg fetch && blood check
 ```
 

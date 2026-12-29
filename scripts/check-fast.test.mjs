@@ -18,7 +18,7 @@ const mit = readFileSync(join(workspaceRoot, "LICENSE"), "utf8").split("Third-pa
 const readme = `# Package
 
 \`\`\`sh
-blood pkg add --path ${core} --name mayotray.calc github:mayotray/mayotray@v0.1.0
+blood pkg add --path ${core} --name mayotray.calc github:mayotray/mayotray@v0.2.0
 \`\`\`
 
 ## Trust Boundary
@@ -51,7 +51,7 @@ function fixture() {
     write(`${path}/LICENSE`, mit);
     write(`${path}/README.md`, readme);
   }
-  write(manifest, { ...publicMetadata, name: "@mayotray/calc", version: "0.1.0", kind: "primitive", license: "MIT",
+  write(manifest, { ...publicMetadata, name: "@mayotray/calc", version: "0.2.0", kind: "primitive", license: "MIT",
     exports: { ".": exportsAt("index"), "./node": exportsAt("node"), "./testing": exportsAt("probe"),
       "./data/*.json": "./data/*.json", "./tools.json": "./tools.json", "./package.json": "./package.json" } });
   write(`${cli}/package.json`, { ...publicMetadata, name: "@mayotray/cli", license: "MIT", kind: "cli",
@@ -248,9 +248,9 @@ execFileSync("blood", ["build", "mayotray.calc_wasm", "--target", "wasm32-unknow
 
   it("catches a stale build label when the version is bumped", () => {
     const f = fixture();
-    f.write(source, 'export const build = `@mayotray/calc@0.2.0`;\n');
-    expect(hasRule(f, "sdk-build-version", source, 1).fix).toBe("Use @mayotray/calc@0.1.0.");
-    f.update(manifest, data => { data.version = "0.2.0"; });
+    f.write(source, 'export const build = `@mayotray/calc@0.2.1`;\n');
+    expect(hasRule(f, "sdk-build-version", source, 1).fix).toBe("Use @mayotray/calc@0.2.0.");
+    f.update(manifest, data => { data.version = "0.2.1"; });
     expect(f.check().some(hit => hit.rule === "sdk-build-version")).toBe(false);
   });
 

@@ -4,7 +4,7 @@ Use Table when you need to ask what a typed data change would do **before** gran
 
 **Role:** Table is a primitive (`kind: "primitive"` in the MIT npm package manifest). The browser-clean root accepts Wasm bytes or a compiled module; `/node` reads the installed `@mayotray/table/wasm/table.wasm`.
 
-After npm publication, install the SDK with `npm install @mayotray/table`.
+Install the SDK with `npm install @mayotray/table`.
 The worked examples also import `@mayotray/host`, and the durable example imports
 `@mayotray/brain`. Install those packages directly when using those examples.
 
@@ -104,10 +104,10 @@ For strict history, pass `compileBuild(loadTableWasm())` from `@mayotray/host` a
 
 ## Install the Blood library
 
-Run from a Blood 0.0.26 consumer once `v0.1.0` is published. With repository access, you can substitute an accessible tag or full commit.
+From your Blood 0.0.26 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_table --name mayotray.table github:mayotray/mayotray@v0.1.0
+blood pkg add --path blood/mayotray_table --name mayotray.table github:mayotray/mayotray@v0.2.0
 blood pkg fetch && blood check
 ```
 
@@ -202,9 +202,9 @@ Each CSV input or output is bounded to 1 MiB, 10,000 records (including the head
 
 `csv.scan(bytes, { offset: 100, limit: 10 })` validates every record, but returns only the requested data rows, `header`, `width`, `total` and `losses`. Offset is zero-based and excludes the header; limit is 0–256 (default 50). Scan checks structure, not native column types. Partial mode reports UTF-8 BOM removal and each ragged row padded with empty fields or truncated to the first record's width. Corrections include records outside the window. Malformed quotes, NULs and invalid UTF-8 always refuse. Scan and strict import reject empty or duplicate headers. Export writes CRLF and partial mode prefixes risky fields with an apostrophe. The data-only tool catalog is `@mayotray/table/csv/tools.json`.
 
-For a Blood 0.0.26 consumer, once `v0.1.0` is published:
+From your Blood 0.0.26 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_csv --name mayotray.csv github:mayotray/mayotray@v0.1.0
+blood pkg add --path blood/mayotray_csv --name mayotray.csv github:mayotray/mayotray@v0.2.0
 blood pkg fetch && blood check
 ```

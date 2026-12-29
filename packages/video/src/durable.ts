@@ -13,7 +13,7 @@ export function createDurableVideo({ wasm, store }: { wasm: WasmSource; store: D
   const kit = createVideo({ wasm });
   const host = createDurableHost({
     ...store,
-    build: store.build ?? "@mayotray/video@0.1.0",
+    build: store.build ?? "@mayotray/video@0.2.0",
     engine: ENGINE,
     tier: "core",
     kit,

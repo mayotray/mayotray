@@ -10,7 +10,7 @@ export type DurableLedgerOptions = { wasm: WasmSource; store: DurableKitOptions 
 
 export function createDurableLedger({ wasm, store }: DurableLedgerOptions) {
   const ledger = createLedger({ wasm });
-  const { build = "@mayotray/ledger@0.1.0", ...config } = store;
+  const { build = "@mayotray/ledger@0.2.0", ...config } = store;
   const kit: HostOptions["kit"] = {
     init({ ctx, names }) {
       if (names.length !== 0) throw new HostError("InvalidRequest");

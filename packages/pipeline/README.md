@@ -68,10 +68,10 @@ The engine bounds definitions to 128 nodes and 512 edges; identifiers use `[A-Za
 
 Use `createN8nCodec().import(workflow)` or `.export(definition)` from `@mayotray/pipeline/n8n` at the boundary. Unsupported behavior fails closed. Review `losses` even on strict imports: metadata, retry timing and host responsibilities such as credential binding are reported separately from the native definition. `{ partial: true }` also allows opaque stubs for inspection, not runnable approximations. See the [supported subset](n8n/README.md). Journal only native data. Browser callers supply bytes or a compiled module; `/node` is optional. Static catalogs are `@mayotray/pipeline/tools.json` and `@mayotray/pipeline/n8n/tools.json`. The offline `@mayotray/cli` supports `inspect`, `audit`, `trace`, `impact`, `preview`, and `--at` for native history; use `mayotray audit orders.n8n.json --partial --json` to review external data.
 
-Once `v0.1.0` is published, install the Blood source with:
+Install the Blood source with:
 
 ```sh
-blood pkg add --path blood/mayotray_pipeline --name mayotray.pipeline github:mayotray/mayotray@v0.1.0
+blood pkg add --path blood/mayotray_pipeline --name mayotray.pipeline github:mayotray/mayotray@v0.2.0
 ```
 
 ## Trust Boundary

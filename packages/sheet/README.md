@@ -158,14 +158,13 @@ draw ordinal. They are for workbook replay, not security.
 
 ## Install the Blood libraries
 
-Run from a Blood 0.0.26 consumer once `v0.1.0` is published. With repository
-access, you can substitute an accessible tag or full commit. Add Sheet for
-calculation and the optional XLSX library when calling its codec. These source
-packages do not install the npm Wasm assets.
+In a Blood 0.0.26 project, add Sheet for calculation and the optional XLSX
+library when calling its codec. These source packages do not install the npm
+Wasm assets.
 
 ```sh
-blood pkg add --path blood/mayotray_sheet --name mayotray.sheet github:mayotray/mayotray@v0.1.0
-blood pkg add --path blood/mayotray_sheet_xlsx --name mayotray.sheet.xlsx github:mayotray/mayotray@v0.1.0
+blood pkg add --path blood/mayotray_sheet --name mayotray.sheet github:mayotray/mayotray@v0.2.0
+blood pkg add --path blood/mayotray_sheet_xlsx --name mayotray.sheet.xlsx github:mayotray/mayotray@v0.2.0
 blood pkg fetch && blood check
 ```
 
@@ -265,8 +264,8 @@ prefixes risky fields with an apostrophe and reports each correction.
 Malformed quotes, NULs and invalid UTF-8 always refuse. See the data-only
 catalog at `@mayotray/sheet/csv/tools.json`.
 
-To add the Blood codec once `v0.1.0` is published:
+To add the Blood codec:
 
 ```sh
-blood pkg add --path blood/mayotray_csv --name mayotray.csv github:mayotray/mayotray@v0.1.0
+blood pkg add --path blood/mayotray_csv --name mayotray.csv github:mayotray/mayotray@v0.2.0
 ```
