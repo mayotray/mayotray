@@ -57,11 +57,14 @@ const xlsx = codec.export(snapshot);
 const { snapshot: imported, losses } = codec.import({ bytes: xlsx, ctx: snapshot.ctx, partial: true });
 ```
 
-Import returns a detached snapshot and never commits or recalculates. By default
+Import returns a detached snapshot and never commits or recalculates. Both
+`<f>SUM(A1:A5)</f>` and `<f>=SUM(A1:A5)</f>` become `=SUM(A1:A5)`. By default
 it refuses a missing or stale formula cache (`XlsxRefusal` with code
 `StaleFormulaCache`). With `{ partial: true }`, it retains the formula with a
 blank cache, reports the address in `staleFormulaCells`, and returns a loss
 with `code`, `location` (`sheet:<id>/R<row>C<col>`, one-based), and `detail`.
+Use `kit.transition({ state, baseTx: state.tx, ctx, target: imported })` to
+recalculate the imported sources rather than relying on cached values.
 Malformed archives, resource-limit failures, and unsupported constructs refused
 by the guest (for example, the 1904 date system or shared formula records)
 are never salvaged. Workbook presentation and embedded artifacts are outside
@@ -96,10 +99,15 @@ random, 31 text, 69 math/trig, 54 engineering, 60 statistical, 70 distribution,
 information/reference functions. These groups follow the Blood dispatch
 modules; compatibility aliases count as separate names.
 
-Within a recalculation pass, resolved ranges, single-criterion masks and
-exact-match indexes share a bounded scratch budget. An uncached scan is
-the fallback; cache hits still count against work and array limits. Each
-spill-layout retry and each new calculation starts with an empty cache.
+`apply` admits edits in order, including overwritten inputs, then recalculates
+the final sources once. Existing spill anchors take priority over new ones;
+new competing anchors follow edit order. Within a pass, resolved ranges,
+single-criterion masks, exact-match indexes and grouped criteria totals share
+a bounded scratch budget. Large repeated table references borrow the cached
+range. An exact lookup pays for building its index once, then for each probe
+and result, not for rereading the table. Array limits still apply. Uncached
+scans remain bounded, and spill-layout retries and new calculations start
+with empty caches.
 To compare two builds, run `node packages/sheet/scripts/lookup-bench.mjs
 before/tier3_full.wasm after/tier3_full.wasm` from the repository root.
 It checks byte-identical replies and stable memory after warmup, then

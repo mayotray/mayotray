@@ -236,52 +236,40 @@ priv fn rebind_catalog<E: CellEvaluator<P, S>, P, S>(
     }
 }
 
-priv fn array_sources<P>(sources: Map<Addr, Source<P>>) -> Set<Addr> {
-    let arrays: Set<Addr> = Set.new()
+priv fn may_spill<P>(sources: Map<Addr, Source<P>>) -> bool {
     for key in sources.keys_view() {
-        if sources.get_view(key) is .Some(source) && source.program.may_spill {
-            let _ = arrays.insert(key)
-        }
+        if sources.get_view(key) is .Some(source) && source.program.may_spill { return true }
     }
-    arrays
+    false
 }
 
 priv struct Batch<P> {
     state: Snapshot
     sources: Map<Addr, Source<P>>
     tabs: TabIndex
-    arrays: Set<Addr>
+    priority: Vec<Addr>
     touched: Set<Addr>
-    work: u64
 }
 
-priv fn stage_edit<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S: std.Storable>(
-    e: E, mut batch: Batch<P>, edit: Edit, checkpoint: bool
+priv fn stage_edit<E: CellEvaluator<P, S>, P, S>(
+    e: E, mut batch: Batch<P>, edit: Edit
 ) fails { Refusal } {
     match edit {
         .AddSheet { sheet_id, name } => {
             if !register_tab(mut batch.tabs, sheet_id, name) { fail .InvalidRequest }
-            if checkpoint { recalculate(e, batch.sources, mut batch.state, .None, mut batch.work)? }
             batch.state.sheets.push(Sheet { sheet_id, name: name.clone() })
             rebind_catalog(e, batch.state, mut batch.sources)?
-            batch.arrays = array_sources(batch.sources)
         }
         .Set { sheet_id, row, col, input } => {
             let key = Addr { sheet_id, row, col }
             if !batch.tabs.ids.contains(sheet_id) || !in_grid(key, 1, 1) { fail .InvalidRequest }
             let _ = batch.touched.insert(key)
             if input.is_empty() {
-                let _ = batch.arrays.remove(key)
                 let _ = batch.sources.remove(key)
             } else {
                 let program = e.compile_cell(input, key, batch.state.sheets, batch.state.names)?
                 if program.kind == .Spill { fail .InvalidRequest }
-                if program.may_spill {
-                    if checkpoint && batch.arrays.len() == 1 && !batch.arrays.contains(key) {
-                        recalculate(e, batch.sources, mut batch.state, .None, mut batch.work)?
-                    }
-                    let _ = batch.arrays.insert(key)
-                } else { let _ = batch.arrays.remove(key) }
+                if program.may_spill { batch.priority.push(key) }
                 batch.sources.insert(key, Source { input: input.clone(), program })
             }
         }
@@ -294,32 +282,26 @@ priv fn apply_batch<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S: std.
     let tx = successor(state, base_tx, ctx)?
     if edits.len() > EDIT_LIMIT { fail .LimitExceeded { edit_index: .None } }
     let sources = open_sources(e, state)?
-    let old: Option<Dependencies> = if full { .None } else { (try dependencies(sources)).ok() }
+    let old: Option<Dependencies> = if full || may_spill(sources) { .None } else { (try dependencies(sources)).ok() }
     let staged = state.clone()
     staged.ctx = ctx.clone()
     staged.tx = tx
     staged.calc_tx = tx
-    let arrays = array_sources(sources)
     let batch = Batch {
-        state: staged, sources, arrays, tabs: tab_index(state.sheets)?, touched: Set.new(), work: SHEET_WORK_LIMIT
+        state: staged, sources, priority: [], tabs: tab_index(state.sheets)?, touched: Set.new()
     }
     for i in 0..edits.len() {
-        let settle = i > 0 && (batch.arrays.len() > 1 || edits[i - 1] is .AddSheet { .. })
-        if settle {
-            recalculate(e, batch.sources, mut batch.state, .None, mut batch.work) catch {
-                err => fail edit_failure(err, i - 1)
-            }
-        }
-        stage_edit(e, mut batch, edits[i], i > 0 && !settle) catch {
+        stage_edit(e, mut batch, edits[i]) catch {
             err => fail edit_failure(err, i)
         }
     }
     let dirty: Option<Set<Addr>> = .None
-    if old is .Some(index) && state.sheets == batch.state.sheets && batch.arrays.is_empty() &&
+    if old is .Some(index) && state.sheets == batch.state.sheets && !may_spill(batch.sources) &&
         (try dependencies(batch.sources)) is .Ok(current) {
         dirty = dirty_closure(index, current, batch.touched)
     }
-    recalculate(e, batch.sources, mut batch.state, dirty, mut batch.work)?
+    let work = SHEET_WORK_LIMIT
+    recalculate(e, batch.sources, mut batch.state, dirty, mut work, batch.priority)?
     let _ = snapshot_size(batch.state)?
     let diff = workbook_diff(state, batch.state, batch.touched, false)
     Mutation { state: move batch.state, diff }

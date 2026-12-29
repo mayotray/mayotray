@@ -61,7 +61,7 @@ function reduced(a: bigint, b: bigint): boolean {
   return a === 1n;
 }
 
-function rate(value: unknown): value is Rate {
+export function rate(value: unknown): value is Rate {
   return fields(value, "num", "den") && ratePart(value.num) && ratePart(value.den) &&
     reduced(BigInt(value.num), BigInt(value.den));
 }
@@ -171,12 +171,17 @@ const planFields = shape<Plan>({
 });
 const tracks = { video: 0, audio: 1, caption: 2 };
 
+export function matchesDuration(clip: Clip, end: number): boolean {
+  return BigInt(end - clip.start) * BigInt(clip.rate.num) ===
+    BigInt(clip.sourceOut - clip.sourceIn) * BigInt(clip.rate.den);
+}
+
 export function plan(value: unknown): value is Plan {
   if (!planFields(value)) return false;
   const seen = new Set<string>();
   let prev: Clip | undefined;
   for (const { clip, start, end } of value.segments) {
-    if (seen.has(clip.id) || start.tick !== clip.start || end.tick <= start.tick) return false;
+    if (seen.has(clip.id) || start.tick !== clip.start || end.tick <= start.tick || !matchesDuration(clip, end.tick)) return false;
     if (prev && (tracks[prev.track] - tracks[clip.track] || prev.lane - clip.lane || prev.start - clip.start ||
       (prev.id < clip.id ? -1 : 1)) >= 0) return false;
     seen.add(clip.id);

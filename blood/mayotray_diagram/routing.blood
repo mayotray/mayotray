@@ -9,6 +9,7 @@ priv struct Search {
     points: Vec<Point> = []
     label_box: Option<Rect> = .None
     budget: u64
+    retry: bool
 }
 
 priv fn transpose(r: Rect) -> Rect {
@@ -73,6 +74,19 @@ priv fn facing(board: Obstacles, mut search: Search, vertical: bool, a: Rect, b:
     try_path(board, mut search, vertical, [p, corner, Point { x: corner.x, y: end_y }])
 }
 
+priv fn elbow(board: Obstacles, mut search: Search, vertical: bool, a: Rect, b: Rect,
+    offset: i64, lane: i64) -> bool {
+    let direction: i64 = if mid_y(a) < mid_y(b) { 1 } else { -1 }
+    let start = Point { x: mid_x(a) + offset, y: if direction > 0 { bottom(a) } else { a.y } }
+    let end = Point { x: mid_x(b) + offset, y: if direction > 0 { b.y } else { bottom(b) } }
+    if (end.y - start.y) * direction < 80 { return false }
+    let distance = 32 + offset
+    let y1 = start.y + direction * distance
+    let y2 = end.y - direction * distance
+    try_path(board, mut search, vertical, [start, Point { x: start.x, y: y1 }, Point { x: lane, y: y1 },
+        Point { x: lane, y: y2 }, Point { x: end.x, y: y2 }, end])
+}
+
 priv fn detour(board: Obstacles, mut search: Search, vertical: bool, a: Rect, b: Rect,
     offset: i64, clearance: i64) -> bool {
     for positive in [true, false] {
@@ -87,16 +101,7 @@ priv fn detour(board: Obstacles, mut search: Search, vertical: bool, a: Rect, b:
             if try_path(board, mut search, vertical, [p, Point { x: lane, y: p.y },
                 Point { x: lane, y: q.y }, q]) { return true }
         }
-        let direction: i64 = if mid_y(a) < mid_y(b) { 1 } else { -1 }
-        let start = Point { x: mid_x(a) + offset, y: if direction > 0 { bottom(a) } else { a.y } }
-        let end = Point { x: mid_x(b) + offset, y: if direction > 0 { b.y } else { bottom(b) } }
-        if (end.y - start.y) * direction >= 80 {
-            let distance = 32 + offset
-            let y1 = start.y + direction * distance
-            let y2 = end.y - direction * distance
-            if try_path(board, mut search, vertical, [start, Point { x: start.x, y: y1 }, Point { x: lane, y: y1 },
-                Point { x: lane, y: y2 }, Point { x: end.x, y: y2 }, end]) { return true }
-        }
+        if elbow(board, mut search, vertical, a, b, offset, lane) { return true }
     }
     false
 }
@@ -138,8 +143,20 @@ priv fn find_path(board: Obstacles, mut search: Search) -> bool {
         for offset in vertical_offsets {
             if facing(board, mut search, true, transpose(a), transpose(b), offset) { return true }
         }
+        if search.retry {
+            let left = std.num.min(right(a), right(b))
+            let rightmost = std.num.max(a.x, b.x)
+            for offset in offsets {
+                for lane in 0..10 {
+                    let x = left + 32 + lane.to_i64() * 24
+                    if x > rightmost - 32 || search.budget == 0 { break }
+                    if elbow(board, mut search, false, a, b, offset, x) { return true }
+                }
+            }
+        }
     }
-    let clearances: Vec<i64> = [40, 64, 96, 144, 208, 288, 416, 608]
+    let clearances: Vec<i64> = if search.retry { [40, 64, 96, 144, 208, 288, 416, 608, 832, 1120, 1440, 1824] }
+        else { [40, 64, 96, 144, 208, 288, 416, 608] }
     for clearance in clearances {
         for offset in offsets {
             if search.budget == 0 { return false }
@@ -150,7 +167,7 @@ priv fn find_path(board: Obstacles, mut search: Search) -> bool {
     around_headers(board, mut search, a, b)
 }
 
-priv fn route_edges(mut state: Snapshot) fails { Refusal } {
+priv fn route_edges(mut state: Snapshot, pending: Vec<u64>, retry: bool) fails { Refusal } {
     let board = checked_obstacles(state)?
     for edge in state.edges {
         if !edge.points.is_empty() {
@@ -158,12 +175,11 @@ priv fn route_edges(mut state: Snapshot) fails { Refusal } {
             occupy(mut board, edge)
         }
     }
-    let budget = ROUTE_WORK
-    for i in 0..state.edges.len() {
+    let budget = if retry { ROUTE_WORK * 3 } else { ROUTE_WORK }
+    for i in pending {
         let edge = state.edges[i]
-        if !edge.points.is_empty() { continue }
-        let width = if edge.label.is_empty() { 0 } else { edge.label.len().to_i64() * 8 + 16 }
-        let search = Search { from: require_node(state, edge.from)?, to: require_node(state, edge.to)?, width, budget }
+        let width = if edge.label.is_empty() { 0 } else { label_width(edge.label) + 16 }
+        let search = Search { from: require_node(state, edge.from)?, to: require_node(state, edge.to)?, width, budget, retry }
         if !find_path(board, mut search) { fail .NoRoute { id: edge.edge_id.clone() } }
         budget = search.budget
         state.edges[i].points = move search.points

@@ -63,13 +63,20 @@ priv fn binary_lookup(keys: Arg, key: Value, count: u64, plan: Lookup, mut work:
     if lo < count { .Ok(.Some(lo)) } else { .Ok(.None) }
 }
 
-priv fn lookup_position(keys: Arg, key: Value, plan: Lookup, mut work: u64, mut pass: RecalcPass) -> Result<Option<u64>, Value> fails { Refusal } {
-    let count = if plan.columns { keys.width } else { keys.height }
-    if plan.search == 2 || plan.search == -2 { return binary_lookup(keys, key, count, plan, mut work)? }
+priv fn lookup_position(source: Arg, key: Value, plan: Lookup, mut work: u64, mut pass: RecalcPass) -> Result<Option<u64>, Value> fails { Refusal } {
+    let count = if plan.columns { source.width } else { source.height }
+    if plan.search == 2 || plan.search == -2 {
+        let before = work
+        let result = binary_lookup(table_arg(source, pass.ranges), key, count, plan, mut work)?
+        if source.values.is_empty() { pass.skipped += work - before }
+        return result
+    }
     let pattern = if plan.mode == 2 { table_pattern(key, mut work)? } else { [] }
     if (plan.mode == 0 || plan.mode == 2) && pattern.is_empty() {
-        if indexed_position(mut pass, keys, key, count, plan, mut work)? is .Some(result) { return result }
+        if indexed_position(mut pass, source, key, count, plan, mut work)? is .Some(result) { return result }
     }
+    if source.values.is_empty() { pass.skipped += count }
+    let keys = table_arg(source, pass.ranges)
     let best: Option<u64> = .None
     for step in 0..count {
         charge(mut work, 1)?
@@ -104,7 +111,7 @@ priv fn lookup_function(name: str, args: Vec<Arg>, mut work: u64, mut elements: 
         _ => false
     }
     if !valid { return scalar_arg(.Error("#ERROR!")) }
-    if !table_shapes(args, mut work)? { return scalar_arg(.Error("#VALUE!")) }
+    if !table_shapes(args, mut work, pass.ranges)? { return scalar_arg(.Error("#VALUE!")) }
     if name == "INDEX" {
         return match index_region(args) {
             .Err(e) => scalar_arg(e)
@@ -168,8 +175,10 @@ priv fn lookup_function(name: str, args: Vec<Arg>, mut work: u64, mut elements: 
     }
     if name == "MATCH" { return scalar_arg(.Number((pos + 1).to_f64())) }
     if name == "XLOOKUP" {
-        if plan.columns { return lookup_region(args[2], 0, pos, args[2].height, 1, mut work, mut elements)? }
-        return lookup_region(args[2], pos, 0, 1, args[2].width, mut work, mut elements)?
+        let dest = table_arg(args[2], pass.ranges)
+        if args[2].values.is_empty() { pass.skipped += if plan.columns { dest.height } else { dest.width } }
+        if plan.columns { return lookup_region(dest, 0, pos, dest.height, 1, mut work, mut elements)? }
+        return lookup_region(dest, pos, 0, 1, dest.width, mut work, mut elements)?
     }
-    scalar_arg(args[1].values[table_offset(args[1], plan.columns, pos, field)])
+    scalar_arg(table_arg(args[1], pass.ranges).values[table_offset(args[1], plan.columns, pos, field)])
 }

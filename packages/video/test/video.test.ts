@@ -126,6 +126,8 @@ for (const [interpolation, quarter, threeQuarters] of [
     }] });
     const cut = apply(edited.state, { op: "split", id: "a", rightId: "b", at: 451 });
     const sample = (state: Snapshot, id: string, at: number) => video.sampleCurve({ state, id, property: "opacity", at }).value;
+    const left = video.prepareCurve({ state: cut.state, id: "a", property: "opacity" });
+    const right = video.prepareCurve({ state: cut.state, id: "b", property: "opacity" });
     expect(sample(cut.state, "a", 250)).toBe(quarter);
     expect(sample(cut.state, "b", 399)).toBe(threeQuarters);
     expect(cut.state.clips[1]!.offset).toBe(351);
@@ -133,6 +135,7 @@ for (const [interpolation, quarter, threeQuarters] of [
     for (const t of [0, 99, 350, 351, 352, 799, 1000]) {
       const value = t < 351 ? sample(cut.state, "a", t) : sample(cut.state, "b", t - 351);
       expect(value).toBe(sample(edited.state, "a", t));
+      expect((t < 351 ? left(t) : right(t - 351)).value).toBe(value);
     }
     const undo = apply(cut.state, ...cut.inverse);
     expect(canonical({ ...undo.state, tx: edited.state.tx })).toBe(canonical(edited.state));
@@ -168,4 +171,43 @@ it("refuses invalid batches without mutation or an ABI trap", () => {
   expect(() => video.validate({ state: malformed })).toThrow(VideoError);
   expect(() => video.fork({ state: malformed })).toThrow(VideoError);
   expect(video.validate({ state })).toEqual({ tx: "1" });
+});
+
+it("samples 8192 ordered keys at endpoints, exact keys and interval ties; refuses 8193", () => {
+  const state = apply(initial, add, place({ sourceIn: 0, sourceOut: 16_386 })).state;
+  const keys = (length: number): Edit => ({
+    op: "setKeyframes", id: "a", curves: [{ property: "x", points: Array.from({ length }, (_, i) => ({
+      at: 2 * i + 1, value: i - 4096, interpolation: i === 4097 ? "step" : "linear",
+    })) }],
+  });
+  const keyed = apply(state, keys(8192)).state;
+  const sample = (at: number) => video.sampleCurve({ state: keyed, id: "a", property: "x", at }).value;
+  const times = [0, 1, 2, 8192, 8193, 8194, 8196, 8197, 16_383, 16_386];
+  const expected = [-4096, -4096, -4096, -1, 0, 1, 1, 2, 4095, 4095];
+  expect(times.map(sample)).toEqual(expected);
+  const prepared = video.prepareCurve({ state: keyed, id: "a", property: "x" });
+  expect(times.map(at => prepared(at).value)).toEqual(expected);
+  expect(() => apply(state, keys(8193))).toThrowError(expect.objectContaining({ code: "LimitExceeded" }));
+});
+
+it("prepares a detached curve only after validating the entire snapshot", () => {
+  const { state } = apply(initial, add, place(), place({ id: "unused", lane: 1 }), {
+    op: "setKeyframes", id: "a", curves: [
+      { property: "x", points: [{ at: 100, value: -5, interpolation: "step" }] },
+      { property: "y", points: [{ at: 0, value: 2, interpolation: "linear" }] },
+    ],
+  });
+  const query = { state, id: "a", property: "x" } as const;
+  const sample = video.prepareCurve(query);
+  expect(() => video.prepareCurve({ ...query, id: "missing" })).toThrowError(expect.objectContaining({ code: "UnknownId" }));
+  expect(() => video.prepareCurve({ ...query, property: "opacity" })).toThrowError(expect.objectContaining({ code: "InvalidCurve" }));
+  state.clips[1]!.rate.den = 0;
+  expect(() => video.prepareCurve(query)).toThrowError(expect.objectContaining({ code: "InvalidRate" }));
+  state.clips[0]!.curves[0]!.points[0]!.value = 800;
+  state.clips[0]!.sourceOut = 501;
+  state.assets[0]!.duration = 0;
+  state.ctx.seed = "invalid";
+  expect([100, 1000, 0].map(at => sample(at).value)).toEqual([-5, -5, -5]);
+  for (const at of [-1, 1001]) expect(() => sample(at)).toThrowError(expect.objectContaining({ code: "InvalidCurve" }));
+  expect(() => sample(1.5)).toThrowError(expect.objectContaining({ code: "InvalidRequest" }));
 });

@@ -32,3 +32,44 @@ it("rebuilds masks, lookup positions and result ranges after a spill settles and
   ]);
   expect(values(apply(before, []))).toEqual(values(before));
 });
+
+it("settles a thousand distinct exact lookups in one batch without charging a full scan per key", () => {
+  const kit = createSheetKit(packaged("tier3_full"));
+  const rows = Array.from({ length: 1000 }, (_, i) => i + 1);
+  const { state: table } = kit.apply({
+    ...kit.init({ ctx, names: [] }), ctx, baseTx: "0",
+    edits: rows.flatMap(r => [set(r, 1, String(r)), set(r, 2, String(r * 10)), set(r, 3, String(1001 - r))]),
+  });
+  const formulas = [
+    (r: number) => `=VLOOKUP(C${r},$A$1:$B$1000,2,FALSE)`,
+    (r: number) => `=SUMIF(A1:A1000,C${r},B1:B1000)`,
+    (r: number) => `=XLOOKUP(C${r},A1:A1000,B1:B1000)`,
+    (r: number) => `=MATCH(C${r},A1:A1000,0)*10`,
+    (r: number) => `=COUNTIF(A1:A1000,C${r})*C${r}*10`,
+  ];
+  for (const formula of formulas) {
+    const { state, diff } = kit.apply({
+      state: table, ctx, baseTx: table.tx, edits: rows.map(r => set(r, 4, formula(r))),
+    });
+    expect(diff.changedInputs).toHaveLength(1000);
+    expect(kit.integrity({ state })).toEqual({ cycles: [] });
+    expect(state.cells.filter(c => c.col === 4).map(({ value }) =>
+      value[0] === "number" ? Buffer.from(value[1], "hex").readDoubleBE() : value,
+    )).toEqual(rows.map(r => (1001 - r) * 10));
+  }
+});
+
+it("evaluates only the final sources but admits every intermediate formula", () => {
+  const kit = createSheetKit(packaged("tier1_table"));
+  const initial = { ...kit.init({ ctx, names: [] }), ctx, baseTx: "0" };
+  const edits = [
+    set(1, 2, "=VLOOKUP(1,A1:B100000,2,FALSE)"),
+    set(1, 3, "=SUM(A1:A2)"),
+    set(1, 2, "=SUM(A1:A2)"),
+    set(1, 1, "1"),
+  ];
+  expect(kit.apply({ ...initial, edits }).state.cells.map(c => c.value))
+    .toEqual(Array(3).fill(["number", "3ff0000000000000"]));
+  expect(() => kit.apply({ ...initial, edits: [set(1, 2, "=NOW()"), ...edits] }))
+    .toThrowError(expect.objectContaining({ code: "CapabilityNotInstalled", details: expect.objectContaining({ editIndex: 0 }) }));
+});

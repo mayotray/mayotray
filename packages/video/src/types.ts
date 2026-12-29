@@ -78,7 +78,9 @@ export type MutationDiff = Changes & {
 export type Mutation = { state: Snapshot; diff: MutationDiff; inverse: Edit[] };
 
 export type MapTimeQuery = { id: string; from: "timeline" | "source"; at: number };
-export type SampleCurveQuery = { id: string; property: Curve["property"]; at: number };
+export type CurveSelector = { id: string; property: Curve["property"] };
+export type SampleCurveQuery = CurveSelector & { at: number };
+export type PreparedCurve = (at: number) => { value: number };
 export type AffectedRangesQuery = { digest: string; sourceIn: number; sourceOut: number };
 export type Fraction = { num: string; den: string };
 export type AffectedRange = { id: string; start: Fraction; end: Fraction };

@@ -64,14 +64,12 @@ priv fn reserve_spill<P>(mut layout: Footprints, sources: Map<Addr, Source<P>>, 
 }
 
 priv fn allocate_spills<P>(
-    sources: Map<Addr, Source<P>>, prior: Vec<Spill>, candidates: Map<Addr, Spill>, mut work: u64
+    sources: Map<Addr, Source<P>>, priority: Vec<Addr>, candidates: Map<Addr, Spill>, mut work: u64
 ) -> Footprints fails { Refusal } {
     let layout = Footprints { rectangles: Map.new(), owners: Map.new(), spills: [] }
     let held: Set<Addr> = Set.new()
-    for original in prior {
-        let key = spill_key(original)
-        if candidates.lookup(key) is .Some(spill) {
-            let _ = held.insert(key)
+    for key in priority {
+        if candidates.lookup(key) is .Some(spill) && held.insert(key) {
             reserve_spill(mut layout, sources, spill, mut work)?
         }
     }

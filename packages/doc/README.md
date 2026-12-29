@@ -75,8 +75,9 @@ All these verbs are also `apply` edits, including for durable clients.
   handle; a changed target or unknown version gives `RangeConflict` with
   `details.blockId`, never a match elsewhere. A point with `affinity: "before"`
   stays before a concurrent insertion; `"after"` is the default.
-- `replace` addresses concatenated literal runs in paragraphs, headings
-  and callouts. Offsets cannot bisect a surrogate pair. `split` at a point
+- `replace` addresses concatenated literal runs in paragraphs, headings,
+  callouts and individual bullet items, or one literal table cell. Offsets
+  cannot bisect a surrogate pair. `split` at a point
   creates a paragraph with the supplied `rightId`; `join` at the left
   paragraph's end requires that exact next paragraph in the same section.
   `addAnchor` and `removeAnchor` address a point and `threadId` (the
@@ -90,6 +91,32 @@ All these verbs are also `apply` edits, including for durable clients.
 - A group has 1–64 operations. A snapshot supports 256 proposals, 256
   active anchors, 1,024 stored proposal operations and 1,024 history
   steps. Limits refuse rather than silently discarding history.
+
+### Edit an item or cell
+
+Use zero-based `row` for a bullet item and **both** `row` and `column` for
+a table cell. Table row 0 is the header. Omit both coordinates for regular
+paragraphs, callouts and headings. For example, given a list and table that
+each contain `📅30 days` at these positions:
+
+```ts
+const item = doc.range({ state, blockId: "terms", row: 1, start: 2, end: 4 });
+const cell = doc.range({ state, blockId: "fees", row: 1, column: 2, start: 4 });
+const change = doc.propose({
+  state, ctx, baseTx: state.tx, actor: "writer", proposalId: "dates",
+  ops: [
+    { op: "replace", range: item, text: "45" },
+    { op: "addAnchor", range: cell, threadId: "fee-date", text: "Match the terms?" },
+  ],
+});
+```
+
+Offsets start at zero **inside** the selected item or cell. The emoji takes
+two UTF-16 units; list markers, table separators and neighboring content do
+not count. A range cannot span items or cells, target a slot or token, or
+split or join rows. Anchors and history keep the coordinates, so changes in
+another item or cell cannot move the point. Removing an anchor at a different
+location gives `RangeConflict` even when the thread ID matches.
 
 ## Worked Edge-Case Examples
 
@@ -226,6 +253,31 @@ title, `Heading1` starts a section, deeper headings become `heading` blocks
 and `Quote` becomes a `callout`. Table cells import as plain text. Do not rely
 on preserving page layout, templates, fonts, package metadata, table styling,
 or automatic numbering policies and counters.
+
+An inline `w:ins` or `w:del` with a numeric `w:id` in editable text imports
+as one pending `replace` proposal. The published text is the **original**:
+deleted text is present and inserted text is absent. Apply decisions in
+document order to preserve the order of adjacent insertions at the same
+point. For example, to accept all pending changes in the imported snapshot:
+
+```ts
+const original = imported.snapshot;
+const edits = (original.doc_review?.proposals ?? [])
+  .filter(p => p.status === "pending")
+  .map(p => ({ op: "acceptProposal" as const, proposalId: p.proposalId, actor: "editor" }));
+const revised = edits.length
+  ? doc.apply({ state: original, baseTx: original.tx, ctx, edits }).state
+  : original;
+```
+
+Use `rejectProposal` to keep the original text. Foreign `w:author` names
+become proposal actors, not authenticated identities. Missing or blank names
+use `unknown`; invalid or oversized names require partial mode and report
+`RevisionAuthor`. A `docx.trackRevisions` theme token (`on` or `off`) carries
+the file's tracking preference, not a native reviewer lock. Foreign dates,
+IDs and inserted-run styles are not preserved. Title and section-name edits,
+paragraph and row marks, moves, formatting-only revisions and unsupported
+revision wrappers require partial mode and report `Revisions`.
 
 Pending review exports use tracked insertions, deletions, paragraph marks
 and comment references. Resolved proposals leave no tracked markup. Stale

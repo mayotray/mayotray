@@ -1,0 +1,78 @@
+namespace mayotray.doc.docx
+
+priv struct Inline {
+    title: bool = false
+    row: Option<u64> = .None
+    column: Option<u64> = .None
+    offset: u32 = 0
+    runs: Vec<mayotray.doc.Part> = []
+    text: str = ""
+}
+
+priv fn original_run(doc: mayotray.ooxml.Document, run: u64, move text: str, mut content: Inline, mut reader: Reader)
+    fails { DocxError } {
+    content.offset += mayotray.doc.units(text)
+    if content.title || content.column.is_some() {
+        content.text.push(text)
+        if content.text.len() > mayotray.doc.MAX_TEXT { fail .LimitExceeded }
+        return
+    }
+    if content.runs.len() >= 64 { fail .LimitExceeded }
+    let style = marks(doc, run, mut reader.policy)?
+    if !style.is_empty() {
+        token(mut reader, "docx.run.block${reader.blocks}.${content.row ?? 0}.${content.runs.len()}", move style)?
+    }
+    content.runs.push(.Literal { text })
+}
+
+priv fn record_revision(doc: mayotray.ooxml.Document, i: u64, content: Inline, start: u32, move text: str, mut reader: Reader)
+    fails { DocxError } {
+    if text.is_empty() && start == content.offset {
+        unsupported(doc, i, mut reader.policy)?
+        return
+    }
+    if reader.proposals.len() >= mayotray.doc.MAX_REVIEW_ITEMS { fail .LimitExceeded }
+    let actor = (doc.nodes[i].attrs.lookup("w:author") ?? "").trim()
+    if actor.is_empty() { actor = "unknown" }
+    if (try mayotray.doc.check_key(actor)).is_err() {
+        dropped(mut reader.policy, "RevisionAuthor", "${doc.path}#$i", "Replaced an invalid revision author with unknown")?
+        actor = "unknown"
+    }
+    let range = mayotray.doc.RangeHandle { affinity: .After, base_rev: "0", block_id: "block${reader.blocks}",
+        row: content.row, column: content.column, start, end: content.offset }
+    reader.proposals.push(mayotray.doc.Proposal { actor, proposal_id: "docx-$i", ops: [.Replace { range, text }] })
+}
+
+priv fn read_inline(doc: mayotray.ooxml.Document, paragraph: u64, mut content: Inline, mut reader: Reader) fails { DocxError } {
+    for i in children(doc, paragraph, "") {
+        let tag = doc.nodes[i].name
+        let deleted = tag == "w:del"
+        let tracked = deleted || tag == "w:ins"
+        if tracked {
+            let id: Option<i64> = try std.num.parse_i64(doc.nodes[i].attrs.lookup("w:id") ?? "")
+            if content.title || id.is_none() {
+                let detail = if content.title { "Cannot track $tag in a document or section title" }
+                    else { "Cannot track $tag without a numeric revision ID" }
+                dropped(mut reader.policy, "Revisions", "${doc.path}#$i", detail)?
+                if deleted { continue }
+                tracked = false
+            }
+        }
+        let runs: Vec<u64> = match tag {
+            "w:r" => [i]
+            "w:ins" | "w:del" | "w:moveTo" | "w:hyperlink" | "w:fldSimple" => children(doc, i, "w:r")
+            _ => continue
+        }
+        let start = content.offset
+        let inserted = ""
+        for run in runs {
+            let text = run_content(doc, run, deleted, mut reader.policy)?
+            if tracked && !deleted {
+                let _ = marks(doc, run, mut reader.policy)?
+                inserted.push(text)
+                if inserted.len() > mayotray.doc.MAX_TEXT { fail .LimitExceeded }
+            } else { original_run(doc, run, move text, mut content, mut reader)? }
+        }
+        if tracked { record_revision(doc, i, content, start, move inserted, mut reader)? }
+    }
+}

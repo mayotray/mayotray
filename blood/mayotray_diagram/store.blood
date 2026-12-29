@@ -23,9 +23,11 @@ priv fn check_id(id: str) fails { Refusal } {
 }
 
 priv fn check_label(label: str, id: str) fails { Refusal } {
-    if label.is_empty() || label.len() > 64 { fail .InvalidEdit { id: id.clone() } }
+    if label.is_empty() || label.len() > 128 { fail .InvalidEdit { id: id.clone() } }
     for c in label.chars() {
-        if c < 32 || c > 126 { fail .InvalidEdit { id: id.clone() } }
+        if c < 32 || (c >= 127 && c <= 159) || c is 0x2028 | 0x2029 | 0xFFFE | 0xFFFF {
+            fail .InvalidEdit { id: id.clone() }
+        }
     }
 }
 

@@ -18,6 +18,27 @@ priv fn geometry_scene(ids: Vec<str>, move edges: Vec<Edge>) -> Snapshot {
     Snapshot { ctx, edges, engine: ENGINE, groups: [], nodes, schema: SCHEMA, tx: "0" }
 }
 
+test "scalar advances agree for nodes, captions and group headers at the UTF-8 limit" {
+    let scene = geometry_scene(["a", "b"], [geometry_edge("ab", "a", "b", "Café漢字🙂é")])
+    let wide = ""
+    for _ in 0..42 { wide.push("漢") }
+    wide.push("é")
+    assert wide.len() == 128 && label_width(wide) == 680
+    scene.nodes[0].label = wide.clone()
+    scene.groups.push(Group { box: geometry_empty(), group_id: "g", label: wide.clone(), node_ids: ["b"] })
+    layout(mut scene, true, [])?
+    assert validate(scene)? == 0
+    assert scene.nodes[0].box.width == 712
+    assert scene.groups[0].box.width == 712
+    let .Some(caption) = scene.edges[0].label_box else { fail Refusal.InvalidSnapshot }
+    assert caption.width == 104
+    scene.edges[0].label_box = .Some(Rect { x: caption.x, y: caption.y, width: 112, height: 24 })
+    assert (try validate(scene)).err() is .Some(.Collision { id: "ab" })
+    for invalid in ["${wide}x", "\n", "\t", ""] {
+        assert (try check_label(invalid, "a")).err() is .Some(.InvalidEdit { id: "a" })
+    }
+}
+
 test "branch split keeps every prior box and every unrelated route and caption" {
     let scene = geometry_scene(["a", "b", "c", "d", "e"], [
         geometry_edge("ab", "a", "b", "approved"), geometry_edge("ac", "a", "c", "review"),

@@ -3,8 +3,14 @@ namespace mayotray.diagram
 priv const PIXEL_LIMIT: i64 = 1000000
 priv const ROUTE_LIMIT: u64 = 16
 
+priv fn label_width(label: str) -> i64 {
+    let cells: u64 = 0
+    for c in label.chars() { cells += std.text.char_width(c) }
+    cells.to_i64() * 8
+}
+
 priv fn node_box(label: str, at: Point) -> Rect {
-    Rect { x: at.x, y: at.y, width: std.num.max(112, label.len().to_i64() * 8 + 32), height: 56 }
+    Rect { x: at.x, y: at.y, width: std.num.max(112, label_width(label) + 32), height: 56 }
 }
 
 priv fn right(r: Rect) -> i64 { r.x + r.width }
@@ -45,7 +51,7 @@ priv fn group_box(state: Snapshot, group: Group) -> Rect fails { Refusal } {
         end_x = std.num.max(end_x, right(r))
         end_y = std.num.max(end_y, bottom(r))
     }
-    let width = std.num.max(end_x - x + 48, group.label.len().to_i64() * 8 + 32)
+    let width = std.num.max(end_x - x + 48, label_width(group.label) + 32)
     Rect { x: x - (width - (end_x - x)) / 2, y: y - 56, width, height: end_y - y + 80 }
 }
 
@@ -178,7 +184,7 @@ priv fn label_clear(board: Obstacles, points: Vec<Point>, r: Rect) -> bool {
 priv fn label_valid(board: Obstacles, edge: Edge) -> bool {
     let .Some(r) = edge.label_box else { return edge.label.is_empty() }
     if edge.label.is_empty() || !label_clear(board, edge.points, r) { return false }
-    let width = edge.label.len().to_i64() * 8 + 16
+    let width = label_width(edge.label) + 16
     for i in 1..edge.points.len() {
         let line = span(edge.points[i - 1], edge.points[i])
         if r == adjacent_label(line, width, false) || r == adjacent_label(line, width, true) { return true }

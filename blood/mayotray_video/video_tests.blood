@@ -60,6 +60,25 @@ test "a split keeps both curved halves and its inverse restores the parent" {
     assert undone.state.tx == "4"
 }
 
+test "sampling holds endpoints and selects the exact key even after a step" {
+    let curve = Curve { property: .X, points: [
+        Keyframe { at: 7, value: 20, interpolation: .Step },
+        Keyframe { at: 400, value: -3, interpolation: .Linear },
+        Keyframe { at: 702, value: 0, interpolation: .Step }
+    ] }
+    let single = Curve { property: .Y, points: [Keyframe { at: 500, value: 9, interpolation: .Step }] }
+    let state = apply(seed()?, 1, context(), [.SetKeyframes { id: "a", curves: [curve, single] }])?.state
+    assert sample_curve(state, "a", .X, 0)?.value == 20
+    assert sample_curve(state, "a", .X, 399)?.value == 20
+    assert sample_curve(state, "a", .X, 400)?.value == -3
+    assert sample_curve(state, "a", .X, 551)?.value == -2
+    assert sample_curve(state, "a", .X, 702)?.value == 0
+    assert sample_curve(state, "a", .X, 1200)?.value == 0
+    let times: Vec<i64> = [0, 500, 1200]
+    for at in times { assert sample_curve(state, "a", .Y, at)?.value == 9 }
+    assert (try sample_curve(state, "a", .Y, 1201)).err() is .Some(.InvalidCurve)
+}
+
 test "ordered tracks reject overlap only at the transaction boundary" {
     let state = seed()?
     let conflicting: Vec<Edit> = [

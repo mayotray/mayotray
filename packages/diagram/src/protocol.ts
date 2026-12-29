@@ -1,4 +1,5 @@
 import { canonical, EngineError } from "@mayotray/host";
+import { label } from "./labels.js";
 import type {
   Change, DiagramContext, DiagramDiff, DiagramState, Edge, Group, Node, Point, Rect, Tx,
 } from "./types.js";
@@ -33,10 +34,6 @@ function context(value: unknown): value is DiagramContext {
 
 function id(value: unknown): value is string {
   return typeof value === "string" && /^[A-Za-z0-9_.:-]{1,64}$/.test(value);
-}
-
-function label(value: unknown): value is string {
-  return typeof value === "string" && /^[ -~]{1,64}$/.test(value);
 }
 
 function coordinate(value: unknown): value is number {

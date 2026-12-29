@@ -2,7 +2,9 @@ import { createDurableHost } from "@mayotray/host";
 import type { DurableHostOptions } from "@mayotray/host";
 import { createVideo } from "./kit.js";
 import { ENGINE } from "./types.js";
-import type { AffectedRangesQuery, Edit, MapTimeQuery, MutationDiff, Profile, SampleCurveQuery, Snapshot, Tx, WasmSource } from "./types.js";
+import type {
+  AffectedRangesQuery, CurveSelector, Edit, MapTimeQuery, MutationDiff, Profile, SampleCurveQuery, Snapshot, Tx, WasmSource,
+} from "./types.js";
 
 type HostOptions = DurableHostOptions<Snapshot, Edit, MutationDiff, never>;
 export type DurableKitOptions = Omit<HostOptions, "kit" | "engine" | "tier" | "build"> & { build?: string };
@@ -27,6 +29,9 @@ export function createDurableVideo({ wasm, store }: { wasm: WasmSource; store: D
     },
     async sampleCurve({ tx, ...query }: SampleCurveQuery & { tx?: Tx }) {
       return kit.sampleCurve({ ...query, state: (await readAt(tx)).state });
+    },
+    async prepareCurve({ tx, ...query }: CurveSelector & { tx?: Tx }) {
+      return kit.prepareCurve({ ...query, state: (await readAt(tx)).state });
     },
     async affectedRanges({ at, ...query }: AffectedRangesQuery & { at?: Tx }) {
       return kit.affectedRanges({ ...query, state: (await readAt(at)).state });

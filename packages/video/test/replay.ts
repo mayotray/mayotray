@@ -1,5 +1,5 @@
 import { canonical, compileBuild, createWasmBrainPort, MemoryStorage } from "@mayotray/host";
-import { createDurableVideo, renderCacheKey, TICKS_PER_SECOND as second } from "@mayotray/video";
+import { createDurableVideo, createVideo, renderCacheKey, TICKS_PER_SECOND as second } from "@mayotray/video";
 import { lowerFFmpeg } from "@mayotray/video/ffmpeg";
 
 const ctx = { clockMs: "0", seed: "1", timeZone: "UTC", tzVersion: "2026e" };
@@ -44,8 +44,28 @@ export async function replay(bytes: Uint8Array<ArrayBuffer>, brainWasm: WebAssem
       plan.segments[1]?.end.sample.rounded !== 96_000 || canonical(plan) !== canonical(await live.compile({ profile }))) {
     throw new Error("Timeline replay diverged");
   }
+  const video = createVideo({ wasm: bytes });
+  const retimed = video.apply({ state, baseTx: state.tx, ctx, edits: (["audio", "caption"] as const).map(track => ({
+    op: "placeClip", clip: {
+      id: track, digest, track, lane: 0, start: 0, sourceIn: 0, sourceOut: 3 * second, rate: { num: 3, den: 2 },
+    },
+  })) });
+  const captioned = lowerFFmpeg(video.compile({ state: retimed.state, profile }), {
+    captions: { format: "webvtt", textById: { caption: "Café & tea" } },
+  });
+  if (captioned.captions?.[0]?.text !== "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nCafé &amp; tea\n\n" ||
+      !captioned.filterComplex.includes("atempo=1.5,")) throw new Error("Retimed render diverged");
+  await live.apply({ requestId: "animate", baseTx: end.tx, edits: [
+    { op: "setKeyframes", id: "main", curves: [{ property: "opacity", points: [
+      { at: 0, value: 0, interpolation: "easeIn" }, { at: second, value: 1_000_000, interpolation: "step" },
+    ] }] },
+  ] });
+  const animated = await live.pin();
+  await live.apply({ requestId: "clear", baseTx: animated.tx, edits: [{ op: "setKeyframes", id: "main", curves: [] }] });
+  const sample = await live.prepareCurve({ tx: animated.tx, id: "main", property: "opacity" });
+  if (sample(second / 2).value !== 250_000) throw new Error("Historical sampling diverged");
   return canonical({
-    revision, plan, original, graph: lowerFFmpeg(plan), cacheKey: await renderCacheKey(plan),
+    revision, plan, original, graph: lowerFFmpeg(plan), captioned, sample: sample(second / 3), cacheKey: await renderCacheKey(plan),
     restored, stored: new TextDecoder().decode(stored),
   });
 }

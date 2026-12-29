@@ -3,7 +3,7 @@ import type { Ctx, EngineInfo, Kit, Tx } from "@mayotray/host";
 import { affectedRanges, check, curveSample, fields, fraction, inverse, mutationDiff, plan, snapshot, tx } from "./protocol.js";
 import { fromRows, toRows } from "./rows.js";
 import type {
-  AffectedRange, AffectedRangesQuery, Edit, Fraction, MapTimeQuery, Mutation, MutationDiff, Plan, Profile,
+  AffectedRange, AffectedRangesQuery, CurveSelector, Edit, Fraction, MapTimeQuery, Mutation, MutationDiff, Plan, PreparedCurve, Profile,
   SampleCurveQuery, Snapshot, WasmSource,
 } from "./types.js";
 
@@ -22,6 +22,7 @@ export interface VideoKit extends Kit<Snapshot, Edit, MutationDiff, never> {
   transition(input: MutationInput & { target: Snapshot }): Mutation;
   mapTime(input: State & MapTimeQuery): Fraction;
   sampleCurve(input: State & SampleCurveQuery): { value: number };
+  prepareCurve(input: State & CurveSelector): PreparedCurve;
   affectedRanges(input: State & AffectedRangesQuery): AffectedRange[];
   compile(input: State & { profile: Profile }): Plan;
 }
@@ -86,6 +87,40 @@ export function createVideo({ wasm }: { wasm: WasmSource }): VideoKit {
     return { state: value.state, diff: value.diff, inverse: value.inverse };
   }
 
+  function sampleCurve(input: State & SampleCurveQuery) {
+    const value = call("sampleCurve", input);
+    check(curveSample(value, input.property));
+    return value;
+  }
+
+  function prepareCurve(input: State & CurveSelector): PreparedCurve {
+    if (!fields(input, "state", "id", "property")) throw new VideoError("InvalidRequest");
+    const { id, property } = input;
+    const { state } = genesis("fork", { state: input.state });
+    const clip = state.clips.find(c => c.id === id);
+    if (!clip) throw new VideoError("UnknownId");
+    const curve = clip.curves.find(c => c.property === property);
+    if (!curve) throw new VideoError("InvalidCurve");
+    const asset = state.assets.find(a => a.digest === clip.digest);
+    check(asset);
+    const base = { ...state, assets: [asset], clips: [], markers: [] };
+    const target = { ...clip, curves: [] };
+    const { points } = curve;
+    return at => {
+      if (!Number.isSafeInteger(at)) throw new VideoError("InvalidRequest");
+      const time = target.offset + at;
+      let lo = 0, hi = points.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (points[mid]!.at < time) lo = mid + 1;
+        else hi = mid;
+      }
+      const window = points.slice(Math.max(0, lo - 1), lo + 1);
+      const clips = [{ ...target, curves: [{ property, points: window }] }];
+      return sampleCurve({ state: { ...base, clips }, id, property, at });
+    };
+  }
+
   return {
     info: () => info,
     init(input) {
@@ -108,11 +143,8 @@ export function createVideo({ wasm }: { wasm: WasmSource }): VideoKit {
       check(fraction(value));
       return value;
     },
-    sampleCurve(input) {
-      const value = call("sampleCurve", input);
-      check(curveSample(value, input.property));
-      return value;
-    },
+    sampleCurve,
+    prepareCurve,
     affectedRanges(input) {
       const value = call("affectedRanges", input);
       check(affectedRanges(value));

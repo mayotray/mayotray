@@ -13,3 +13,10 @@ scenes from scratch, including external snapshots and undo. Sorted stable IDs
 break ties. The primitive depends only on `mayotray.abi` and accepts no host
 capabilities. See the [SDK guide](../../packages/diagram/README.md) for limits,
 examples, persistence and boundary formats.
+
+Single-line labels are at most 128 UTF-8 bytes. Layout uses 8 pixels per
+`std.text.char_width` cell, including for captions and group headers. A failed
+route search retries once with additional detours and a 36-million-unit budget
+after the initial 12 million. Only fresh or explicitly requested full layouts
+increase row and column spacing; incremental edits preserve unrelated geometry.
+Crossings are not globally optimized, and `NoRoute` remains a bounded refusal.

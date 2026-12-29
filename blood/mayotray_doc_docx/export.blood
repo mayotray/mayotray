@@ -31,7 +31,9 @@ priv fn title(mut out: std.bytes.Bytes, name: str, style: str) fails { DocxError
     out.push_str("</w:p>")
 }
 
-priv fn table(mut out: std.bytes.Bytes, rows: Vec<Vec<mayotray.doc.Resolved>>) fails { DocxError } {
+priv fn table(mut out: std.bytes.Bytes, block: mayotray.doc.Block<mayotray.doc.Resolved>, theme: Map<str, str>,
+    mut review: ReviewWriter) fails { DocxError } {
+    let rows = block.rows
     out.push_str("<w:tbl><w:tblPr><w:tblW w:w=\"5000\" w:type=\"pct\"/><w:tblBorders>")
     for edge in ["top", "left", "bottom", "right", "insideH", "insideV"] {
         out.push_str("<w:$edge w:val=\"single\" w:sz=\"4\" w:color=\"B8C8D8\"/>")
@@ -43,12 +45,18 @@ priv fn table(mut out: std.bytes.Bytes, rows: Vec<Vec<mayotray.doc.Resolved>>) f
     for i in 0..rows.len() {
         out.push_str("<w:tr>")
         if i == 0 { out.push_str("<w:trPr><w:tblHeader/></w:trPr>") }
-        for cell in rows[i] {
+        for j in 0..rows[i].len() {
             out.push_str("<w:tc><w:tcPr><w:tcW w:w=\"$width\" w:type=\"dxa\"/>")
             if i == 0 { out.push_str("<w:shd w:fill=\"DFEAF4\"/>") }
-            out.push_str("</w:tcPr><w:p>")
-            run_text(mut out, cell.text, if i == 0 { "bold" } else { "" })?
-            out.push_str("</w:p></w:tc>")
+            out.push_str("</w:tcPr>")
+            if review.marks.remove(review_key(block.id, i, j)) is .Some(marks) {
+                reviewed_paragraph(mut out, block, "Normal", theme, move marks, mut review, i, j)?
+            } else {
+                out.push_str("<w:p>")
+                run_text(mut out, rows[i][j].text, if i == 0 { "bold" } else { "" })?
+                out.push_str("</w:p>")
+            }
+            out.push_str("</w:tc>")
         }
         out.push_str("</w:tr>")
     }
@@ -67,7 +75,7 @@ priv fn body_xml(ast: mayotray.doc.ResolvedAst, mut numbering: str, mut policy: 
         title(mut out, node.title, "Heading1")?
         for block in node.blocks {
             if block.kind is .Table {
-                table(mut out, block.rows)?
+                table(mut out, block, theme, mut review)?
                 continue
             }
             if block.kind is .AssetRef {
@@ -85,15 +93,13 @@ priv fn body_xml(ast: mayotray.doc.ResolvedAst, mut numbering: str, mut policy: 
                 }
                 _ => "Normal"
             }
-            if review.marks.remove(block.id) is .Some(marks) {
-                reviewed_paragraph(mut out, block, style, theme, move marks, mut review)?
-                continue
-            }
+            let number: u64 = if block.kind is .Bullets { list } else { 0 }
             for i in 0..block.rows.len() {
-                out.push_str("<w:p><w:pPr><w:pStyle w:val=\"$style\"/>")
-                if block.kind is .Bullets {
-                    out.push_str("<w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"$list\"/></w:numPr>")
+                if review.marks.remove(review_key(block.id, i)) is .Some(marks) {
+                    reviewed_paragraph(mut out, block, style, theme, move marks, mut review, i, 0, number)?
+                    continue
                 }
+                paragraph_start(mut out, style, number)
                 out.push_str("</w:pPr>")
                 for j in 0..block.rows[i].len() {
                     let marks = theme.lookup("docx.run.${block.id}.$i.$j") ?? ""
@@ -154,6 +160,16 @@ priv fn write_parts(state: mayotray.doc.Snapshot, ast: mayotray.doc.ResolvedAst,
     write_text(mut core, ast.root.title)?
     core.push_str("</dc:title></cp:coreProperties>")
     let archive = zip.Archive.new()
+    let settings_type = ""
+    let settings_rel = ""
+    for token in ast.root.theme {
+        if token.key == "docx.trackRevisions" && token.value is "on" | "off" {
+            settings_type = "<Override PartName=\"/word/settings.xml\" ContentType=\"$OFFICE_MIME.wordprocessingml.settings+xml\"/>"
+            settings_rel = "<Relationship Id=\"rId5\" Type=\"$OFFICE_REL/settings\" Target=\"settings.xml\"/>"
+            archive.put("word/settings.xml", "<w:settings xmlns:w=\"$WML\"><w:trackRevisions w:val=\"${token.value}\"/></w:settings>",
+                .Deflated) catch { e => fail zip_failure(e) }
+        }
+    }
     archive.put("[Content_Types].xml", """
         <Types xmlns="$CONTENT_TYPES">
           <Default Extension="rels" ContentType="$PACKAGE_MIME.relationships+xml"/>
@@ -162,7 +178,7 @@ priv fn write_parts(state: mayotray.doc.Snapshot, ast: mayotray.doc.ResolvedAst,
           <Override PartName="/word/document.xml" ContentType="$OFFICE_MIME.wordprocessingml.document.main+xml"/>
           <Override PartName="/word/styles.xml" ContentType="$OFFICE_MIME.wordprocessingml.styles+xml"/>
           <Override PartName="/word/numbering.xml" ContentType="$OFFICE_MIME.wordprocessingml.numbering+xml"/>
-          <Override PartName="/$SNAPSHOT_PART" ContentType="application/json"/>$comment_type
+          <Override PartName="/$SNAPSHOT_PART" ContentType="application/json"/>$comment_type$settings_type
         </Types>
     """, .Deflated) catch { e => fail zip_failure(e) }
     archive.put("_rels/.rels", """
@@ -175,7 +191,7 @@ priv fn write_parts(state: mayotray.doc.Snapshot, ast: mayotray.doc.ResolvedAst,
         <Relationships xmlns="$PACKAGE_REL">
           <Relationship Id="rId1" Type="$OFFICE_REL/styles" Target="styles.xml"/>
           <Relationship Id="rId2" Type="$OFFICE_REL/numbering" Target="numbering.xml"/>
-          <Relationship Id="rId3" Type="https://mayotray.dev/doc/snapshot" Target="mayotray.json"/>$comment_rel
+          <Relationship Id="rId3" Type="https://mayotray.dev/doc/snapshot" Target="mayotray.json"/>$comment_rel$settings_rel
         </Relationships>
     """, .Deflated) catch { e => fail zip_failure(e) }
     archive.put("docProps/core.xml", core, .Deflated) catch { e => fail zip_failure(e) }
