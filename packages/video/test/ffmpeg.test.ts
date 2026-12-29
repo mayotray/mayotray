@@ -1,9 +1,9 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { expect, it } from "vitest";
-import { lowerFFmpeg } from "../src/ffmpeg.js";
+import { exportCaptions, lowerFFmpeg } from "../src/ffmpeg.js";
 import type { FFmpegGraph } from "../src/ffmpeg.js";
-import { createVideo } from "../src/index.js";
+import { createVideo, TICKS_PER_SECOND as second } from "../src/index.js";
 import type { Edit, Plan, Segment } from "../src/types.js";
 
 const video = createVideo({ wasm: readFileSync(new URL("../dist/wasm/video.wasm", import.meta.url)) });
@@ -107,6 +107,92 @@ it("assigns one input per digest and maps only present tracks", () => {
   expect(single.filterComplex).toContain("atrim=start_sample=11258999057401:end_sample=11258999068427");
 });
 
+it("retimes source cuts before enforcing absolute frame and sample boundaries", () => {
+  const display = { ...geometry, rotation: 0, mirrorX: false, sar: { num: 1, den: 1 } } as const;
+  const edits: Edit[] = [{ op: "addAsset", asset: { digest, duration: 2 * second, geometry: display } }];
+  const sourceIn = second / 5;
+  let start = 0;
+  for (const [num, den, duration] of [
+    [3, 2, second], [1, 2, second], [3, 1, second / 2], [1, 4, second], [1, 1, span],
+  ] as const) {
+    for (const track of ["video", "audio"] as const) {
+      edits.push({ op: "placeClip", clip: {
+        id: `${track}-${start}`, digest, track, lane: 0, start, rate: { num, den },
+        sourceIn, sourceOut: sourceIn + duration * num / den,
+      } });
+    }
+    start += duration;
+  }
+  const { state } = video.apply({ ...video.init({ ctx }), baseTx: "0", ctx, edits });
+  const plan = video.compile({ state, profile: { fps: { num: 10, den: 1 }, sampleRate: 44_100, rounding: "nearest" } });
+  const graph = lowerFFmpeg(plan);
+  expect(graph.filterComplex).toContain("trim=start_pts=7056000:end_pts=59976000,setpts=(PTS-STARTPTS)*2/3,fps=");
+  expect(graph.filterComplex).toContain("setpts=(PTS-STARTPTS)*4/1,fps=");
+  expect(graph.filterComplex).toContain("atempo=2,atempo=1.5,apad=whole_len=22050");
+  expect(graph.filterComplex).toContain("atempo=0.5,atempo=0.5,apad=whole_len=44100");
+  expect(graph.filterComplex).not.toContain("atempo=1,");
+  const source = render();
+  if (!source) return;
+  const output = render(graph)!;
+  const frameBytes = 48 * 32 * 3;
+  expect(output.rgb.length).toBe(38 * frameBytes);
+  expect(output.pcm.length).toBe(165_376 * 2);
+  for (const [frame, original] of [[0, 2], [8, 14], [10, 2], [11, 2], [12, 3], [28, 2], [29, 3]] as const) {
+    const pixels = output.rgb.subarray(frame * frameBytes, (frame + 1) * frameBytes);
+    expect(pixels.equals(source.rgb.subarray(original * frameBytes, (original + 1) * frameBytes))).toBe(true);
+  }
+  expect(output.pcm.subarray(3.2 * 44_100 * 2, 3.3 * 44_100 * 2).some(byte => byte !== 0)).toBe(true);
+});
+
+it("keeps every tempo stage within [0.5, 2] across the reduced rate domain", () => {
+  for (const [num, den] of [[1, 1_000_000], [1, 3], [1001, 1000], [8, 1], [1_000_000, 1]] as const) {
+    const { state } = video.apply({ ...video.init({ ctx }), baseTx: "0", ctx, edits: [
+      { op: "addAsset", asset: { digest, duration: num * second, geometry } },
+      { op: "placeClip", clip: { id: "a", digest, track: "audio", lane: 0, start: 0,
+        sourceIn: 0, sourceOut: num * second, rate: { num, den } } },
+    ] });
+    const plan = video.compile({ state, profile: { fps: { num: 25, den: 1 }, sampleRate: 48_000, rounding: "nearest" } });
+    const graph = lowerFFmpeg(plan);
+    const factors = Array.from(graph.filterComplex.matchAll(/atempo=([^,]+)/g), match => Number(match[1]));
+    expect(factors.length).toBeLessThanOrEqual(20);
+    expect(factors.every(f => f >= 0.5 && f <= 2)).toBe(true);
+    expect(factors.reduce((a, b) => a * b, 1)).toBe(num / den);
+    expect(graph.filterComplex).toContain(`atrim=end_sample=${den * 48_000}`);
+  }
+});
+
+it("lowers a mixed-rate 100-cut timeline with caption sidecars and no caption-only media inputs", () => {
+  const textDigest = `sha256:${"b".repeat(64)}`;
+  const edits: Edit[] = [digest, textDigest].map(digest => ({
+    op: "addAsset", asset: { digest, duration: 3600 * second, geometry },
+  }));
+  const textById: Record<string, string> = {};
+  let start = 0;
+  for (let i = 0; i < 100; i++) {
+    const [num, den] = ([[1, 1], [3, 2], [1, 2], [2, 1]] as const)[i % 4]!;
+    const duration = (1.5 + i % 7 * 0.5) * second;
+    for (const track of ["video", "audio", "caption"] as const) {
+      const id = `${track}-${i}`;
+      const sourceIn = (i * 2 + 5) * second;
+      edits.push({ op: "placeClip", clip: {
+        id, digest: track === "caption" ? textDigest : digest, track, lane: 0,
+        start, sourceIn, sourceOut: sourceIn + duration * num / den, rate: { num, den },
+      } });
+      if (track === "caption") textById[id] = `Cue ${i + 1}`;
+    }
+    start += duration;
+  }
+  const { state } = video.apply({ ...video.init({ ctx }), baseTx: "0", ctx, edits });
+  const plan = video.compile({ state, profile: { fps: { num: 24_000, den: 1001 }, sampleRate: 48_000, rounding: "nearest" } });
+  const graph = lowerFFmpeg(plan, { captions: { format: "srt", textById } });
+  expect(graph.inputs).toEqual([digest]);
+  expect(graph.maps).toEqual(["[vout]", "[aout]"]);
+  expect(plan.segments.at(-1)?.end.frame.rounded).toBe(7133);
+  expect(plan.segments.at(-1)?.end.sample.rounded).toBe(14_280_000);
+  expect(graph.captions).toEqual(exportCaptions(plan, { format: "srt", textById }));
+  expect(graph.captions?.[0]?.text).toContain("100\n00:04:55,500 --> 00:04:57,500\nCue 100\n\n");
+});
+
 it("refuses unsupported edits and malformed filter parameters instead of dropping them", () => {
   const plan = compile();
   const first = plan.segments[0]!;
@@ -116,8 +202,11 @@ it("refuses unsupported edits and malformed filter parameters instead of droppin
   expect(() => lower(second)).toThrow(/gaps/);
   expect(() => lower(first, { ...second, clip: { ...second.clip, lane: 2 } })).toThrow(/multiple lanes/);
   expect(() => lower(first, { ...second, geometry: { ...geometry, height: 64 } })).toThrow(/dimensions/);
-  expect(() => lower({ ...first, clip: { ...first.clip, track: "caption" } })).toThrow(/only video and audio/);
-  expect(() => lower({ ...first, clip: { ...first.clip, rate: { num: 2, den: 1 } } })).toThrow(/playback/);
+  expect(() => lower({ ...first, clip: { ...first.clip, track: "caption" } })).toThrow(/caption text/);
+  expect(() => lower({ ...first, clip: { ...first.clip, rate: { num: 2, den: 1 } } })).toThrow(/invalid cut/);
+  for (const [num, den] of [[0, 1], [1, 0], [-1, 2], [2, 2], [1.5, 1], [1_000_001, 1], [1, 1_000_001]] as const) {
+    expect(() => lower({ ...first, clip: { ...first.clip, rate: { num, den } } })).toThrow(/invalid playback rate/);
+  }
   expect(() => lower({ ...first, clip: { ...first.clip, curves: [{
     property: "opacity", points: [{ at: 0, value: 0, interpolation: "linear" }],
   }] } })).toThrow(/keyframes/);

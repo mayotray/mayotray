@@ -30,11 +30,10 @@ pub fn sample_curve(state: Snapshot, id: str, property: Property, at: i64) -> Sa
     for curve in clip.curves {
         if curve.property != property { continue }
         let points = curve.points
-        if time <= points[0].at { return Sample { value: points[0].value } }
-        for i in 1..points.len() {
-            if time < points[i].at { return Sample { value: interpolate(points[i - 1], points[i], time)? } }
-        }
-        return Sample { value: points[points.len() - 1].value }
+        let i = std.slice.partition_point<Keyframe>(points) { point => point.at < time }
+        if i == points.len() { return Sample { value: points[i - 1].value } }
+        if i == 0 || time == points[i].at { return Sample { value: points[i].value } }
+        return Sample { value: interpolate(points[i - 1], points[i], time)? }
     }
     fail .InvalidCurve
 }

@@ -51,6 +51,22 @@ The browser-clean root takes `{ wasm }` as bytes or a compiled `WebAssembly.Modu
 - `setKeyframes` replaces a clip's `curves` and resets its offset. Use one curve per `property`: `gain` (audio, 0–16,000,000 ppm), `opacity` (visual, 0–1,000,000 ppm), `x` or `y` (visual, ±1,000,000 pixels). Points `{at,value,interpolation}` use strictly increasing local ticks from zero through duration; duplicate times are refused. The left point selects `step`, `linear`, quadratic `easeIn`, `easeOut` or symmetric quadratic `easeInOut`. Hold the nearest endpoint outside the keyed interval. `sampleCurve({state,id,property,at})` returns `{value}` rounded once to nearest integer, ties away from zero. Both split halves retain the original curve, evaluated at `offset + localTick`.
 - `addMarker` accepts `{id,label,lock,at,digest}`. A `source` marker stays at an asset tick; resolve each visible occurrence through `mapTime`. A `timeline` marker has empty digest and stays at its absolute tick across moves and ripples. Markers are annotations, not rendered captions.
 
+Curve lookup uses binary search over ordered points, including exact keys next to a step. The stateless `sampleCurve` call still serializes and validates the whole snapshot, so its total cost grows with snapshot size. For repeated queries, prepare a read-only sampler once:
+
+```js
+const animated = video.apply({ state, ctx, baseTx: state.tx, edits: [
+  { op: "setKeyframes", id: "intro", curves: [{ property: "opacity", points: [
+    { at: 0, value: 0, interpolation: "easeIn" },
+    { at: second, value: 1_000_000, interpolation: "step" },
+  ] }] },
+] });
+const sample = video.prepareCurve({ state: animated.state, id: "intro", property: "opacity" });
+assert.equal(sample(second / 2).value, 250_000);
+assert.equal(sample(second).value, 1_000_000);
+```
+
+Preparation uses a validated Wasm `fork` to detach from the caller's snapshot. Each query sends just the selected clip, its asset and up to two bracketing keys through `sampleCurve`; interpolation, bounds checks and rounding stay in Blood. The sampler keeps its original values across edits. Prepare a new one to follow a new revision, or use `await durable.prepareCurve({ id, property, tx })` to sample a historical revision.
+
 `apply` returns a fresh state, sparse before/after `diff` and a single guarded `restore` edit in `inverse`. Submit that inverse alone against the result to undo; it checks the expected rows and advances history. Net-zero changes emit no selectors. `changedInputs` names assets, clips and markers; `recomputedDependents` names affected segments. `VideoError` includes a typed `code` such as `Conflict`, `InvalidSpan`, `Overlap`, `InvalidRate` or `Overflow`. No partial result is committed. Limits: 1,024 rows per collection, 4,096 edits, 8,192 total points, 512 UTF-8 bytes per label, 1 MiB canonical snapshot, 8 MiB ABI frame.
 
 ## Render plan and optional renderer
@@ -62,7 +78,31 @@ import { lowerFFmpeg } from "@mayotray/video/ffmpeg";
 const { inputs, filterComplex, maps } = lowerFFmpeg(plan);
 ```
 
-This helper returns data only. Resolve each digest in `inputs` order to one verified input (`-noautorotate -i`), pass `filterComplex` as one `-filter_complex` argument and each label in `maps` as a separate `-map` value. Pass arguments directly, not through a shell. Use the first matching streams, with timestamps relative to the stream start, and at least one decoded frame per video cut. Rotation is clockwise, then mirrors apply on display axes; quarter turns invert SAR. The adapter trims or pads tails with the last frame or silence to meet the rounded lengths. It accepts gapless unit-speed video/audio from tick zero, one lane per track, compatible display geometry and nonempty rounded cuts. Unsupported plans (including captions or curves) throw `RangeError`.
+This helper returns data only. Resolve each digest in `inputs` order to one verified input (`-noautorotate -i`), pass `filterComplex` as one `-filter_complex` argument and each label in `maps` as a separate `-map` value. Pass arguments directly, not through a shell. Use the first matching streams, with timestamps relative to the stream start, and at least one decoded frame per video cut. Rotation is clockwise, then mirrors apply on display axes; quarter turns invert SAR.
+
+Mix constant playback rates across cuts. After trimming to the source interval, the adapter scales video timestamps by `den/num` before frame-rate conversion and chains pitch-preserving audio `atempo` stages in `[0.5, 2]` to achieve `num/den`. For example, `3/1` uses `2` then `1.5`. Decoded content depends on the renderer: tempo processing can leave a short tail, especially on short clips. Each cut is trimmed or padded with the last frame or silence to meet its rounded timeline length. Video and audio must each be gapless from tick zero, use one lane per track, have compatible display geometry and cover nonempty rounded ranges. Curves and unsupported plans throw `RangeError`.
+
+### Caption sidecars
+
+Caption clips supply times, lanes and asset references, not text. Pass plain cue text by **clip ID** for each caption; `lowerFFmpeg` refuses caption tracks without it. For example, continuing the split above:
+
+```js
+import { exportCaptions } from "@mayotray/video/ffmpeg";
+const captioned = video.apply({ state: cut.state, ctx, baseTx: cut.state.tx, edits: [
+  { op: "placeClip", clip: {
+    id: "greeting", digest, sourceIn: 0, sourceOut: 3 * second, rate: { num: 3, den: 2 },
+    start: 0, track: "caption", lane: 0,
+  } },
+] });
+const withText = video.compile({ state: captioned.state, profile });
+const textById = { greeting: "Welcome!" };
+const graph = lowerFFmpeg(withText, { captions: { format: "srt", textById } });
+assert.equal(graph.captions[0].text, "1\n00:00:00,000 --> 00:00:02,000\nWelcome!\n\n");
+const [vtt] = exportCaptions(withText, { format: "webvtt", textById });
+assert.equal(vtt.text, "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nWelcome!\n\n");
+```
+
+Each `{ lane, format, text }` is a separate UTF-8 sidecar, in lane order. Save or mux these files yourself; no cue text enters the filter graph, and caption-only assets add no media inputs. `exportCaptions` also works without lowering audio or video. Gaps and concurrent lanes are allowed. The profile rounding policy applies to **absolute timeline ticks** at millisecond precision. Zero-length rounded cues, animated captions, missing text, blank lines, NUL and text over 4,096 UTF-8 bytes per cue are refused. Line endings normalize to LF. WebVTT escapes `&`, `<` and `>`; SRT preserves text verbatim except that `-->` is refused. Include the text and format in any sidecar cache key: `renderCacheKey` only covers the plan.
 
 ## History, tools and native use
 
