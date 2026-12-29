@@ -34,6 +34,8 @@ Start with one SQLite Facet per consistency boundary (for example, the rows, car
 
 Use the same `DurableObjectStorage` for `SqliteStorage`, `SqliteLinkOutbox` and `SqliteSearchIndex`. Register the synchronous `project` callback on `SqliteStorage`. It runs **only for new commits** after the sparse rows, journal, receipt and head are written, but before the transaction commits. A throw rolls all of them back. Do not perform RPCs or return a promise from this callback.
 
+To group synchronous adapter operations yourself, use `transaction(ctx.storage, () => { ... })` from `@mayotray/cloudflare` instead of starting a separate `transactionSync`. Nested operations on the same backend join the outer transaction. Do not `await` inside the callback. Nested SQLite writes throw synchronously on failure; let errors escape the callback to roll everything back.
+
 ```ts
 const link = createWasmLinkPort(linkModule); // your compiled mayotray.link_wasm module
 const outbox = new SqliteLinkOutbox(ctx.storage, link);
@@ -69,7 +71,9 @@ SQL delivery metadata and Link cursors are separate from the domain snapshot, so
 
 `projectCommit` uses `link.projectSearchEvents` on the changed row selectors and updates SQLite `FTS5` from the after-images, including deleting removed or no-longer-searchable rows. The projection's selectors must already be canonical for Link (for example, canonical Sheet names or stable named keys). `search.search(doc, match, limit)` accepts FTS5 `MATCH` syntax: `'"cafe du nord"'` matches a phrase, `quar*` matches a prefix, and the Unicode tokenizer folds case and removes diacritics. Pass a quoted literal instead of raw syntax when a UI field isn't intended to accept FTS operators.
 
-Call `search.rebuildSearchIndex(doc, storage)` outside the commit callback. It replaces that document's index in one transaction from the canonical live sparse rows; neither the old index, journal nor cache supplies content. `logicalImage` compares sorted content and term positions, not SQLite's physical row IDs or FTS segment bytes.
+Malformed queries throw `HostError("InvalidRequest")`. Other SQLite search failures throw `HostError("SearchFailed")` with the driver error as `cause`.
+
+`search.rebuildSearchIndex(doc, storage)` replaces that document's index in one transaction from the canonical live sparse rows; neither the old index, journal nor cache supplies content. It can join a commit, but prefer `projectCommit` for incremental updates. `logicalImage` compares sorted content and term positions, not SQLite's physical row IDs or FTS segment bytes.
 
 ### Reconnect and fan out (`/realtime`)
 
@@ -126,6 +130,10 @@ new floor. Omit the option to keep all receipts. Only expire results after
 retries and pending deliveries have settled; an archive does not restore them.
 Custom RPC adapters must forward the fifth `storage.compact` argument and
 advertise `supportsReceiptPruning: true` to opt in.
+For a router, use `routedStorage(resolve, { supportsReceiptPruning: true })`
+only if every route supports pruning. The router cannot infer this before it
+resolves a document, so it defaults to no pruning and checks each resolved
+adapter again before pruning. It forwards `headCommitDigest` when available.
 
 Opening a version 1 database upgrades the schema to version 2 transactionally.
 Each pruning pass checks up to 1,000 receipt IDs, indexing older unindexed

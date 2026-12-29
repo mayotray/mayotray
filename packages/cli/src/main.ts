@@ -47,13 +47,14 @@ async function run(args: Options): Promise<Report> {
   const bytes = read(args.file);
   const zip = bytes.subarray(0, 4).equals(Buffer.from("PK\x03\x04"));
   const decoded = zip ? "" : text(bytes);
-  const isIcs = /^BEGIN:VCALENDAR\r?\n/.test(decoded);
+  const isIcs = /^BEGIN:VCALENDAR\r?\n/i.test(decoded);
+  requireInput(isIcs || !/\.ics$/i.test(args.file), "Expected VCALENDAR");
   const workflow = (value: Record<string, unknown>) => !("engine" in value) && !("schema" in value) &&
     "nodes" in value && "connections" in value;
   const data = zip || isIcs ? {} : json(decoded, workflow);
   const kind = zip ? archiveKind(bytes, args.kind) : isIcs ? "ics" : workflow(data) ? "n8n" : data.schema === "mayotray.slice/1" ? "slice" :
     ["slice", "slices", "commits", "cut", "uses", "outcomes", "catalog"].some(key => key in data) ? "brain" : kindOf(data);
-  requireInput(!args.partial || zip || kind === "n8n", "--partial requires CSV, XLSX, PPTX, DOCX or n8n");
+  requireInput(!args.partial || zip || isIcs || kind === "n8n", "--partial requires CSV, XLSX, PPTX, DOCX, ICS or n8n");
   const history = kind === "brain" || kind === "slice";
   if (args.at) {
     requireInput(history, "--at selects history; use --time for UTC");
@@ -74,7 +75,7 @@ async function run(args: Options): Promise<Report> {
   if (kind === "docx") return docx(bytes, args);
   if (kind === "pptx") return pptx(bytes, args);
   if (kind === "n8n") return n8n(data, args);
-  return zip ? (await import("./sheet.js")).sheet(bytes, args) : ics(decoded, args);
+  return zip ? (await import("./sheet.js")).sheet(bytes, args) : ics(bytes, args);
 }
 
 function failure(error: unknown): Report {

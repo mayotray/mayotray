@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { createWasmLinkPort, SqliteStorage } from "@mayotray/cloudflare";
+import { createWasmLinkPort, SqliteStorage, transaction } from "@mayotray/cloudflare";
 import { SqliteLinkOutbox, receiveFrozenDelivery } from "@mayotray/cloudflare/outbox";
 import { committedPatch, verifiedCatchUp } from "@mayotray/cloudflare/realtime";
 import { SqliteSearchIndex } from "@mayotray/cloudflare/search";
@@ -60,7 +60,7 @@ export class Board extends DurableObject {
   }
 
   gap(doc, targetBase) {
-    return this.ctx.storage.transactionSync(() => this.outbox.stage(doc, this.sql.readHead(doc), {
+    return transaction(this.ctx.storage, () => this.outbox.stage(doc, this.sql.readHead(doc), {
       gap: true, freeze: delivery => this.#freeze(doc, targetBase, delivery),
     }));
   }

@@ -44,7 +44,7 @@ function checkLimit(limit: number): void {
 
 export class SqliteLinkOutbox {
   constructor(private readonly storage: SqliteBackend, private readonly link: OutboxLink) {
-    storage.transactionSync(() => {
+    transaction(storage, () => {
       storage.sql.exec(`CREATE TABLE IF NOT EXISTS mayotray_link_state (
         doc TEXT PRIMARY KEY, state TEXT NOT NULL
       ) STRICT`);
@@ -84,7 +84,7 @@ export class SqliteLinkOutbox {
 
   addLink(spec: LinkSpec): void {
     const doc = spec.source.doc;
-    this.storage.transactionSync(() => this.#saveRegistry(doc, this.link.add({ state: this.registry(doc), link: spec })));
+    transaction(this.storage, () => this.#saveRegistry(doc, this.link.add({ state: this.registry(doc), link: spec })));
   }
 
   stage(doc: Doc, revision: Revision, input: {
@@ -151,7 +151,7 @@ export class SqliteLinkOutbox {
 
   acknowledge(doc: Doc, receipt: Receipt): "acknowledged" | "duplicate" {
     const { sql } = this.storage;
-    return this.storage.transactionSync(() => {
+    return transaction(this.storage, () => {
       const [row] = sql.exec<{ envelope: string; receipt: string | null }>(
         "SELECT envelope, receipt FROM mayotray_link_outbox WHERE doc = ? AND request_id = ?", doc, receipt.requestId,
       );
@@ -215,6 +215,7 @@ export async function receiveFrozenDelivery(
   try {
     const result = await apply(command, {
       head: doc => storage.head(doc),
+      ...(storage.headCommitDigest && { headCommitDigest: doc => storage.headCommitDigest!(doc) }),
       receipt: (doc, id) => storage.receipt(doc, id),
       load: (doc, at) => storage.load(doc, at),
       range: (doc, after, through, includeCommit) => storage.range(doc, after, through, includeCommit),

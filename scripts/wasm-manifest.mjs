@@ -136,25 +136,28 @@ export function buildManifest({ commit, baseUrl, release = false, allowPartial =
   return { artifacts, metadata: { origin: "declared", publication: "unpublished" } };
 }
 
-function stageAssets(manifest, destination) {
+export function stageAssets(manifest, destination) {
   mkdirSync(destination, { recursive: true });
   const notices = new Map([["LICENSE", "LICENSE"]]);
+  if (manifest.artifacts.some(({ mayotray }) => ["@mayotray/sheet", "@mayotray/cloudflare"].includes(mayotray.package))) {
+    notices.set("NOTICE-sheet", "blood/mayotray_sheet/NOTICE");
+    notices.set("NOTICE-sheet-zone-data", "blood/mayotray_sheet/zone-data/NOTICE");
+  }
+  for (const dir of entries("packages").filter(entry => entry.isDirectory())) {
+    const path = `packages/${dir.name}`;
+    for (const file of entries(path)) {
+      if (!file.isFile() || !file.name.startsWith("NOTICE")) continue;
+      const asset = `NOTICE-${dir.name}${file.name.slice("NOTICE".length)}`;
+      assert(!notices.has(asset), `Duplicate release notice: ${asset}`);
+      notices.set(asset, `${path}/${file.name}`);
+    }
+  }
+  for (const [name, path] of notices) copyFileSync(join(root, path), join(destination, name));
   for (const artifact of manifest.artifacts) {
     const bytes = readFileSync(join(root, artifact.mayotray.artifactPath));
     verifyWasmIdentity(artifact, bytes);
     writeFileSync(join(destination, assetName(artifact)), bytes);
-    if (artifact.mayotray.package === "@mayotray/sheet") {
-      notices.set("NOTICE-sheet", "blood/mayotray_sheet/NOTICE");
-      notices.set("NOTICE-sheet-zone-data", "blood/mayotray_sheet/zone-data/NOTICE");
-    }
-    if (artifact.mayotray.artifactPath === "packages/table/dist/wasm/csv.wasm") {
-      notices.set("NOTICE-table", "packages/table/NOTICE");
-    }
-    if (artifact.mayotray.package === "@mayotray/video") {
-      notices.set("NOTICE-video", "packages/video/NOTICE");
-    }
   }
-  for (const [name, path] of notices) copyFileSync(join(root, path), join(destination, name));
 }
 
 function main() {

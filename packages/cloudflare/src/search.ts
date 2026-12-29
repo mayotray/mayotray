@@ -2,7 +2,7 @@ import { canonical, HostError } from "@mayotray/host";
 import type { Doc, Entry, Row } from "@mayotray/host";
 import type { LinkElement, LinkPort } from "./link.js";
 import { sameRevision } from "./revision.js";
-import type { SqliteBackend } from "./schema.js";
+import { transaction, type SqliteBackend } from "./schema.js";
 import type { SqliteStorage } from "./sqlite.js";
 
 type RowKey = Pick<Row, "relation" | "key">;
@@ -22,7 +22,7 @@ export class SqliteSearchIndex {
     private readonly link: Pick<LinkPort, "projectSearchEvents">,
     private readonly projection: SearchProjection,
   ) {
-    storage.transactionSync(() => {
+    transaction(storage, () => {
       storage.sql.exec(`CREATE TABLE IF NOT EXISTS mayotray_search_keys (
         id INTEGER PRIMARY KEY, doc TEXT NOT NULL, relation TEXT NOT NULL, key TEXT NOT NULL,
         UNIQUE (doc, relation, key)
@@ -80,10 +80,18 @@ export class SqliteSearchIndex {
   }
 
   search(doc: Doc, match: string, limit = 50): SearchHit[] {
-    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1024) throw new HostError("InvalidRequest");
-    return [...this.storage.sql.exec<SearchHit>(`SELECT k.relation, k.key, f.text FROM mayotray_search_fts f
-      JOIN mayotray_search_keys k ON k.id = f.rowid WHERE k.doc = ? AND mayotray_search_fts MATCH ?
-      ORDER BY k.relation, k.key LIMIT ?`, doc, match, limit)];
+    if (typeof match !== "string" || !match.trim() || match.includes("\0") || !match.isWellFormed() ||
+        !Number.isSafeInteger(limit) || limit < 1 || limit > 1024) throw new HostError("InvalidRequest");
+    try {
+      return [...this.storage.sql.exec<SearchHit>(`SELECT k.relation, k.key, f.text FROM mayotray_search_fts f
+        JOIN mayotray_search_keys k ON k.id = f.rowid WHERE k.doc = ? AND mayotray_search_fts MATCH ?
+        ORDER BY k.relation, k.key LIMIT ?`, doc, match, limit)];
+    } catch (cause) {
+      if (cause instanceof HostError) throw cause;
+      const invalid = cause instanceof Error &&
+        /fts5: syntax error|unterminated string|no such column:|expected integer, got|unknown special query:|fts5 expression tree is too large/i.test(cause.message);
+      throw new HostError(invalid ? "InvalidRequest" : "SearchFailed", {}, { cause });
+    }
   }
 
   logicalImage(doc: Doc): { rows: SearchHit[]; postings: SearchPosting[] } {
@@ -97,7 +105,7 @@ export class SqliteSearchIndex {
   }
 
   rebuildSearchIndex(doc: Doc, source: Pick<SqliteStorage, "readRows">): void {
-    this.storage.transactionSync(() => {
+    transaction(this.storage, () => {
       const rows = source.readRows(doc);
       const { sql } = this.storage;
       sql.exec("DELETE FROM mayotray_search_fts WHERE rowid IN (SELECT id FROM mayotray_search_keys WHERE doc = ?)", doc);

@@ -2,7 +2,7 @@ import { canonical, HostError, parseCanonical, receiptPruneCutoff, receiptPruneL
 import type { Checkpoint, CompactOptions, Decision, Doc, Entry, Patch, Proposal, Receipt, Revision, Row, StorageAdapter, Tx } from "@mayotray/host";
 import { checkPart, corrupt, decodeText, split } from "./parts.js";
 import type { Part } from "./parts.js";
-import { initialize, transaction } from "./schema.js";
+import { initialize, transaction, writeResult } from "./schema.js";
 import type { SqliteBackend } from "./schema.js";
 import { sameRevision, validDigest, validRequestId, validRevision, validTx } from "./revision.js";
 
@@ -317,12 +317,16 @@ export class SqliteStorage implements StorageAdapter {
     }
   }
 
-  async compact(doc: Doc, floor: Tx, checkpoint: Checkpoint, commitDigest: string, options?: CompactOptions) {
+  compact(doc: Doc, floor: Tx, checkpoint: Checkpoint, commitDigest: string, options?: CompactOptions) {
+    return writeResult(this.#storage, () => this.#compact(doc, floor, checkpoint, commitDigest, options));
+  }
+
+  #compact(doc: Doc, floor: Tx, checkpoint: Checkpoint, commitDigest: string, options?: CompactOptions) {
     const key = txKey(checkpoint.revision.tx);
     const cutoff = receiptPruneCutoff(checkpoint.revision.tx, options);
     const parts = split(canonical(checkpoint));
     const { sql } = this.#storage;
-    this.#storage.transactionSync(() => {
+    transaction(this.#storage, () => {
       if (this.#floor(doc) !== floor || key <= txKey(floor)) throw new HostError("Conflict");
       const entry = this.#entryParts(doc, key);
       if (!entry.length || readEntry(entry, key).commit?.commitDigest !== commitDigest) throw new HostError("Conflict");
@@ -341,7 +345,11 @@ export class SqliteStorage implements StorageAdapter {
     });
   }
 
-  async commit(doc: Doc, proposal: Proposal): Promise<Decision> {
+  commit(doc: Doc, proposal: Proposal): Promise<Decision> {
+    return writeResult(this.#storage, () => this.#commit(doc, proposal));
+  }
+
+  #commit(doc: Doc, proposal: Proposal): Decision {
     const { entry, receipt } = proposal;
     let prepared;
     try {

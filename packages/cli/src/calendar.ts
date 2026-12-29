@@ -1,42 +1,53 @@
-import { calendarWasmUrl, createCalendar, type CalendarKit, type Edit, type Interval, type Snapshot, type TraceQuery } from "@mayotray/calendar";
-import { digest, json, preview, requireDomain, requireInput, wasm, type Options, type Report, type Row } from "./contract.js";
+import { CalendarError, calendarWasmUrl, createCalendar, type CalendarKit, type Edit, type Interval, type Snapshot, type TraceQuery } from "@mayotray/calendar";
+import { importIcs } from "@mayotray/calendar/ics";
+import { context, digest, json, preview, requireDomain, requireInput, text, wasm, type Options, type Report, type Row } from "./contract.js";
 import { canonical } from "@mayotray/host";
 
-export function ics(input: string, args: Options): Report {
-  requireInput(args.verb === "inspect", "ICS supports inspect only; use a calendar snapshot for calculations");
-  const lines = input.replace(/\r?\n[ \t]/g, "").trimEnd().split(/\r?\n/, 200_001);
-  requireInput(lines.length <= 200_000, "Too many iCalendar lines");
-  requireInput(lines[0] === "BEGIN:VCALENDAR" && lines.at(-1) === "END:VCALENDAR" && !input.includes("\0"),
-    "Expected VCALENDAR");
-  const stack: string[] = [];
+export function ics(bytes: Uint8Array, args: Options): Report {
+  requireInput(args.verb === "inspect" || args.verb === "audit", "ICS supports inspect and audit only");
+  const components = args.verb === "inspect" && !args.partial;
+  const kit = createCalendar(wasm(calendarWasmUrl));
+  const { snapshot, losses } = importIcs(kit, { bytes, ctx: context, partial: components || !!args.partial });
+  if (!components) {
+    requireDomain(snapshot.events.length || snapshot.zones.length || losses.length, "InvalidIcs");
+    return { summary: "calendar · ICS import", digest: digest(snapshot), items: snapshot.events, losses,
+      counts: { events: snapshot.events.length, zones: snapshot.zones.length } };
+  }
+  const lines: string[] = [];
+  const instants = new Set<string>();
+  const masters = new Set<string>();
   const items = [];
-  let event: Record<string, string> = {};
   let zones = 0;
-  let version = false;
-  for (const [index, line] of lines.entries()) {
+  let event: Record<string, string> | undefined;
+  let location = "";
+  const physical = text(bytes).trimEnd().split(/\r?\n/);
+  for (let i = 0; i < physical.length; i++) {
+    const at = i + 1;
+    let line = physical[i]!;
+    while (/^[ \t]/.test(physical[i + 1] ?? "")) line += physical[++i]!.slice(1);
+    lines.push(line);
     const match = /^([A-Z0-9-]+)(?:;(?:[^":]|"[^"]*")*)?:(.*)$/i.exec(line);
     requireInput(match, "Invalid iCalendar content line");
     const key = match[1]!.toUpperCase();
     const value = match[2]!;
     if (key === "BEGIN") {
-      requireInput(stack.length < 32 && (stack.length === 0) === (value === "VCALENDAR"), "Invalid component nesting");
-      stack.push(value);
-      if (value === "VTIMEZONE") zones++;
-      if (value === "VEVENT") {
-        requireInput(stack.length === 2, "Invalid VEVENT nesting");
+      if (value.toUpperCase() === "VTIMEZONE") zones++;
+      if (value.toUpperCase() === "VEVENT") {
         event = {};
+        location = `/lines/${at}`;
       }
-    } else if (key === "END") {
-      requireInput(stack.pop() === value && (stack.length || index === lines.length - 1), "Mismatched iCalendar component");
-      if (value === "VEVENT") {
-        requireInput(event.UID && (event.DTSTART || event["RECURRENCE-ID"]), "Expected VEVENT UID and start");
-        items.push({ uid: event.UID, start: event.DTSTART ?? null, end: event.DTEND ?? event.DURATION ?? null,
-          title: event.SUMMARY ?? "", rule: event.RRULE ?? null });
-      }
-    } else if (stack.at(-1) === "VEVENT") event[key] = value;
-    else if (stack.length === 1 && key === "VERSION" && value === "2.0") version = true;
+    } else if (event && key === "END" && value.toUpperCase() === "VEVENT") {
+      requireDomain(event.UID && (event["RECURRENCE-ID"] || !masters.has(event.UID)), "InvalidIcs");
+      if (!event["RECURRENCE-ID"]) masters.add(event.UID);
+      const end = event.DTEND ?? event.DURATION ?? null;
+      if (end === null) instants.add(location);
+      items.push({ uid: event.UID, start: event.DTSTART ?? null, end, title: event.SUMMARY ?? "", rule: event.RRULE ?? null });
+      event = undefined;
+    } else if (event) event[key] = value;
   }
-  requireInput(version && !stack.length, "Expected a complete iCalendar 2.0 document");
+  const loss = losses.find(item => !(item.code === "InvalidDuration" && instants.has(item.location)));
+  if (loss) throw new CalendarError("InvalidIcs", { loss });
+  requireInput(items.length || zones, "Expected an iCalendar component");
   return { summary: "calendar · ICS components", digest: digest(lines), items, counts: { events: items.length, zones } };
 }
 

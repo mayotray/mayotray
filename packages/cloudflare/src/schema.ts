@@ -32,10 +32,19 @@ export function transaction<T>(storage: SqliteBackend, run: () => T): T {
   }
 }
 
+export function writeResult<T>(storage: SqliteBackend, run: () => T): Promise<T> {
+  try {
+    return Promise.resolve(run());
+  } catch (error) {
+    if (active.has(storage)) throw error;
+    return Promise.reject(error);
+  }
+}
+
 export function initialize(storage: SqliteBackend): void {
   if (initialized.has(storage)) return;
   const { sql } = storage;
-  storage.transactionSync(() => {
+  transaction(storage, () => {
     sql.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL) STRICT");
     sql.exec("CREATE TABLE IF NOT EXISTS retention (doc TEXT PRIMARY KEY, floor_key TEXT NOT NULL) STRICT");
     const [version] = sql.exec<{ value: number }>("SELECT value FROM meta WHERE key = ?", "schema_version");
@@ -77,5 +86,5 @@ export function initialize(storage: SqliteBackend): void {
     ) STRICT, WITHOUT ROWID`);
     installReceiptRetention(sql);
   });
-  initialized.add(storage);
+  if (!active.has(storage)) initialized.add(storage);
 }

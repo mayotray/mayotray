@@ -53,6 +53,10 @@ Blood engines (`mayotray.*`) live in [`blood/`](blood/); TypeScript packages (`@
 
 ### Package Catalog
 
+This catalog describes `main`. The [v0.1.0 release](https://github.com/mayotray/mayotray/tree/v0.1.0) includes 21 npm packages under `@mayotray/`: `brain`, `calendar`, `cli`, `cloudflare`, `config`, `doc`, `emulate`, `facts`, `graph`, `host`, `inventory`, `ledger`, `link`, `pipeline`, `plan`, `policy`, `search`, `sheet`, `slides`, `table` and `workflow`. Use the tagged documentation for the APIs in that release.
+
+Four packages are available from source on `main` for the next npm release, not in `0.1.0`: `@mayotray/diagram`, `@mayotray/pdf`, `@mayotray/sql` and `@mayotray/video`. See [Quick Verification](#quick-verification) to build them locally.
+
 #### Core Substrate & Host Infrastructure
 
 | Role | Package | Owns |
@@ -86,10 +90,13 @@ Each primitive owns one domain and runs without loading another domain engine.
 | [`mayotray.pipeline`](blood/mayotray_pipeline) | [`@mayotray/pipeline`](packages/pipeline) | DAG routing, step results, durable timers, retries, and dead letters. |
 | [`mayotray.policy`](blood/mayotray_policy) | [`@mayotray/policy`](packages/policy) | Schema-bound access decisions, approval obligations, and policy change impact. |
 | [`mayotray.emulate`](blood/mayotray_emulate) | [`@mayotray/emulate`](packages/emulate) | Stateful REST simulation, idempotent requests and webhook outboxes. |
-| [`mayotray.pdf`](blood/mayotray_pdf) | [`@mayotray/pdf`](packages/pdf) | Stateless PDF 1.7 publication from layout blocks or native Doc, Slides, Sheet and Ledger snapshots. |
 | [`mayotray.inventory`](blood/mayotray_inventory) | [`@mayotray/inventory`](packages/inventory) | Stock reservations, lot costing, and material availability. |
 | [`mayotray.search`](blood/mayotray_search) | [`@mayotray/search`](packages/search) | Deterministic document ranking, typed facets, and highlights. |
 | [`mayotray.sql`](blood/mayotray_sql) | [`@mayotray/sql`](packages/sql) | Relational queries, window functions and materialized views over typed snapshots. |
+
+#### Composed Document Tools (`kind: "composed"`)
+
+[`mayotray.pdf`](blood/mayotray_pdf) · [`@mayotray/pdf`](packages/pdf) is a stateless PDF 1.7 renderer. It composes `mayotray.doc`, `mayotray.slides`, `mayotray.sheet` and `mayotray.ledger` to publish their native snapshots, or renders layout blocks directly.
 
 #### Opt-In Boundary Codecs
 
@@ -97,7 +104,7 @@ Each primitive owns one domain and runs without loading another domain engine.
 - [`mayotray.slides.pptx`](blood/mayotray_slides_pptx) · [`@mayotray/slides/pptx`](packages/slides/README.md#exchange-powerpoint-files): PowerPoint deck import and export.
 - [`mayotray.doc.docx`](blood/mayotray_doc_docx) · [`@mayotray/doc/docx`](packages/doc/README.md#exchange-word-documents): Word document import and export.
 - [`mayotray.csv`](blood/mayotray_csv) · [`@mayotray/table/csv`](packages/table/README.md#csv-import-and-export-opt-in) · [`@mayotray/sheet/csv`](packages/sheet/README.md#import-and-export-csv): delimited records for typed tables and worksheet grids.
-- [`@mayotray/calendar/ics`](packages/calendar/README.md#export-for-rules-or-display): iCalendar event export.
+- [`@mayotray/calendar/ics`](packages/calendar/README.md#export-for-rules-or-display): iCalendar event import and export.
 - [`@mayotray/pipeline/n8n`](packages/pipeline/n8n): n8n workflow JSON import and export.
 
 History and replay use canonical native snapshots, not external file bytes. Codecs fail closed by default. Explicit `partial: true` (`--partial` in the CLI where supported) permits only supported omissions and returns a structured `losses[]` report of what was lost and where. Malformed input and exceeded limits still fail.
@@ -123,9 +130,9 @@ History and replay use canonical native snapshots, not external file bytes. Code
 
 ## Quick Verification
 
-Install the `@mayotray/*` SDKs from npm, for example with
-`pnpm add @mayotray/brain` or `npm install @mayotray/brain`. Install the CLI with
-`npm install -g @mayotray/cli`.
+Install a [published package](#package-catalog) with `pnpm add @mayotray/brain@0.1.0`
+or `npm install @mayotray/brain@0.1.0`. Install the matching CLI with
+`npm install -g @mayotray/cli@0.1.0`.
 
 To build from source, install Node.js 24, the pnpm version pinned in
 [`package.json`](package.json), Blood 0.0.26,

@@ -3,7 +3,7 @@ import { canonical, compileBuild, MemoryStorage, restoreSlice } from "@mayotray/
 import type { Checkpoint, Proposal, SealedSlice, StorageAdapter } from "@mayotray/host";
 import { createWorkbook, type Snapshot } from "@mayotray/sheet";
 import { expect, it, vi } from "vitest";
-import { routedStorage, SqliteStorage } from "../src/index.js";
+import { routedStorage, SqliteStorage, transaction } from "../src/index.js";
 import { nodeSqlite } from "./node-sqlite.js";
 
 const doc = "board";
@@ -117,6 +117,74 @@ it("refuses pruning on an unadvertised adapter without advancing its floor", asy
   expect(await storage.floor(doc)).toBe("0");
   await book.compact("1");
   expect(await storage.floor(doc)).toBe("1");
+});
+
+it("only advertises pruning by explicit route contract and rechecks the resolved document", async () => {
+  const storage = new MemoryStorage();
+  const resolve = vi.fn(async () => storage);
+  const routed = routedStorage(resolve);
+  const { open } = fixture();
+  expect(routed.supportsReceiptPruning).toBe(false);
+  await expect(open(routed).compact("1", undefined, { pruneReceiptsBeforeTx: "1" }))
+    .rejects.toMatchObject({ code: "CapabilityNotInstalled" });
+  expect(resolve).not.toHaveBeenCalled();
+  await expect(routed.compact!(doc, "0", checkpoint("1"), digest, { pruneReceiptsBeforeTx: "1" }))
+    .rejects.toMatchObject({ code: "CapabilityNotInstalled" });
+  const enabled = routedStorage(resolve, { supportsReceiptPruning: true });
+  const book = open(enabled);
+  await book.create({ requestId: "create" });
+  await book.apply(write(1));
+  await book.seal("1");
+  await book.compact("1", undefined, { pruneReceiptsBeforeTx: "1" });
+  expect(await storage.receipt(doc, "create")).toBeNull();
+  Reflect.deleteProperty(storage, "supportsReceiptPruning");
+  await expect(enabled.compact!(doc, "1", checkpoint("2"), digest, { pruneReceiptsBeforeTx: "2" }))
+    .rejects.toMatchObject({ code: "CapabilityNotInstalled" });
+});
+
+it("forwards synchronous and asynchronous head evidence per document, without falling back to a revision digest", async () => {
+  const storage = new MemoryStorage();
+  const { open } = fixture();
+  const book = open(storage);
+  await book.create({ requestId: "create" });
+  const head = storage.headCommitDigest(doc);
+  expect(head).toBeTruthy();
+  const asyncDigest = vi.fn(async () => digest);
+  const routed = routedStorage(async key => key === doc ? storage : Object.assign(new MemoryStorage(), { headCommitDigest: asyncDigest }));
+  expect(await routed.headCommitDigest!(doc)).toBe(head);
+  expect(await routed.headCommitDigest!("elsewhere")).toBe(digest);
+  expect(asyncDigest).toHaveBeenCalledWith("elsewhere");
+  const { db, backend } = nodeSqlite();
+  const sqlite = new SqliteStorage(backend);
+  await sqlite.commit(doc, create);
+  expect(await routedStorage(() => sqlite).headCommitDigest!(doc)).toBeNull();
+  db.close();
+});
+
+it("retries rolled-back nested initialization and compacts within one backend transaction", async () => {
+  const { db, backend } = nodeSqlite();
+  expect(() => transaction(backend, () => {
+    new SqliteStorage(backend);
+    throw new Error("abort initialization");
+  })).toThrow("abort initialization");
+  const storage = new SqliteStorage(backend);
+  const { open } = fixture();
+  const book = open(storage);
+  await book.create({ requestId: "create" });
+  await book.apply(write(1));
+  const view = (await storage.load(doc))!;
+  const entry = view.tail.at(-1) ?? view.anchorEntry!;
+  const compact = () => storage.compact(doc, "0", { revision: view.at, rows: storage.readRows(doc) }, entry.commit!.commitDigest);
+  db.exec(`CREATE TRIGGER fail_retention BEFORE INSERT ON retention BEGIN SELECT RAISE(ABORT, 'failed retention'); END`);
+  expect(() => transaction(backend, compact)).toThrow("failed retention");
+  expect(await storage.floor(doc)).toBe("0");
+  expect((await storage.load(doc, "0"))?.at.tx).toBe("0");
+  db.exec("DROP TRIGGER fail_retention");
+  const begin = vi.spyOn(backend, "transactionSync");
+  await transaction(backend, compact);
+  expect(begin).toHaveBeenCalledTimes(1);
+  expect(await storage.floor(doc)).toBe("1");
+  db.close();
 });
 
 it.each(["off", "none", "incremental"])("migrates chunked receipts atomically with vacuum %s", async mode => {

@@ -100,7 +100,9 @@ Pass a public SDK snapshot (the `state` object, not its receipt). Detection uses
 | `sql` | Table and materialized view validation; optional `--query '{"sql":"SELECT ..."}'` returns columns in `header` and tagged cells in each item's `fields` | View name or `{"sql":"SELECT ..."}` → dependencies and plan steps | Table or view name → all directly and transitively dependent views |
 | `video` | Timeline validation; optional `--query` with a render profile compiles ordered segments without opening media | `{id,from,at}` → exact tick on the opposite clock (`from` is `timeline` or `source`) | `{digest,sourceIn,sourceOut}` → intersecting clips with exact timeline ranges. Spans include the start and exclude the end; 35,280,000 ticks per second. |
 
-`--query` on audit also applies to preview. Structural candidates aren't measured runtime reads. Views do not expose individual aggregate contributions. ICS supports `inspect` only: it unfolds iCalendar 2.0 components and lists events and zones without importing or expanding them.
+`--query` on audit also applies to preview. Structural candidates aren't measured runtime reads. Views do not expose individual aggregate contributions.
+
+For iCalendar 2.0, `inspect` checks the feed with the Calendar codec and lists the original unfolded components. It can display a timed event with no end as an instant. `audit` checks whether the feed imports as a detached Calendar snapshot, which requires a positive duration for timed events. `inspect --partial` and `audit --partial` show imported events and structured `losses` for omissions. Neither command expands recurrences or writes to live history.
 
 Inventory accepts both journal-only snapshots and a checkpoint `opening` plus an active journal. `inspect` shows current `onHand`, `reserved` and `available` for bins referenced by opening lots, holds, policies or active events. Its `events` counts cover only the active journal. `audit` checks opening holds as well as new backorders; `impact` uses opening recipes until replaced. Try `mayotray preview warehouse.json --set '{"action":"checkpoint"}'` without changing the file.
 
@@ -155,7 +157,7 @@ Sheet values come from Wasm. The public SDK has no runtime read log: `trace` and
 | 1 | Usage, I/O, parse or runtime failure. |
 | 2 | Domain refusal, audit finding, failing post-change audit, unsettled Cut or failed verification. |
 
-Limits: 32 MiB per input including stdin, fatal UTF-8 decoding for text, JSON depth 32 and two million tokens, integer numbers only in native JSON (external n8n versions can be fractional), 100,000 reference work units, 256 DST probes, 256 backorder bins, 200,000 unfolded ICS lines, 16 MiB output, `--skip 0 --limit 50` by default (limit 1–256). The same paging applies separately to preview and audit items. Native diffs aren't truncated; oversized output refuses. SDK frame, archive and domain budgets also apply.
+Limits: 32 MiB per input including stdin, fatal UTF-8 decoding for text, JSON depth 32 and two million tokens, integer numbers only in native JSON (external n8n versions can be fractional), 100,000 reference work units, 256 DST probes, 256 backorder bins, 2 MiB per ICS feed, 16 MiB output, `--skip 0 --limit 50` by default (limit 1–256). The same paging applies separately to preview and audit items. Native diffs aren't truncated; oversized output refuses. SDK frame, archive and domain budgets also apply.
 
 ## Trust Boundary
 
