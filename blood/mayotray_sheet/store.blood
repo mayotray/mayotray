@@ -255,7 +255,7 @@ priv struct Batch<P> {
     work: u64
 }
 
-priv fn stage_edit<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S>(
+priv fn stage_edit<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S: std.Storable>(
     e: E, mut batch: Batch<P>, edit: Edit, checkpoint: bool
 ) fails { Refusal } {
     match edit {
@@ -288,7 +288,7 @@ priv fn stage_edit<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S>(
     }
 }
 
-priv fn apply_batch<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S>(
+priv fn apply_batch<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S: std.Storable>(
     e: E, state: Snapshot, base_tx: u64, ctx: Ctx, edits: Vec<Edit>, full: bool
 ) -> Mutation fails { Refusal } {
     let tx = successor(state, base_tx, ctx)?
@@ -325,13 +325,13 @@ priv fn apply_batch<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S>(
     Mutation { state: move batch.state, diff }
 }
 
-pub fn store_apply<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S>(
+pub fn store_apply<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S: std.Storable>(
     e: E, state: Snapshot, base_tx: u64, ctx: Ctx, edits: Vec<Edit>
 ) -> Mutation fails { Refusal } {
     apply_batch(e, state, base_tx, ctx, edits, false)?
 }
 
-pub fn store_apply_full<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S>(
+pub fn store_apply_full<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S: std.Storable>(
     e: E, state: Snapshot, base_tx: u64, ctx: Ctx, edits: Vec<Edit>
 ) -> Mutation fails { Refusal } {
     apply_batch(e, state, base_tx, ctx, edits, true)?

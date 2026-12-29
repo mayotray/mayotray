@@ -139,7 +139,7 @@ or the typed refusal when no candidate exists.
 
 ## Install the Blood library
 
-Run from a Blood 0.0.25 consumer once `v0.1.0` is published. With repository access, you can substitute an accessible tag or full commit.
+Run from a Blood 0.0.26 consumer once `v0.1.0` is published. With repository access, you can substitute an accessible tag or full commit.
 
 ```sh
 blood pkg add --path blood/mayotray_graph --name mayotray.graph github:mayotray/mayotray@v0.1.0
@@ -154,5 +154,5 @@ The engine checks graph constraints and answers queries over supplied vertices a
 
 - **Graph behavior.** The SDK tests run the packaged guest and assert the exact paths above, cycle refusal, filtering, and lossless numeric boundaries. The underlying engine's host tests also compare native and Wasm replies with independent graph oracles. This verifies graph results from supplied inputs, not whether the supplied dependencies describe reality.
 - **Revision behavior.** A Brain-backed test loses the reply after commit, reopens stored bytes, obtains the identical receipt, checks historical paths and exact typed deltas, and restores forward. That does not prove who supplied a dependency, that a report was released, or that the repository observes every external use of the graph. Record a build, revision, and use evidence alongside any real decision.
-- **Artifact and access.** From the monorepo root, `pnpm --filter @mayotray/graph... build` builds the SDK and its guest using the shared Wasm build path. The build uses Blood `0.0.25` and checks its release `--opt z` guest for zero imports and the six expected exports, including `mayotray_run`. This is not an audit of JavaScript, storage, deployment, or provenance of an arbitrary supplied binary. Pin the build and compare its digest against evidence you trust before using it with business data. If the build, intended access, or policy changes, recheck the affected claim.
+- **Artifact and access.** From the monorepo root, `pnpm --filter @mayotray/graph... build` builds the SDK and its guest using the shared Wasm build path. The build uses Blood `0.0.26` and checks its release `--opt z` guest for zero imports and the six expected exports, including `mayotray_run`. This is not an audit of JavaScript, storage, deployment, or provenance of an arbitrary supplied binary. Pin the build and compare its digest against evidence you trust before using it with business data. If the build, intended access, or policy changes, recheck the affected claim.
 - **Limits.** This is a bounded graph, not a general graph database. v1 limits include 1,024 nodes and depth, 4,096 edges, a 2 MiB snapshot, and a shared path-result budget. A budget refusal is not an empty result; surface the refusal and narrow the query or resync from a snapshot as appropriate.

@@ -185,7 +185,7 @@ Text is bounded to 1,024 UTF-8 bytes. A vocabulary supports 32 enums of
 16 predicates and 8 obligations each. Quorums range from 1 to 65,535.
 Batch at most 129 edits or 128 requests at a time.
 
-For a Blood 0.0.25 consumer once `v0.1.0` is published, or substitute an
+For a Blood 0.0.26 consumer once `v0.1.0` is published, or substitute an
 accessible pinned commit:
 
 ```sh

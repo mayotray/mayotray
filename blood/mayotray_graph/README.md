@@ -40,4 +40,4 @@ pnpm --filter @mayotray/graph... build
 pnpm exec vitest run packages/conformance/test/graph.test.ts
 ```
 
-The SDK build uses pinned Blood 0.0.25 and emits `graph.wasm` (`wasm32-unknown-unknown`, `--release --opt z`) with zero imports and exactly six exports, including `mayotray_run`. The conformance test builds a native oracle in an isolated workspace and compares it with the packaged Wasm. Only the native oracle needs stdio.
+The SDK build uses pinned Blood 0.0.26 and emits `graph.wasm` (`wasm32-unknown-unknown`, `--release --opt z`) with zero imports and exactly six exports, including `mayotray_run`. The conformance test builds a native oracle in an isolated workspace and compares it with the packaged Wasm. Only the native oracle needs stdio.

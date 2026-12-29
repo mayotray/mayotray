@@ -163,7 +163,7 @@ not match. Do not treat missing evidence as successful verification.
 There is no `mayotray.host` Blood package. `mayotray.abi` provides the canonical
 guest framing; `mayotray.brain` supplies pure history and revision kernels.
 `createWasmBrainPort` needs a Brain-capable guest, such as a compiled
-`@mayotray/brain/wasm/mayotray_brain.wasm`. Run from a Blood 0.0.25 consumer once
+`@mayotray/brain/wasm/mayotray_brain.wasm`. Run from a Blood 0.0.26 consumer once
 `v0.1.0` is published. With repository access, you can substitute an accessible
 tag or full commit.
 

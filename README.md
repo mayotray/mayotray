@@ -124,7 +124,7 @@ Install the `@mayotray/*` SDKs from npm, for example with
 `npm install -g @mayotray/cli`.
 
 To build from source, install Node.js 24, the pnpm version pinned in
-[`package.json`](package.json), Blood 0.0.25,
+[`package.json`](package.json), Blood 0.0.26,
 `clang`, and `wasm-ld` (from LLVM's `lld`) before building.
 
 From the repository root, run `pnpm check:fast` as the fail-fast static contract and lint gate before the workspace build and tests:
