@@ -82,6 +82,7 @@ Pass a public SDK snapshot (the `state` object, not its receipt). Detection uses
 | `config` | Schema, bounds, enum references, seals and opaque secret handles | Key → effective value and provenance, then one step per layer | SDK edit as JSON → affected keys, conflicts and Link selectors |
 | `ledger` | Posting, reversal and close rules, trial totals by currency | Account ID → balance explanation and postings; entry ID or close date → related entries and locks | Same IDs → structural posting, balance and period dependencies |
 | `doc` | Publication refusals and fallbacks | Slot key → binding and resolved AST provenance | Slot key or node ID → structural block references |
+| `diagram` | Measured scene geometry and references | `node/ID`, `edge/ID` or `group/ID` → target and upstream rows | Same targets → downstream references and enclosing groups, excluding the target |
 | `slides` | Layout, geometry and binding findings | `deck`, `theme/KEY`, `master/ID`, `layout/ID`, `slide/ID`, `element/ID` or `slot/KEY` → upstream selectors | Same selectors → downstream dependencies |
 | `workflow` | SLA warnings and breaches | Instance ID or event key → recorded events, approvals and declared guards, not a guard evaluation log | Instance/state/transition ID → candidate instances, approvals and SLA status |
 | `pipeline` | Graph and run findings | `run/ID` or `step/RUN/NODE` → recorded events | `node/ID` or `field/KEY` → downstream nodes, sinks and active runs |

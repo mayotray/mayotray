@@ -77,6 +77,7 @@ Each primitive owns one domain and runs without loading another domain engine.
 | [`mayotray.ledger`](blood/mayotray_ledger) | [`@mayotray/ledger`](packages/ledger) | Exact double-entry postings, reversals, balances, and period close. |
 | [`mayotray.plan`](blood/mayotray_plan) | [`@mayotray/plan`](packages/plan) | Task dependency scheduling, resource constraints, and critical paths. |
 | [`mayotray.graph`](blood/mayotray_graph) | [`@mayotray/graph`](packages/graph) | Directed property graphs, lineage, and downstream impact. |
+| [`mayotray.diagram`](blood/mayotray_diagram) | [`@mayotray/diagram`](packages/diagram) | Incremental scene editing, integer layout, orthogonal routes, SVG and a Mermaid subset. |
 | [`mayotray.doc`](blood/mayotray_doc) | [`@mayotray/doc`](packages/doc) | Structured documents, bound values, and publication checks. |
 | [`mayotray.slides`](blood/mayotray_slides) | [`@mayotray/slides`](packages/slides) | Spatial presentations, layout geometry, and bound slide elements. |
 | [`mayotray.config`](blood/mayotray_config) | [`@mayotray/config`](packages/config) | Layered settings, sealed guardrails, typed vocabularies and feature flags. |

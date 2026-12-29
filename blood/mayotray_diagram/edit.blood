@@ -1,0 +1,162 @@
+namespace mayotray.diagram
+
+priv fn unplaced() -> Rect { Rect { x: 0, y: 0, width: 0, height: 0 } }
+
+priv fn measured(label: str, at: Point, id: str) -> Rect fails { Refusal } {
+    if !on_canvas(at) { fail .NoSpace { id: id.clone() } }
+    node_box(label, at)
+}
+
+priv fn add_node(mut state: Snapshot, move node: NodeSpec, at: Option<Point>) fails { Refusal } {
+    check_id(node.node_id)?
+    check_label(node.label, node.node_id)?
+    let i = lower_bound(state.nodes, node.node_id, node_key)
+    if i < state.nodes.len() && state.nodes[i].node_id == node.node_id { fail .DuplicateId { id: node.node_id } }
+    if state.nodes.len() == MAX_NODES { fail .LimitExceeded }
+    let box = if at is .Some(p) { measured(node.label, p, node.node_id)? } else { unplaced() }
+    state.nodes.insert(i, Node {
+        box, node_id: node.node_id, label: node.label, entity_id: node.entity_id
+    }) catch { _ => fail .InvalidRequest }
+}
+
+priv fn connect(mut state: Snapshot, move edge: EdgeSpec) fails { Refusal } {
+    check_id(edge.edge_id)?
+    let i = lower_bound(state.edges, edge.edge_id, edge_key)
+    if i < state.edges.len() && state.edges[i].edge_id == edge.edge_id { fail .DuplicateId { id: edge.edge_id } }
+    if state.edges.len() == MAX_EDGES { fail .LimitExceeded }
+    let _ = require_node(state, edge.from)?
+    let _ = require_node(state, edge.to)?
+    state.edges.insert(i, Edge {
+        edge_id: edge.edge_id, entity_id: edge.entity_id, from: edge.from, label: edge.label,
+        label_box: .None, points: [], to: edge.to
+    }) catch { _ => fail .InvalidRequest }
+}
+
+priv fn incident(edge: Edge, id: str) -> bool { edge.from == id || edge.to == id }
+
+priv fn invalidate(mut state: Snapshot, id: str) {
+    for edge in mut state.edges {
+        if incident(edge, id) {
+            edge.points.clear()
+            edge.label_box = .None
+        }
+    }
+}
+
+priv fn reposition(mut state: Snapshot, i: u64, box: Rect) {
+    if state.nodes[i].box != box {
+        let id = state.nodes[i].node_id.clone()
+        state.nodes[i].box = box
+        invalidate(mut state, id)
+    }
+}
+
+priv fn remove_node(mut state: Snapshot, id: str) fails { Refusal } {
+    let i = require_node(state, id)?
+    let _ = state.nodes.remove(i) catch { _ => fail .InvalidRequest }
+    state.edges = state.edges.filter { e => !incident(e, id) }
+    for j in 0..state.groups.len() {
+        let members = state.groups[j].node_ids.filter { member => member != id }
+        state.groups[j].node_ids = members
+    }
+    state.groups = state.groups.filter { g => !g.node_ids.is_empty() }
+}
+
+priv fn split_edge(mut state: Snapshot, id: str, move node: NodeSpec, move new_id: str) -> Hint fails { Refusal } {
+    let i = require_edge(state, id)?
+    let hint = Hint { node_id: node.node_id.clone(), from: state.edges[i].from.clone(), to: state.edges[i].to.clone() }
+    add_node(mut state, move node, .None)?
+    state.edges[i].to = hint.node_id.clone()
+    state.edges[i].points.clear()
+    state.edges[i].label_box = .None
+    connect(mut state, EdgeSpec { edge_id: new_id, from: hint.node_id.clone(), to: hint.to.clone() })?
+    for group in mut state.groups {
+        if group.node_ids.contains(hint.from) && group.node_ids.contains(hint.to) {
+            group.node_ids.push(hint.node_id.clone())
+            group.node_ids.sort()
+        }
+    }
+    hint
+}
+
+priv fn add_group(mut state: Snapshot, move group: GroupSpec) fails { Refusal } {
+    check_id(group.group_id)?
+    check_label(group.label, group.group_id)?
+    if group.node_ids.len() > MAX_NODES || state.groups.len() == MAX_GROUPS { fail .LimitExceeded }
+    let i = lower_bound(state.groups, group.group_id, group_key)
+    if i < state.groups.len() && state.groups[i].group_id == group.group_id { fail .DuplicateId { id: group.group_id } }
+    group.node_ids.sort()
+    for id in group.node_ids {
+        let _ = require_node(state, id)?
+        invalidate(mut state, id)
+    }
+    state.groups.insert(i, Group {
+        box: unplaced(), group_id: group.group_id, label: group.label, node_ids: group.node_ids
+    }) catch { _ => fail .InvalidRequest }
+}
+
+pub fn apply(state: Snapshot, base_tx: str, ctx: Context, move edits: Vec<Edit>) -> Mutation fails { Refusal } {
+    let count = edits.len()
+    if count > MAX_EDITS { fail .LimitExceeded }
+    let tx = successor(state, base_tx, ctx)?
+    let next = state.clone()
+    next.tx = tx
+    next.ctx = ctx.clone()
+    let hints: Vec<Hint> = []
+    let pinned = false
+    let full = false
+    for edit in move edits {
+        match move edit {
+            .AddNode { node, at } => {
+                if at.is_some() { pinned = true }
+                add_node(mut next, move node, at)?
+            }
+            .UpdateNode { node } => {
+                let i = require_node(next, node.node_id)?
+                check_label(node.label, node.node_id)?
+                let old = next.nodes[i].box
+                if old.width != 0 {
+                    reposition(mut next, i, node_box(node.label, Point { x: old.x, y: old.y }))
+                }
+                next.nodes[i].label = node.label
+                next.nodes[i].entity_id = node.entity_id
+            }
+            .MoveNode { node_id, at } => {
+                let i = require_node(next, node_id)?
+                let box = measured(next.nodes[i].label, at, node_id)?
+                reposition(mut next, i, box)
+                pinned = true
+            }
+            .RemoveNode { node_id } => {
+                remove_node(mut next, node_id)?
+                hints = hints.filter { h => h.node_id != node_id && h.from != node_id && h.to != node_id }
+            }
+            .SplitEdge { edge_id, node, new_edge_id } =>
+                hints.push(split_edge(mut next, edge_id, move node, move new_edge_id)?)
+            .Connect { edge } => connect(mut next, move edge)?
+            .Disconnect { edge_id } => {
+                let i = require_edge(next, edge_id)?
+                let _ = next.edges.remove(i) catch { _ => fail .InvalidRequest }
+            }
+            .Group { group } => add_group(mut next, move group)?
+            .Ungroup { group_id } => {
+                check_id(group_id)?
+                let i = lower_bound(next.groups, group_id, group_key)
+                if i == next.groups.len() || next.groups[i].group_id != group_id { fail .NotFound { id: group_id } }
+                let _ = next.groups.remove(i) catch { _ => fail .InvalidRequest }
+            }
+            .Relayout => { full = true }
+            .Restore { edges, groups, nodes } => {
+                if count != 1 { fail .InvalidRequest }
+                next.nodes = restore_rows(next.nodes, nodes, node_key)?
+                next.edges = restore_rows(next.edges, edges, edge_key)?
+                next.groups = restore_rows(next.groups, groups, group_key)?
+                let _ = validate(next)?
+                return mutation(state, move next)
+            }
+        }
+    }
+    semantics(next)?
+    layout(mut next, full || state.nodes.is_empty() && !pinned, hints)?
+    mutation(state, move next)
+}

@@ -197,6 +197,12 @@ function checkModuleReference(node, reference) {
 
 const wasmCompilerFiles = new Set(["packages/host/src/build.ts", "packages/host/src/wasm-abi.ts"]);
 function checkSdkSource(ws, packages, file, node) {
+  if (file.startsWith("packages/diagram/src/") && node.type === "MemberExpression" &&
+      (["measureText", "getBBox", "getComputedTextLength", "getBoundingClientRect"].includes(propertyName(node)) ||
+       propertyName(node) === "now" && ["performance", "Date"].includes(node.object.name))) {
+    ws.report(file, node.start, "sdk-diagram-ambient", "Diagram output depends on ambient metrics or a clock",
+      "Use the measured scene and deterministic work limits.");
+  }
   if (node.type === "NewExpression" && !wasmCompilerFiles.has(file)) {
     const callee = unwrap(node.callee);
     const receiver = unwrap(callee.object);

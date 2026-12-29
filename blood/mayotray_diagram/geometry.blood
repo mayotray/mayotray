@@ -1,0 +1,211 @@
+namespace mayotray.diagram
+
+priv const PIXEL_LIMIT: i64 = 1000000
+priv const ROUTE_LIMIT: u64 = 16
+
+priv fn node_box(label: str, at: Point) -> Rect {
+    Rect { x: at.x, y: at.y, width: std.num.max(112, label.len().to_i64() * 8 + 32), height: 56 }
+}
+
+priv fn right(r: Rect) -> i64 { r.x + r.width }
+priv fn bottom(r: Rect) -> i64 { r.y + r.height }
+priv fn mid_x(r: Rect) -> i64 { r.x + r.width / 2 }
+priv fn mid_y(r: Rect) -> i64 { r.y + r.height / 2 }
+
+priv fn on_canvas(p: Point) -> bool {
+    p.x >= -PIXEL_LIMIT && p.x <= PIXEL_LIMIT && p.y >= -PIXEL_LIMIT && p.y <= PIXEL_LIMIT
+}
+
+priv fn fits_canvas(r: Rect) -> bool {
+    on_canvas(Point { x: r.x, y: r.y }) &&
+        r.width > 0 && r.width <= PIXEL_LIMIT * 2 && r.height > 0 && r.height <= PIXEL_LIMIT * 2 &&
+        right(r) <= PIXEL_LIMIT && bottom(r) <= PIXEL_LIMIT
+}
+
+priv fn near(a: Rect, b: Rect, gap: i64) -> bool {
+    a.x < right(b) + gap && b.x < right(a) + gap && a.y < bottom(b) + gap && b.y < bottom(a) + gap
+}
+
+priv fn span(a: Point, b: Point) -> Rect {
+    let x = std.num.min(a.x, b.x)
+    let y = std.num.min(a.y, b.y)
+    Rect { x, y, width: std.num.max(a.x, b.x) - x, height: std.num.max(a.y, b.y) - y }
+}
+
+priv fn group_box(state: Snapshot, group: Group) -> Rect fails { Refusal } {
+    if group.node_ids.is_empty() { fail .InvalidEdit { id: group.group_id.clone() } }
+    let x = PIXEL_LIMIT
+    let y = PIXEL_LIMIT
+    let end_x = -PIXEL_LIMIT
+    let end_y = -PIXEL_LIMIT
+    for id in group.node_ids {
+        let r = state.nodes[require_node(state, id)?].box
+        x = std.num.min(x, r.x)
+        y = std.num.min(y, r.y)
+        end_x = std.num.max(end_x, right(r))
+        end_y = std.num.max(end_y, bottom(r))
+    }
+    let width = std.num.max(end_x - x + 48, group.label.len().to_i64() * 8 + 32)
+    Rect { x: x - (width - (end_x - x)) / 2, y: y - 56, width, height: end_y - y + 80 }
+}
+
+priv fn group_header(r: Rect) -> Rect {
+    Rect { x: r.x, y: r.y, width: r.width, height: 32 }
+}
+
+priv struct Obstacles {
+    blocks: Vec<Rect>
+    lines: Vec<Rect>
+    frames: Vec<Rect>
+}
+
+priv fn checked_obstacles(state: Snapshot) -> Obstacles fails { Refusal } {
+    let board = Obstacles { blocks: [], lines: [], frames: [] }
+    for node in state.nodes {
+        let r = node.box
+        if !fits_canvas(r) || r != node_box(node.label, Point { x: r.x, y: r.y }) {
+            fail .Collision { id: node.node_id.clone() }
+        }
+        for other in board.blocks {
+            if near(r, other, 12) { fail .Collision { id: node.node_id.clone() } }
+        }
+        board.blocks.push(r)
+    }
+    for group in state.groups {
+        let r = group.box
+        if !fits_canvas(r) || r != group_box(state, group)? { fail .Collision { id: group.group_id.clone() } }
+        for node in state.nodes {
+            if !group.node_ids.contains(node.node_id) && near(r, node.box, 12) {
+                fail .Collision { id: group.group_id.clone() }
+            }
+        }
+        for frame in board.frames {
+            if near(r, frame, 12) { fail .Collision { id: group.group_id.clone() } }
+        }
+        board.frames.push(r)
+        board.blocks.push(group_header(r))
+    }
+    board
+}
+
+priv fn arrow_box(points: Vec<Point>) -> Rect {
+    let tip = points[points.len() - 1]
+    let prev = points[points.len() - 2]
+    if tip.x == prev.x {
+        return Rect { x: tip.x - 5, y: if tip.y < prev.y { tip.y } else { tip.y - 10 }, width: 10, height: 10 }
+    }
+    Rect { x: if tip.x < prev.x { tip.x } else { tip.x - 10 }, y: tip.y - 5, width: 10, height: 10 }
+}
+
+priv fn leaves(r: Rect, port: Point, next: Point) -> bool {
+    if port.x == next.x {
+        return port.x >= r.x + 10 && port.x <= right(r) - 10 &&
+            ((port.y == r.y && next.y <= r.y - 16) || (port.y == bottom(r) && next.y >= bottom(r) + 16))
+    }
+    port.y == next.y && port.y >= r.y + 10 && port.y <= bottom(r) - 10 &&
+        ((port.x == r.x && next.x <= r.x - 16) || (port.x == right(r) && next.x >= right(r) + 16))
+}
+
+priv fn lanes_conflict(a: Rect, b: Rect) -> bool {
+    if !near(a, b, 12) { return false }
+    if (a.width == 0) == (b.width == 0) { return true }
+    let h = if a.height == 0 { a } else { b }
+    let v = if a.height == 0 { b } else { a }
+    v.x < h.x + 16 || v.x > right(h) - 16 || h.y < v.y + 16 || h.y > bottom(v) - 16
+}
+
+priv fn path_clear(board: Obstacles, from: u64, to: u64, points: Vec<Point>) -> bool {
+    if points.len() < 2 || points.len() > ROUTE_LIMIT { return false }
+    for p in points {
+        if !on_canvas(p) { return false }
+    }
+    let last = points.len() - 1
+    if !leaves(board.blocks[from], points[0], points[1]) ||
+        !leaves(board.blocks[to], points[last], points[last - 1]) { return false }
+    let arrow = arrow_box(points)
+    for i in 0..board.blocks.len() {
+        if i != to && near(arrow, board.blocks[i], 6) { return false }
+    }
+    for other in board.lines {
+        if near(arrow, other, 6) { return false }
+    }
+    for i in 1..=last {
+        let line = span(points[i - 1], points[i])
+        if (line.width == 0) == (line.height == 0) { return false }
+        if i > 1 && (line.width == 0) == (points[i - 2].x == points[i - 1].x) { return false }
+        if i < last && near(arrow, line, 6) { return false }
+        for j in 0..board.blocks.len() {
+            if (j == from && i == 1) || (j == to && i == last) { continue }
+            if near(line, board.blocks[j], 6) { return false }
+        }
+        for other in board.lines {
+            if lanes_conflict(line, other) { return false }
+        }
+        for j in 1..(i - 1) {
+            if near(line, span(points[j - 1], points[j]), 12) { return false }
+        }
+    }
+    true
+}
+
+priv fn adjacent_label(line: Rect, width: i64, flip: bool) -> Rect {
+    if line.width == 0 {
+        let x = if flip { line.x - 8 - width } else { line.x + 8 }
+        return Rect { x, y: mid_y(line) - 12, width, height: 24 }
+    }
+    let y = if flip { line.y + 8 } else { line.y - 32 }
+    Rect { x: mid_x(line) - width / 2, y, width, height: 24 }
+}
+
+priv fn label_clear(board: Obstacles, points: Vec<Point>, r: Rect) -> bool {
+    if !fits_canvas(r) || near(r, arrow_box(points), 6) { return false }
+    for i in 1..points.len() {
+        if near(r, span(points[i - 1], points[i]), 6) { return false }
+    }
+    for other in board.blocks {
+        if near(r, other, 6) { return false }
+    }
+    for other in board.lines {
+        if near(r, other, 6) { return false }
+    }
+    for frame in board.frames {
+        if near(r, frame, 4) && (r.x < frame.x + 4 || right(r) > right(frame) - 4 ||
+            r.y < frame.y + 4 || bottom(r) > bottom(frame) - 4) { return false }
+    }
+    true
+}
+
+priv fn label_valid(board: Obstacles, edge: Edge) -> bool {
+    let .Some(r) = edge.label_box else { return edge.label.is_empty() }
+    if edge.label.is_empty() || !label_clear(board, edge.points, r) { return false }
+    let width = edge.label.len().to_i64() * 8 + 16
+    for i in 1..edge.points.len() {
+        let line = span(edge.points[i - 1], edge.points[i])
+        if r == adjacent_label(line, width, false) || r == adjacent_label(line, width, true) { return true }
+    }
+    false
+}
+
+priv fn occupy(mut board: Obstacles, edge: Edge) {
+    board.blocks.push(arrow_box(edge.points))
+    if edge.label_box is .Some(r) { board.blocks.push(r) }
+    for i in 1..edge.points.len() {
+        board.lines.push(span(edge.points[i - 1], edge.points[i]))
+    }
+}
+
+priv fn check_route(state: Snapshot, board: Obstacles, edge: Edge) fails { Refusal } {
+    let from = require_node(state, edge.from)?
+    let to = require_node(state, edge.to)?
+    if !path_clear(board, from, to, edge.points) || !label_valid(board, edge) {
+        fail .Collision { id: edge.edge_id.clone() }
+    }
+}
+
+priv fn validate_geometry(state: Snapshot) fails { Refusal } {
+    let board = checked_obstacles(state)?
+    for edge in state.edges {
+        check_route(state, board, edge)?
+        occupy(mut board, edge)
+    }
+}

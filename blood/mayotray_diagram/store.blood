@@ -1,0 +1,137 @@
+namespace mayotray.diagram
+
+priv fn lower_bound<T>(items: Vec<T>, key: str, key_of: T -> view str) -> u64 {
+    let lo: u64 = 0
+    let hi = items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if std.text.cmp(key_of(items[mid]), key) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn node_key(node: Node) -> view str { node.node_id }
+priv fn edge_key(edge: Edge) -> view str { edge.edge_id }
+priv fn group_key(group: Group) -> view str { group.group_id }
+
+priv fn check_id(id: str) fails { Refusal } {
+    if id.is_empty() || id.len() > 64 { fail .InvalidRequest }
+    for c in id.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+            c == '_' || c == '.' || c == '-' || c == ':') { fail .InvalidRequest }
+    }
+}
+
+priv fn check_label(label: str, id: str) fails { Refusal } {
+    if label.is_empty() || label.len() > 64 { fail .InvalidEdit { id: id.clone() } }
+    for c in label.chars() {
+        if c < 32 || c > 126 { fail .InvalidEdit { id: id.clone() } }
+    }
+}
+
+priv fn require_edge(state: Snapshot, id: str) -> u64 fails { Refusal } {
+    check_id(id)?
+    let i = lower_bound(state.edges, id, edge_key)
+    if i == state.edges.len() || state.edges[i].edge_id != id { fail .NotFound { id: id.clone() } }
+    i
+}
+
+priv fn require_node(state: Snapshot, id: str) -> u64 fails { Refusal } {
+    check_id(id)?
+    let i = lower_bound(state.nodes, id, node_key)
+    if i == state.nodes.len() || state.nodes[i].node_id != id { fail .NotFound { id: id.clone() } }
+    i
+}
+
+priv fn check_context(ctx: Context) fails { Refusal } {
+    if ctx.clock_ms.len() > 20 || ctx.seed.len() > 20 { fail .InvalidContext }
+    let clock = std.num.parse_i64(ctx.clock_ms) catch { _ => fail .InvalidContext }
+    let seed = std.num.parse_u64(ctx.seed) catch { _ => fail .InvalidContext }
+    if "$clock" != ctx.clock_ms || "$seed" != ctx.seed || seed > std.i64.MAX.to_u64() ||
+        ctx.time_zone != "UTC" || ctx.tz_version != "2026e" { fail .InvalidContext }
+}
+
+priv fn unsigned(text: str) -> u64 fails { Refusal } {
+    let n = std.num.parse_u64(text) catch { _ => fail .InvalidRequest }
+    if "$n" != text { fail .InvalidRequest }
+    n
+}
+
+priv fn ordered<T>(rows: Vec<T>, key_of: T -> view str) fails { Refusal } {
+    for i in 0..rows.len() {
+        check_id(key_of(rows[i]))?
+        if i > 0 && !(std.text.cmp(key_of(rows[i - 1]), key_of(rows[i])) is .Less) { fail .InvalidSnapshot }
+    }
+}
+
+priv fn semantics(state: Snapshot) fails { Refusal } {
+    if state.nodes.len() > MAX_NODES || state.edges.len() > MAX_EDGES || state.groups.len() > MAX_GROUPS {
+        fail .LimitExceeded
+    }
+    ordered(state.nodes, node_key)?
+    ordered(state.edges, edge_key)?
+    ordered(state.groups, group_key)?
+    for node in state.nodes {
+        check_label(node.label, node.node_id)?
+        if node.entity_id is .Some(id) { check_id(id)? }
+    }
+    for edge in state.edges {
+        if !edge.label.is_empty() { check_label(edge.label, edge.edge_id)? }
+        if edge.entity_id is .Some(id) { check_id(id)? }
+        let _ = require_node(state, edge.from)?
+        let _ = require_node(state, edge.to)?
+    }
+    let grouped = Vec.filled<bool>(state.nodes.len(), false)
+    for group in state.groups {
+        check_label(group.label, group.group_id)?
+        if group.node_ids.is_empty() || group.node_ids.len() > state.nodes.len() {
+            fail .InvalidEdit { id: group.group_id.clone() }
+        }
+        for j in 0..group.node_ids.len() {
+            let i = require_node(state, group.node_ids[j])?
+            if grouped[i] || j > 0 && !(std.text.cmp(group.node_ids[j - 1], group.node_ids[j]) is .Less) {
+                fail .InvalidEdit { id: group.group_id.clone() }
+            }
+            grouped[i] = true
+        }
+    }
+}
+
+pub fn init(ctx: Context) -> Snapshot fails { Refusal } {
+    check_context(ctx)?
+    Snapshot { ctx: ctx.clone(), edges: [], engine: ENGINE, groups: [], nodes: [], schema: SCHEMA, tx: "0" }
+}
+
+pub fn validate(state: Snapshot) -> u64 fails { Refusal } {
+    if state.schema != SCHEMA { fail .UnsupportedVersion }
+    if state.engine != ENGINE { fail .EngineMismatch }
+    let tx = unsigned(state.tx)?
+    check_context(state.ctx)?
+    semantics(state)?
+    validate_geometry(state)?
+    tx
+}
+
+pub fn fork(state: Snapshot) -> Snapshot fails { Refusal } {
+    let _ = validate(state)?
+    let next = state.clone()
+    next.tx = "0"
+    next
+}
+
+priv fn successor(state: Snapshot, base_tx: str, ctx: Context) -> str fails { Refusal } {
+    let tx = validate(state)?
+    if unsigned(base_tx)? != tx { fail .Conflict { head_tx: state.tx.clone() } }
+    if tx == std.u64.MAX { fail .LimitExceeded }
+    check_context(ctx)?
+    "${tx + 1}"
+}
+
+pub fn transition(state: Snapshot, base_tx: str, ctx: Context, target: Snapshot) -> Mutation fails { Refusal } {
+    let tx = successor(state, base_tx, ctx)?
+    let _ = validate(target)?
+    let next = target.clone()
+    next.tx = tx
+    next.ctx = ctx.clone()
+    mutation(state, move next)
+}

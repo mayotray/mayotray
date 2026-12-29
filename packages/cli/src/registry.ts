@@ -4,6 +4,7 @@ import { createBrain } from "@mayotray/brain";
 import type { Snapshot as Sheet } from "@mayotray/sheet";
 import { calendarWasmUrl, createDurableCalendar } from "@mayotray/calendar";
 import { configWasmUrl, createDurableConfig } from "@mayotray/config";
+import { createDurableDiagram, diagramWasmUrl } from "@mayotray/diagram";
 import { createDurableDoc, docWasmUrl } from "@mayotray/doc";
 import { createDurableEmulate, emulateWasmUrl } from "@mayotray/emulate";
 import { createDurableFacts, factsWasmUrl } from "@mayotray/facts";
@@ -21,6 +22,7 @@ import { createDurableWorkflow, workflowWasmUrl } from "@mayotray/workflow";
 import { calendar } from "./calendar.js";
 import { config } from "./config.js";
 import { context, requireDomain, requireInput, wasm, type Options, type Report, type Row } from "./contract.js";
+import { diagram } from "./diagram.js";
 import { doc, graph, ledger, workflow } from "./domains.js";
 import { emulate } from "./emulate.js";
 import { pipeline } from "./pipeline.js";
@@ -71,6 +73,7 @@ const engines = {
     async () => (await import("./sheet.js")).workbook()),
   calendar: adapter(calendar, store => createDurableCalendar({ store, wasm: wasm(calendarWasmUrl) })),
   config: adapter(config, store => createDurableConfig({ store, wasm: wasm(configWasmUrl) })),
+  diagram: adapter(diagram, store => createDurableDiagram({ store, wasm: wasm(diagramWasmUrl) })),
   doc: adapter(doc, store => createDurableDoc({ store, wasm: wasm(docWasmUrl) })),
   emulate: adapter(emulate, store => createDurableEmulate({ store, wasm: wasm(emulateWasmUrl) })),
   facts: adapter(facts, store => createDurableFacts({ store, wasm: wasm(factsWasmUrl) })),

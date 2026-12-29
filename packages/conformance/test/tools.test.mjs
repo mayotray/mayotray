@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 const domains = {
   calendar: { expand: "read", proposeSlots: "read" },
   config: { resolveEnumMember: "read" },
+  diagram: {},
   doc: { renderResolvedAst: "read", renderMarkdown: "export" },
   emulate: {},
   facts: { query: "read", derived: "read" },

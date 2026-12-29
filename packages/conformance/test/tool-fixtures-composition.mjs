@@ -1,5 +1,7 @@
 import { createBrain } from "@mayotray/brain";
 import { loadBrainWasm } from "@mayotray/brain/node";
+import { createDiagram, DiagramError } from "@mayotray/diagram";
+import { loadDiagramWasm } from "@mayotray/diagram/node";
 import { createDoc, DocError } from "@mayotray/doc";
 import { loadDocWasm } from "@mayotray/doc/node";
 import { createGraph, GraphError } from "@mayotray/graph";
@@ -192,11 +194,50 @@ const cached = setup => {
   let fixtures;
   return () => fixtures ??= Promise.resolve().then(setup);
 };
+const diagram = cached(() => {
+  const sdk = createDiagram({ wasm: loadDiagramWasm() });
+  const { state } = apply(sdk, sdk.init({ ctx }).state, [
+    { op: "addNode", node: { nodeId: "draft", label: "Draft" } },
+    { op: "addNode", node: { nodeId: "send", label: "Send" } },
+    { op: "connect", edge: { edgeId: "next", from: "draft", to: "send" } },
+  ]);
+  const rows = [...state.nodes.map(node => ({ kind: "node", node })), ...state.edges.map(edge => ({ kind: "edge", edge }))];
+  return { sdk, state, rows };
+});
 const graph = cached(graphSetup);
 const doc = cached(docSetup);
 const workflow = cached(workflowSetup);
 
 export const fixtures = {
+  "mayotray.diagram.inspect": async () => {
+    const { sdk, state, rows } = await diagram();
+    const input = request(state);
+    const { tx } = sdk.validate({ state });
+    return [{ input, output: { ...page(tx, rows, input), counts: { nodes: state.nodes.length, edges: state.edges.length, groups: 0 } } }];
+  },
+  "mayotray.diagram.audit": async () => {
+    const { sdk, state } = await diagram();
+    return [state, { ...state, nodes: state.nodes.slice(1) }].map(candidate => {
+      const input = request(candidate);
+      return { input, output: audit(candidate, input, DiagramError, () => validate(sdk, candidate)) };
+    });
+  },
+  "mayotray.diagram.trace": async () => {
+    const { state, rows } = await diagram();
+    const input = request(state, { target: { kind: "node", id: "send" } });
+    return [{ input, output: page(state.tx, rows, input) }];
+  },
+  "mayotray.diagram.impact": async () => {
+    const { state, rows } = await diagram();
+    const input = request(state, { target: { kind: "node", id: "draft" } });
+    return [{ input, output: page(state.tx, rows.slice(1), input) }];
+  },
+  "mayotray.diagram.preview": async () => {
+    const { sdk, state } = await diagram();
+    return ["next", "missing"].map(edgeId => preview(request(state, { ctx, edits: [
+      { op: "splitEdge", edgeId, node: { nodeId: "check", label: "Check" }, newEdgeId: "release" },
+    ] }), sdk, state, DiagramError));
+  },
   "mayotray.graph.inspect": async () => {
     const { sdk, state } = await graph();
     const input = request(state, { skip: 2 });

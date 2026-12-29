@@ -1,0 +1,161 @@
+namespace mayotray.diagram
+
+pub const SCHEMA: u32 = 1
+pub const ENGINE: str = "mayotray.diagram/1"
+pub const MAX_NODES: u64 = 128
+pub const MAX_EDGES: u64 = 256
+pub const MAX_GROUPS: u64 = 32
+pub const MAX_EDITS: u64 = 512
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Context {
+    pub clock_ms: str
+    pub seed: str
+    pub time_zone: str
+    pub tz_version: str
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Point { pub x: i64, pub y: i64 }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Rect { pub height: i64, pub width: i64, pub x: i64, pub y: i64 }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Node {
+    pub box: Rect
+    pub entity_id: Option<str>
+    pub label: str
+    pub node_id: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Edge {
+    pub edge_id: str
+    pub entity_id: Option<str>
+    pub from: str
+    pub label: str
+    pub label_box: Option<Rect>
+    pub points: Vec<Point>
+    pub to: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Group {
+    pub box: Rect
+    pub group_id: str
+    pub label: str
+    pub node_ids: Vec<str>
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Snapshot {
+    pub ctx: Context
+    pub edges: Vec<Edge>
+    pub engine: str
+    pub groups: Vec<Group>
+    pub nodes: Vec<Node>
+    pub schema: u32
+    pub tx: str
+}
+
+pub struct Hint { pub node_id: str, pub from: str, pub to: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct NodeSpec {
+    pub entity_id: Option<str> = .None
+    pub label: str
+    pub node_id: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct EdgeSpec {
+    pub edge_id: str
+    pub entity_id: Option<str> = .None
+    pub from: str
+    pub label: str = ""
+    pub to: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct GroupSpec { pub group_id: str, pub label: str, pub node_ids: Vec<str> }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Change<T> { pub after: Option<T>, pub before: Option<T>, pub id: str }
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
+pub enum Edit {
+    AddNode { node: NodeSpec, at: Option<Point> }
+    UpdateNode { node: NodeSpec }
+    RemoveNode { node_id: str }
+    MoveNode { node_id: str, at: Point }
+    Connect { edge: EdgeSpec }
+    Disconnect { edge_id: str }
+    SplitEdge { edge_id: str, node: NodeSpec, new_edge_id: str }
+    Group { group: GroupSpec }
+    Ungroup { group_id: str }
+    Relayout
+    Restore { edges: Vec<Change<Edge>>, groups: Vec<Change<Group>>, nodes: Vec<Change<Node>> }
+}
+
+@derive(std.Json)
+pub struct Named { pub key: str, pub r#namespace: str }
+
+@derive(std.Json)
+pub struct Element { pub named: Named }
+
+@derive(std.Json)
+pub struct Invalidation { pub element: Element }
+
+@derive(std.Json)
+pub struct Restore {
+    pub edges: Vec<Change<Edge>>
+    pub groups: Vec<Change<Group>>
+    pub nodes: Vec<Change<Node>>
+    pub op: str = "restore"
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MutationDiff {
+    pub base_tx: str
+    pub changed_inputs: Vec<Invalidation>
+    pub edges: Vec<Change<Edge>>
+    pub groups: Vec<Change<Group>>
+    pub inverse: Vec<Restore>
+    pub nodes: Vec<Change<Node>>
+    pub recomputed_dependents: Vec<Invalidation>
+    pub tx: str
+    pub v: u32
+}
+
+@derive(std.Json)
+pub struct Mutation { pub diff: MutationDiff, pub state: Snapshot }
+
+pub enum Refusal {
+    InvalidRequest
+    InvalidContext
+    UnsupportedVersion
+    EngineMismatch
+    Conflict { head_tx: str }
+    InvalidSnapshot
+    LimitExceeded
+    NotFound { id: str }
+    DuplicateId { id: str }
+    InvalidEdit { id: str }
+    Collision { id: str }
+    NoRoute { id: str }
+    NoSpace { id: str }
+}
