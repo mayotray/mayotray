@@ -1,0 +1,115 @@
+namespace mayotray.slides
+
+priv fn require_space(slide: Slide, slot: LayoutSlot, axis: Axis, needed: i64, available: i64) fails { Refusal } {
+    let room = std.num.max(0, available)
+    if needed > room {
+        fail .LayoutOverflow(Overflow {
+            slide_id: slide.id.clone(), slot_id: slot.id.clone(), axis,
+            needed_emu: needed, available_emu: room, deficit_emu: needed - room
+        })
+    }
+}
+
+priv fn round_up(emu: i64) -> i64 {
+    (emu + EMU_PER_POINT - 1) / EMU_PER_POINT * EMU_PER_POINT
+}
+
+priv fn rounded(emu: i64) -> i64 {
+    let half = EMU_PER_POINT / 2
+    (emu + if emu < 0 { -half } else { half }) / EMU_PER_POINT * EMU_PER_POINT
+}
+
+priv fn rounded_bounds(b: Bounds) -> Bounds {
+    Bounds { x: rounded(b.x), y: rounded(b.y), width: rounded(b.width), height: rounded(b.height) }
+}
+
+priv fn measure_slot(state: Snapshot, slide: Slide, slot: LayoutSlot, content: Content, width: i64,
+    mut bytes: u64) -> i64 fails { Refusal } {
+    let height = std.num.max(EMU_PER_POINT, slot.min_height_emu)
+    let runs: Vec<Run> = match content {
+        .TextBox { runs, .. } => runs.clone()
+        .LinkSlot { slot_key } => {
+            let .Some(value) = slot_value(state, slot_key) else { return round_up(height) }
+            let text = scalar_text(value)
+            bytes += text.len()
+            if bytes > 2097152 { fail .LimitExceeded }
+            [Run { text }]
+        }
+        _ => return round_up(height)
+    }
+    for line in wrapped_lines(state, runs, width)? {
+        require_space(slide, slot, .Width, line.width, width)?
+        height = std.num.max(height, line.bottom)
+    }
+    round_up(height)
+}
+
+@derive(Copy)
+priv struct Placement { index: u64, bounds: Bounds }
+
+priv fn avoid(slide: Slide, slot: LayoutSlot, box: Bounds, other: Bounds) fails { Refusal } {
+    if other.width <= 0 || other.height <= 0 || !intersects(box, other) { return }
+    require_space(slide, slot, .Height, box.height, other.y - box.y)?
+}
+
+priv fn solve(state: Snapshot, slide: Slide, flow: Flow, mut bytes: u64) -> Vec<Placement> fails { Refusal } {
+    let frame = flow.bounds
+    check_bounds(frame)?
+    if frame.x < 0 || frame.y < 0 || frame.width <= 0 || frame.height <= 0 ||
+        flow.columns < 1 || flow.columns > 64 || flow.gap_emu < 0 || flow.gap_emu > MAX_EMU {
+        fail .InvalidRequest
+    }
+    let gap = round_up(flow.gap_emu)
+    let left = round_up(frame.x)
+    let right = (frame.x + frame.width) / EMU_PER_POINT * EMU_PER_POINT
+    let points = (right - left - (flow.columns - 1) * gap) / EMU_PER_POINT
+    let tops = Vec.filled<i64>(flow.columns.to_u64(), round_up(frame.y))
+    let bottom = std.num.min(frame.y + frame.height, state.deck.height) / EMU_PER_POINT * EMU_PER_POINT
+    let ids: Set<str> = []
+    let placed: Vec<Placement> = []
+    let fixed: Vec<Bounds> = []
+    for element in slide.elements {
+        if element.slot.is_none() && !element.background && !element.allow_overlap {
+            fixed.push(geometry(state, slide, element))
+        }
+    }
+    for i in 0..slide.elements.len() {
+        let e = slide.elements[i]
+        let .Some(slot) = e.slot else { continue }
+        check_id(slot.id)?
+        if !ids.insert(slot.id.clone()) || !e.placeholder.is_empty() || e.background || e.allow_overlap ||
+            slot.column < 0 || slot.column >= flow.columns || slot.min_height_emu < 0 || slot.min_height_emu > MAX_EMU {
+            fail .InvalidRequest
+        }
+        require_space(slide, slot, .Width, flow.columns * EMU_PER_POINT + (flow.columns - 1) * gap, right - left)?
+        let start = points * slot.column / flow.columns
+        let end = points * (slot.column + 1) / flow.columns
+        let x = left + start * EMU_PER_POINT + gap * slot.column
+        let y = tops[slot.column.to_u64()]
+        let width = (end - start) * EMU_PER_POINT
+        let height = measure_slot(state, slide, slot, e.content, width, mut bytes)?
+        let box = Bounds { x, y, width, height }
+        require_space(slide, slot, .Width, box.width, std.num.min(right, state.deck.width) - box.x)?
+        require_space(slide, slot, .Height, box.height, bottom - box.y)?
+        for prior in placed { avoid(slide, slot, box, prior.bounds)? }
+        for other in fixed {
+            avoid(slide, slot, box, other)?
+            avoid(slide, slot, box, rounded_bounds(other))?
+        }
+        placed.push(Placement { index: i, bounds: box })
+        tops[slot.column.to_u64()] = y + height + gap
+    }
+    if placed.is_empty() { fail .InvalidRequest }
+    placed
+}
+
+priv fn reflow(mut state: Snapshot) fails { Refusal } {
+    let _ = validate_structure(state)?
+    let bytes: u64 = 0
+    for i in 0..state.slides.len() {
+        if state.slides[i].flow is .Some(flow) {
+            let placements = solve(state, state.slides[i], flow, mut bytes)?
+            for p in placements { state.slides[i].elements[p.index].bounds = p.bounds }
+        }
+    }
+}

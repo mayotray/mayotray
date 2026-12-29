@@ -1,0 +1,143 @@
+namespace mayotray.doc
+
+priv fn replace_text(mut row: Vec<Part>, start: u64, end: u64, text: str) fails { Refusal } {
+    let cursor: u64 = 0
+    let inserted = false
+    for i in 0..row.len() {
+        let .Literal { text: old } = row[i] else { fail .InvalidRequest }
+        let next = cursor + old.len()
+        if next >= start && cursor <= end {
+            let part = ""
+            if start > cursor { part.push(old[0..start - cursor]) }
+            if !inserted && (start < next || i + 1 == row.len()) {
+                part.push(text)
+                inserted = true
+            }
+            if end < next { part.push(old[end - cursor..old.len()]) }
+            check_text(part)?
+            row[i] = .Literal { text: part }
+        }
+        cursor = next
+    }
+}
+
+priv fn split_runs(mut row: Vec<Part>, at: u64) -> Vec<Part> fails { Refusal } {
+    let left: Vec<Part> = []
+    let right: Vec<Part> = []
+    let cursor: u64 = 0
+    for part in row {
+        let .Literal { text } = part else { fail .InvalidRequest }
+        if cursor >= at { right.push(part.clone()) }
+        else if cursor + text.len() <= at { left.push(part.clone()) }
+        else {
+            left.push(.Literal { text: text[0..at - cursor].clone() })
+            right.push(.Literal { text: text[at - cursor..text.len()].clone() })
+        }
+        cursor += text.len()
+    }
+    if left.is_empty() { left.push(.Literal { text: "" }) }
+    if right.is_empty() { right.push(.Literal { text: "" }) }
+    row = left
+    right
+}
+
+priv fn move_anchors(mut anchors: Vec<Anchor>, step: Step) fails { Refusal } {
+    for anchor in mut anchors {
+        let point = RangeHandle {
+            block_id: anchor.block_id.clone(), start: anchor.offset, end: anchor.offset,
+            affinity: anchor.affinity, base_rev: "0"
+        }
+        if step.block_id == point.block_id && step.start < point.start && point.start < step.end {
+            point.start = step.start
+            point.end = step.start
+        }
+        shift(mut point, step)?
+        anchor.block_id = point.block_id
+        anchor.offset = point.start
+    }
+}
+
+priv fn remove_anchor(mut anchors: Vec<Anchor>, range: RangeHandle, id: str) fails { Refusal } {
+    for i in 0..anchors.len() {
+        let anchor = anchors[i]
+        if anchor.comment_id == id && anchor.block_id == range.block_id && anchor.offset == range.start {
+            let _ = anchors.remove(i) catch { _ => fail .InvalidRequest }
+            return
+        }
+    }
+    fail .RangeConflict { block_id: range.block_id.clone() }
+}
+
+priv fn perform(mut nodes: Vec<Node<Part>>, mut review: Review, actor: str, op: RevisionOp) fails { Refusal } {
+    let range = current(nodes, review, op_range(op))?
+    let pos = locate(nodes, range.block_id)?
+    let i = pos.node
+    let j = pos.block
+    let content = literal_text(nodes[i].blocks[j])?
+    let start = byte_offset(content, range.start)?
+    let step = Step { actor: actor.clone(), block_id: range.block_id.clone(), start: range.start, end: range.end, inserted: 0 }
+    match op {
+        .Replace { text, .. } => {
+            replace_text(mut nodes[i].blocks[j].rows[0], start, byte_offset(content, range.end)?, text)?
+            step.inserted = units(text)
+        }
+        .Join { right_id, .. } => {
+            if !(nodes[i].blocks[j].kind is .Paragraph) || start != content.len() ||
+                j + 1 >= nodes[i].blocks.len() || nodes[i].blocks[j + 1].id != right_id ||
+                !(nodes[i].blocks[j + 1].kind is .Paragraph) { fail .RangeConflict { block_id: range.block_id } }
+            let right = nodes[i].blocks.remove(j + 1) catch { _ => fail .InvalidRequest }
+            let _ = literal_text(right)?
+            if nodes[i].blocks[j].rows[0].len() + right.rows[0].len() > 64 { fail .LimitExceeded }
+            for part in right.rows[0] { nodes[i].blocks[j].rows[0].push(part.clone()) }
+            step.joined = .Some(right_id.clone())
+        }
+        .Split { right_id: new_id, .. } => {
+            if !(nodes[i].blocks[j].kind is .Paragraph) || (try locate(nodes, new_id)).is_ok() {
+                fail .RangeConflict { block_id: range.block_id }
+            }
+            let right: Block<Part> = Block { id: new_id.clone(), kind: .Paragraph,
+                rows: [split_runs(mut nodes[i].blocks[j].rows[0], start)?] }
+            nodes[i].blocks.insert(j + 1, move right) catch { _ => fail .InvalidRequest }
+            step.split = .Some(new_id.clone())
+        }
+        .AddAnchor { thread_id: comment_id, text, .. } => {
+            if review.anchors.len() >= MAX_REVIEW_ITEMS { fail .LimitExceeded }
+            for anchor in review.anchors {
+                if anchor.comment_id == comment_id { fail .RangeConflict { block_id: range.block_id } }
+            }
+            for prior in review.history {
+                if prior.added_anchor is .Some(id) && id == comment_id { fail .RangeConflict { block_id: range.block_id } }
+            }
+            review.anchors.push(Anchor {
+                actor: actor.clone(), affinity: range.affinity, block_id: range.block_id.clone(),
+                comment_id: comment_id.clone(), offset: range.start, text: text.clone()
+            })
+            step.added_anchor = .Some(comment_id.clone())
+        }
+        .RemoveAnchor { thread_id: comment_id, .. } => {
+            remove_anchor(mut review.anchors, range, comment_id)?
+            step.removed_anchor = .Some(comment_id.clone())
+        }
+    }
+    move_anchors(mut review.anchors, step)?
+    review.history.push(move step)
+}
+
+priv fn execute_ops(mut nodes: Vec<Node<Part>>, mut review: Review, actor: str, ops: Vec<RevisionOp>) fails { Refusal } {
+    let head = unsigned(review.rev)?
+    check_ops(ops, head)?
+    if review.history.len() + ops.len() > MAX_HISTORY || head > std.u64.MAX - ops.len() { fail .LimitExceeded }
+    for i in 0..ops.len() {
+        perform(mut nodes, mut review, actor, ops[i])?
+        review.rev = "${head + i + 1}"
+    }
+    let blocks: u64 = 0
+    let parts: u64 = 0
+    for node in nodes {
+        blocks += node.blocks.len()
+        for block in node.blocks {
+            for row in block.rows { parts += row.len() }
+        }
+    }
+    if blocks > MAX_BLOCKS || parts > MAX_PARTS { fail .LimitExceeded }
+}

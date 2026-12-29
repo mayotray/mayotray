@@ -1,17 +1,21 @@
 import { HostError, loadEngine } from "@mayotray/host";
 import type { EngineInfo, Tx } from "@mayotray/host";
-import { check, fields, tx } from "./protocol.js";
-import type { SlidesOptions } from "./types.js";
+import { check, fields, overflow, tx } from "./protocol.js";
+import type { LayoutOverflow, SlidesOptions } from "./types.js";
 
 const refusals = ["InvalidRequest", "UnsupportedVersion", "InvalidContext", "EngineMismatch", "LimitExceeded"] as const;
-export type SlidesErrorCode = typeof refusals[number] | "Conflict" | "StaleRevision" | "UnboundSlot" | "ErrorValueBlocked";
-export type SlidesErrorDetails = { headTx?: Tx; slotKey?: string; errorCode?: string };
+export type SlidesErrorCode = typeof refusals[number] | "Conflict" | "StaleRevision" | "UnboundSlot" | "ErrorValueBlocked" | "LayoutOverflow";
+export type SlidesErrorDetails = { headTx?: Tx; slotKey?: string; errorCode?: string } & Partial<LayoutOverflow>;
 
 export class SlidesError extends HostError {
   constructor(override readonly code: SlidesErrorCode, override readonly details: SlidesErrorDetails = {}, options?: ErrorOptions) {
     super(code, details, options);
     this.name = "SlidesError";
   }
+}
+
+export function isLayoutOverflow(error: unknown): error is SlidesError & { code: "LayoutOverflow"; details: LayoutOverflow } {
+  return error instanceof SlidesError && error.code === "LayoutOverflow" && overflow(error.details);
 }
 
 export function openEngine<Kit extends string, Op extends string, Extra extends string = never>(
@@ -38,6 +42,10 @@ export function openEngine<Kit extends string, Op extends string, Extra extends 
     if (reply.ok) return reply.value;
     const { code, details } = reply;
     switch (code) {
+      case "LayoutOverflow":
+        check(overflow(details) && details.availableEmu >= 0 && details.deficitEmu > 0 &&
+          details.neededEmu - details.availableEmu === details.deficitEmu);
+        throw new Refusal(code, details);
       case "Conflict":
         check(fields(details, "headTx") && tx(details.headTx));
         throw new Refusal(code, { headTx: details.headTx });

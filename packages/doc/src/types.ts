@@ -25,7 +25,38 @@ export type Part =
   | { kind: "token"; token: string };
 export type Block<P = Part> = { id: string; kind: BlockKind; rows: readonly (readonly P[])[] };
 export type Node<P = Part> = { id: string; kind: NodeKind; title: string; blocks: readonly Block<P>[] };
+export type Affinity = "before" | "after";
+export type RangeHandle = { affinity: Affinity; baseRev: Tx; blockId: string; start: number; end: number };
+export type RevisionOp =
+  | { op: "replace"; range: RangeHandle; text: string }
+  | { op: "join" | "split"; range: RangeHandle; rightId: string }
+  | { op: "addAnchor"; range: RangeHandle; threadId: string; text: string }
+  | { op: "removeAnchor"; range: RangeHandle; threadId: string };
+export type Proposal = { actor: string; proposalId: string; ops: readonly RevisionOp[] } & (
+  | { status: "pending"; resolvedBy?: never }
+  | { status: "accepted" | "rejected"; resolvedBy: string }
+);
+export type CommentAnchor = {
+  actor: string; affinity: Affinity; blockId: string; commentId: string; offset: number; text: string;
+};
+export type RevisionStep = {
+  actor: string; blockId: string; start: number; end: number; inserted: number;
+  addedAnchor?: string; removedAnchor?: string; joined?: string; split?: string;
+};
+export type Review = {
+  rev: Tx;
+  reviewer?: string;
+  anchors: readonly CommentAnchor[];
+  history: readonly RevisionStep[];
+  proposals: readonly Proposal[];
+};
+export type ReviewEdit =
+  | { op: "requireProposals"; actor: string }
+  | { op: "direct"; actor: string; ops: readonly RevisionOp[] }
+  | { op: "propose"; actor: string; proposalId: string; ops: readonly RevisionOp[] }
+  | { op: "acceptProposal" | "rejectProposal"; actor: string; proposalId: string };
 export type Edit =
+  | ReviewEdit
   | { op: "setTemplate"; root: Omit<Root, "theme"> & { theme?: Root["theme"] }; nodes: readonly Node[] }
   | { op: "bind"; slot: Slot }
   | { op: "unbind"; slotKey: string };
@@ -36,6 +67,7 @@ export type Snapshot = {
   tx: Tx;
   doc_root: Root;
   doc_nodes: readonly Node[];
+  doc_review?: Review;
   doc_slots: readonly Slot[];
 };
 export type Provenance = {
@@ -51,7 +83,7 @@ export type ResolvedPart = { text: string } & (
 );
 export type ResolvedAst = { root: Root; nodes: readonly Node<ResolvedPart>[]; tx: Tx };
 
-export type DocSelectorKey = "root" | `${"theme" | "slot" | "block" | "section" | "slide"}/${string}`;
+export type DocSelectorKey = "root" | "review" | `${"theme" | "slot" | "block" | "section" | "slide"}/${string}`;
 export type DocChange = Change & { element: { named: { namespace: "mayotray.doc"; key: DocSelectorKey } } };
 export type MutationDiff = {
   v: 1;

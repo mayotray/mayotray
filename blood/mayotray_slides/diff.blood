@@ -7,6 +7,7 @@ priv struct Dirty {
     backdrops: Set<str> = []
     elements: Set<str> = []
     slides: Set<str> = []
+    slots: Vec<SlotChange> = []
 }
 
 priv fn changes(keys: Set<str>) -> Vec<mayotray.link.ChangedElement> {
@@ -95,7 +96,7 @@ priv fn recomputed(dirty: Dirty, a: Deck, b: Deck, left: Slide, right: Slide, el
     false
 }
 
-priv fn collect_slides(mut dirty: Dirty, a: Snapshot, b: Snapshot) {
+priv fn collect_slides(mut dirty: Dirty, a: Snapshot, b: Snapshot, forward: bool) {
     let positions: Map<str, u64> = Map.new()
     for i in 0..b.slides.len() { positions.insert(b.slides[i].id.clone(), i) }
     let canvas_changed = a.deck.height != b.deck.height || a.deck.width != b.deck.width || a.deck.title != b.deck.title
@@ -105,13 +106,38 @@ priv fn collect_slides(mut dirty: Dirty, a: Snapshot, b: Snapshot) {
         let absent = j == b.slides.len()
         let direct = absent || i != j || slide.layout_id != b.slides[j].layout_id ||
             slide.background != b.slides[j].background || slide.notes != b.slides[j].notes ||
-            slide.hidden != b.slides[j].hidden
+            slide.hidden != b.slides[j].hidden || slide.flow != b.slides[j].flow
         let affected = direct || canvas_changed || theme_changed(dirty, slide.background) ||
             slide.background.is_empty() && dirty.backdrops.contains("layout/${slide.layout_id}")
+        let slots: Map<str, u64> = Map.new()
+        if !absent && slide.flow.is_some() {
+            for pos in 0..b.slides[j].elements.len() {
+                if b.slides[j].elements[pos].slot is .Some(slot) { slots.insert(slot.id.clone(), pos) }
+            }
+        }
         for k in 0..slide.elements.len() {
             let element = slide.elements[k]
             let edited = absent || k >= b.slides[j].elements.len() || element != b.slides[j].elements[k]
-            if edited || recomputed(dirty, a.deck, b.deck, slide, b.slides[j], element) {
+            let changed = edited || recomputed(dirty, a.deck, b.deck, slide, b.slides[j], element)
+            if changed {
+                if element.slot is .Some(slot) {
+                    if slots.lookup(slot.id) is .Some(pos) {
+                        let other = b.slides[j].elements[pos]
+                        edited = pos != k || element.id != other.id || element.slot != other.slot || element.content != other.content
+                        if forward {
+                            dirty.slots.push(SlotChange {
+                                slide_id: slide.id.clone(), slot_id: slot.id.clone(), authored: edited,
+                                before: .Some(element.bounds), after: .Some(other.bounds)
+                            })
+                        }
+                    } else {
+                        dirty.slots.push(SlotChange {
+                            slide_id: slide.id.clone(), slot_id: slot.id.clone(), authored: true,
+                            before: if forward { .Some(element.bounds) } else { .None },
+                            after: if forward { .None } else { .Some(element.bounds) }
+                        })
+                    }
+                }
                 let _ = dirty.elements.insert(element.id.clone())
                 if edited { let _ = dirty.inputs.insert("element/${element.id}") }
                 else { let _ = dirty.dependents.insert("element/${element.id}") }
@@ -140,11 +166,12 @@ pub fn diff_revisions(before: Snapshot, after: Snapshot) -> MutationDiff fails {
     collect_masters(mut dirty, after.deck, before.deck)
     collect_layouts(mut dirty, before.deck, after.deck)
     collect_layouts(mut dirty, after.deck, before.deck)
-    collect_slides(mut dirty, before, after)
-    collect_slides(mut dirty, after, before)
+    collect_slides(mut dirty, before, after, true)
+    collect_slides(mut dirty, after, before, false)
     if dirty.inputs.len() + dirty.dependents.len() > mayotray.link.CHANGE_LIMIT { fail .LimitExceeded }
     MutationDiff {
         base_tx: before.tx.clone(), changed_inputs: changes(dirty.inputs), elements: sorted_keys(dirty.elements),
-        recomputed_dependents: changes(dirty.dependents), slides: sorted_keys(dirty.slides), tx: after.tx.clone()
+        recomputed_dependents: changes(dirty.dependents), slides: sorted_keys(dirty.slides),
+        slot_changes: dirty.slots, tx: after.tx.clone()
     }
 }

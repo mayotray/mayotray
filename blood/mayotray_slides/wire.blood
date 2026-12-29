@@ -20,6 +20,7 @@ priv enum Request {
     Validate { v: u32, state: Snapshot }
     Fork { v: u32, state: Snapshot }
     Apply { v: u32, state: Snapshot, base_tx: str, ctx: Context, edits: Vec<Edit> }
+    Undo { v: u32, state: Snapshot, edits: Vec<Edit> }
     Transition { v: u32, state: Snapshot, base_tx: str, ctx: Context, target: Snapshot }
     DiffRevisions { v: u32, before: Snapshot, after: Snapshot }
     Audit { v: u32, state: Snapshot }
@@ -35,6 +36,41 @@ priv struct Genesis { state: Snapshot }
 @derive(std.Json)
 priv struct Valid { tx: str }
 
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Inverse {
+    @std.Json(omit_empty) content: Option<Content> = .None
+    @std.Json(omit_empty) deck: Option<Deck> = .None
+    op: str
+    @std.Json(omit_empty) slide_id: Option<str> = .None
+    @std.Json(omit_empty) slides: Option<Vec<Slide>> = .None
+    @std.Json(omit_empty) slot: Option<Slot> = .None
+    @std.Json(omit_empty) slot_id: Option<str> = .None
+    @std.Json(omit_empty) slot_key: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Applied { diff: MutationDiff, inverse_edits: Vec<Inverse>, state: Snapshot }
+
+priv fn applied_frame(move result: Mutation) -> str fails { Refusal } {
+    if result.inverse_edits.is_none() { return success_frame(move result) }
+    let edits = result.inverse_edits.unwrap_or([])
+    let inverse_edits: Vec<Inverse> = []
+    for edit in move edits {
+        inverse_edits.push(match move edit {
+            .SetSlot { slide_id, slot_id, content } => Inverse {
+                op: "setSlot", slide_id: .Some(slide_id), slot_id: .Some(slot_id), content: .Some(content)
+            }
+            .SetDeck { deck, slides } => Inverse { op: "setDeck", deck: .Some(deck), slides: .Some(slides) }
+            .Bind { slot } => Inverse { op: "bind", slot: .Some(slot) }
+            .Unbind { slot_key } => Inverse { op: "unbind", slot_key: .Some(slot_key) }
+            _ => fail .InvalidRequest
+        })
+    }
+    success_frame(Applied { diff: result.diff, inverse_edits, state: result.state })
+}
+
 priv fn route(input: [u8]) -> str fails { Refusal } {
     check_frame(input) catch { std.json.Bad { .. } => fail .InvalidRequest, _ => ? }
     let request = std.json.decode_bytes<Request>(input) catch { _ => fail .InvalidRequest }
@@ -42,7 +78,7 @@ priv fn route(input: [u8]) -> str fails { Refusal } {
         .Info { .. } => success_frame(mayotray.abi.Info {
             kit: "mayotray.slides", schema: SCHEMA, capabilities: [
                 "apply", "audit", "diffRevisions", "fork", "impact", "init",
-                "renderDeckSvg", "renderSlideSvg", "trace", "transition", "validate"
+                "renderDeckSvg", "renderSlideSvg", "trace", "transition", "undo", "validate"
             ]
         })
         .Init { ctx, .. } => {
@@ -56,8 +92,9 @@ priv fn route(input: [u8]) -> str fails { Refusal } {
         .Fork { state, .. } => success_frame(Genesis { state: fork(state)? })
         .Apply { state, base_tx, ctx, edits, .. } => {
             check_context(ctx)?
-            success_frame(apply(state, unsigned(base_tx)?, edits)?)
+            applied_frame(apply(state, unsigned(base_tx)?, edits)?)?
         }
+        .Undo { state, edits, .. } => success_frame(Genesis { state: undo(state, edits)? })
         .Transition { state, base_tx, ctx, target, .. } => {
             check_context(ctx)?
             success_frame(transition(state, unsigned(base_tx)?, target)?)

@@ -57,7 +57,7 @@ are the fallback. An empty `layoutId` selects the blank layout. A slide
 background overrides its master's background. Use `#rrggbb` colors and decimal
 strings for run sizes in EMU, or `@key` for color, font and size tokens.
 
-Use `setDeck`, `setSlide`, `removeSlide`, `bind` and `unbind` in ordered batches.
+Use `setDeck`, `setSlide`, `setSlot`, `removeSlide`, `bind` and `unbind` in ordered batches.
 `setDeck` replaces the template catalog and slide order, retaining bindings.
 `setSlide` replaces an existing slide in place or appends a new one.
 Keep identifiers to 1–96 ASCII letters, digits or `._:-`; element IDs are unique
@@ -75,8 +75,84 @@ drafts with duplicate IDs that cannot be committed. It reports geometry,
 reference and binding problems; text overflow is an estimate, not a font
 measurement. `trace` and `impact` take `deck` or `theme/…`, `master/…`,
 `layout/…`, `slide/…`, `element/…`, `slot/…` selectors. `preview({ state, ctx,
-edits })` applies a detached candidate and returns `{ diff, audit }`.
+edits })` applies a detached candidate and returns `{ diff, audit }` for
+coordinate-only decks. Semantic decks also include `state` and `inverseEdits`.
 `renderDeckSvg({ state })` includes hidden slides in authoring order.
+
+## Edit a semantic slot
+
+Give a slide a `flow` frame and each participating element a slide-local
+`slot.id`. A **layout slot** is independent of the element's deck-wide `id`
+and of Link's `slotKey`. Edit by `(slideId, slotId)` even after reordering
+elements. `setSlot` replaces the content, not the slot's constraints.
+
+```ts
+import { EMU_PER_POINT as pt, isLayoutOverflow, type SlotEdit } from "@mayotray/slides";
+
+const label = (text: string) => ({
+  kind: "text_box", textAlign: "left", runs: [{ text, size: String(16 * pt) }],
+} as const);
+const { state: original } = slides.apply({
+  state: empty, baseTx: empty.tx, ctx,
+  edits: [{ op: "setSlide", slide: {
+    id: "review",
+    flow: {
+      bounds: { x: 24 * pt, y: 24 * pt, width: 480 * pt, height: 280 * pt },
+      columns: 2, gapEmu: 12 * pt,
+    },
+    elements: [
+      { id: "h1", slot: { id: "headline" }, content: label("Forecast") },
+      { id: "p1", slot: { id: "summary" }, content: label("Demand is steady.") },
+      { id: "p2", slot: { id: "owner", column: 1 }, content: label("Planning") },
+    ],
+  } }],
+});
+const edits: SlotEdit[] = [{
+  op: "setSlot", slideId: "review", slotId: "headline",
+  content: label("Forecast and assumptions for the next quarter"),
+}];
+try {
+  const preview = slides.preview({ state: original, ctx, edits });
+  console.log(preview.state, preview.diff.slotChanges, preview.audit);
+  const accepted = slides.apply({ state: original, baseTx: original.tx, ctx, edits });
+  const restored = slides.undo({ state: accepted.state, inverseEdits: accepted.inverseEdits });
+  console.log(restored.state.tx); // original.tx
+} catch (error) {
+  if (!isLayoutOverflow(error)) throw error;
+  const { slideId, slotId, axis, neededEmu, availableEmu, deficitEmu } = error.details;
+  console.log({ slideId, slotId, axis, neededEmu, availableEmu, deficitEmu });
+}
+```
+
+One column is a stack. Up to 64 equal columns stack independently in element
+order. `columns` defaults to 1; the zero-based `column`, `gapEmu` and
+`minHeightEmu` default to 0. Blood rounds the frame inward and gaps and
+heights up to whole points (12,700 EMU), partitioning the remaining points
+by cumulative column edges. Slots get at least one point of height. Supply
+`minHeightEmu` for non-text content. Their solved `bounds` are persisted and
+verified on reload. Do not combine a slot with a placeholder, background or
+overlap exemption. Fixed elements keep their coordinates; unless exempt, they
+block intersecting slots both before and after independent point rounding.
+
+Text and linked scalar labels wrap at spaces and tabs, with explicit line
+breaks preserved. The deterministic estimate uses run sizes, a 3/5-em
+advance (one em for wide glyphs), 1/5-em descent and 1/8-em overhang
+allowances. Common combining marks add no advance. An unbreakable token
+that exceeds a column reports `axis: "width"` rather than inventing lines.
+Both paths refuse atomically with a positive `deficitEmu` on `"width"` or
+`"height"` overflow. This model is not font shaping or raster measurement.
+
+With flow present before or after an edit, preview and apply share the same
+candidate, diff and inverse edits. `diff.slotChanges` records only affected
+slots with before/after boxes and an `authored` flag. Displaced neighbors
+are recomputed dependents, not direct edits. Repeated `setSlot` operations
+have one inverse per address; structural batches restore the prior deck.
+Apply inverse edits normally for a new transaction (subject to Link revision
+checks). Use `slides.undo` only with the matching detached candidate to
+reconstruct the previous snapshot and export bytes, including the previous
+transaction. It does not authenticate history or rewind a durable host.
+The SDK still accepts prior ABI v1 guests for coordinate-only operations;
+check `slides.info().capabilities.includes("undo")` for this extension.
 
 ## Exchange PowerPoint files
 

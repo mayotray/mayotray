@@ -1,8 +1,9 @@
 import type { Ctx, Tx } from "@mayotray/host";
 import { openEngine, SlidesError } from "./engine.js";
-import { check, explanation, fields, findings, kitId, mutationDiff, snapshot, strings, tx } from "./protocol.js";
+import { check, explanation, fields, findings, inverseEdits, kitId, mutationDiff, snapshot, strings, tx } from "./protocol.js";
 import type {
-  Edit, Explanation, Finding, Mutation, MutationDiff, SlidesOptions, SlidesSelectorKey, Snapshot,
+  Edit, Explanation, Finding, Mutation, MutationDiff, Preview, SlidesOptions, SlidesSelectorKey, SlotEdit,
+  SlotMutation, SlotPreview, Snapshot,
 } from "./types.js";
 
 export const slidesWasmUrl = (() => {
@@ -11,13 +12,14 @@ export const slidesWasmUrl = (() => {
 
 type StateInput = { state: Snapshot };
 type MutationInput = StateInput & { baseTx: Tx; ctx: Ctx };
+type Draft<E extends Edit = Edit> = StateInput & { ctx: Ctx; edits: readonly E[] };
 type Query = StateInput & { target: SlidesSelectorKey };
 const capabilities = [
   "apply", "audit", "diffRevisions", "fork", "impact", "init", "renderDeckSvg", "renderSlideSvg", "trace", "transition", "validate",
 ] as const;
 
 export function createSlides(options: SlidesOptions) {
-  const { info, call } = openEngine(options, kitId, capabilities, SlidesError);
+  const { info, call } = openEngine<typeof kitId, typeof capabilities[number] | "undo">(options, kitId, capabilities, SlidesError);
 
   function genesis(op: "init" | "fork", input: { ctx: Ctx } | StateInput) {
     const value = call(op, input);
@@ -34,16 +36,38 @@ export function createSlides(options: SlidesOptions) {
 
   function mutate(op: "apply" | "transition", input: MutationInput): Mutation {
     const value = call(op, input);
-    check(fields(value, "state", "diff") && snapshot(value.state) && mutationDiff(value.diff) &&
+    check((fields(value, "state", "diff") || op === "apply" && fields(value, "state", "diff", "inverseEdits")) &&
+      snapshot(value.state) && mutationDiff(value.diff) &&
       input.state.tx === input.baseTx && value.diff.baseTx === input.baseTx && value.diff.tx === value.state.tx &&
       BigInt(value.state.tx) === BigInt(input.baseTx) + 1n);
-    return { state: value.state, diff: value.diff };
+    const result: Mutation = { state: value.state, diff: value.diff };
+    if (op === "apply" && (input.state.slides.some(s => s.flow) || value.state.slides.some(s => s.flow))) {
+      check(inverseEdits(value.inverseEdits) && value.inverseEdits.length > 0);
+      return { ...result, inverseEdits: value.inverseEdits };
+    }
+    check(fields(value, "state", "diff"));
+    return result;
   }
 
   function audit(input: StateInput): Finding[] {
     const value = call("audit", input);
     check(findings(value));
     return value;
+  }
+
+  function apply(input: Draft<SlotEdit> & { baseTx: Tx }): SlotMutation;
+  function apply(input: Draft & { baseTx: Tx }): Mutation;
+  function apply(input: Draft & { baseTx: Tx }): Mutation {
+    return mutate("apply", input);
+  }
+
+  function preview(input: Draft<SlotEdit>): SlotPreview;
+  function preview(input: Draft): Preview;
+  function preview(input: Draft): Preview {
+    if (!fields(input, "state", "ctx", "edits") || !input.state) throw new SlidesError("InvalidRequest");
+    const result = apply({ ...input, baseTx: input.state.tx });
+    const auditResult = audit({ state: result.state });
+    return result.inverseEdits ? { ...result, audit: auditResult } : { diff: result.diff, audit: auditResult };
   }
 
   function explain(op: "trace" | "impact", input: Query): Explanation {
@@ -57,7 +81,14 @@ export function createSlides(options: SlidesOptions) {
     init: (input: { ctx: Ctx }) => genesis("init", input),
     validate,
     fork: (input: StateInput) => genesis("fork", input),
-    apply: (input: MutationInput & { edits: readonly Edit[] }) => mutate("apply", input),
+    apply,
+    undo(input: StateInput & { inverseEdits: readonly Edit[] }) {
+      if (!info().capabilities.includes("undo")) throw new SlidesError("UnsupportedVersion");
+      if (!fields(input, "state", "inverseEdits")) throw new SlidesError("InvalidRequest");
+      const value = call("undo", { state: input.state, edits: input.inverseEdits });
+      check(fields(value, "state") && snapshot(value.state) && BigInt(value.state.tx) + 1n === BigInt(input.state.tx));
+      return { state: value.state };
+    },
     transition: (input: MutationInput & { target: Snapshot }) => mutate("transition", input),
     diffRevisions(input: { before: Snapshot; after: Snapshot }): MutationDiff {
       const value = call("diffRevisions", input);
@@ -86,11 +117,7 @@ export function createSlides(options: SlidesOptions) {
     audit,
     trace: (input: Query) => explain("trace", input),
     impact: (input: Query) => explain("impact", input),
-    preview(input: StateInput & { ctx: Ctx; edits: readonly Edit[] }) {
-      if (!fields(input, "state", "ctx", "edits") || !input.state) throw new SlidesError("InvalidRequest");
-      const { state, diff } = mutate("apply", { ...input, baseTx: input.state.tx });
-      return { diff, audit: audit({ state }) };
-    },
+    preview,
   };
 }
 

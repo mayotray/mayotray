@@ -76,6 +76,7 @@ pub struct Node<T> { pub blocks: Vec<Block<T>>, pub id: str, pub kind: NodeKind,
 @std.Json(deny_unknown_fields)
 pub struct Snapshot {
     pub doc_nodes: Vec<Node<Part>>
+    @std.Json(omit_empty) pub doc_review: Option<Review> = .None
     pub doc_root: Root
     pub doc_slots: Vec<Slot>
     pub engine: str
@@ -89,6 +90,11 @@ pub enum Edit {
     SetTemplate { root: Root, nodes: Vec<Node<Part>> }
     Bind { slot: Slot }
     Unbind { slot_key: str }
+    RequireProposals { actor: str }
+    Propose { actor: str, proposal_id: str, ops: Vec<RevisionOp> }
+    AcceptProposal { actor: str, proposal_id: str }
+    RejectProposal { actor: str, proposal_id: str }
+    Direct { actor: str, ops: Vec<RevisionOp> }
 }
 
 @derive(Eq, std.Json)
@@ -131,6 +137,8 @@ pub struct Mutation { pub diff: MutationDiff, pub state: Snapshot }
 pub struct Location { pub block_id: str, pub node_id: str, pub slot_key: str }
 
 pub enum Refusal {
+    RangeConflict { block_id: str }
+    ProposalRequired
     InvalidRequest
     UnsupportedVersion
     InvalidContext

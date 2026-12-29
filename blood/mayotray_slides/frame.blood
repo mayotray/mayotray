@@ -12,7 +12,7 @@ priv struct Details {
 }
 
 @derive(std.Json)
-priv struct Failure { code: str, details: Details, ok: bool, v: u32 }
+priv struct Failure<T> { code: str, details: T, ok: bool, v: u32 }
 
 priv fn refusal(code: str, move details: Details = Details {}) -> str {
     std.json.encode(Failure { code: code.clone(), details, ok: false, v: mayotray.abi.VERSION })
@@ -30,6 +30,9 @@ pub fn error_frame(move reason: Refusal) -> str {
         .ErrorValueBlocked { slot_key, error_code } =>
             refusal("ErrorValueBlocked", error_code: .Some(error_code), slot_key: .Some(slot_key))
         .UnboundSlot { slot_key } => refusal("UnboundSlot", slot_key: .Some(slot_key))
+        .LayoutOverflow(details) => std.json.encode(Failure {
+            code: "LayoutOverflow", details, ok: false, v: mayotray.abi.VERSION
+        })
     }
 }
 

@@ -57,22 +57,22 @@ priv fn audit_templates(mut review: Review, state: Snapshot) fails { Refusal } {
     }
 }
 
-priv fn audit_text_fit(mut review: Review, state: Snapshot, runs: Vec<Run>, b: Bounds, at: str) fails { Refusal } {
+priv fn audit_text_fit(mut review: Review, state: Snapshot, runs: Vec<Run>, b: Bounds, at: str, flow: bool) fails { Refusal } {
     for run in runs {
         audit_token(mut review, state, run.color, .Color, at)?
         audit_token(mut review, state, run.font, .Font, at)?
         audit_token(mut review, state, run.size, .Size, at)?
     }
     if b.width <= 0 || b.height <= 0 { return }
-    for line in text_lines(state, runs)? {
-        if line.width > b.width || line.baseline > b.height {
+    for line in text_lines(state, runs, if flow { b.width } else { 0 })? {
+        if line.width > b.width || line.baseline > b.height || line.bottom > b.height {
             review.report("text_overflow", at, "Estimated text extent exceeds bounds")?
             return
         }
     }
 }
 
-priv fn audit_slot(mut review: Review, state: Snapshot, key: str, asset: bool, b: Bounds, at: str) fails { Refusal } {
+priv fn audit_slot(mut review: Review, state: Snapshot, key: str, asset: bool, b: Bounds, at: str, flow: bool) fails { Refusal } {
     let missing = if asset { "missing_asset" } else { "unresolved_slot" }
     let .Some(value) = slot_value(state, key) else {
         review.report(missing, at, key)?
@@ -87,19 +87,19 @@ priv fn audit_slot(mut review: Review, state: Snapshot, key: str, asset: bool, b
     } else if asset {
         if !(value is .Text { .. }) || scalar_text(value).trim().is_empty() { review.report(missing, at, key)? }
     } else if !(value is .Blank) {
-        audit_text_fit(mut review, state, [Run { text: scalar_text(value) }], b, at)?
+        audit_text_fit(mut review, state, [Run { text: scalar_text(value) }], b, at, flow)?
     }
 }
 
-priv fn audit_content(mut review: Review, state: Snapshot, content: Content, b: Bounds, at: str) fails { Refusal } {
-    match content {
-        .TextBox { runs, .. } => audit_text_fit(mut review, state, runs, b, at)?
+priv fn audit_content(mut review: Review, state: Snapshot, e: Element, b: Bounds, at: str) fails { Refusal } {
+    match e.content {
+        .TextBox { runs, .. } => audit_text_fit(mut review, state, runs, b, at, e.slot.is_some())?
         .Shape { paint, .. } => {
             audit_token(mut review, state, paint.fill, .Color, at)?
             audit_token(mut review, state, paint.stroke, .Color, at)?
         }
-        .AssetSlot { slot_key } => audit_slot(mut review, state, slot_key, true, b, at)?
-        .LinkSlot { slot_key } => audit_slot(mut review, state, slot_key, false, b, at)?
+        .AssetSlot { slot_key } => audit_slot(mut review, state, slot_key, true, b, at, e.slot.is_some())?
+        .LinkSlot { slot_key } => audit_slot(mut review, state, slot_key, false, b, at, e.slot.is_some())?
         .Table { rows } => {
             for i in 0..rows.len() {
                 for j in 0..rows[i].len() {
@@ -153,7 +153,7 @@ pub fn audit(state: Snapshot) -> Vec<Finding> fails { Refusal } {
             }
             let b = geometry(state, slide, e)
             audit_bounds(mut review, state.deck, b, at)?
-            audit_content(mut review, state, e.content, b, at)?
+            audit_content(mut review, state, e, b, at)?
             if e.allow_overlap || e.background || b.width <= 0 || b.height <= 0 { continue }
             for j in 0..boxes.len() {
                 if intersects(b, boxes[j]) {

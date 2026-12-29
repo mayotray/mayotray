@@ -13,7 +13,7 @@ priv fn next_tx(state: Snapshot, base_tx: u64) -> str fails { Refusal } {
     "${base_tx + 1}"
 }
 
-priv fn bind(mut slots: Vec<Slot>, slot: Slot) fails { Refusal } {
+priv fn bind(mut slots: Vec<Slot>, slot: Slot, restore: bool) fails { Refusal } {
     check_slot(slot)?
     let i: u64 = 0
     while i < slots.len() && (std.text.cmp(slots[i].slot_key, slot.slot_key) is .Less) { i += 1 }
@@ -23,9 +23,9 @@ priv fn bind(mut slots: Vec<Slot>, slot: Slot) fails { Refusal } {
         return
     }
     let old = slots[i]
-    if old.source_doc != slot.source_doc || old.source_rev.engine != slot.source_rev.engine ||
+    if !restore && (old.source_doc != slot.source_doc || old.source_rev.engine != slot.source_rev.engine ||
         unsigned(old.source_rev.tx)? > unsigned(slot.source_rev.tx)? ||
-        old.source_rev.tx == slot.source_rev.tx && old != slot {
+        old.source_rev.tx == slot.source_rev.tx && old != slot) {
         fail .StaleRevision { slot_key: slot.slot_key.clone() }
     }
     slots[i] = slot.clone()
@@ -38,11 +38,23 @@ priv fn slide_index(slides: Vec<Slide>, id: str) -> u64 {
     slides.len()
 }
 
-pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Mutation fails { Refusal } {
+priv fn slot_index(slide: Slide, id: str) -> u64 fails { Refusal } {
+    let index = slide.elements.len()
+    for i in 0..slide.elements.len() {
+        if slide.elements[i].slot is .Some(slot) && slot.id == id {
+            if index != slide.elements.len() { fail .InvalidRequest }
+            index = i
+        }
+    }
+    if index == slide.elements.len() { fail .InvalidRequest }
+    index
+}
+
+priv fn candidate(state: Snapshot, move tx: str, edits: Vec<Edit>, restore: bool) -> Snapshot fails { Refusal } {
     if edits.is_empty() { fail .InvalidRequest }
     if edits.len() > MAX_EDITS { fail .LimitExceeded }
     let next = state.clone()
-    next.tx = next_tx(state, base_tx)?
+    next.tx = tx
     let touched: Set<str> = Set.new()
     for edit in edits {
         match edit {
@@ -58,13 +70,19 @@ pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Mutation fails 
                     next.slides.push(slide.clone())
                 } else { next.slides[i] = slide.clone() }
             }
+            .SetSlot { slide_id, slot_id, content } => {
+                let i = slide_index(next.slides, slide_id)
+                if i == next.slides.len() { fail .InvalidRequest }
+                let j = slot_index(next.slides[i], slot_id)?
+                next.slides[i].elements[j].content = content.clone()
+            }
             .RemoveSlide { slide_id } => {
                 let i = slide_index(next.slides, slide_id)
                 let _ = next.slides.remove(i) catch { _ => fail .InvalidRequest }
             }
             .Bind { slot } => {
                 if !touched.insert("slot/${slot.slot_key}") { fail .InvalidRequest }
-                bind(mut next.slots, slot)?
+                bind(mut next.slots, slot, restore)?
             }
             .Unbind { slot_key } => {
                 if !touched.insert("slot/$slot_key") { fail .InvalidRequest }
@@ -74,7 +92,58 @@ pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Mutation fails 
             }
         }
     }
-    Mutation { diff: diff_revisions(state, next)?, state: next }
+    if has_flow(next) { reflow(mut next)? }
+    next
+}
+
+priv fn has_flow(state: Snapshot) -> bool {
+    for slide in state.slides { if slide.flow.is_some() { return true } }
+    false
+}
+
+priv fn inverse(state: Snapshot, next: Snapshot, edits: Vec<Edit>) -> Option<Vec<Edit>> fails { Refusal } {
+    if !has_flow(state) && !has_flow(next) { return .None }
+    let result: Vec<Edit> = []
+    let structural = false
+    for edit in edits {
+        if edit is .SetDeck { .. } | .SetSlide { .. } | .RemoveSlide { .. } { structural = true }
+    }
+    if structural { result.push(.SetDeck { deck: state.deck.clone(), slides: state.slides.clone() }) }
+    let seen: Set<str> = []
+    for i in 0..edits.len() {
+        let edit = edits[edits.len() - i - 1]
+        if !structural && edit is .SetSlot { slide_id, slot_id, .. } && seen.insert("$slide_id/$slot_id") {
+            let slide = state.slides[slide_index(state.slides, slide_id)]
+            let j = slot_index(slide, slot_id)?
+            result.push(.SetSlot { slide_id: slide_id.clone(), slot_id: slot_id.clone(), content: slide.elements[j].content.clone() })
+        }
+        let key = match edit {
+            .Bind { slot } => slot.slot_key.clone()
+            .Unbind { slot_key } => slot_key.clone()
+            _ => continue
+        }
+        let prior: Edit = .Unbind { slot_key: key.clone() }
+        for slot in state.slots {
+            if slot.slot_key == key { prior = .Bind { slot: slot.clone() } }
+        }
+        result.push(move prior)
+    }
+    .Some(result)
+}
+
+pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Mutation fails { Refusal } {
+    let next = candidate(state, next_tx(state, base_tx)?, edits, false)?
+    Mutation {
+        diff: diff_revisions(state, next)?, inverse_edits: inverse(state, next, edits)?, state: next
+    }
+}
+
+pub fn undo(state: Snapshot, edits: Vec<Edit>) -> Snapshot fails { Refusal } {
+    let tx = validate(state)?
+    if tx == 0 { fail .InvalidRequest }
+    let prior = candidate(state, "${tx - 1}", edits, true)?
+    let _ = validate(prior)?
+    prior
 }
 
 pub fn transition(state: Snapshot, base_tx: u64, target: Snapshot) -> Mutation fails { Refusal } {

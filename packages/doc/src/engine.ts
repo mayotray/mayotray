@@ -4,10 +4,11 @@ import { check, fields, location, tx } from "./protocol.js";
 import type { SlotLocation, WasmSource } from "./types.js";
 
 export type DocOptions = { wasm: WasmSource };
-const plainRefusals = ["InvalidRequest", "UnsupportedVersion", "InvalidContext", "EngineMismatch", "LimitExceeded"] as const;
+const plainRefusals = ["InvalidRequest", "UnsupportedVersion", "InvalidContext", "EngineMismatch", "LimitExceeded", "ProposalRequired"] as const;
 export type DocErrorCode = typeof plainRefusals[number] |
-  "Conflict" | "StaleRevision" | "ErrorValueBlocked" | "UnboundSlot" | "TypeMismatch";
+  "Conflict" | "RangeConflict" | "StaleRevision" | "ErrorValueBlocked" | "UnboundSlot" | "TypeMismatch";
 export type DocErrorDetails = {
+  blockId?: string;
   errorCode?: string;
   headTx?: Tx;
   location?: SlotLocation;
@@ -19,6 +20,12 @@ export class DocError extends HostError {
     super(code, details, options);
     this.name = "DocError";
   }
+}
+
+export type RangeConflict = DocError & { code: "RangeConflict"; details: { blockId: string } };
+
+export function isRangeConflict(error: unknown): error is RangeConflict {
+  return error instanceof DocError && error.code === "RangeConflict" && typeof error.details.blockId === "string";
 }
 
 export function openEngine<Kit extends string, Op extends string, Extra extends string = never>(
@@ -45,6 +52,9 @@ export function openEngine<Kit extends string, Op extends string, Extra extends 
     if (reply.ok) return reply.value;
     const { code, details } = reply;
     switch (code) {
+      case "RangeConflict":
+        check(fields(details, "blockId") && typeof details.blockId === "string");
+        throw new Refusal(code, { blockId: details.blockId });
       case "Conflict":
         check(fields(details, "headTx") && tx(details.headTx));
         throw new Refusal(code, { headTx: details.headTx });

@@ -5,7 +5,14 @@ export type { Scalar } from "@mayotray/link";
 export type WasmSource = WebAssembly.Module | BufferSource;
 export type SlidesOptions = { wasm: WasmSource };
 export const EMU_PER_INCH = 914400;
+export const EMU_PER_POINT = EMU_PER_INCH / 72;
 export type Bounds = { x: number; y: number; width: number; height: number };
+export type Flow = { bounds: Bounds; columns: number; gapEmu: number };
+export type LayoutSlot = { id: string; column: number; minHeightEmu: number };
+export type LayoutOverflow = {
+  slideId: string; slotId: string; axis: "width" | "height";
+  neededEmu: number; availableEmu: number; deficitEmu: number;
+};
 export type TokenKind = "color" | "font" | "size";
 export type Token = { key: string; kind: TokenKind; value: string };
 export type Master = { id: string; name: string; background: string };
@@ -39,11 +46,13 @@ export type Element = {
   allowOverlap: boolean;
   background: boolean;
   placeholder: string;
+  slot?: LayoutSlot;
 };
 export type Slide = {
   id: string;
   background: string;
   elements: readonly Element[];
+  flow?: Flow;
   hidden: boolean;
   layoutId: string;
   notes: string;
@@ -65,30 +74,38 @@ export type DeckInput = Partial<Omit<Deck, "masters" | "layouts">> & {
 };
 export type RunInput = Pick<Run, "text"> & Partial<Omit<Run, "text">>;
 export type ContentInput = Content<RunInput, Partial<Paint>>;
-export type ElementInput = Defaults<Omit<Element, "content">, "allowOverlap" | "background" | "placeholder"> & {
+export type ElementInput = Defaults<Omit<Element, "content" | "slot" | "bounds">, "allowOverlap" | "background" | "placeholder"> & {
   content: ContentInput;
-};
-export type SlideInput = Pick<Slide, "id"> & Partial<Omit<Slide, "id" | "elements">> & {
+} & ({ bounds: Bounds; slot?: LayoutSlot } | { slot: Defaults<LayoutSlot, "column" | "minHeightEmu">; bounds?: Bounds });
+export type SlideInput = Pick<Slide, "id"> & Partial<Omit<Slide, "id" | "elements" | "flow">> & {
   elements?: readonly ElementInput[];
+  flow?: Defaults<Flow, "columns" | "gapEmu">;
 };
+export type SlotEdit = { op: "setSlot"; slideId: string; slotId: string; content: ContentInput };
 export type Edit =
   | { op: "setDeck"; deck: DeckInput; slides: readonly SlideInput[] }
   | { op: "setSlide"; slide: SlideInput }
+  | SlotEdit
   | { op: "removeSlide"; slideId: string }
   | { op: "bind"; slot: Slot }
   | { op: "unbind"; slotKey: string };
 
 export type SlidesSelectorKey = "deck" | `${"theme" | "master" | "layout" | "slide" | "element" | "slot"}/${string}`;
 export type SlidesChange = Change & { element: { named: { namespace: "mayotray.slides"; key: SlidesSelectorKey } } };
+export type SlotChange = { slideId: string; slotId: string; authored: boolean; before?: Bounds; after?: Bounds };
 export type MutationDiff = {
   v: 1;
   baseTx: Tx;
   tx: Tx;
   slides: readonly string[];
   elements: readonly string[];
+  slotChanges?: readonly SlotChange[];
   changedInputs: readonly SlidesChange[];
   recomputedDependents: readonly SlidesChange[];
 };
-export type Mutation = { state: Snapshot; diff: MutationDiff };
+export type Mutation = { state: Snapshot; diff: MutationDiff; inverseEdits?: readonly Edit[] };
+export type Preview = { diff: MutationDiff; audit: Finding[]; state?: Snapshot; inverseEdits?: readonly Edit[] };
+export type SlotMutation = Mutation & { inverseEdits: readonly Edit[] };
+export type SlotPreview = SlotMutation & { audit: Finding[] };
 export type Finding = { code: string; detail: string; location: string };
 export type Explanation = { target: SlidesSelectorKey; selectors: readonly SlidesSelectorKey[] };

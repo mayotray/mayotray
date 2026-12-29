@@ -1,4 +1,4 @@
-import { createDurableHost } from "@mayotray/host";
+import { canonical, createDurableHost, parseCanonical } from "@mayotray/host";
 import type { DurableHostOptions, Tx } from "@mayotray/host";
 import { createDoc } from "./doc.js";
 import { DocError } from "./engine.js";
@@ -28,6 +28,19 @@ export function createDurableDoc({ wasm, store }: DurableDocOptions) {
   const host = createDurableHost({ ...config, engine: engineId, tier: "full", build, kit });
   return {
     ...host,
+    async apply(input: Parameters<typeof host.apply>[0]) {
+      let request: typeof input;
+      try {
+        request = parseCanonical(canonical(input)) as typeof input;
+      } catch (cause) {
+        throw new DocError("InvalidRequest", {}, { cause });
+      }
+      if (Array.isArray(request?.edits) && request.edits.some(edit =>
+        edit && typeof edit === "object" && "actor" in edit && edit.actor !== config.actor)) {
+        throw new DocError("InvalidRequest");
+      }
+      return host.apply(request);
+    },
     snapshot: host.read,
     info: doc.info,
     kit: doc,

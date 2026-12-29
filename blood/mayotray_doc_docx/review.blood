@@ -1,0 +1,164 @@
+namespace mayotray.doc.docx
+
+@derive(Copy, Eq)
+priv enum Action { Replace, Split, Join, AddComment, RemoveComment, Comment }
+
+priv struct Mark {
+    action: Action
+    actor: str
+    block_id: str
+    start: u64
+    end: u64
+    text: str = ""
+    comment_id: str = ""
+    author: str = ""
+    after: bool = false
+}
+
+priv struct ReviewWriter {
+    marks: Map<str, Vec<Mark>> = Map.new()
+    comments: std.bytes.Bytes = std.bytes.Bytes.new()
+    next_comment: u64 = 0
+    next_revision: u64 = 0
+}
+
+priv struct ReviewBlock { text: str, next: str, paragraph: bool }
+
+priv fn review_blocks(ast: mayotray.doc.ResolvedAst) -> Map<str, ReviewBlock> {
+    let result: Map<str, ReviewBlock> = Map.new()
+    for node in ast.nodes {
+        for i in 0..node.blocks.len() {
+            let block = node.blocks[i]
+            let text = ""
+            let literal = for run in block.rows[0] {
+                if run.provenance.is_some() || run.token.is_some() { break false }
+                text.push(run.text)
+            } else { true }
+            let next = if i + 1 < node.blocks.len() { node.blocks[i + 1].id.clone() } else { "" }
+            result.insert(block.id.clone(), ReviewBlock { text, next, paragraph: literal && block.kind is .Paragraph })
+        }
+    }
+    result
+}
+
+priv fn position(text: str, offset: u32) -> u64 fails { DocxError } {
+    mayotray.doc.byte_offset(text, offset) catch { _ => fail .Unsupported }
+}
+
+priv fn project(state: mayotray.doc.Snapshot, blocks: Map<str, ReviewBlock>, active: Vec<Mark>,
+    actor: str, op: mayotray.doc.RevisionOp) -> Mark fails { DocxError } {
+    let range = mayotray.doc.remap(state, mayotray.doc.op_range(op)) catch { _ => fail .Unsupported }
+    let .Some(block) = blocks.get_view(range.block_id) else { fail .Unsupported }
+    let start = position(block.text, range.start)?
+    let end = position(block.text, range.end)?
+    if end < start || start != end && !(op is .Replace { .. }) { fail .Unsupported }
+    let mark = Mark { block_id: range.block_id.clone(), start, end, actor: actor.clone(), action: .Replace, after: range.affinity is .After }
+    match op {
+        .Replace { text, .. } => mark.text = text.clone()
+        .Split { right_id, .. } => {
+            if !block.paragraph || blocks.contains(right_id) { fail .Unsupported }
+            mark.action = .Split
+        }
+        .Join { right_id, .. } => {
+            let .Some(right) = blocks.get_view(right_id) else { fail .Unsupported }
+            if !block.paragraph || !right.paragraph || block.next != right_id || start != block.text.len() { fail .Unsupported }
+            mark.action = .Join
+        }
+        .AddAnchor { thread_id, text, .. } => {
+            for anchor in active {
+                if anchor.comment_id == thread_id { fail .Unsupported }
+            }
+            if state.doc_review is .Some(review) {
+                for step in review.history {
+                    if step.added_anchor is .Some(id) && id == thread_id { fail .Unsupported }
+                }
+            }
+            mark.action = .AddComment
+            mark.author = actor.clone()
+            mark.comment_id = thread_id.clone()
+            mark.text = text.clone()
+        }
+        .RemoveAnchor { thread_id, .. } => {
+            for anchor in active {
+                if anchor.comment_id == thread_id && anchor.block_id == mark.block_id && anchor.start == start {
+                    let removal = anchor.clone()
+                    removal.action = .RemoveComment
+                    removal.actor = actor.clone()
+                    return removal
+                }
+            }
+            fail .Unsupported
+        }
+    }
+    mark
+}
+
+priv fn overlaps(a: Mark, b: Mark) -> bool {
+    if !a.comment_id.is_empty() && a.comment_id == b.comment_id { return true }
+    if a.block_id != b.block_id { return false }
+    if a.start == b.start { return a.comment_id.is_empty() && b.comment_id.is_empty() }
+    a.start < b.end && b.start < a.end
+}
+
+priv fn plan_review(state: mayotray.doc.Snapshot, ast: mayotray.doc.ResolvedAst, mut policy: ImportPolicy)
+    -> ReviewWriter fails { DocxError } {
+    let writer = ReviewWriter {}
+    let .Some(review) = state.doc_review else { return writer }
+    let blocks = review_blocks(ast)
+    let active: Vec<Mark> = []
+    for anchor in review.anchors {
+        if blocks.get_view(anchor.block_id) is .Some(block) && (try position(block.text, anchor.offset)) is .Ok(start) {
+            active.push(Mark { block_id: anchor.block_id.clone(), start, end: start, action: .Comment, actor: "",
+                comment_id: anchor.comment_id.clone(), author: anchor.actor.clone(), text: anchor.text.clone(), after: anchor.affinity is .After })
+        } else {
+            dropped(mut policy, "Comments", anchor.comment_id, "Cannot place comment on the current literal paragraph")?
+        }
+    }
+    let planned: Vec<Mark> = []
+    for proposal in review.proposals {
+        if !(proposal.status is .Pending) { continue }
+        let before = planned.len()
+        for op in proposal.ops {
+            let .Ok(mark) = try project(state, blocks, active, proposal.actor, op) else {
+                dropped(mut policy, "Revisions", proposal.proposal_id, "Omitted a stale or unsupported proposal from revision markup")?
+                planned.truncate(before)
+                break
+            }
+            if planned.len() > before && mark.action is .Replace && mark.start == mark.end {
+                let last = planned.len() - 1
+                if planned[last].action is .Replace && planned[last].text.is_empty() &&
+                    planned[last].block_id == mark.block_id && planned[last].start == mark.start {
+                    planned[last].text = mark.text.clone()
+                    continue
+                }
+            }
+            let conflict = for previous in planned {
+                if overlaps(mark, previous) { break true }
+            } else { false }
+            let covered = for anchor in active {
+                if mark.block_id == anchor.block_id && mark.start < anchor.start && anchor.start < mark.end {
+                    break true
+                }
+            } else { false }
+            if conflict || covered {
+                dropped(mut policy, "Revisions", proposal.proposal_id, "Omitted a proposal overlapping another revision or comment")?
+                planned.truncate(before)
+                break
+            }
+            planned.push(move mark)
+        }
+    }
+    let removed: Set<str> = Set.new()
+    for mark in planned {
+        if mark.action is .RemoveComment { let _ = removed.insert(mark.comment_id.clone()) }
+    }
+    for anchor in active {
+        if !removed.contains(anchor.comment_id) { planned.push(anchor.clone()) }
+    }
+    for mark in planned {
+        let marks = writer.marks.remove(mark.block_id) ?? []
+        marks.push(mark.clone())
+        writer.marks.insert(mark.block_id.clone(), move marks)
+    }
+    writer
+}

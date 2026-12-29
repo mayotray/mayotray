@@ -1,0 +1,103 @@
+namespace mayotray.doc.docx
+
+priv fn revision(mut out: std.bytes.Bytes, mut writer: ReviewWriter, tag: str, actor: str, point: bool = false) fails { DocxError } {
+    out.push_str("<w:$tag w:id=\"${writer.next_revision}\" w:author=\"")
+    writer.next_revision += 1
+    write_text(mut out, actor, true)?
+    out.push_str(if point { "\"/>" } else { "\">" })
+}
+
+priv fn comment(mut out: std.bytes.Bytes, mut writer: ReviewWriter, mark: Mark) fails { DocxError } {
+    let id = writer.next_comment
+    writer.next_comment += 1
+    if writer.comments.is_empty() { writer.comments.push_str("<w:comments xmlns:w=\"$WML\">") }
+    writer.comments.push_str("<w:comment w:id=\"$id\" w:author=\"")
+    write_text(mut writer.comments, mark.author, true)?
+    writer.comments.push_str("\"><w:p>")
+    run_text(mut writer.comments, mark.text, "")?
+    writer.comments.push_str("</w:p></w:comment>")
+    let tag = match mark.action {
+        .AddComment => "ins"
+        .RemoveComment => "del"
+        _ => ""
+    }
+    if !tag.is_empty() { revision(mut out, mut writer, tag, mark.actor)? }
+    out.push_str("<w:r><w:commentReference w:id=\"$id\"/></w:r>")
+    if !tag.is_empty() { out.push_str("</w:$tag>") }
+}
+
+priv fn span(mut out: std.bytes.Bytes, block: mayotray.doc.Block<mayotray.doc.Resolved>, theme: Map<str, str>,
+    start: u64, end: u64, deleted: bool = false, insertion: str = "") fails { DocxError } {
+    let base: u64 = 0
+    for i in 0..block.rows[0].len() {
+        let text = block.rows[0][i].text
+        let stop = base + text.len()
+        if !insertion.is_empty() && (start < stop || i + 1 == block.rows[0].len()) {
+            run_text(mut out, insertion, theme.lookup("docx.run.${block.id}.0.$i") ?? "")?
+            return
+        }
+        let left = std.num.max(base, start)
+        let right = std.num.min(stop, end)
+        if left < right {
+            run_text(mut out, text[left - base..right - base], theme.lookup("docx.run.${block.id}.0.$i") ?? "", deleted)?
+        }
+        base = stop
+        if base >= end && insertion.is_empty() { break }
+    }
+}
+
+priv fn paragraph_end(mut out: std.bytes.Bytes, style: str, runs: std.bytes.Bytes, mut writer: ReviewWriter, tag: str, actor: str) fails { DocxError } {
+    out.push_str("<w:p><w:pPr><w:pStyle w:val=\"$style\"/>")
+    if !tag.is_empty() {
+        out.push_str("<w:rPr>")
+        revision(mut out, mut writer, tag, actor, true)?
+        out.push_str("</w:rPr>")
+    }
+    out.push_str("</w:pPr>")
+    out.push_bytes(runs)
+    out.push_str("</w:p>")
+    if out.len() > MAX_XML_BYTES { fail .LimitExceeded }
+}
+
+priv fn priority(mark: Mark) -> u64 {
+    if mark.comment_id.is_empty() { 1 } else if mark.after { 2 } else { 0 }
+}
+
+priv fn reviewed_paragraph(mut out: std.bytes.Bytes, block: mayotray.doc.Block<mayotray.doc.Resolved>, style: str, theme: Map<str, str>,
+    move marks: Vec<Mark>, mut writer: ReviewWriter) fails { DocxError } {
+    marks.sort_by { a, b =>
+        Ord.cmp(a.start, b.start).then(Ord.cmp(priority(a), priority(b))).then(std.text.cmp(a.comment_id, b.comment_id))
+    }
+    let runs = std.bytes.Bytes.new()
+    let cursor: u64 = 0
+    let join_actor = ""
+    for mark in marks {
+        if cursor < mark.start {
+            span(mut runs, block, theme, cursor, mark.start)?
+            cursor = mark.start
+        }
+        match mark.action {
+            .Split => {
+                paragraph_end(mut out, style, runs, mut writer, "ins", mark.actor)?
+                runs.clear()
+            }
+            .Join => join_actor = mark.actor.clone()
+            .Replace => {
+                if mark.start < mark.end {
+                    revision(mut runs, mut writer, "del", mark.actor)?
+                    span(mut runs, block, theme, mark.start, mark.end, true)?
+                    runs.push_str("</w:del>")
+                    cursor = mark.end
+                }
+                if !mark.text.is_empty() {
+                    revision(mut runs, mut writer, "ins", mark.actor)?
+                    span(mut runs, block, theme, mark.start, mark.start, false, mark.text)?
+                    runs.push_str("</w:ins>")
+                }
+            }
+            .Comment | .AddComment | .RemoveComment => comment(mut runs, mut writer, mark)?
+        }
+    }
+    span(mut runs, block, theme, cursor, std.u64.MAX)?
+    paragraph_end(mut out, style, runs, mut writer, if join_actor.is_empty() { "" } else { "del" }, join_actor)?
+}

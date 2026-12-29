@@ -1,9 +1,9 @@
 import type { Ctx, EngineInfo, Tx } from "@mayotray/host";
 import { DocError, openEngine } from "./engine.js";
 import type { DocOptions } from "./engine.js";
-import { check, fields, kitId, mutationDiff, resolvedAst, snapshot, tx } from "./protocol.js";
+import { check, fields, kitId, mutationDiff, range, resolvedAst, snapshot, tx } from "./protocol.js";
 import { fromRows, toRows } from "./rows.js";
-import type { Edit, Mutation, MutationDiff, ResolvedAst, Snapshot } from "./types.js";
+import type { Edit, Mutation, MutationDiff, RangeHandle, ResolvedAst, ReviewEdit, RevisionOp, Snapshot } from "./types.js";
 
 export const docWasmUrl = (() => {
   try { return new URL("./wasm/mayotray_doc.wasm", import.meta.url); } catch { return undefined; }
@@ -12,6 +12,8 @@ export type DocInfo = EngineInfo & { kit: "mayotray.doc"; schema: 1 };
 
 type StateInput = { state: Snapshot };
 type MutationInput = StateInput & { baseTx: Tx; ctx: Ctx };
+type Authored = MutationInput & { actor: string };
+type Decision = Authored & { proposalId: string };
 type Comparison = { before: Snapshot; after: Snapshot };
 
 const capabilities = [
@@ -27,12 +29,16 @@ export function createDoc(options: DocOptions) {
     return { state: value.state };
   }
 
-  function mutate(op: "apply" | "transition", input: MutationInput): Mutation {
+  function mutate(op: "apply" | "transition", input: MutationInput & ({ edits: readonly Edit[] } | { target: Snapshot })): Mutation {
     const value = call(op, input);
     check(fields(value, "state", "diff") && snapshot(value.state) && mutationDiff(value.diff) &&
       input.state.tx === input.baseTx && value.diff.baseTx === input.baseTx && value.diff.tx === value.state.tx &&
       BigInt(value.state.tx) === BigInt(input.baseTx) + 1n);
     return { state: value.state, diff: value.diff };
+  }
+
+  function review({ state, ctx, baseTx }: MutationInput, edit: ReviewEdit) {
+    return mutate("apply", { state, ctx, baseTx, edits: [edit] });
   }
 
   return {
@@ -47,6 +53,25 @@ export function createDoc(options: DocOptions) {
     },
     fork: (input: StateInput) => genesis("fork", input),
     apply: (input: MutationInput & { edits: readonly Edit[] }) => mutate("apply", input),
+    range({ state, blockId, start, end = start, affinity = "after" }: StateInput &
+      Pick<RangeHandle, "blockId" | "start"> & Partial<Pick<RangeHandle, "end" | "affinity">>): RangeHandle {
+      return { blockId, start, end, affinity, baseRev: state.doc_review?.rev ?? state.tx };
+    },
+    remap(input: StateInput & { range: RangeHandle }): RangeHandle {
+      const value = call("validate", input);
+      check(fields(value, "range", "tx") && value.tx === input.state.tx && range(value.range) &&
+        value.range.baseRev === (input.state.doc_review?.rev ?? input.state.tx));
+      return value.range;
+    },
+    requireProposals: (input: Authored) => review(input, { op: "requireProposals", actor: input.actor }),
+    direct: (input: Authored & { ops: readonly RevisionOp[] }) =>
+      review(input, { op: "direct", actor: input.actor, ops: input.ops }),
+    propose: (input: Decision & { ops: readonly RevisionOp[] }) =>
+      review(input, { op: "propose", actor: input.actor, proposalId: input.proposalId, ops: input.ops }),
+    acceptProposal: (input: Decision) =>
+      review(input, { op: "acceptProposal", actor: input.actor, proposalId: input.proposalId }),
+    rejectProposal: (input: Decision) =>
+      review(input, { op: "rejectProposal", actor: input.actor, proposalId: input.proposalId }),
     transition: (input: MutationInput & { target: Snapshot }) => mutate("transition", input),
     renderMarkdown(input: StateInput): string {
       const value = call("renderMarkdown", input);

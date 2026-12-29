@@ -9,6 +9,9 @@ priv struct TextLine {
     spans: Vec<Span> = []
     width: i64 = 0
     baseline: i64 = 0
+    advance: i64 = 0
+    inset: i64 = 0
+    bottom: i64 = 0
 }
 
 priv fn text_transform(x: i64, y: i64) -> str {
@@ -20,7 +23,8 @@ priv fn font_size(emu: i64) -> str {
     "${emu / 10000}.${fraction[1..5]}"
 }
 
-priv fn text_lines(state: Snapshot, runs: Vec<Run>) -> Vec<TextLine> fails { Refusal } {
+priv fn text_lines(state: Snapshot, runs: Vec<Run>, wrap: i64 = 0) -> Vec<TextLine> fails { Refusal } {
+    if wrap > 0 { return wrapped_lines(state, runs, wrap)? }
     let lines: Vec<TextLine> = []
     let line = TextLine {}
     let top: i64 = 0
@@ -47,12 +51,17 @@ priv fn text_lines(state: Snapshot, runs: Vec<Run>) -> Vec<TextLine> fails { Ref
     lines
 }
 
-priv fn draw_text(mut out: std.bytes.Bytes, state: Snapshot, b: Bounds, runs: Vec<Run>, align: Align) fails { Refusal } {
+priv fn draw_text(mut out: std.bytes.Bytes, state: Snapshot, b: Bounds, runs: Vec<Run>, align: Align,
+    flow: bool) fails { Refusal } {
     let x = match align { .Left => 0, .Center => b.width / 2, .Right => b.width }
     let anchor = match align { .Left => "start", .Center => "middle", .Right => "end" }
-    for line in text_lines(state, runs)? {
+    for line in text_lines(state, runs, if flow { b.width } else { 0 })? {
         if line.spans.is_empty() { continue }
-        out.push_str("<text transform=\"${text_transform(x, line.baseline)}\" text-anchor=\"$anchor\" xml:space=\"preserve\">")
+        let end = line.width - line.advance - line.inset
+        let dx = if !flow { 0 } else {
+            match align { .Left => line.inset, .Center => (line.inset - end) / 2, .Right => -end }
+        }
+        out.push_str("<text transform=\"${text_transform(x + dx, line.baseline)}\" text-anchor=\"$anchor\" xml:space=\"preserve\">")
         for span in line.spans {
             let run = runs[span.run]
             let color = resolve(state, run.color, .Color)
@@ -135,14 +144,14 @@ priv fn draw_element(mut out: std.bytes.Bytes, state: Snapshot, slide: Slide, e:
     if (b.width == 0 || b.height == 0) && !(e.content is .Shape { shape: .Line, .. }) { return }
     out.push_str("<g data-element-id=\"${e.id}\" transform=\"translate(${b.x} ${b.y})\">")
     match e.content {
-        .TextBox { runs, text_align } => draw_text(mut out, state, b, runs, text_align)?
+        .TextBox { runs, text_align } => draw_text(mut out, state, b, runs, text_align, e.slot.is_some())?
         .Shape { paint, shape } => draw_shape(mut out, state, b, paint, shape)
         .Table { rows } => draw_table(mut out, b, rows)?
         .ChartSpec { plot, series } => draw_chart(mut out, b, plot, series)?
         .AssetSlot { slot_key } => draw_asset(mut out, b, slot_key)
         .LinkSlot { slot_key } => {
             let .Some(value) = slot_value(state, slot_key) else { fail .UnboundSlot { slot_key: slot_key.clone() } }
-            draw_text(mut out, state, b, [Run { text: scalar_text(value) }], .Left)?
+            draw_text(mut out, state, b, [Run { text: scalar_text(value) }], .Left, e.slot.is_some())?
         }
     }
     out.push_str("</g>")

@@ -1,0 +1,112 @@
+namespace mayotray.slides
+
+priv fn append_span(mut line: TextLine, span: Span) {
+    let count = line.spans.len()
+    if count > 0 && line.spans[count - 1].run == span.run && line.spans[count - 1].end == span.start {
+        line.spans[count - 1].end = span.end
+    } else { line.spans.push(span) }
+}
+
+priv fn glyph(mut word: TextLine, span: Span, c: std.text.Char, italic: bool) {
+    append_span(mut word, span)
+    let cells = std.text.char_width(c)
+    if cells == 0 && c != 9 { return }
+    let size = span.size
+    let pad = (size + 7) / 8
+    let gap = c is ' ' | 9
+    if !gap && (italic || c is 'j' | 'J' | 'f' | '(') {
+        word.inset = std.num.max(word.inset, pad - word.advance)
+    }
+    let units: i64 = if c == 9 { 12 } else if c is 'W' | 'M' | 'w' | 'm' || cells == 2 { 5 } else { 3 }
+    let trailing = if !gap && (italic || c == 'f') { pad } else { 0 }
+    word.advance += (units * size + 4) / 5
+    word.width = std.num.max(word.width, word.advance + trailing)
+    word.baseline = std.num.max(word.baseline, size)
+}
+
+priv fn append_part(mut line: TextLine, part: TextLine) {
+    line.inset = std.num.max(line.inset, part.inset - line.advance)
+    line.width = std.num.max(line.width, line.advance + part.width)
+    line.advance += part.advance
+    line.baseline = std.num.max(line.baseline, part.baseline)
+    for span in part.spans { append_span(mut line, span) }
+}
+
+priv struct Paragraph {
+    lines: Vec<TextLine> = []
+    line: TextLine = TextLine {}
+    space: TextLine = TextLine {}
+    word: TextLine = TextLine {}
+    width: i64
+    top: i64 = 0
+}
+
+priv fn Paragraph.finish(mut p: Paragraph) fails { Refusal } {
+    if p.lines.len() > MAX_TEXT { fail .LimitExceeded }
+    let line = std.mem.replace(mut p.line, TextLine {})
+    line.width += line.inset
+    let descent = (line.baseline + 4) / 5
+    line.baseline += p.top
+    line.bottom = line.baseline + descent
+    p.top = line.bottom
+    p.lines.push(move line)
+}
+
+priv fn Paragraph.flush_word(mut p: Paragraph) fails { Refusal } {
+    if p.word.spans.is_empty() { return }
+    let origin = p.line.advance + p.space.advance
+    let inset = std.num.max(p.line.inset, p.word.inset - origin)
+    if !p.line.spans.is_empty() && origin + p.word.width + inset > p.width { p.finish()? }
+    if !p.line.spans.is_empty() { append_part(mut p.line, p.space) }
+    append_part(mut p.line, p.word)
+    p.word = TextLine {}
+    p.space = TextLine {}
+}
+
+priv fn wrapped_lines(state: Snapshot, runs: Vec<Run>, width: i64) -> Vec<TextLine> fails { Refusal } {
+    let p = Paragraph { width }
+    let cr = false
+    for i in 0..runs.len() {
+        let run = runs[i]
+        let size = std.num.parse_i64(resolve(state, run.size, .Size)) catch { _ => fail .InvalidRequest }
+        let start: u64 = 0
+        while start < run.text.len() {
+            let ch = std.text.decode_char(run.text, start)
+            let span = Span { run: i, start, end: start + ch.len, size }
+            start += ch.len
+            let skip = cr && ch.c == 10
+            cr = ch.c == 13
+            if skip { continue }
+            if ch.c is 10 | 13 {
+                p.flush_word()?
+                p.space = TextLine {}
+                if p.line.spans.is_empty() { p.line.baseline = size }
+                p.finish()?
+                p.line.baseline = size
+            } else if ch.c is ' ' | 9 {
+                p.flush_word()?
+                glyph(mut p.space, span, ch.c, false)
+            } else { glyph(mut p.word, span, ch.c, run.italic) }
+        }
+    }
+    p.flush_word()?
+    p.finish()?
+    p.lines
+}
+
+pub fn wrapped_runs(state: Snapshot, runs: Vec<Run>, width: i64) -> Vec<Run> fails { Refusal } {
+    let result: Vec<Run> = []
+    for line in wrapped_lines(state, runs, width)? {
+        let n = result.len()
+        if n > 0 { result[n - 1].text.push("\n") }
+        if line.spans.is_empty() && result.is_empty() { result.push(Run { text: "" }) }
+        for span in line.spans {
+            let run = runs[span.run]
+            result.push(Run {
+                bold: run.bold, italic: run.italic, size: run.size.clone(), font: run.font.clone(),
+                color: run.color.clone(), text: run.text[span.start..span.end].clone()
+            })
+        }
+    }
+    result
+}

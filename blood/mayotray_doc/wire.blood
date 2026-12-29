@@ -17,7 +17,7 @@ priv fn check_context(ctx: Context) fails { Refusal } {
 priv enum Request {
     Info { v: u32 }
     Init { v: u32, ctx: Context }
-    Validate { v: u32, state: Snapshot }
+    Validate { v: u32, state: Snapshot, range: Option<RangeHandle> = .None }
     Fork { v: u32, state: Snapshot }
     Apply { v: u32, state: Snapshot, base_tx: str, ctx: Context, edits: Vec<Edit> }
     Transition { v: u32, state: Snapshot, base_tx: str, ctx: Context, target: Snapshot }
@@ -30,7 +30,10 @@ priv enum Request {
 priv struct Genesis { state: Snapshot }
 
 @derive(std.Json)
-priv struct Valid { tx: str }
+priv struct Valid {
+    @std.Json(omit_empty) range: Option<RangeHandle> = .None
+    tx: str
+}
 
 @derive(Copy, std.Json)
 priv struct Success<T> { ok: bool, v: u32, value: T }
@@ -38,6 +41,7 @@ priv struct Success<T> { ok: bool, v: u32, value: T }
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 priv struct Details {
+    @std.Json(omit_empty) block_id: Option<str> = .None
     @std.Json(omit_empty) error_code: Option<str> = .None
     @std.Json(omit_empty) head_tx: Option<str> = .None
     @std.Json(omit_empty) location: Option<Location> = .None
@@ -68,8 +72,9 @@ priv fn route(move request: Request) -> str fails { Refusal } {
             check_context(ctx)?
             reply(Genesis { state: init() })
         }
-        .Validate { state, .. } => {
+        .Validate { state, range, .. } => {
             let _ = validate(state)?
+            if range is .Some(handle) { return reply(Valid { range: .Some(remap(state, handle)?), tx: state.tx }) }
             reply(Valid { tx: state.tx })
         }
         .Fork { state, .. } => reply(Genesis { state: fork(state)? })
@@ -92,6 +97,9 @@ priv fn array_limit(key: str, _depth: u64) -> u64 {
         "doc_nodes" | "nodes" => MAX_NODES
         "doc_slots" | "theme" => MAX_SLOTS
         "edits" => MAX_EDITS
+        "ops" => MAX_OPS
+        "history" => MAX_HISTORY
+        "proposals" | "anchors" => MAX_REVIEW_ITEMS
         "blocks" => MAX_BLOCKS
         "rows" => 256
         "" => 64
@@ -114,6 +122,8 @@ pub fn check_frame(input: [u8], versioned: bool = true, binary_field: str = "") 
 
 pub fn error_frame(move reason: Refusal) -> str {
     match move reason {
+        Refusal.RangeConflict { block_id } => refusal("RangeConflict", block_id: .Some(block_id))
+        Refusal.ProposalRequired => refusal("ProposalRequired")
         Refusal.InvalidRequest => refusal("InvalidRequest")
         Refusal.UnsupportedVersion => refusal("UnsupportedVersion")
         Refusal.InvalidContext => refusal("InvalidContext")

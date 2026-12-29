@@ -1,14 +1,14 @@
 namespace mayotray.doc.docx
 
-priv fn write_text(mut out: std.bytes.Bytes, text: str) fails { DocxError } {
+priv fn write_text(mut out: std.bytes.Bytes, text: str, attribute: bool = false) fails { DocxError } {
     for c in text.chars() {
         if c == 0xfffe || c == 0xffff { fail .InvalidXml }
     }
-    xml.escape_text(mut out, text)
+    if attribute { xml.escape_attr(mut out, text) } else { xml.escape_text(mut out, text) }
     if out.len() > MAX_XML_BYTES { fail .LimitExceeded }
 }
 
-priv fn run_text(mut out: std.bytes.Bytes, text: str, style: str) fails { DocxError } {
+priv fn run_text(mut out: std.bytes.Bytes, text: str, style: str, deleted: bool = false) fails { DocxError } {
     out.push_str("<w:r>")
     if !style.is_empty() {
         let marks = style.split(" ")
@@ -18,9 +18,10 @@ priv fn run_text(mut out: std.bytes.Bytes, text: str, style: str) fails { DocxEr
         if marks.contains("underline") { out.push_str("<w:u w:val=\"single\"/>") }
         out.push_str("</w:rPr>")
     }
-    out.push_str("<w:t xml:space=\"preserve\">")
+    let tag = if deleted { "w:delText" } else { "w:t" }
+    out.push_str("<$tag xml:space=\"preserve\">")
     write_text(mut out, text)?
-    out.push_str("</w:t></w:r>")
+    out.push_str("</$tag></w:r>")
 }
 
 priv fn title(mut out: std.bytes.Bytes, name: str, style: str) fails { DocxError } {
@@ -54,7 +55,7 @@ priv fn table(mut out: std.bytes.Bytes, rows: Vec<Vec<mayotray.doc.Resolved>>) f
     out.push_str("</w:tbl>")
 }
 
-priv fn body_xml(ast: mayotray.doc.ResolvedAst, mut numbering: str, mut policy: ImportPolicy) -> std.bytes.Bytes fails { DocxError } {
+priv fn body_xml(ast: mayotray.doc.ResolvedAst, mut numbering: str, mut policy: ImportPolicy, mut review: ReviewWriter) -> std.bytes.Bytes fails { DocxError } {
     if ast.root.kind is .Deck { fail .Unsupported }
     let theme: Map<str, str> = Map.new()
     for token in ast.root.theme { theme.insert(token.key.clone(), token.value.clone()) }
@@ -83,6 +84,10 @@ priv fn body_xml(ast: mayotray.doc.ResolvedAst, mut numbering: str, mut policy: 
                     if decimal { "ListNumber" } else { "ListBullet" }
                 }
                 _ => "Normal"
+            }
+            if review.marks.remove(block.id) is .Some(marks) {
+                reviewed_paragraph(mut out, block, style, theme, move marks, mut review)?
+                continue
             }
             for i in 0..block.rows.len() {
                 out.push_str("<w:p><w:pPr><w:pStyle w:val=\"$style\"/>")
@@ -134,7 +139,15 @@ priv fn write_parts(state: mayotray.doc.Snapshot, ast: mayotray.doc.ResolvedAst,
               <w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr></w:lvl></w:abstractNum>
         """)
     }
-    let body = body_xml(ast, mut numbers, mut policy)?
+    let review = plan_review(state, ast, mut policy)?
+    let body = body_xml(ast, mut numbers, mut policy, mut review)?
+    let comment_type = ""
+    let comment_rel = ""
+    if !review.comments.is_empty() {
+        review.comments.push_str("</w:comments>")
+        comment_type = "<Override PartName=\"/word/comments.xml\" ContentType=\"$OFFICE_MIME.wordprocessingml.comments+xml\"/>"
+        comment_rel = "<Relationship Id=\"rId4\" Type=\"$OFFICE_REL/comments\" Target=\"comments.xml\"/>"
+    }
     numbers.push("</w:numbering>")
     let core = std.bytes.Bytes.new()
     core.push_str("<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>")
@@ -149,7 +162,7 @@ priv fn write_parts(state: mayotray.doc.Snapshot, ast: mayotray.doc.ResolvedAst,
           <Override PartName="/word/document.xml" ContentType="$OFFICE_MIME.wordprocessingml.document.main+xml"/>
           <Override PartName="/word/styles.xml" ContentType="$OFFICE_MIME.wordprocessingml.styles+xml"/>
           <Override PartName="/word/numbering.xml" ContentType="$OFFICE_MIME.wordprocessingml.numbering+xml"/>
-          <Override PartName="/$SNAPSHOT_PART" ContentType="application/json"/>
+          <Override PartName="/$SNAPSHOT_PART" ContentType="application/json"/>$comment_type
         </Types>
     """, .Deflated) catch { e => fail zip_failure(e) }
     archive.put("_rels/.rels", """
@@ -162,13 +175,16 @@ priv fn write_parts(state: mayotray.doc.Snapshot, ast: mayotray.doc.ResolvedAst,
         <Relationships xmlns="$PACKAGE_REL">
           <Relationship Id="rId1" Type="$OFFICE_REL/styles" Target="styles.xml"/>
           <Relationship Id="rId2" Type="$OFFICE_REL/numbering" Target="numbering.xml"/>
-          <Relationship Id="rId3" Type="https://mayotray.dev/doc/snapshot" Target="mayotray.json"/>
+          <Relationship Id="rId3" Type="https://mayotray.dev/doc/snapshot" Target="mayotray.json"/>$comment_rel
         </Relationships>
     """, .Deflated) catch { e => fail zip_failure(e) }
     archive.put("docProps/core.xml", core, .Deflated) catch { e => fail zip_failure(e) }
     archive.put("word/document.xml", body, .Deflated) catch { e => fail zip_failure(e) }
     archive.put("word/styles.xml", styles_xml(), .Deflated) catch { e => fail zip_failure(e) }
     archive.put("word/numbering.xml", numbers, .Deflated) catch { e => fail zip_failure(e) }
+    if !review.comments.is_empty() {
+        archive.put("word/comments.xml", review.comments, .Deflated) catch { e => fail zip_failure(e) }
+    }
     archive.put(SNAPSHOT_PART, std.json.encode(state), .Deflated) catch { e => fail zip_failure(e) }
     let bytes = archive.to_bytes()
     if bytes.len() > 6291456 { fail .LimitExceeded }

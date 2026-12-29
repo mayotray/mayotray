@@ -1,0 +1,86 @@
+namespace mayotray.doc
+
+priv fn memo() -> Snapshot {
+    let state = init()
+    state.doc_nodes = [Node { id: "s", kind: .Section, title: "", blocks: [
+        Block { id: "a", kind: .Paragraph, rows: [[.Literal { text: "😀30 / 30" }]] },
+        Block { id: "b", kind: .Paragraph, rows: [[.Literal { text: "end" }]] }
+    ] }]
+    state
+}
+
+priv fn span(start: u32, end: u32, id: str = "a", affinity: Affinity = .After) -> RangeHandle {
+    RangeHandle { block_id: id.clone(), base_rev: "0", start, end, affinity }
+}
+
+test "document ranges remap exact UTF-16 targets through disjoint edits, never search identical text" {
+    let state = memo()
+    let offer: Edit = .Propose { actor: "writer", proposal_id: "price", ops: [
+        .Replace { range: span(2, 4), text: "" }, .Replace { range: span(2, 2), text: "45" }
+    ] }
+    let pending = apply(state, 0, [offer])?
+    assert pending.state.doc_nodes == state.doc_nodes && pending.diff.blocks.is_empty()
+    let decision: Edit = .AcceptProposal { actor: "editor", proposal_id: "price" }
+    let prefix: Edit = .Direct { actor: "writer", ops: [.Replace { range: span(0, 0), text: "?" }] }
+    let changed = apply(pending.state, 1, [prefix])?
+    assert remap(changed.state, span(2, 4))?.start == 3
+    assert remap(changed.state, span(0, 0, "a", .Before))?.start == 0
+    assert remap(changed.state, span(0, 0))?.start == 1
+    let accepted = apply(changed.state, 2, [decision.clone()])?
+    assert render_markdown(accepted.state)?.contains("?😀45 / 30")
+    assert (try remap(accepted.state, span(2, 4))).err() is .Some(.RangeConflict { .. })
+    assert (try remap(accepted.state, span(1, 1))).err() is .Some(.InvalidRequest)
+    let collision: Edit = .Direct { actor: "writer", ops: [.Replace { range: span(2, 4), text: "10" }] }
+    let moved = apply(pending.state, 1, [collision])?
+    assert (try apply(moved.state, 2, [decision])).err() is .Some(.RangeConflict { .. })
+    assert render_markdown(moved.state)?.contains("😀10 / 30")
+}
+
+test "document paragraph boundaries and point comments track structure with no text sentinels" {
+    let put: RevisionOp = .AddAnchor { range: span(0, 0, "b"), thread_id: "c", text: "Review" }
+    let pending = apply(memo(), 0, [.Propose { actor: "writer", proposal_id: "break", ops: [
+        put, .Join { range: span(9, 9), right_id: "b" }
+    ] }])?
+    let joined = apply(pending.state, 1, [.AcceptProposal { actor: "editor", proposal_id: "break" }])?
+    let .Some(review) = joined.state.doc_review else { fail Refusal.InvalidRequest }
+    assert review.anchors[0].offset == 9 && review.anchors[0].block_id == "a"
+    assert render_markdown(joined.state)?.contains("😀30 / 30end")
+    let split = apply(joined.state, 2, [.Direct { actor: "writer", ops: [
+        .Split { range: span(9, 9), right_id: "new" }
+    ] }])?
+    assert remap(split.state, span(0, 3, "b"))?.block_id == "new"
+    assert render_markdown(split.state)? == render_markdown(memo())?
+    assert std.json.encode(split.state).contains(r#""op":"addAnchor","range":{"affinity":"after""#)
+}
+
+test "document proposal-only policy protects legacy edits, reviewer identity and transition" {
+    let review = apply(memo(), 0, [.RequireProposals { actor: "editor" }])?
+    let edit: RevisionOp = .Replace { range: span(2, 4), text: "45" }
+    let pending = apply(review.state, 1, [.Propose { actor: "writer", proposal_id: "p", ops: [edit.clone()] }])?
+    let forbidden: Vec<Edit> = [
+        .Direct { actor: "editor", ops: [edit] },
+        .SetTemplate { root: memo().doc_root, nodes: [] },
+        .AcceptProposal { actor: "writer", proposal_id: "p" },
+        .RequireProposals { actor: "writer" }
+    ]
+    for edit in forbidden {
+        assert (try apply(pending.state, 2, [edit.clone()])).err() is .Some(.ProposalRequired)
+    }
+    assert (try transition(pending.state, 2, memo())).err() is .Some(.ProposalRequired)
+    let done = apply(pending.state, 2, [.RejectProposal { actor: "editor", proposal_id: "p" }])?
+    assert done.state.doc_nodes == memo().doc_nodes
+}
+
+test "restoring a tracked snapshot does not reuse range versions from the abandoned branch" {
+    let pending = apply(memo(), 0, [.Propose { proposal_id: "p", actor: "writer", ops: [
+        .Replace { range: span(2, 4), text: "45" }
+    ] }])?
+    let edited = apply(pending.state, 1, [.Direct { actor: "editor", ops: [
+        .Replace { range: span(0, 0), text: "?" }
+    ] }])?
+    let stale = remap(edited.state, span(2, 4))?
+    let restored = transition(edited.state, 2, pending.state)?
+    assert (try remap(restored.state, stale)).err() is .Some(.RangeConflict { .. })
+    let current = apply(restored.state, 3, [.AcceptProposal { actor: "editor", proposal_id: "p" }])?
+    assert render_markdown(current.state)?.contains("😀45 / 30")
+}
