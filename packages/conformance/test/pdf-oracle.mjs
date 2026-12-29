@@ -13,6 +13,7 @@ import { createWorkbook } from "@mayotray/sheet";
 import { loadSheetWasm } from "@mayotray/sheet/node";
 import { createSlides } from "@mayotray/slides";
 import { loadSlidesWasm } from "@mayotray/slides/node";
+import { illustratedInvoice, verifyInvoice } from "./pdf-invoice.mjs";
 
 const ctx = { clockMs: "0", seed: "1", timeZone: "UTC", tzVersion: "2026e" };
 const filename = `release_${"ad57046abdfc109e".repeat(12)}.csv`;
@@ -136,6 +137,7 @@ mkdirSync(out, { recursive: true });
 try {
   for (const [name, document, pages, expected] of [
     ["invoice", invoice, 1, ["Invoice 0418", "Café de la Côte — Élodie’s studio", "Total due €6,350", filename]],
+    ["invoice-unicode-image", illustratedInvoice(), 1, ["Invoice 0418", "Total due €5,960"]],
     ["proposal", { kind: "doc", snapshot: proposal() }, 1, ["Restoring the harbour", "Design proposal", "eastern quay"]],
     ["board", { kind: "slides", snapshot: deck(), header: "MEMBERSHIP   /   BOARD REVIEW", footer: "Operations   /   Q4" },
       2, ["Quarterly growth", "Central", "164", "Next quarter", "service desks"]],
@@ -154,6 +156,7 @@ try {
     }
     writeFileSync(file, bytes);
     text("qpdf", "--check", file);
+    if (name === "invoice-unicode-image") verifyInvoice(file, pdf, document.fonts);
     const info = text("pdfinfo", file);
     assert.match(info, /^PDF version:\s+1\.7$/m);
     assert.equal(Number(/^Pages:\s+(\d+)$/m.exec(info)[1]), pages);

@@ -13,61 +13,67 @@ priv struct Layout {
     pages: Vec<str> = []
     stream: str = ""
     used: u64 = 0
+    faces: Vec<Face>
+    images: Vec<Image> = []
+    pixels: u64 = 0
 }
 
 priv fn next_page(mut p: Layout) fails { Error } {
     p.used += p.stream.len()
-    if p.used > MAX_PDF || p.pages.len() >= 256 { fail .LimitExceeded }
+    bound("pages", p.pages.len() + 1, 256)?
+    bound("pdfBytes", p.used, MAX_PDF)?
     p.pages.push(std.mem.take(mut p.stream))
     p.y = p.top
 }
 
 priv fn reserve(mut p: Layout, height: u64) fails { Error } {
-    if height > p.top - 72 { fail .LimitExceeded }
+    bound("blockHeight", height, p.top - 72)?
     if p.y < height + 72 { next_page(mut p)? }
 }
 
 priv fn paragraph(mut p: Layout, text: str, font: u64, size: u64, align: str) fails { Error } {
     if size < 7 || size > 48 { fail .InvalidRequest }
     let leading = size + size / 3 + 2
-    let lines = wrap(text, font, size, p.width)?
+    let lines = typeset(mut p.faces, text, font, size, p.width)?
     if lines.len() > 1 || size >= 16 { reserve(mut p, leading * 2)? }
     for item in lines {
         reserve(mut p, leading)?
-        draw_text(mut p.stream, item, font, size, 48, p.y - size, p.width, align, INK)?
+        draw_text(mut p.stream, item, 48, p.y - size, p.width, align, INK)?
         p.y -= leading
     }
     p.y -= 8
 }
 
-priv fn callout(mut p: Layout, text: str) fails { Error } {
-    let lines = wrap(text, 2, 12, p.width - 36)?
+priv fn callout(mut p: Layout, text: str, font: u64) fails { Error } {
+    let lines = typeset(mut p.faces, text, font, 12, p.width - 36)?
     let height = lines.len() * 17 + 24
     reserve(mut p, height)?
     let base = p.y - height
     p.stream.push("0.92 0.97 0.96 rg 48 $base ${p.width} $height re f\n$TEAL rg 48 $base 4 $height re f\n")
     for i in 0..lines.len() {
-        draw_text(mut p.stream, lines[i], 2, 12, 66, p.y - 24 - i * 17, p.width - 36, "left", INK)?
+        draw_text(mut p.stream, lines[i], 66, p.y - 24 - i * 17, p.width - 36, "left", INK)?
     }
     p.y = base - 14
 }
 
 priv struct Row { cells: Vec<Vec<Line>> = [], height: u64 = 0 }
 
-priv fn row(cells: Vec<str>, font: u64, width: u64) -> Row fails { Error } {
+@derive(Copy)
+priv struct Density { size: u64, pad: u64, inset: u64, leading: u64 }
+
+priv fn row(mut faces: Vec<Face>, cells: Vec<str>, font: u64, width: u64, d: Density) -> Row fails { Error } {
     let r = Row {}
     for cell in cells {
-        let lines = wrap(cell, font, 10, width - 16)?
-        r.height = std.num.max(r.height, 12 + lines.len() * 13)
+        let lines = typeset(mut faces, cell, font, d.size, width - 2 * d.inset)?
+        r.height = std.num.max(r.height, 2 * d.pad + lines.len() * d.leading)
         r.cells.push(move lines)
     }
     r
 }
 
-priv fn draw_row(mut p: Layout, r: Row, right: Vec<u64>, header: bool, shaded: bool) fails { Error } {
+priv fn draw_row(mut p: Layout, r: Row, right: Vec<u64>, header: bool, shaded: bool, d: Density) fails { Error } {
     let fill = if header { INK } else if shaded { "0.96 0.97 0.98" } else { WHITE }
     let color = if header { WHITE } else { INK }
-    let font: u64 = if header { 2 } else { 1 }
     let base = p.y - r.height
     p.stream.push("$fill rg $EDGE RG 0.5 w\n")
     for i in 0..r.cells.len() {
@@ -76,34 +82,41 @@ priv fn draw_row(mut p: Layout, r: Row, right: Vec<u64>, header: bool, shaded: b
         p.stream.push("$x $base $width ${r.height} re B\n")
         let align = if right.contains(i) { "right" } else { "left" }
         for j in 0..r.cells[i].len() {
-            draw_text(mut p.stream, r.cells[i][j], font, 10, x + 8, p.y - 16 - j * 13, width - 16, align, color)?
+            draw_text(mut p.stream, r.cells[i][j], x + d.inset, p.y - d.pad - d.size - j * d.leading,
+                width - 2 * d.inset, align, color)?
         }
     }
     p.y = base
 }
 
-priv fn table(mut p: Layout, headers: Vec<str>, rows: Vec<Vec<str>>, right: Vec<u64>) fails { Error } {
+priv fn table(mut p: Layout, headers: Vec<str>, rows: Vec<Vec<str>>, right: Vec<u64>,
+    density: str, font: u64, bold: u64) fails { Error } {
     if headers.is_empty() || headers.len() > 10 || right.len() > headers.len() { fail .InvalidRequest }
     for i in right { if i >= headers.len() { fail .InvalidRequest } }
     let width = p.width / headers.len()
-    let head = row(headers, 2, width)?
+    let d = match density {
+        "comfortable" => Density { size: 10, pad: 6, inset: 8, leading: 13 }
+        "compact" => Density { size: 8, pad: 2, inset: 3, leading: 10 }
+        _ => fail .InvalidRequest
+    }
+    let head = row(mut p.faces, headers, bold, width, d)?
     if rows.is_empty() {
         reserve(mut p, head.height)?
-        draw_row(mut p, head, right, true, false)?
+        draw_row(mut p, head, right, true, false, d)?
     }
     for i in 0..rows.len() {
         if rows[i].len() != headers.len() { fail .InvalidRequest }
-        let body = row(rows[i], 1, width)?
+        let body = row(mut p.faces, rows[i], font, width, d)?
         if i == 0 || p.y < body.height + 72 {
             reserve(mut p, head.height + body.height)?
-            draw_row(mut p, head, right, true, false)?
+            draw_row(mut p, head, right, true, false, d)?
         }
-        draw_row(mut p, body, right, false, i % 2 == 1)?
+        draw_row(mut p, body, right, false, i % 2 == 1, d)?
     }
     p.y -= 14
 }
 
-priv fn bars(mut p: Layout, labels: Vec<str>, values: Vec<u64>) fails { Error } {
+priv fn bars(mut p: Layout, labels: Vec<str>, values: Vec<u64>, font: u64, bold: u64) fails { Error } {
     if labels.len() != values.len() || labels.is_empty() || labels.len() > 20 { fail .InvalidRequest }
     let peak: u64 = 1
     for v in values {
@@ -114,26 +127,53 @@ priv fn bars(mut p: Layout, labels: Vec<str>, values: Vec<u64>) fails { Error } 
     let span = p.width - 206
     for i in 0..labels.len() {
         let y = p.y - 17
-        let name = single(labels[i], 1, 10, 130)?
-        let value = single("${values[i]}", 2, 10, 64)?
+        let name = one_line(typeset(mut p.faces, labels[i], font, 10, 130)?)?
+        let value = one_line(typeset(mut p.faces, "${values[i]}", bold, 10, 64)?)?
         let length = values[i] * span / peak
-        draw_text(mut p.stream, name, 1, 10, 48, y + 2, 130, "left", INK)?
+        draw_text(mut p.stream, name, 48, y + 2, 130, "left", INK)?
         p.stream.push("0.92 0.95 0.96 rg 188 $y $span 11 re f\n$TEAL rg 188 $y $length 11 re f\n")
-        draw_text(mut p.stream, value, 2, 10, p.width - 16, y + 2, 64, "right", INK)?
+        draw_text(mut p.stream, value, p.width - 16, y + 2, 64, "right", INK)?
         p.y -= 24
     }
     p.y -= 12
 }
 
-pub fn render(blocks: Vec<Block>, header: str = "", footer: str = "", landscape: bool = false) -> Rendered fails { Error } {
+pub fn render(blocks: Vec<Block>, header: str = "", footer: str = "", landscape: bool = false,
+    fonts: Vec<Font> = [], default_font: str = "") -> Rendered fails { Error } {
+    flow(blocks, header, footer, landscape, fonts, default_font, false)?
+}
+
+priv fn flow(blocks: Vec<Block>, header: str, footer: str, landscape: bool,
+    fonts: Vec<Font>, default_font: str, native: bool) -> Rendered fails { Error } {
+    bound("blocks", blocks.len(), 4096)?
     let top: u64 = if landscape { 414 } else { 720 }
-    let p = Layout { width: if landscape { 768 } else { 516 }, top, y: top }
+    let p = Layout { width: if landscape { 768 } else { 516 }, top, y: top, faces: load_faces(fonts)? }
+    let normal = font_number(p.faces, default_font, 1)?
+    let bold = if default_font.is_empty() { 2 } else { normal }
+    let title = one_line(typeset(mut p.faces, header, bold, 10, p.width - 30)?)?
+    let label = one_line(typeset(mut p.faces, footer, normal, 9, p.width - 100)?)?
     for block in blocks {
         match block {
-            .Text { text, font, size, align } => paragraph(mut p, text, font_number(font)?, size, align)?
-            .Callout { text } => callout(mut p, text)?
-            .Table { headers, rows, right } => table(mut p, headers, rows, right)?
-            .Bars { labels, values } => bars(mut p, labels, values)?
+            .Text { text, font, size, align } => {
+                let face = if native && !default_font.is_empty() { normal } else { font_number(p.faces, font, normal)? }
+                paragraph(mut p, text, face, size, align)?
+            }
+            .Callout { text, font } => {
+                let face = font_number(p.faces, font, bold)?
+                callout(mut p, text, face)?
+            }
+            .Table { headers, rows, right, font, density } => {
+                let face = font_number(p.faces, font, normal)?
+                table(mut p, headers, rows, right, density, face, if font.is_empty() { bold } else { face })?
+            }
+            .Bars { labels, values, font } => {
+                let face = font_number(p.faces, font, normal)?
+                bars(mut p, labels, values, face, if font.is_empty() { bold } else { face })?
+            }
+            .Image { bytes, width, height, fit, align, caption, font } => {
+                let face = font_number(p.faces, font, normal)?
+                place_image(mut p, bytes, width, height, fit, align, caption, face)?
+            }
             .Rect { width, height } => {
                 if width == 0 || height == 0 || width > p.width { fail .InvalidRequest }
                 reserve(mut p, height)?
@@ -149,5 +189,5 @@ pub fn render(blocks: Vec<Block>, header: str = "", footer: str = "", landscape:
         }
     }
     next_page(mut p)?
-    serialize(p.pages, p.width + 96, top + 72, header, footer)?
+    serialize(p.pages, p.width + 96, top + 72, title, label, p.faces, p.images)?
 }

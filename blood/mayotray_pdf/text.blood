@@ -2,9 +2,11 @@ namespace mayotray.pdf
 
 priv const FONTS: [str; 4] = ["Helvetica", "Helvetica-Bold", "Times-Roman", "Courier"]
 
-priv fn font_number(name: str) -> u64 fails { Error } {
+priv fn font_number(faces: Vec<Face>, name: str, fallback: u64) -> u64 fails { Error } {
+    if name.is_empty() { return fallback }
     for i in 0..4 { if FONTS[i] == name { return i + 1 } }
-    fail .Unsupported
+    for i in 0..faces.len() { if faces[i].name == name { return i + 5 } }
+    fail .Unavailable("unknownFont")
 }
 
 priv fn win_ansi(c: u32) -> u8 fails { Error } {
@@ -29,13 +31,21 @@ priv fn advance(font: u64, b: u8) -> u64 {
     }
 }
 
-priv struct Line { literal: str, width: u64 }
+priv struct Line { literal: str, width: u64, font: u64, size: u64 }
 
-priv fn line(bytes: [u8], font: u64, size: u64) -> Line fails { Error } {
+@derive(Copy)
+priv struct Glyph { cp: u32, code: u64, width: u64 }
+
+priv fn line(glyphs: [Glyph], font: u64, size: u64) -> Line fails { Error } {
     let out = std.bytes.Bytes.new()
     let width: u64 = 0
-    for b in bytes {
-        width += size * advance(font, b)
+    for g in glyphs {
+        width += g.width
+        if font > 4 {
+            out.push_hex(g.code, 4, .Upper)
+            continue
+        }
+        let b = g.code.to_u8()
         if b >= 128 {
             out.push_byte(92)
             out.push_byte(48 + b / 64)
@@ -46,43 +56,59 @@ priv fn line(bytes: [u8], font: u64, size: u64) -> Line fails { Error } {
             out.push_byte(b)
         }
     }
-    Line { width, literal: out.to_str() catch { _ => fail .Unsupported } }
+    Line { width, font, size, literal: out.to_str() catch { _ => fail .Unsupported } }
 }
 
-priv fn wrap(text: str, font: u64, size: u64, width: u64) -> Vec<Line> fails { Error } {
-    if text.len() > 65536 { fail .LimitExceeded }
-    let bytes: Vec<u8> = []
-    for c in text.chars() { bytes.push(win_ansi(c)?) }
+priv fn typeset(mut faces: Vec<Face>, text: str, font: u64, size: u64, width: u64) -> Vec<Line> fails { Error } {
+    bound("stringBytes", text.len(), 65536)?
+    let glyphs: Vec<Glyph> = Vec.with_capacity(text.len())
+    for cp in text.chars() {
+        let (code, units): (u64, u64) = if cp == 10 { (0, 0) }
+            else if font > 4 { encode_glyph(mut faces[font - 5], cp)? }
+            else {
+                let b = win_ansi(cp)?
+                (b.to_u64(), advance(font, b))
+            }
+        glyphs.push(Glyph { cp, code, width: size * units })
+    }
     let lines: Vec<Line> = []
     let start: u64 = 0
-    while start <= bytes.len() {
+    while start <= glyphs.len() {
         let stop = start
         let space = start
         let used: u64 = 0
-        while stop < bytes.len() && bytes[stop] != 10 {
-            if bytes[stop] == 32 { space = stop }
-            used += size * advance(font, bytes[stop])
+        while stop < glyphs.len() && glyphs[stop].cp != 10 {
+            if glyphs[stop].cp == 32 { space = stop }
+            used += glyphs[stop].width
             if used > width * 1000 { break }
             stop += 1
         }
-        if stop < bytes.len() && bytes[stop] != 10 {
+        if stop < glyphs.len() && glyphs[stop].cp != 10 {
             if stop == start { fail .LimitExceeded }
             if space > start { stop = space }
         }
-        lines.push(line(bytes.view_of()[start..stop], font, size)?)
+        lines.push(line(glyphs.view_of()[start..stop], font, size)?)
         start = stop
-        if start == bytes.len() || bytes[start] is 10 | 32 { start += 1 }
+        if start == glyphs.len() || glyphs[start].cp is 10 | 32 { start += 1 }
     }
     lines
 }
 
-priv fn single(text: str, font: u64, size: u64, width: u64) -> Line fails { Error } {
-    let lines = wrap(text, font, size, width)?
+priv fn wrap(text: str, font: u64, size: u64, width: u64) -> Vec<Line> fails { Error } {
+    let faces: Vec<Face> = []
+    typeset(mut faces, text, font, size, width)?
+}
+
+priv fn one_line(move lines: Vec<Line>) -> Line fails { Error } {
     if lines.len() != 1 { fail .LimitExceeded }
     lines.pop() catch { _ => fail .InvalidRequest }
 }
 
-priv fn draw_text(mut stream: str, text: Line, font: u64, size: u64,
+priv fn single(text: str, font: u64, size: u64, width: u64) -> Line fails { Error } {
+    one_line(wrap(text, font, size, width)?)?
+}
+
+priv fn draw_text(mut stream: str, text: Line,
     x: u64, y: u64, width: u64, align: str, color: str) fails { Error } {
     let remaining = width * 1000 - text.width
     let start = x * 2000 + match align {
@@ -92,5 +118,7 @@ priv fn draw_text(mut stream: str, text: Line, font: u64, size: u64,
         _ => fail .InvalidRequest
     }
     let digits = "${10000 + start % 2000 * 5}"
-    stream.push("q BT $color rg /F$font $size Tf ${start / 2000}.${digits[1..5]} $y Td (${text.literal}) Tj ET Q\n")
+    if text.font > 4 && text.literal.is_empty() { return }
+    let literal = if text.font > 4 { "<${text.literal}>" } else { "(${text.literal})" }
+    stream.push("q BT $color rg /F${text.font} ${text.size} Tf ${start / 2000}.${digits[1..5]} $y Td $literal Tj ET Q\n")
 }

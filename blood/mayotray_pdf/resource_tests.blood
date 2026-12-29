@@ -1,0 +1,64 @@
+namespace mayotray.pdf
+
+test "format 4 direct delta, glyph array, zero entry and malformed offset" {
+    let b: Vec<u8> = []
+    let values: Vec<u16> = [
+        4, 44, 0, 6, 4, 1, 2,
+        66, 258, 65535, 0,
+        65, 257, 65535,
+        65472, 2, 1,
+        0, 4, 0,
+        9, 0
+    ]
+    for n in values { b.push_u16_be(n) }
+    let bmp = format4(b, 0, b.len(), 12)?
+    assert glyph_id(b, bmp, Cmap {}, 64) == 0
+    assert glyph_id(b, bmp, Cmap {}, 65) == 1
+    assert glyph_id(b, bmp, Cmap {}, 66) == 2
+    assert glyph_id(b, bmp, Cmap {}, 257) == 11
+    assert glyph_id(b, bmp, Cmap {}, 258) == 0
+    assert glyph_id(b, bmp, Cmap {}, 65535) == 0
+    assert glyph_id(b, bmp, Cmap {}, 65536) == 0
+    b.put_u16_be(36, 6)
+    assert (try format4(b, 0, b.len(), 12)) is .Err(.Malformed("cmap4Range"))
+}
+
+test "format 12 group bounds and supplementary UTF-16 output are exact" {
+    let b: Vec<u8> = []
+    let values: Vec<u32> = [786432, 28, 0, 1, 128512, 128514, 4]
+    for n in values { b.push_u32_be(n) }
+    let full = format12(b, 0, b.len(), 7)?
+    assert glyph_id(b, Cmap {}, full, 128513) == 5
+    assert glyph_id(b, Cmap {}, full, 128515) == 0
+    assert (try format12(b, 0, b.len(), 6)) is .Err(.Malformed("cmap12Range"))
+    assert (try format12(b, 0, b.len() - 1, 7)) is .Err(.Malformed("cmap12"))
+    let cmap = to_unicode(Vec.filled(101, UsedGlyph { cp: 128512, gid: 4, width: 500 }))
+    assert cmap.contains("100 beginbfchar\n<0001> <D83DDE00>")
+    assert cmap.contains("1 beginbfchar\n<0065> <D83DDE00>")
+}
+
+test "distinct scalars sharing a glyph retain distinct CIDs and hmtx tail width" {
+    let data: Vec<u8> = []
+    let values: Vec<u32> = [65, 65, 2, 913, 913, 2]
+    for n in values { data.push_u32_be(n) }
+    data.push_u16_be(750)
+    let faces: Vec<Face> = [Face { name: "Test", ps: "Test", data, units: 1000, hmtx: 24, metrics: 1,
+        bmp: Cmap {}, full: Cmap { count: 2 }, offsets: [0, 10, 20, 30], descriptor: "" }]
+    let lines = typeset(mut faces, "AΑA", 5, 10, 15)?
+    assert lines.len() == 2 && lines[0].literal == "00010002" && lines[0].width == 15000
+    assert lines[1].literal == "0001" && faces[0].used.len() == 2
+    let cmap = to_unicode(faces[0].used)
+    assert cmap.contains("<0001> <0041>\n<0002> <0391>")
+    assert (try typeset(mut faces, "B", 5, 10, 15)) is .Err(.MissingGlyph { code_point: 66, font: "Test" })
+}
+
+test "compact rows repeat headers and preserve the last record" {
+    let rows: Vec<Vec<str>> = []
+    for i in 0..90 { rows.push(["Row $i", "$i"]) }
+    let blocks: Vec<Block> = [.Table { headers: ["Record", "Amount"], rows, density: "compact", right: [1] }]
+    let result = render(blocks)?
+    assert result.pages == 2
+    let content = std.text.from_utf8(result.bytes)?
+    assert content.split("(Record)").len() == 3
+    assert content.contains("(Row 89)")
+}

@@ -1,0 +1,190 @@
+namespace mayotray.pdf
+
+priv struct Image {
+    width: u64
+    height: u64
+    colors: u64
+    jpeg: bool = false
+    data: Vec<u8>
+    mask: Vec<u8> = []
+}
+
+priv fn dimensions(width: u64, height: u64, mut pixels: u64) fails { Error } {
+    if width == 0 || height == 0 { fail .Malformed("imageDimensions") }
+    bound("imageWidth", width, 4096)?
+    bound("imageHeight", height, 4096)?
+    pixels += width * height
+    bound("imagePixels", pixels, 4194304)?
+}
+
+priv fn jpeg(move b: Vec<u8>, mut pixels: u64) -> Image fails { Error } {
+    let at: u64 = 2
+    let width: u64 = 0
+    let height: u64 = 0
+    let colors: u64 = 0
+    let quant = false
+    let huffman = false
+    let scans: u64 = 0
+    while at < b.len() {
+        if b[at] != 255 { fail .Malformed("jpegMarker") }
+        while at < b.len() && b[at] == 255 { at += 1 }
+        if at == b.len() { fail .Malformed("jpegMarker") }
+        let marker = b[at]
+        at += 1
+        if marker == 217 {
+            if scans == 0 || at != b.len() { fail .Malformed("jpegEnd") }
+            return Image { width, height, colors, jpeg: true, data: move b }
+        }
+        if at + 2 > b.len() { fail .Malformed("jpegSegment") }
+        let size = word(b, at)
+        if size < 2 || at + size > b.len() { fail .Malformed("jpegSegment") }
+        if marker is 192 | 194 {
+            if width != 0 || size < 8 { fail .Malformed("jpegFrame") }
+            height = word(b, at + 3)
+            width = word(b, at + 5)
+            colors = b[at + 7].to_u64()
+            dimensions(width, height, mut pixels)?
+            if b[at + 2] != 8 || colors != 1 && colors != 3 { fail .Unavailable("jpegComponents") }
+            if size != 8 + 3 * colors { fail .Malformed("jpegFrame") }
+            for i in 0..colors {
+                let sampling = b[at + 9 + 3 * i]
+                if sampling / 16 == 0 || sampling / 16 > 4 || sampling % 16 == 0 || sampling % 16 > 4 {
+                    fail .Malformed("jpegSampling")
+                }
+            }
+        } else if marker == 219 {
+            if size < 67 { fail .Malformed("jpegQuantization") }
+            quant = true
+        } else if marker == 196 {
+            if size < 20 { fail .Malformed("jpegHuffman") }
+            huffman = true
+        } else if marker == 218 {
+            if !quant || !huffman || width == 0 || size < 8 { fail .Malformed("jpegScan") }
+            let components = b[at + 2].to_u64()
+            if components == 0 || components > colors || size != 6 + 2 * components { fail .Malformed("jpegScan") }
+            scans += 1
+            bound("jpegScans", scans, 64)?
+            at += size
+            let start = at
+            while at + 1 < b.len() {
+                if b[at] == 255 {
+                    if b[at + 1] != 0 && (b[at + 1] < 208 || b[at + 1] > 215) { break }
+                    at += 1
+                }
+                at += 1
+            }
+            if start == at { fail .Malformed("jpegScan") }
+            continue
+        } else if marker != 221 && marker != 254 && (marker < 224 || marker > 239) {
+            fail .Unavailable("jpegMarker")
+        }
+        at += size
+    }
+    fail .Malformed("jpegEnd")
+}
+
+priv fn png(b: [u8], mut pixels: u64) -> Image fails { Error } {
+    if b.len() < 33 || long_word(b, 0) != 0x89504E47 || long_word(b, 4) != 0x0D0A1A0A ||
+        long_word(b, 8) != 13 || long_word(b, 12) != 0x49484452 { fail .Malformed("pngHeader") }
+    let width = long_word(b, 16)
+    let height = long_word(b, 20)
+    dimensions(width, height, mut pixels)?
+    if b[24] != 8 || b[26] != 0 || b[27] != 0 || b[28] != 0 { fail .Unavailable("pngEncoding") }
+    let colors: u64 = match b[25] {
+        0 | 4 => 1
+        2 | 6 => 3
+        _ => fail .Unavailable("pngColorType")
+    }
+    let alpha = b[25] is 4 | 6
+    let channels = if alpha { colors + 1 } else { colors }
+    let idat = std.bytes.Bytes.new()
+    let at: u64 = 8
+    let closed = false
+    let ended = false
+    let palette = false
+    while at + 12 <= b.len() {
+        let size = long_word(b, at)
+        let next = at + size + 12
+        if next > b.len() || std.hash.crc32(b[at + 4..next - 4]) != std.bytes.load_u32_be(b, next - 4) {
+            fail .Malformed("pngChunk")
+        }
+        let tag = long_word(b, at + 4)
+        if tag == 0x49444154 {
+            if closed { fail .Malformed("pngIdatOrder") }
+            idat.push_bytes(b[at + 8..next - 4])
+        } else if tag == 0x49454E44 {
+            if size != 0 || next != b.len() { fail .Malformed("pngEnd") }
+            ended = true
+            break
+        } else if tag == 0x504C5445 {
+            if colors != 3 || palette || !idat.is_empty() || size == 0 || size > 768 || size % 3 != 0 {
+                fail .Malformed("pngPalette")
+            }
+            palette = true
+        } else if at != 8 {
+            if b[at + 4] & 32 == 0 || tag == 0x74524E53 || tag == 0x6163544C { fail .Unavailable("pngChunk") }
+            if !idat.is_empty() { closed = true }
+        }
+        at = next
+    }
+    if !ended || idat.is_empty() { fail .Malformed("pngData") }
+    let stride = width * channels + 1
+    let raw = std.compress.deflate.inflate_into_exact(idat, height * stride, 65536) catch { _ => fail .Malformed("pngDeflate") }
+    let color = std.bytes.Bytes.new()
+    let mask = std.bytes.Bytes.new()
+    for y in 0..height {
+        let row = y * stride
+        if raw[row] > 4 { fail .Malformed("pngFilter") }
+        if alpha {
+            color.push_byte(raw[row])
+            mask.push_byte(raw[row])
+            for x in 0..width {
+                let offset = row + 1 + x * channels
+                color.push_bytes(raw.view_of()[offset..offset + colors])
+                mask.push_byte(raw[offset + colors])
+            }
+        }
+    }
+    if !alpha { return Image { width, height, colors, data: std.bytes.Bytes.into_vec(move idat) } }
+    Image { width, height, colors,
+        data: std.compress.deflate.deflate_zlib(color), mask: std.compress.deflate.deflate_zlib(mask) }
+}
+
+priv fn points(n: u64) -> str {
+    let fraction = "${10000 + n % 10000}"
+    "${n / 10000}.${fraction[1..5]}"
+}
+
+priv fn place_image(mut p: Layout, bytes: str, width: u64, height: u64,
+    fit: str, align: str, caption: str, font: u64) fails { Error } {
+    if fit != "contain" || width == 0 || height == 0 || width > p.width || height > p.top - 72 {
+        fail .InvalidRequest
+    }
+    let data = std.enc.base64_decode_vec_with(bytes, .Standard, .Strict) catch { _ => fail .Malformed("imageBase64") }
+    bound("imageBytes", data.len(), 2097152)?
+    let img = if data.len() >= 2 && word(data, 0) == 0xFFD8 { jpeg(move data, mut p.pixels)? }
+        else { png(data, mut p.pixels)? }
+    let (w, h) = if width * img.height <= height * img.width {
+        (width * 10000, width * 10000 * img.height / img.width)
+    } else {
+        (height * 10000 * img.width / img.height, height * 10000)
+    }
+    let space = p.width * 10000 - w
+    let left = 480000 + match align {
+        "left" => 0
+        "center" => space / 2
+        "right" => space
+        _ => fail .InvalidRequest
+    }
+    let drawn = (h + 9999) / 10000
+    let total = drawn + (if caption.is_empty() { 0 } else { 16 })
+    reserve(mut p, total)?
+    let bottom = p.y * 10000 - h
+    p.images.push(move img)
+    p.stream.push("q ${points(w)} 0 0 ${points(h)} ${points(left)} ${points(bottom)} cm /Im${p.images.len()} Do Q\n")
+    if !caption.is_empty() {
+        let text = one_line(typeset(mut p.faces, caption, font, 9, p.width)?)?
+        draw_text(mut p.stream, text, 48, p.y - drawn - 12, p.width, align, MUTED)?
+    }
+    p.y -= total + 10
+}

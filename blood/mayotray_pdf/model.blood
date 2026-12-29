@@ -1,17 +1,31 @@
 namespace mayotray.pdf
 
-@derive(Copy)
-pub enum Error { InvalidRequest, InvalidSnapshot, Unsupported, LimitExceeded, UnsupportedVersion }
+pub enum Error {
+    InvalidRequest, InvalidSnapshot, Unsupported, LimitExceeded, UnsupportedVersion
+    Limit { reason: str, observed: u64, limit: u64 }
+    Malformed(str)
+    Unavailable(str)
+    MissingGlyph { font: str, code_point: u32 }
+}
+
+priv fn bound(reason: str, observed: u64, limit: u64) fails { Error } {
+    if observed > limit { fail .Limit { reason: reason.clone(), observed, limit } }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Font { pub name: str, pub bytes: str }
 
 @derive(std.Json)
 @std.Json(tag: "kind", rename_all: "camelCase", deny_unknown_fields)
 pub enum Block {
-    Text { text: str, font: str = "Helvetica", size: u64 = 11, align: str = "left" }
-    Callout { text: str }
+    Text { text: str, font: str = "", size: u64 = 11, align: str = "left" }
+    Callout { text: str, font: str = "" }
     Rule
     PageBreak
-    Table { headers: Vec<str>, rows: Vec<Vec<str>>, right: Vec<u64> = [] }
-    Bars { labels: Vec<str>, values: Vec<u64> }
+    Table { headers: Vec<str>, rows: Vec<Vec<str>>, right: Vec<u64> = [], density: str = "comfortable", font: str = "" }
+    Bars { labels: Vec<str>, values: Vec<u64>, font: str = "" }
+    Image { bytes: str, width: u64, height: u64, fit: str = "contain", align: str = "left", caption: str = "", font: str = "" }
     Rect { width: u64, height: u64 }
 }
 
