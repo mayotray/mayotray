@@ -1,5 +1,8 @@
 import { createN8nCodec, N8nError } from "@mayotray/pipeline/n8n";
+import { createPipeline } from "@mayotray/pipeline";
+import { loadPipelineWasm } from "@mayotray/pipeline/node";
 import { expect, it } from "vitest";
+import { routingWorkflow } from "./routing-workflow.js";
 
 const codec = createN8nCodec();
 const partial = { partial: true };
@@ -264,4 +267,168 @@ it("never invokes accessors, opts into partial mode by coercion, or aliases obje
   }
   expect(() => codec.import({ ...raw, pinData: getter }, partial)).toThrow(N8nError);
   expect(reads).toBe(0);
+});
+
+it("resolves legacy name-only exports without matching generated identifiers", () => {
+  const workflow = {
+    nodes: [
+      { name: "Start", type: "n8n-nodes-base.manualTrigger", typeVersion: 1, parameters: {} },
+      { name: "node-1", type: "n8n-nodes-base.executeWorkflow", typeVersion: 1, parameters: { workflowId: "child" } },
+      { ...end, id: "node-2" },
+    ],
+    connections: { Start: { main: [[link("node-1")]] }, "node-1": { main: [[link("Done")]] } },
+  };
+  const imported = codec.import(workflow);
+  expect(imported.definition.nodes.map(n => n.id)).toEqual(["node-3", "node-4", "node-2"]);
+  expect(imported.definition.edges).toEqual([
+    { from: "node-3", to: "node-4", port: "main", input: 0 },
+    { from: "node-4", to: "node-2", port: "main", input: 0 },
+  ]);
+  expect(imported.losses.map(l => l.location)).toEqual(["/name", "/nodes/0/id", "/nodes/1/id"]);
+  expect(codec.import({ ...workflow, name: "" }, partial)).toEqual(imported);
+  for (const connections of [
+    { "node-3": { main: [[link("Done")]] } }, { Start: { main: [[link("node-4")]] } },
+  ]) expect(() => codec.import({ ...workflow, connections }, partial)).toThrow(N8nError);
+});
+
+it.each([4, 9, 14])("preserves every edge and native retry for a %i-region webhook", arms => {
+  const source = routingWorkflow(arms, "mixed");
+  const result = codec.import(source);
+  expect(result).toEqual(codec.import(routingWorkflow(arms, "id")));
+  expect(result).toEqual(codec.import(routingWorkflow(arms, "name")));
+  expect(JSON.stringify(result)).not.toContain("private");
+  const { definition, losses } = result;
+  const { nodes } = definition;
+  expect(nodes).toHaveLength(4 * arms + 4);
+  expect(nodes[0]).toMatchObject({ kind: "trigger", method: "POST", target: "orders" });
+  expect(nodes[1]).toMatchObject({ kind: "branch" });
+  expect(nodes.at(-2)).toMatchObject({ kind: "join", mode: "all" });
+  expect(nodes.at(-1)).toMatchObject({ kind: "sink" });
+  expect(losses.filter(l => l.code === "OmittedMetadata" && !l.location.startsWith("/nodes")).map(l => l.location))
+    .toEqual(["/id", "/description", "/notes", "/active", "/settings", "/meta", "/pinData", "/versionId", "/tags",
+      "/staticData", "/triggerCount"]);
+  const edge = (from: number, to: number, port = "main", input = 0) =>
+    ({ from: nodes[from]!.id, to: nodes[to]!.id, port, input });
+  const merge = nodes.length - 2;
+  const expected = [edge(0, 1)];
+  for (let i = 0; i < arms; i++) expected.push(edge(1, i * 4 + 2, i === arms - 1 ? "default" : `region${i}`));
+  for (let i = 0; i < arms; i++) {
+    const send = 3 + 4 * i;
+    expect(nodes[send]).toMatchObject({
+      kind: "action", method: "POST", target: `https://example.invalid/orders/${i}`,
+      retry: { maxAttempts: 2, backoffMs: 500, fallbackPort: "error" },
+    });
+    expect(losses).toContainEqual(expect.objectContaining({
+      code: "CredentialRequired", location: `/nodes/${send}/credentials`,
+    }));
+    expected.push(edge(send - 1, send), edge(send, send + 1), edge(send, send + 2, "error"),
+      edge(send + 1, merge, "main", 2 * i), edge(send + 2, merge, "main", 2 * i + 1));
+  }
+  expected.push(edge(merge, merge + 1));
+  expect(definition.edges).toEqual(expected);
+
+  const kit = createPipeline({ wasm: loadPipelineWasm() });
+  const ctx = { clockMs: "0", seed: "0", timeZone: "UTC", tzVersion: "2026e" };
+  const { state } = kit.apply({ ...kit.init({ ctx }), ctx, baseTx: "0", edits: [{ op: "setDefinition", definition }] });
+  expect(kit.audit({ state })).toEqual([]);
+  const runId = "job";
+  const command = `${runId}/${nodes[3]!.id}`;
+  const plan = kit.preview({ state, ctx, edits: [
+    { op: "startRun", runId, atUtc: 0, payload: [{ key: "region", value: { kind: "text", value: "0" } }] },
+    { op: "advance", runId, result: { commandId: `${command}/1/action`, atUtc: 100, ok: false, error: "busy" } },
+    { op: "advance", runId, result: { commandId: `${command}/1/retry`, atUtc: 600, ok: true } },
+    { op: "advance", runId, result: { commandId: `${command}/2/action`, atUtc: 700, ok: false, error: "busy" } },
+  ] });
+  expect(plan.commands.map(c => [c.kind, c.wakeAtUtc])).toEqual([["action", 0], ["retry", 600], ["action", 0]]);
+  const steps = plan.state.runs[0]!.steps;
+  expect(steps[3]).toMatchObject({ attempts: 2, port: "error" });
+  expect(steps[4]?.status).toBe("skipped");
+  expect(steps[5]?.status).toBe("completed");
+  expect(steps.at(-1)?.output).toContainEqual({ key: "status", value: { kind: "text", value: "pending" } });
+  const success = kit.preview({ state, ctx, edits: [
+    { op: "startRun", runId, atUtc: 0, payload: [{ key: "region", value: { kind: "text", value: "other" } }] },
+    { op: "advance", runId, result: { commandId: `${runId}/${nodes[merge - 3]!.id}/1/action`, atUtc: 100, ok: true } },
+  ] });
+  expect(success.state.runs[0]!.steps.at(-1)?.output)
+    .toContainEqual({ key: "status", value: { kind: "text", value: "accepted" } });
+});
+
+it("reports host-owned settings without echoing reference components or dropping the action", () => {
+  const request = {
+    ...node("mid", "Send", "httpRequest", 4.2, {
+      url: "https://example.invalid/send", authentication: "predefinedCredentialType", nodeCredentialType: "request",
+    }),
+    retryOnFail: true, continueOnFail: true, alwaysOutputData: true,
+    credentials: { request: { kind: "secret_ref", key: "private-key", scope: "private-scope" } },
+  };
+  const result = codec.import(sequence(request));
+  expect(result.definition.nodes[1]).toMatchObject({ kind: "action", retry: { maxAttempts: 3, backoffMs: 1000 } });
+  expect(result.losses.map(l => l.location)).toEqual([
+    "/nodes/1/credentials", "/nodes/1/alwaysOutputData", "/nodes/1/waitBetweenTries", "/nodes/1/continueOnFail",
+  ]);
+  expect(JSON.stringify(result)).not.toContain("private");
+  const inactiveRetry = { ...request, onError: "continueRegularOutput", continueOnFail: false,
+    retryOnFail: false, maxTries: 4, waitBetweenTries: 500 };
+  const regular = codec.import(sequence(inactiveRetry));
+  expect(regular.definition.nodes[1]?.retry).toBeUndefined();
+  expect(regular.losses.map(l => l.location)).toContain("/nodes/1/onError");
+  for (const extra of [
+    { credentials: { request: { id: "private", name: "private", password: "private" } } },
+    { credentials: { request: { ...request.credentials.request, value: "private" } } },
+    { credentials: { request: "private" } }, { credentials: {} }, { onError: "private" }, { disabled: true },
+  ]) {
+    const source = sequence({ ...request, ...extra });
+    expect(() => codec.import(source)).toThrowError(expect.objectContaining({
+      code: "Unsupported", message: expect.not.stringContaining("private"),
+    }));
+    const stub = codec.import(source, partial);
+    expect(stub.definition.nodes[1]?.target).toBe("opaque");
+    expect(JSON.stringify(stub)).not.toContain("private");
+  }
+});
+
+it("keeps aliases unambiguous and rejects malformed controls and metadata in either mode", () => {
+  const mid = node("00000000-0000-4000-8000-000000000001", "Send", "httpRequest", 4.2, {
+    url: "https://example.invalid",
+  });
+  const base = sequence(mid);
+  for (const label of [`Send-${mid.id}`, `Send (${mid.id})`, mid.id]) {
+    expect(codec.import({ ...base, connections: { Start: { main: [[link(label)]] } } }).definition.edges)
+      .toEqual([{ from: start.id, port: "main", to: mid.id, input: 0 }]);
+  }
+  for (const invalid of [
+    ...[{ maxTries: 9 }, { waitBetweenTries: -1 }, { onError: 1 }, { alwaysOutputData: "true" },
+      { continueOnFail: true, onError: "stopWorkflow" }, { retryOnFail: 0 }].map(flags => sequence({ ...mid, ...flags })),
+    { ...base, nodes: [start, mid, { ...end, id: "Send" }] },
+    { ...base, connections: { ...base.connections, [mid.id]: { main: [] } } },
+    { ...base, connections: { Start: { main: [[link(`Done-${mid.id}`)]] } } },
+    { ...base, connections: { Start: { main: [[link(`error-handler-${mid.id}`)]] } } },
+    { ...base, settings: { executionTimeout: "300" } }, { ...base, active: 1 }, { ...base, id: [] },
+    { ...base, triggerCount: -1 }, { ...base, pinData: { Start: "private" } }, { ...base, meta: [] },
+    { ...base, tags: [false] }, { ...base, staticData: "private" }, { ...base, versionId: {} },
+  ]) {
+    for (const options of [undefined, partial]) expect(() => codec.import(invalid, options)).toThrow(N8nError);
+  }
+});
+
+it("marks absent generated error handlers as unbound only in partial mode, never as self-loops", () => {
+  const id = "00000000-0000-4000-8000-000000000123";
+  const target = `error-handler-${id}`;
+  const workflow = {
+    name: "Handlers", nodes: [{ ...start, id }],
+    connections: { [id]: { main: [[link(target)], [link(`${target}-abcd9876`)]] } },
+  };
+  expect(() => codec.import(workflow)).toThrow(N8nError);
+  const result = codec.import(workflow, partial);
+  expect(result.losses.map(l => l.code)).toEqual(["UnresolvedErrorHandler", "UnresolvedErrorHandler", "Unsupported"]);
+  expect(result.definition.nodes.map(n => n.target)).toEqual(["opaque", "opaque", "opaque"]);
+  expect(result.definition.edges).toEqual([
+    { from: id, port: "main", to: target, input: 0 }, { from: id, port: "output1", to: `${target}-abcd9876`, input: 0 },
+  ]);
+  const full = Array.from({ length: 127 }, (_, i) => node(`id${i}`, `Node ${i}`, "noOp", 1));
+  expect(() => codec.import({ ...workflow, nodes: [...workflow.nodes, ...full] }, partial))
+    .toThrowError(expect.objectContaining({ code: "LimitExceeded" }));
+  for (const invalid of [link(`${target}-extra`), link(target, 1), link(`wrong-${id}`)]) {
+    expect(() => codec.import({ ...workflow, connections: { [id]: { main: [[invalid]] } } }, partial)).toThrow(N8nError);
+  }
 });

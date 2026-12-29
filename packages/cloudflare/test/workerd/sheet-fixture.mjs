@@ -105,7 +105,8 @@ function facetStorage(supervisor, scope, seen = new Set()) {
       receipt: (_, id) => call("receipt", id),
       load: (_, at) => call("load", at),
       range: (_, after, through, includeCommit) => call("range", after, through, includeCommit),
-      compact: (_, floor, checkpoint, digest) => call("compact", floor, checkpoint, digest),
+      supportsReceiptPruning: true,
+      compact: (_, floor, checkpoint, digest, options) => call("compact", floor, checkpoint, digest, options),
       commit: (_, proposal) => call("commit", proposal),
     };
   });
@@ -153,13 +154,14 @@ export class AdapterSuiteRunner extends DurableObject {
       const { key } = await workbook.seal("1", store);
       const archivedDigest = await crypto.subtle.digest("SHA-256", archive.get(key).builds[digest]);
       equal(new Uint8Array(archivedDigest).toHex(), digest);
-      equal(await workbook.compact("1", store), end);
+      equal(await workbook.compact("1", store, { pruneReceiptsBeforeTx: "1" }), end);
       equal(await guarded.floor(doc), "1");
       return result;
     });
     equal(applied.kind, "applied");
     await supervisor.evict(scope, doc);
     equal(await storage.floor(doc), "1");
+    equal(await storage.receipt(doc, "create"), null);
     await expectReject(storage.range(doc, "0", "1", true), "BelowFloor");
     equal(await receiveFrozenDelivery(pending, storage, (command, guarded) =>
       books(doc, guarded, true).apply(parseCanonical(command))), applied);

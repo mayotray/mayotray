@@ -1,5 +1,6 @@
 import { fields, HostError, isDigest, isRevision, isTx } from "./brain.js";
 import { canonical, parseCanonical } from "./canonical.js";
+import { receiptPruneCutoff } from "./compaction.js";
 import { diffCodec, total } from "./diff.js";
 import { capture } from "./build.js";
 import { createCommit, legacyCommitDigest, pinOf, validMeta, verifyEntry } from "./evidence.js";
@@ -12,7 +13,7 @@ import {
   verifyEntries, type Recovered,
 } from "./history.js";
 import type {
-  BaseDiff, BrainPort, CommitPin, Ctx, Doc, Entry, JsonText, Kit, Plan, PlanRequest, Proposal, Receipt, Revision, StorageAdapter, Tx, TxMeta,
+  BaseDiff, BrainPort, CommitPin, CompactOptions, Ctx, Doc, Entry, JsonText, Kit, Plan, PlanRequest, Proposal, Receipt, Revision, StorageAdapter, Tx, TxMeta,
 } from "./types.js";
 import { EngineError } from "./wasm.js";
 
@@ -370,16 +371,19 @@ export function createDurableHost<S, E, D extends BaseDiff, N>(options: DurableH
       const key = await sealSlice(archive, prefix, resolveKit);
       return { key, start: pinOf(prefix.anchor.commit), end: prefix.end };
     },
-    async compact(newFloor: Tx, archive = options.archive) {
+    async compact(newFloor: Tx, archive = options.archive, retention?: CompactOptions) {
+      const cutoff = receiptPruneCutoff(newFloor, retention);
       await authorize("compact");
       if (!archive) throw new HostError("ArchiveRequired");
       if (!storage.compact || !storage.floor) throw new HostError("CapabilityNotInstalled");
+      if (cutoff !== undefined && storage.supportsReceiptPruning !== true) throw new HostError("CapabilityNotInstalled");
       const floor = await storage.floor(doc);
       if (!isTx(newFloor) || BigInt(newFloor) <= BigInt(floor)) invalid();
       const prefix = await slice(floor, newFloor);
       const { state, revision } = await readSeal(archive, pinOf(prefix.anchor.commit), prefix.end, kit);
       const base = prefix.tail.at(-1)!.base;
-      await storage.compact(doc, floor, { revision, rows: kit.toRows(state), header: { base, revision } }, prefix.end.commitDigest);
+      await storage.compact(doc, floor, { revision, rows: kit.toRows(state), header: { base, revision } },
+        prefix.end.commitDigest, cutoff === undefined ? undefined : { pruneReceiptsBeforeTx: cutoff });
       history.forget(doc);
       return prefix.end;
     },

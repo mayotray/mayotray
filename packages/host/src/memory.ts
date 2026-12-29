@@ -1,9 +1,10 @@
 import { fields, HostError, isDigest, isRevision, isTx } from "./brain.js";
 import { canonical, parseCanonical } from "./canonical.js";
+import { receiptPruneCutoff, receiptPruneLimit } from "./compaction.js";
 import { legacyCommitDigest } from "./evidence.js";
 import { compareText, corrupt, orderedRows, patchRows, sameRevision } from "./history.js";
 import type {
-  Checkpoint, Decision, Doc, Entry, Proposal, Receipt, Revision, Row, StorageAdapter, Tx,
+  Checkpoint, CompactOptions, Decision, Doc, Entry, Proposal, Receipt, Revision, Row, StorageAdapter, Tx,
 } from "./types.js";
 
 type Document = {
@@ -13,6 +14,7 @@ type Document = {
   entries: Map<Tx, Entry>;
   checkpoints: Map<Tx, Checkpoint>;
   receipts: Map<string, Receipt>;
+  prunedRequestIds: Set<string>;
 };
 
 type StoredDocument = {
@@ -23,11 +25,15 @@ type StoredDocument = {
   entries: Entry[];
   checkpoints: Checkpoint[];
   receipts: Receipt[];
+  prunedRequestIds?: string[];
 };
 
+function validRequestId(id: unknown): id is string {
+  return typeof id === "string" && id.length >= 1 && id.length <= 128 && !/[^A-Za-z0-9_-]/.test(id);
+}
+
 function validReceipt(receipt: Receipt): boolean {
-  return typeof receipt?.requestId === "string" && receipt.requestId.length >= 1 &&
-    receipt.requestId.length <= 128 && !/[^A-Za-z0-9_-]/.test(receipt.requestId) &&
+  return validRequestId(receipt?.requestId) &&
     isTx(receipt.tx) && isDigest(receipt.fingerprint) && typeof receipt.result === "string";
 }
 
@@ -57,6 +63,7 @@ function compareTx(a: Tx, b: Tx): number {
 }
 
 export class MemoryStorage implements StorageAdapter {
+  readonly supportsReceiptPruning = true;
   #documents = new Map<Doc, Document>();
   #staging = false;
   #generation = 0;
@@ -114,16 +121,27 @@ export class MemoryStorage implements StorageAdapter {
     return structuredClone(entriesBetween(document, after, through));
   }
 
-  async compact(doc: Doc, floor: Tx, checkpoint: Checkpoint, commitDigest: string) {
+  async compact(doc: Doc, floor: Tx, checkpoint: Checkpoint, commitDigest: string, options?: CompactOptions) {
     const document = this.#documents.get(doc);
     const tx = checkpoint.revision.tx;
+    const cutoff = receiptPruneCutoff(tx, options);
     if (this.#staging || !document || floor !== document.floor || compareTx(tx, floor) <= 0 ||
         document.entries.get(tx)?.commit?.commitDigest !== commitDigest) throw new HostError("Conflict");
     const checkpoints = new Map(document.checkpoints).set(tx, structuredClone(checkpoint));
     const entries = new Map(document.entries);
     for (const key of checkpoints.keys()) if (compareTx(key, tx) < 0) checkpoints.delete(key);
     for (const key of entries.keys()) if (compareTx(key, tx) < 0) entries.delete(key);
-    this.#documents.set(doc, { ...document, entries, checkpoints, floor: tx });
+    let { receipts, prunedRequestIds } = document;
+    if (cutoff !== undefined) {
+      receipts = new Map(receipts);
+      prunedRequestIds = new Set(prunedRequestIds);
+      for (const [id, receipt] of receipts) {
+        if (compareTx(receipt.tx, cutoff) >= 0 || document.receipts.size - receipts.size >= receiptPruneLimit) break;
+        receipts.delete(id);
+        prunedRequestIds.add(id);
+      }
+    }
+    this.#documents.set(doc, { ...document, entries, checkpoints, floor: tx, receipts, prunedRequestIds });
   }
 
   protected beforePublish(): void {}
@@ -131,6 +149,7 @@ export class MemoryStorage implements StorageAdapter {
   async commit(doc: Doc, proposal: Proposal): Promise<Decision> {
     if (this.#staging) throw new Error("Reentrant memory commit");
     const document = this.#documents.get(doc);
+    if (document?.prunedRequestIds.has(proposal.receipt.requestId)) return { kind: "mismatch" };
     const prior = document?.receipts.get(proposal.receipt.requestId);
     if (prior) {
       return prior.fingerprint === proposal.receipt.fingerprint
@@ -170,7 +189,8 @@ export class MemoryStorage implements StorageAdapter {
         checkpoints.set(entry.revision.tx, { revision: entry.revision, rows });
       }
       receipts.set(receipt.requestId, receipt);
-      this.#documents.set(doc, { head: entry.revision, rows, entries, checkpoints, receipts, floor: document?.floor ?? "0" });
+      this.#documents.set(doc, { head: entry.revision, rows, entries, checkpoints, receipts, floor: document?.floor ?? "0",
+        prunedRequestIds: document?.prunedRequestIds ?? new Set() });
       return { kind: "committed", receipt: structuredClone(receipt) };
     } finally {
       this.#staging = false;
@@ -187,6 +207,7 @@ export class MemoryStorage implements StorageAdapter {
         entries: [...state.entries.values()].sort((a, b) => compareTx(a.revision.tx, b.revision.tx)),
         checkpoints: [...state.checkpoints.values()].sort((a, b) => compareTx(a.revision.tx, b.revision.tx)),
         receipts: [...state.receipts.values()].sort((a, b) => compareText(a.requestId, b.requestId)),
+        ...(state.prunedRequestIds.size && { prunedRequestIds: [...state.prunedRequestIds].sort(compareText) }),
       }));
     return new TextEncoder().encode(canonical({ v: 1, documents }));
   }
@@ -198,6 +219,7 @@ export class MemoryStorage implements StorageAdapter {
     const documents = new Map<Doc, Document>();
     for (const value of data.documents as StoredDocument[]) {
       const keys = ["doc", "head", "rows", "entries", "checkpoints", "receipts"];
+      if (value?.prunedRequestIds !== undefined) keys.push("prunedRequestIds");
       if ((!fields(value, ...keys) && !fields(value, ...keys, "floor")) ||
           typeof value.doc !== "string" || documents.has(value.doc) || !isRevision(value.head) ||
           !Array.isArray(value.entries) || !Array.isArray(value.checkpoints) || !Array.isArray(value.receipts)) corrupt();
@@ -210,13 +232,16 @@ export class MemoryStorage implements StorageAdapter {
         if (!isRevision(checkpoint?.revision)) corrupt();
         return checkpoint.revision.tx;
       });
-      const receipts = distinct(value.receipts, receipt => {
-        if (!validReceipt(receipt)) corrupt();
-        return receipt.requestId;
-      });
+      if (!value.receipts.every(validReceipt)) corrupt();
+      const receipts = distinct(value.receipts.sort((a, b) => compareTx(a.tx, b.tx)), receipt => receipt.requestId);
       const floor = value.floor ?? "0";
       if (!isTx(floor) || compareTx(floor, value.head.tx) > 0) corrupt();
-      documents.set(value.doc, { head: value.head, rows, entries, checkpoints, receipts, floor });
+      const { prunedRequestIds: ids = [] } = value;
+      if (!Array.isArray(ids) || BigInt(ids.length) > BigInt(floor) ||
+          ids.some(id => !validRequestId(id) || receipts.has(id))) corrupt();
+      const prunedRequestIds = new Set(ids);
+      if (prunedRequestIds.size !== ids.length) corrupt();
+      documents.set(value.doc, { head: value.head, rows, entries, checkpoints, receipts, prunedRequestIds, floor });
     }
     this.#documents = documents;
     this.#generation++;

@@ -124,7 +124,11 @@ For long histories seal and compact in windows of at most 1,000 transactions.
 
 `compact(through)` requires that exact sealed prefix, rechecks the archive and
 bytes, then atomically installs the floor checkpoint and removes older journal
-and checkpoint rows. Retry receipts survive. Older reads fail with `BelowFloor`.
+and checkpoint rows. Retry receipts survive by default. The optional third
+argument `{ pruneReceiptsBeforeTx }` expires old results strictly below the
+cutoff, never at or above the new floor. Keep outstanding retries inside the
+window: sealed slices do not contain receipts. Spent IDs cannot be reused for
+new writes. Older reads fail with `BelowFloor`.
 The adapter and archive are privileged; do not expose their write methods to
 consumers. Preserve sealed objects independently of hot storage. Cold replay
 needs only the bundle, trusted bounds and the matching SDK codecs:

@@ -16,7 +16,27 @@ export type EngineReply =
   | { v: 1; ok: true; value: unknown }
   | { v: 1; ok: false; code: string; details: Record<string, unknown> };
 type ReplyFrame = { bytes: Uint8Array; reply: EngineReply; entrypoint: Entrypoint };
-const instances = new WeakMap<WebAssembly.Module, Guest | null>();
+type IdleSlot = { instance: WeakMap<WebAssembly.Module, Guest>; bytes: number };
+const idle: IdleSlot[] = [];
+const running = new WeakSet<WebAssembly.Module>();
+const maxIdleInstances = 4;
+const maxIdleBytes = 16 * 1024 * 1024;
+
+export function disposeWasm(module: WebAssembly.Module): boolean {
+  const index = idle.findIndex(slot => slot.instance.has(module));
+  if (index < 0) return false;
+  idle.splice(index, 1);
+  return true;
+}
+
+function retain(module: WebAssembly.Module, guest: Guest, slot: IdleSlot | undefined) {
+  const bytes = guest.memory.buffer.byteLength;
+  if (bytes > maxIdleBytes) return;
+  let total = bytes;
+  for (const other of idle) total += other.bytes;
+  while (idle.length >= maxIdleInstances || total > maxIdleBytes) total -= idle.shift()!.bytes;
+  idle.push({ instance: slot?.instance ?? new WeakMap([[module, guest]]), bytes });
+}
 
 export function checkEngineExports(module: WebAssembly.Module, entrypoint: Entrypoint): void {
   check(entrypoints.includes(entrypoint));
@@ -105,12 +125,15 @@ function invoke(module: WebAssembly.Module, bytes: Uint8Array, {
   observe(module);
   check(entrypoint === undefined || entrypoints.includes(entrypoint));
   check(Number.isInteger(initialOutputCapacity) && initialOutputCapacity > 0 && initialOutputCapacity <= frameLimit);
-  const cached = instances.get(module);
-  check(cached !== null && (cached === undefined || (entrypoint === undefined
+  check(!running.has(module));
+  const slot = idle.find(item => item.instance.has(module));
+  const cached = slot?.instance.get(module);
+  check(cached === undefined || (entrypoint === undefined
     ? cached.entrypoint !== xlsxEntrypoint && (discoverLegacy || cached.entrypoint !== "mayotray_link_run")
-    : cached.entrypoint === entrypoint)));
+    : cached.entrypoint === entrypoint));
+  if (slot) idle.splice(idle.indexOf(slot), 1);
+  running.add(module);
   try {
-    instances.set(module, null);
     const guest = cached ?? load(module, entrypoint, discoverLegacy);
     let result: ReplyFrame;
     if (bytes.byteLength > frameLimit) {
@@ -119,14 +142,15 @@ function invoke(module: WebAssembly.Module, bytes: Uint8Array, {
     } else {
       result = execute(guest, new Uint8Array(bytes), initialOutputCapacity);
     }
-    instances.set(module, guest);
+    retain(module, guest, slot);
     return result;
   } catch (error) {
-    instances.delete(module);
     if (error instanceof EngineError) throw error;
     if (error instanceof WebAssembly.RuntimeError) throw new EngineError("EngineTrap");
     if (error instanceof RangeError) throw new EngineError("ResourceExhausted");
     throw new EngineError("EngineProtocol");
+  } finally {
+    running.delete(module);
   }
 }
 
@@ -151,6 +175,7 @@ export type LegacyEngineInfo = Readonly<{
 }>;
 export type WasmEngine<I = EngineInfo | LegacyEngineInfo> = Readonly<{
   info: I;
+  dispose?(): boolean;
   run<T extends { v: number; op: string }>(request: T, options?: Pick<RunOptions, "initialOutputCapacity">): EngineReply;
 }>;
 
@@ -208,6 +233,7 @@ export function loadEngine(source: WasmSource, expected?: { kit: string } | { en
   }
   return Object.freeze({
     info,
+    dispose: () => disposeWasm(module),
     run(request, options) {
       return invoke(module, encoder.encode(canonical(request)), {
         ...options, entrypoint: discovered.entrypoint,

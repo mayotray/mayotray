@@ -25,6 +25,14 @@ payloads are still owned by the kit. Legacy Sheet and Link supply their existing
 metadata and do not advertise capabilities or hooks. `kind` is npm catalog
 metadata for engine kits, not a field in an ABI v1 discovery reply.
 
+The host caches at most four idle guest instances and 16 MiB of their linear
+memory, evicting least recently used modules first. Larger guests are not
+cached. Call `engine.dispose?.()` or `disposeWasm(module)` after a burst to
+drop that module's shared idle instance. The return value indicates whether
+an instance was removed. Existing clients remain valid and instantiate a
+fresh guest on the next call. Compiled modules and build identity are
+unaffected. Disposal drops references; the runtime schedules reclamation.
+
 The byte-oriented `run(module, bytes, options)` API still defaults to Sheet
 on legacy modules, accepts the explicit Link and Sheet entrypoints, and also
 recognizes `mayotray_run`. Each module must export exactly one engine entrypoint.
@@ -131,6 +139,30 @@ const replay = await host.reexecute(slice, { start, end });
 Configure `archive` for `seal()` and `compact()`. Pass `resolveKit` to
 re-execute history made by other measured builds. The detached check returns
 verified state, not an external release or a delivery.
+
+### Receipt retention during compaction
+
+By default `compact()` keeps every retry receipt. To expire old results,
+seal a prefix of at most 1,000 transactions and pass a third argument:
+
+```ts
+await host.seal("500", archive);
+await host.compact("500", archive, { pruneReceiptsBeforeTx: "400" });
+```
+
+This advances the readable floor to 500 but keeps byte-exact retries from
+400 onward. The exclusive cutoff must be a canonical transaction string no
+greater than the new floor. Pick it **below all outstanding retries and
+deliveries**. Older results are not part of the sealed slice and cannot be
+recovered from it. A retry with a stale base can now return `Conflict`.
+Spent request IDs remain reserved; reusing one for a new write returns
+`RequestMismatch`.
+
+`MemoryStorage` removes at most 1,000 old receipts per compaction and includes
+spent IDs in its export. Continue cleanup on subsequent floor advances.
+Adapters must advertise `supportsReceiptPruning: true` and apply the cutoff
+atomically with the floor update; otherwise the host rejects a pruning request
+with `CapabilityNotInstalled`. Ordinary compaction still works without it.
 
 ## Tool descriptors
 

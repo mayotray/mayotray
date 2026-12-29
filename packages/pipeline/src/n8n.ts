@@ -1,6 +1,7 @@
 import { check, id, integer, json, limit, list, object, only, policy, port, support, text } from "./n8n-guards.js";
 import type { N8nLoss, N8nOptions, ObjectData } from "./n8n-guards.js";
-import { decodeNode, encodeNode } from "./n8n-nodes.js";
+import { importNode, metadata } from "./n8n-import.js";
+import { encodeNode } from "./n8n-nodes.js";
 import type { Definition, Edge, Node } from "./types.js";
 
 export { N8nError } from "./n8n-guards.js";
@@ -24,20 +25,26 @@ function name(value: unknown) {
   return result;
 }
 
-function identities(value: unknown, native: boolean) {
+function identities(value: unknown, importLosses?: N8nLoss[]) {
   const ids = new Set<string>();
   const names = new Set<string>();
-  const nodes = list(value, 128);
+  const nodes = list(value, 128).map(object);
   check(nodes.length > 0);
-  return nodes.map(entry => {
-    const raw = object(entry);
-    const key = id(raw.id);
-    const label = native && (raw.name === undefined || raw.name === "") ? key : name(raw.name);
+  const reserved = new Set(nodes.flatMap(node => [node.id, node.name]));
+  let next = 1;
+  return nodes.map((raw, index) => {
+    let key: string;
+    if (importLosses && raw.id === undefined) {
+      do { key = `node-${next++}`; } while (reserved.has(key));
+      importLosses.push({ code: "GeneratedIdentity", location: `/nodes/${index}/id`,
+        detail: "Assigned a local node ID; connections still require the original name" });
+    } else key = id(raw.id);
+    const label = !importLosses && (raw.name === undefined || raw.name === "") ? key : name(raw.name);
     check(!ids.has(key) && !names.has(label));
     ids.add(key);
     names.add(label);
     const coords = raw.position === undefined ? [] : list(raw.position, 2);
-    check(coords.length === 2 || (coords.length === 0 && (native || raw.position === undefined)));
+    check(coords.length === 2 || (coords.length === 0 && (!importLosses || raw.position === undefined)));
     const position = coords.length ? coords.map(x => integer(x, Number.MIN_SAFE_INTEGER)) : [0, 0];
     return { raw, id: key, name: label, position };
   });
@@ -54,37 +61,71 @@ function stubPorts(labels: string[]) {
   return indices.includes(-1) ? unique : numbered.slice(0, Math.max(-1, ...indices) + 1);
 }
 
+const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
+
+function references(records: ReturnType<typeof identities>) {
+  const aliases = new Map<string, string | null>();
+  function register(label: string, id: string) {
+    aliases.set(label, aliases.has(label) && aliases.get(label) !== id ? null : id);
+  }
+  for (const { id, name, raw } of records) {
+    register(name, id);
+    if (raw.id === undefined) continue;
+    register(id, id);
+    if (!uuid.test(id)) continue;
+    const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+    if (slug) register(`${slug}-${id}`, id);
+    for (const separator of ["", "-", "_", " ", ":"]) register(`${name}${separator}${id}`, id);
+    register(`${name} (${id})`, id);
+  }
+  return aliases;
+}
+
+function generatedHandler(label: string, source: string) {
+  const prefix = `error-handler-${source}`;
+  return uuid.test(source) && label.startsWith(prefix) && /^(?:-[\da-f]{8})?$/.test(label.slice(prefix.length));
+}
+
 function readWorkflow(input: unknown, options?: N8nOptions): N8nImportResult {
-  const { convert, losses } = policy(options);
+  const { convert, losses, partial } = policy(options);
   const data = json(input);
-  convert("/", () => {
-    only(data, "name", "versionCounter", "nodes", "connections", "active", "settings", "pinData", "tags");
-    support(data.active === undefined || data.active === false, "Workflow activation is host-owned");
-    if (data.settings !== undefined) {
-      const settings = only(data.settings, "executionOrder");
-      support(settings.executionOrder === undefined || settings.executionOrder === "v1", "Unsupported execution order");
-    }
-    if (data.pinData !== undefined) only(data.pinData);
-    if (data.tags !== undefined) support(Array.isArray(data.tags) && data.tags.length === 0, "Tags are unsupported");
-  }, () => {});
-  const workflowName = name(data.name);
+  convert("/", () => metadata(data, losses), () => {});
+  const unnamed = data.name === undefined || data.name === "";
+  const workflowName = unnamed ? "Imported workflow" : name(data.name);
+  if (unnamed) losses.push({ code: "GeneratedIdentity", location: "/name", detail: "Assigned a local workflow title" });
   const version = data.versionCounter === undefined ? 1 : integer(data.versionCounter, 1, 0xffffffff);
-  const records = identities(data.nodes, false);
-  const ids = new Map(records.map(n => [n.name, n.id]));
-  const connections = object(data.connections);
-  check(Object.keys(connections).every(label => ids.has(label)));
+  const records = identities(data.nodes, losses);
+  const aliases = references(records);
+  const rawConnections = object(data.connections);
+  const connections = new Map<string, unknown>();
+  for (const [label, group] of Object.entries(rawConnections)) {
+    const source = aliases.get(label);
+    check(typeof source === "string" && !connections.has(source));
+    connections.set(source, group);
+  }
   const inputs = new Map<string, number>();
+  const unresolved = new Set<string>();
+  const handlers = new Set<string>();
   let count = 0;
   const outputs = records.map(n => {
-    if (!Object.hasOwn(connections, n.name)) return [];
-    const group = only(connections[n.name], "main");
-    return list(group.main, 128).map(output => list(output, 512).map(entry => {
+    if (!connections.has(n.id)) return [];
+    const group = only(connections.get(n.id), "main");
+    return list(group.main, 128).map((output, index) => list(output, 512).map(entry => {
       limit(++count <= 512);
       const c = only(entry, "node", "type", "index");
       check(c.type === "main" && typeof c.node === "string");
-      const to = ids.get(c.node);
-      check(to !== undefined);
       const input = integer(c.index, 0, 127);
+      let to = aliases.get(c.node);
+      if (to === undefined && partial && input === 0 && Array.isArray(output) && output.length === 1 &&
+          Object.hasOwn(rawConnections, n.id) && generatedHandler(c.node, n.id)) {
+        to = c.node;
+        handlers.add(to);
+        limit(records.length + handlers.size <= 128);
+        unresolved.add(n.id);
+        losses.push({ code: "UnresolvedErrorHandler", location: `/connections/${n.id}/main/${index}/0/node`,
+          detail: "Missing generated error handler represented as an opaque endpoint for inspection only" });
+      }
+      check(typeof to === "string");
       inputs.set(to, Math.max(inputs.get(to) ?? 0, input + 1));
       return { to, input };
     }));
@@ -93,18 +134,18 @@ function readWorkflow(input: unknown, options?: N8nOptions): N8nImportResult {
   const nodes = records.map(({ raw, ...identity }, index): Node => {
     const outgoing = outputs[index]!;
     const arity = inputs.get(identity.id) ?? 0;
-    const node = convert<Omit<Node, "id">>(`/nodes/${index}`, () => {
-      const decoded = decodeNode(raw, outgoing.some(group => group.length), arity);
-      check(arity <= 1 || decoded.kind === "join");
-      check(outgoing.length <= (decoded.rules?.length ?? 0) + 1);
-      return decoded;
-    }, () => ({ kind: "action", target: "opaque" }));
+    const location = `/nodes/${index}`;
+    const node = convert<Omit<Node, "id">>(location,
+      () => importNode(raw, outgoing, arity, unresolved.has(identity.id), location, losses),
+      () => ({ kind: "action", target: "opaque" }));
     outgoing.forEach((group, output) => {
-      const port = node.rules ? node.rules[output]?.port ?? "default" : stubPort(output);
+      const port = node.rules ? node.rules[output]?.port ?? "default"
+        : output === 1 && node.retry?.fallbackPort ? node.retry.fallbackPort : stubPort(output);
       for (const edge of group) edges.push({ from: identity.id, port, ...edge });
     });
     return { ...identity, ...node };
   });
+  for (const id of handlers) nodes.push({ id, name: id, position: [0, 0], kind: "action", target: "opaque" });
   return { definition: { name: workflowName, version, nodes, edges }, losses };
 }
 
@@ -114,7 +155,7 @@ function writeWorkflow(input: Definition, options?: N8nOptions): N8nExportResult
   convert("/", () => { only(data, "name", "version", "nodes", "edges"); }, () => {});
   const workflowName = name(data.name);
   const versionCounter = integer(data.version, 1, 0xffffffff);
-  const records = identities(data.nodes, true);
+  const records = identities(data.nodes);
   const names = new Map(records.map(n => [n.id, n.name]));
   const inputs = new Map<string, number>();
   const edges = list(data.edges, 512).map(entry => {

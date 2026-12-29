@@ -1,8 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
 import type { SqliteBackend } from "../src/index.js";
 
-export function nodeSqlite() {
-  const db = new DatabaseSync(":memory:");
+export function nodeSqlite(path = ":memory:") {
+  const db = new DatabaseSync(path);
   const backend: SqliteBackend = {
     sql: {
       exec<T>(query: string, ...bindings: (ArrayBuffer | string | number | null)[]) {

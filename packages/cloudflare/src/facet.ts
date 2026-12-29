@@ -64,9 +64,12 @@ export function routedStorage(resolve: (doc: Doc) => StorageAdapter | Promise<St
     load: (doc, at) => call(doc, storage => storage.load(doc, at)),
     range: (doc, after, through, includeCommit) => call(doc, storage => storage.range(doc, after, through, includeCommit)),
     floor: doc => call(doc, storage => storage.floor?.(doc) ?? Promise.resolve("0")),
-    compact: (doc, floor, checkpoint, digest) => call(doc, storage => {
-      if (!storage.floor || !storage.compact) throw new HostError("CapabilityNotInstalled");
-      return storage.compact(doc, floor, checkpoint, digest);
+    supportsReceiptPruning: true,
+    compact: (doc, floor, checkpoint, digest, options) => call(doc, storage => {
+      if (!storage.floor || !storage.compact || (options?.pruneReceiptsBeforeTx !== undefined && storage.supportsReceiptPruning !== true)) {
+        throw new HostError("CapabilityNotInstalled");
+      }
+      return storage.compact(doc, floor, checkpoint, digest, options);
     }),
     commit: (doc, proposal) => call(doc, storage => storage.commit(doc, proposal)),
   };
