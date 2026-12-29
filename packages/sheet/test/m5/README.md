@@ -51,7 +51,7 @@ The controls pin every raw fixture difference above, including the corresponding
 Use x86-64 Linux, Python 3.12.3, Node 24.22.3 (ICU 78.3 / tz 2026e), and Rust/Cargo 1.99.0. Install the `wasm32-unknown-unknown` Rust target and put `wasm-bindgen` 0.2.129 on `PATH`; the referee's `scripts/install-m5-wasm-tools.sh` publishes the archive checksums. Binaryen, Bun and workerd are not used for extraction.
 
 ```sh
-ref="$HOME/.cache/mayotray/ref-chiselkit-sheet"
+ref="$HOME/.cache/mayotray/ref-sheet"
 git init "$ref"
 git -C "$ref" fetch --depth=1 https://github.com/IntentionalitySoftware/chiselkit-sheet.git \
   d82a8a791e327e404055edc72307a8a3f981c4e6

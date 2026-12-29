@@ -2,6 +2,7 @@ import { canonical, createWasmBrainPort, EngineError, HostError, loadEngine, res
 import type { BrainPort, Ctx, Kit, Tx } from "@mayotray/host";
 import { fromRows, toRows } from "./codec.js";
 import type { Addr, CellError, Edit, MutationDiff, Name, Snapshot, Value } from "./codec.js";
+import { timeZone } from "./snapshot.js";
 
 export type Tier = "tier0_calc" | "tier1_table" | "tier2_finance" | "tier3_full";
 export type WasmSource = WebAssembly.Module | BufferSource;
@@ -44,7 +45,7 @@ function context(value: unknown): value is Ctx {
       typeof value.clockMs !== "string" || !/^(0|-?[1-9][0-9]{0,18})$/.test(value.clockMs)) return false;
   const clock = BigInt(value.clockMs);
   return BigInt.asIntN(64, clock) === clock && tx(value.seed) && BigInt(value.seed) < (1n << 63n) &&
-    typeof value.timeZone === "string" && /^(?:[A-Za-z0-9_+.-]+(?:\/[A-Za-z0-9_+.-]+)*|[+−-]\d\d(?::?\d\d)?)$/.test(value.timeZone) &&
+    typeof value.timeZone === "string" && timeZone.test(value.timeZone) &&
     value.tzVersion === "2026e";
 }
 

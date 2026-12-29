@@ -73,7 +73,7 @@ priv fn sheet_snapshot(snapshot: str) -> mayotray.sheet.Snapshot fails { Error }
     if snapshot.len() > mayotray.sheet.SNAPSHOT_LIMIT { fail .LimitExceeded }
     let wire = std.json.decode<SheetWire>(snapshot) catch { _ => fail .InvalidSnapshot }
     if wire.sheets.len() > 32 || wire.cells.len() > mayotray.sheet.READ_LIMIT { fail .LimitExceeded }
-    let ctx = wire.ctx.decode() catch { _ => fail .InvalidSnapshot }
+    let ctx = wire.ctx.decode_stored() catch { _ => fail .InvalidSnapshot }
     let name_bytes: u64 = 0
     for name in wire.names { name_bytes += name.name.len() + name.formula.len() }
     let work = name_bytes * wire.names.len()
@@ -96,7 +96,7 @@ priv fn sheet_snapshot(snapshot: str) -> mayotray.sheet.Snapshot fails { Error }
         ctx, locale: wire.locale, date_system: wire.date_system, sheets: wire.sheets,
         names: wire.names, cells, spills: wire.spills
     }
-    let _ = mayotray.sheet.validate(book, "tier3_full") catch {
+    let _ = mayotray.sheet.validate_stored(book) catch {
         mayotray.sheet.Refusal.LimitExceeded { .. } | mayotray.sheet.Refusal.FormulaNestingExceeded { .. } =>
             fail .LimitExceeded
         _ => fail .InvalidSnapshot

@@ -145,6 +145,7 @@ accepts named zones and fixed offsets with `tzVersion: "2026e"`. `NOW()` and
 deduplicated [TZif data](https://github.com/mayotray/mayotray/blob/main/blood/mayotray_sheet/zone-data/README.md) and
 resolves offsets through the public `mayotray.calendar` API. Unknown context zones
 refuse the transaction; unknown formula zones produce `#VALUE!` in the cell.
+The XLSX and CSV codecs accept every zone that Tier 3 does.
 Random draws depend on seed, calculation transaction, stable cell address and
 draw ordinal. They are for workbook replay, not security.
 

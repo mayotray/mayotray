@@ -84,8 +84,8 @@ priv fn sheet_literal(row: u64, col: u64, text: str) -> mayotray.sheet.Cell {
 
 pub fn import_sheet(rows: Vec<Vec<str>>, ctx: str, sheet_name: str) -> str fails { Error } {
     let context = std.json.decode<mayotray.sheet.JsonContext>(ctx) catch { _ => fail invalid("InvalidContext") }
-    let decoded = context.decode() catch { _ => fail invalid("InvalidContext") }
-    let book = mayotray.sheet.init([], decoded) catch { _ => fail invalid("InvalidContext") }
+    let decoded = context.decode_stored() catch { _ => fail invalid("InvalidContext") }
+    let book = mayotray.sheet.store_init(SheetAdmission {}, [], decoded) catch { _ => fail invalid("InvalidContext") }
     book.sheets[0].name = sheet_name.clone()
     validate_sheet(book) catch { _ => fail invalid("InvalidSheet") }
     let height = rows.len()
@@ -151,7 +151,7 @@ priv fn sheet_value(raw: str) -> mayotray.sheet.Value fails { Error } {
 priv fn sheet_snapshot(snapshot: str) -> mayotray.sheet.Snapshot fails { Error } {
     if snapshot.len() > mayotray.sheet.SNAPSHOT_LIMIT { fail invalid("LimitExceeded") }
     let wire = std.json.decode<SheetWire>(snapshot) catch { _ => fail invalid("InvalidSnapshot") }
-    let ctx = wire.ctx.decode() catch { _ => fail invalid("InvalidContext") }
+    let ctx = wire.ctx.decode_stored() catch { _ => fail invalid("InvalidContext") }
     let cells: Vec<mayotray.sheet.Cell> = []
     for cell in wire.cells {
         let input = std.json.decode<Option<str>>(cell.input) catch { _ => fail invalid("InvalidSnapshot") }

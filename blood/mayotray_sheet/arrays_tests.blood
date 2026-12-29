@@ -135,9 +135,80 @@ test "arrays XMATCH searches linear, wildcard, approximate and binary modes" {
     arrays_expect("XMATCH", [arrays_num(6.0), asc, arrays_num(1.0), arrays_num(2.0)], arrays_num(3.0))?
     let desc = arrays_grid(1, [.Number(7.0), .Number(4.0), .Number(4.0), .Number(2.0)])
     arrays_expect("XMATCH", [arrays_num(4.0), desc.clone(), arrays_num(0.0), arrays_num(-2.0)], arrays_num(3.0))?
-    arrays_expect("XMATCH", [arrays_num(6.0), desc, arrays_num(-1.0), arrays_num(-2.0)], arrays_num(2.0))?
+    arrays_expect("XMATCH", [arrays_num(6.0), desc, arrays_num(-1.0), arrays_num(-2.0)], arrays_num(3.0))?
     let decimal = arrays_grid(1, [.Number(std.f64.from_bits(0x4008000000000001))])
     arrays_expect("XMATCH", [arrays_num(3.0), decimal], arrays_num(1.0))?
+}
+
+test "arrays LOOKUP returns the last duplicate key, like VLOOKUP and MATCH in approximate mode" {
+    let numbers: Vec<Vec<u64>> = [[1, 2, 2, 2, 5], [2, 2, 2, 9], [3, 3], [1, 1, 4, 4, 4, 4, 6, 8, 8]]
+    for keys in numbers {
+        let column = arrays_grid(1, [])
+        let pairs = arrays_grid(2, [])
+        for i in 0..keys.len() {
+            column.values.push(.Number(keys[i].to_f64()))
+            pairs.values.push(.Number(keys[i].to_f64()))
+            pairs.values.push(.Number(i.to_f64()))
+        }
+        column.height = keys.len()
+        pairs.height = keys.len()
+        for lookup in 0..11 {
+            let key = arrays_num(lookup.to_f64())
+            let last: Option<u64> = .None
+            for i in 0..keys.len() { if keys[i] <= lookup { last = .Some(i) } }
+            let row = if last is .Some(i) { arrays_num(i.to_f64()) } else { scalar_arg(.Error("#N/A")) }
+            let position = if last is .Some(i) { arrays_num((i + 1).to_f64()) } else { scalar_arg(.Error("#N/A")) }
+            arrays_expect("LOOKUP", [key.clone(), pairs.clone()], row)?
+            let work: u64 = 0
+            let elements: u64 = 0
+            let pass = RecalcPass {}
+            let args: Vec<Arg> = [key.clone(), pairs.clone(), arrays_num(2.0), scalar_arg(.Bool(true))]
+            check_scalar("VLOOKUP $lookup", lookup_function("VLOOKUP", args, mut work, mut elements, mut pass)?.values[0], row.values[0])
+            args = [key, column.clone(), arrays_num(1.0)]
+            check_scalar("MATCH $lookup", lookup_function("MATCH", args, mut work, mut elements, mut pass)?.values[0], position.values[0])
+        }
+    }
+    let keys = arrays_grid(1, [.Number(1.0), .Number(2.0), .Number(2.0), .Number(2.0), .Number(5.0)])
+    let results = arrays_grid(5, [.Text("a"), .Text("b"), .Text("c"), .Text("d"), .Text("e")])
+    arrays_expect("LOOKUP", [arrays_num(2.0), keys, results], scalar_arg(.Text("d")))?
+}
+
+test "arrays XMATCH and XLOOKUP binary searches agree with linear scans on sorted duplicates" {
+    let noisy: f64 = 300000.00000000006
+    let numbers: Vec<Vec<f64>> = [
+        [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 9.0], [2.0, 2.0, 9.0], [1.0, 3.0, 3.0, 3.0, 9.0], [4.0], [3.0, 3.0, 3.0],
+        [1.0, 1.0, 2.0, 5.0, 5.0, 5.0, 5.0, 8.0, 8.0], [1.0, noisy, noisy, 400000.0]
+    ]
+    for ascending in numbers {
+        for reverse in [false, true] {
+            let keys = arrays_grid(1, [])
+            let positions = arrays_grid(1, [])
+            for i in 0..ascending.len() {
+                keys.values.push(.Number(ascending[if reverse { ascending.len() - i - 1 } else { i }]))
+                positions.values.push(.Number((i + 1).to_f64()))
+            }
+            keys.height = ascending.len()
+            positions.height = ascending.len()
+            let linear = arrays_num(if reverse { -1.0 } else { 1.0 })
+            let binary = arrays_num(if reverse { -2.0 } else { 2.0 })
+            for lookup in [0.0f64, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 9.0, 10.0, 300000.0, 500000.0] {
+                for mode in [-1.0f64, 0.0, 1.0] {
+                    let work: u64 = 0
+                    let elements: u64 = 0
+                    let pass = RecalcPass {}
+                    let args: Vec<Arg> = [arrays_num(lookup), keys.clone(), arrays_num(mode), linear.clone()]
+                    let expected = full_arrays("XMATCH", args, mut work, mut elements)?
+                    arrays_expect("XMATCH", [arrays_num(lookup), keys.clone(), arrays_num(mode), binary.clone()], expected)?
+                    if ascending.contains(noisy) { continue }
+                    let missing = scalar_arg(.Error("#N/A"))
+                    for search in [linear.clone(), binary.clone()] {
+                        args = [arrays_num(lookup), keys.clone(), positions.clone(), missing.clone(), arrays_num(mode), search.clone()]
+                        check_scalar("XLOOKUP $lookup", lookup_function("XLOOKUP", args, mut work, mut elements, mut pass)?.values[0], expected.values[0])
+                    }
+                }
+            }
+        }
+    }
 }
 
 test "arrays XMATCH regex checks syntax and scans string, number and boolean keys in either direction" {
