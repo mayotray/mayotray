@@ -206,8 +206,11 @@ priv fn primary(mut p: Parser, depth: u64) -> u64 fails { Refusal } {
     }
     if s == "not" || s == "-" || s == "+" {
         p.at += 1
-        if s == "-" && eat(mut p, "9223372036854775808") {
-            return emit(mut p, Expr { op: "literal", literal: .I64Decimal { value: "-9223372036854775808" } })?
+        let next = peek(p)
+        if s == "-" && !next.is_empty() && (std.text.is_ascii_digit(next.byte(0)) || next.starts_with(".") && next.len() > 1) {
+            let literal = numeric("-$next")?
+            p.at += 1
+            return emit(mut p, Expr { op: "literal", literal })?
         }
         let arg = expression(mut p, if s == "not" { 3 } else { 9 }, depth)?
         return emit(mut p, Expr { op: "unary", name: s, args: [arg] })?

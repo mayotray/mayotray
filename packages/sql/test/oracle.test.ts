@@ -67,6 +67,7 @@ const { state } = client.apply({
 });
 
 function* queries() {
+  yield "SELECT -0.0 AS neg_zero, -0.0 / 1.0 AS quotient, -9223372036854775808 AS smallest";
   yield "SELECT * FROM entries ORDER BY ref, entry_id";
   yield "SELECT entry_id, ref FROM entries WHERE ref > 9007199254740992 ORDER BY ref, entry_id";
   yield "SELECT entry_id, rate / 2 AS half FROM entries ORDER BY half, entry_id";
