@@ -1,0 +1,209 @@
+namespace mayotray.markdown
+
+@derive(Copy)
+priv struct Budget {
+    tokens: u64 = 0
+    cells: u64 = 0
+    expanded: u64 = 0
+}
+
+priv fn charge(mut budget: Budget, bytes: u64) fails { Bound } {
+    budget.expanded += bytes
+    bound("expandedBytes", budget.expanded, MAX_EXPANSION)?
+}
+
+@derive(Copy)
+priv struct Label {
+    index: u64
+    start: u64
+}
+
+priv struct Run {
+    cell: Cell = Cell {}
+    pending: str = ""
+    depth: u64 = 0
+    labels: Vec<Label> = []
+    markers: Vec<u8> = []
+    text_at: u64 = 0
+}
+
+priv fn emit(mut run: Run, mut budget: Budget, move token: Inline) fails { Bound } {
+    budget.tokens += 1
+    bound("inlines", budget.tokens, MAX_INLINES)?
+    if token.text is .Some(s) { run.cell.text.push(s) }
+    run.cell.inlines.push(move token)
+}
+
+priv fn literal(mut run: Run, mut budget: Budget, text: str) fails { Bound } {
+    if !text.is_empty() {
+        emit(mut run, mut budget, Inline { kind: "text", text: .Some(text.clone()) })?
+    }
+}
+
+priv fn tag_end(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() {
+        let c = std.text.decode_char(text, i)
+        if !std.text.is_alphanumeric(c.c) && c.c != '_' && !(i > start && c.c == '-') { break }
+        i += c.len
+    }
+    i
+}
+
+priv fn wiki(text: str) -> Option<Inline> {
+    let sep = text.find("|") ?? text.len()
+    let path = text[0..sep].trim()
+    let hash = path.find("#") ?? path.len()
+    let target = path[0..hash].trim()
+    let heading: Option<str> = if hash < path.len() { .Some(path[hash + 1..path.len()].trim()) } else { .None }
+    if target.is_empty() && (heading ?? "").is_empty() { return .None }
+    let label = if sep < text.len() { text[sep + 1..text.len()].trim() } else { path }
+    .Some(Inline { kind: "wikilink", target: .Some(target), heading, text: .Some(label) })
+}
+
+priv fn marker(run: Run, at: u64, b: u8) -> bool {
+    let i = run.text_at + at
+    run.markers.is_empty() || i < run.markers.len() && run.markers[i] == b
+}
+
+priv fn extensions(mut run: Run, mut budget: Budget, text: str, tags: bool) fails { Bound } {
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == '[' && at + 1 < text.len() && text.byte(at + 1) == '[' && marker(run, at, b) && marker(run, at + 1, b) {
+            let end = at + 2
+            while end < text.len() && text.byte(end) != '[' && text.byte(end) != ']' { end += 1 }
+            if end + 1 < text.len() && text.byte(end) == ']' && text.byte(end + 1) == ']' &&
+                marker(run, end, ']') && marker(run, end + 1, ']') {
+                if wiki(text[at + 2..end]) is .Some(link) {
+                    literal(mut run, mut budget, text[start..at])?
+                    emit(mut run, mut budget, move link)?
+                    at = end + 2
+                    start = at
+                    continue
+                }
+            }
+        } else if b == '#' && tags && marker(run, at, b) &&
+            (at == 0 || text.byte(at - 1) is ' ' | '\t' | '(' | '[' | '{' | ',') {
+            let end = tag_end(text, at + 1)
+            if end > at + 1 {
+                literal(mut run, mut budget, text[start..at])?
+                emit(mut run, mut budget, Inline { kind: "tag", text: .Some(text[at..end].clone()) })?
+                at = end
+                start = end
+                continue
+            }
+        }
+        at += 1
+    }
+    literal(mut run, mut budget, text[start..text.len()])?
+}
+
+priv fn flush(mut run: Run, mut budget: Budget, tags: bool) fails { Bound } {
+    if run.pending.is_empty() { return }
+    let text = std.mem.take(mut run.pending)
+    if run.labels.is_empty() { extensions(mut run, mut budget, text, tags)? }
+    else { literal(mut run, mut budget, text)? }
+    run.text_at += text.len()
+}
+
+priv fn open_link(mut run: Run, mut budget: Budget, kind: str, dest: [u8], title: Option<[u8]>, safe: bool) fails { Bound } {
+    charge(mut budget, dest.len())?
+    let caption: Option<str> = .None
+    if title is .Some(t) {
+        charge(mut budget, t.len())?
+        caption = .Some(std.text.from_utf8_lossy(t))
+    }
+    run.labels.push(Label { index: run.cell.inlines.len(), start: run.cell.text.len() })
+    emit(mut run, mut budget, Inline {
+        kind: kind.clone(), safe: .Some(safe), target: .Some(std.text.from_utf8_lossy(dest)), title: caption
+    })?
+}
+
+priv fn inline_event(mut run: Run, mut budget: Budget, tags: bool, ev: md.Inline) fails { Bound } {
+    if ev is .Text { text } {
+        run.pending.push(std.text.from_utf8_lossy(text))
+        return
+    }
+    flush(mut run, mut budget, tags)?
+    if ev is .Open { .. } | .Link { .. } | .Image { .. } {
+        run.depth += 1
+        bound("inlineDepth", run.depth, MAX_DEPTH)?
+    } else if ev is .Close { .. } | .EndLink | .EndImage {
+        if run.depth > 0 { run.depth -= 1 }
+    }
+    match ev {
+        .Text { .. } => {}
+        .Code { text } | .Html { text } => emit(mut run, mut budget, Inline {
+            kind: if ev is .Code { .. } { "code" } else { "html" }, text: .Some(std.text.from_utf8_lossy(text))
+        })?
+        .Autolink { text, kind, safe } => {
+            let label = std.text.from_utf8_lossy(text)
+            let target = match kind {
+                .Www => "http://$label"
+                .Email => "mailto:$label"
+                _ => label.clone()
+            }
+            emit(mut run, mut budget, Inline { kind: "autolink", safe: .Some(safe), target: .Some(target), text: .Some(label) })?
+        }
+        .Open { tag } => {
+            let kind = match tag { .Em => "emphasis", .Strong => "strong", .Del => "strikethrough" }
+            emit(mut run, mut budget, Inline { kind })?
+        }
+        .Close { tag } => {
+            let kind = match tag { .Em => "endEmphasis", .Strong => "endStrong", .Del => "endStrikethrough" }
+            emit(mut run, mut budget, Inline { kind })?
+        }
+        .Link { dest, title, safe } => open_link(mut run, mut budget, "link", dest, title, safe)?
+        .Image { dest, title, safe } => open_link(mut run, mut budget, "image", dest, title, safe)?
+        .EndLink | .EndImage => {
+            if (try run.labels.pop()) is .Ok(label) {
+                let end = run.cell.text.len()
+                charge(mut budget, end - label.start)?
+                run.cell.inlines[label.index].text = .Some(run.cell.text[label.start..end].clone())
+            }
+            emit(mut run, mut budget, Inline { kind: if ev is .EndLink { "endLink" } else { "endImage" } })?
+        }
+        .Break { kind } => emit(mut run, mut budget, Inline {
+            kind: if kind is .Hard { "hardBreak" } else { "softBreak" }, text: .Some("\n")
+        })?
+    }
+}
+
+priv fn visit_inlines(mut parser: md.Inlines, raw: [u8], cell: bool, consume: md.Inline -> ()) {
+    if cell { parser.parse_cell(raw, consume) }
+    else { parser.parse(raw, consume) }
+}
+
+priv fn unescaped_markers(mut parser: md.Inlines, raw: [u8], cell: bool) -> Vec<u8> {
+    let at = std.bytes.find_byte(raw, 0, raw.len(), '\\')
+    if at == raw.len() { return [] }
+    let masked: Vec<u8> = []
+    while at + 1 < raw.len() {
+        if raw[at + 1] is '#' | '[' | ']' {
+            if masked.is_empty() { masked.push_bytes(raw) }
+            masked[at + 1] = '!'
+        }
+        at = std.bytes.find_byte(raw, at + 2, raw.len(), '\\')
+    }
+    if masked.is_empty() { return [] }
+    let markers: Vec<u8> = []
+    visit_inlines(mut parser, masked, cell) { ev =>
+        if ev is .Text { text } { markers.push_bytes(text) }
+    }
+    markers
+}
+
+priv fn inline_content(mut parser: md.Inlines, mut budget: Budget, raw: [u8], tags: bool, cell: bool = false) -> Cell fails { Bound } {
+    let run = Run { markers: unescaped_markers(mut parser, raw, cell) }
+    let failure: Option<Bound> = .None
+    visit_inlines(mut parser, raw, cell) { ev =>
+        if failure.is_none() {
+            inline_event(mut run, mut budget, tags, ev) catch { b => failure = .Some(b) }
+        }
+    }
+    if failure is .Some(b) { fail b }
+    flush(mut run, mut budget, tags)?
+    run.cell
+}

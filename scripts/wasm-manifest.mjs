@@ -22,6 +22,7 @@ const catalog = {
   inventory: ["inventory"],
   ledger: ["ledger"],
   link: ["link"],
+  markdown: ["markdown"],
   pdf: ["mayotray_pdf"],
   pipeline: ["mayotray_pipeline"],
   plan: ["plan"],

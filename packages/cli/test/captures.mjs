@@ -18,6 +18,7 @@ import { loadDocxWasm } from "@mayotray/doc/docx/node";
 import { createGraph, graphWasmUrl } from "@mayotray/graph";
 import { createDurableLedger, createLedger, ledgerWasmUrl } from "@mayotray/ledger";
 import { createLink, linkWasmUrl } from "@mayotray/link";
+import { createDurableMarkdown, markdownWasmUrl } from "@mayotray/markdown";
 import { createPdf, pdfWasmUrl } from "@mayotray/pdf";
 import { createDurableTodos, createTodos, todosWasmUrl } from "@mayotray/todos";
 import { createWorkflow, workflowWasmUrl } from "@mayotray/workflow";
@@ -131,6 +132,36 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
   try {
     const suite = { history, records, planning, rates, inventory, measured, emulate, pipeline, policy, slides, sql, video, config, csv }[group];
     if (suite) await suite(run, save, check);
+    if (group === "markdown") {
+      const host = createDurableMarkdown({ wasm: load(markdownWasmUrl), store: {
+        brain: createBrain({ wasm: load(brainWasmUrl) }), doc: "report", actor: "cli", storage: new MemoryStorage(),
+        requireBuild: true, sampleContext: () => ctx, authorize: () => true,
+      } });
+      const source = "# Plan\n\n## Review\n\n- [ ] Check totals\n\n# Published\n\n- [x] File report\n";
+      await host.create({ requestId: "new" });
+      await host.apply({ requestId: "write", baseTx: "0", edits: [{ op: "setMarkdown", source }] });
+      const { state } = await host.snapshot();
+      const file = save("report.json", state);
+      const pins = save("report.pins", { start: await host.pin("0"), end: await host.pin() });
+      const slice = await host.slice("0");
+      function compare(verb, ...flags) {
+        const report = run([verb, file, "--kind", "markdown", ...flags], "");
+        assert.equal(report.digest, hash(state));
+        assert.deepEqual(run([verb, "-", "--at", state.tx, "--pins", pins, ...flags], slice), report);
+        return report;
+      }
+      assert.deepEqual(compare("inspect", "--skip", "1", "--limit", "1").items, [state.sections[1]]);
+      assert.equal(compare("audit").counts.open, 1);
+      assert.deepEqual(compare("trace", "--target", "review").items, state.sections.slice(0, 2));
+      assert.deepEqual(compare("impact", "--target", "plan").items, [state.sections[1], state.tasks[0]]);
+      const edit = { op: "toggleTask", taskIndex: state.tasks[0].taskIndex };
+      const next = host.kit.apply({ state, ctx, baseTx: state.tx, edits: [edit] });
+      const result = compare("preview", "--set", canonical(edit));
+      assert.deepEqual(result.diff, next.diff);
+      assert.deepEqual(result.audit, run(["audit", "-"], next.state));
+      run(["audit", "-"], { ...state, tasks: [] }, 2);
+      run(["trace", "-", "--target", "missing"], state, 2);
+    }
     if (group === "allocations") {
       const wasm = load(allocationsWasmUrl);
       const kit = createAllocations({ wasm });
@@ -599,6 +630,7 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
 }
 
 export const groups = ["inputs", "sheet", "walk", "ledger", "calendar", "workflow", "doc", "diagram", "graph", "proof",
+  "markdown",
   "rates",
   "todos",
   "allocations", "records", "planning", "inventory", "history", "measured", "emulate", "pipeline", "policy", "slides", "sql", "video", "config", "csv", "pdf"];

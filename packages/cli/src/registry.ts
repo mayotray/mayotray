@@ -12,6 +12,7 @@ import { createDurableFacts, factsWasmUrl } from "@mayotray/facts";
 import { createDurableGraph, graphWasmUrl } from "@mayotray/graph";
 import { createDurableInventory, inventoryWasmUrl } from "@mayotray/inventory";
 import { createDurableLedger, ledgerWasmUrl } from "@mayotray/ledger";
+import { createDurableMarkdown, markdownWasmUrl } from "@mayotray/markdown";
 import { createDurablePipeline, pipelineWasmUrl } from "@mayotray/pipeline";
 import { createDurablePlan, planWasmUrl } from "@mayotray/plan";
 import { createDurablePolicy, policyWasmUrl } from "@mayotray/policy";
@@ -34,6 +35,7 @@ import { context, requireDomain, requireInput, wasm, type Options, type Report, 
 import { diagram } from "./diagram.js";
 import { doc, graph, ledger, workflow } from "./domains.js";
 import { emulate } from "./emulate.js";
+import { markdown } from "./markdown.js";
 import { pipeline } from "./pipeline.js";
 import { inventory, plan } from "./planning.js";
 import { policy } from "./policy.js";
@@ -97,6 +99,7 @@ const engines = {
   graph: adapter(graph, store => createDurableGraph({ store, wasm: wasm(graphWasmUrl) })),
   inventory: adapter(inventory, store => createDurableInventory({ store, wasm: wasm(inventoryWasmUrl) })),
   ledger: adapter(ledger, store => createDurableLedger({ store, wasm: wasm(ledgerWasmUrl) })),
+  markdown: adapter(markdown, store => createDurableMarkdown({ store, wasm: wasm(markdownWasmUrl) })),
   pipeline: adapter(pipeline, store => createDurablePipeline({ store, wasm: wasm(pipelineWasmUrl) })),
   plan: adapter(plan, (store, { calendar }) => createDurablePlan({ store, calendar, wasm: wasm(planWasmUrl) })),
   policy: adapter(policy, store => createDurablePolicy({ store, wasm: wasm(policyWasmUrl) })),

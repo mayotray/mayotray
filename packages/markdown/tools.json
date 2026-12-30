@@ -1,0 +1,1668 @@
+[
+  {
+    "name": "mayotray.markdown.inspect",
+    "description": "Validate and page headings in document order. Omitted counts all rows outside the page. Verify history sources in the host first.",
+    "mode": "inspect",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":1024},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1,"maxLength":256}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.markdown/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "markdown": {"type":"string","pattern":"^[^\\r]*$"},
+            "frontmatter": {"$ref":"#/$defs/Frontmatter"},
+            "sections": {"type":"array","items":{"$ref":"#/$defs/Section"}},
+            "tasks": {"type":"array","items":{"$ref":"#/$defs/Task"}},
+            "links": {"type":"array","items":{"$ref":"#/$defs/Link"}}
+          },
+          "required": ["engine","schema","tx","markdown","frontmatter","sections","tasks","links"]
+        },
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "Frontmatter": {"type":"object","additionalProperties":{"$ref":"#/$defs/MetaValue"},"propertyNames":{"pattern":"^[\\x00-\\x7F]+$"}},
+        "MetaValue": {
+          "oneOf": [{"$ref":"#/$defs/Scalar"},{"type":"array","items":{"$ref":"#/$defs/Scalar"}},{"$ref":"#/$defs/Frontmatter"}]
+        },
+        "Scalar": {
+          "oneOf": [{"type":"string"},{"type":"boolean"},{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}]
+        },
+        "Section": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "depth": {"type":"integer","minimum":1,"maximum":6},
+            "text": {"type":"string"},
+            "slug": {"type":"string","minLength":1},
+            "blockIndex": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["depth","text","slug","blockIndex"]
+        },
+        "Task": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "taskIndex": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "checked": {"type":"boolean"},
+            "text": {"type":"string"},
+            "sectionSlug": {"type":"string","minLength":1}
+          },
+          "required": ["taskIndex","checked","text"]
+        },
+        "Link": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"enum":["external","image","wikilink"]},
+            "target": {"type":"string"},
+            "label": {"type":"string"},
+            "heading": {"type":"string"}
+          },
+          "required": ["kind","target","label"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "rows": {"type":"array","items":{"$ref":"#/$defs/Section"},"maxItems":256},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","rows","total","omitted"],
+      "$defs": {
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "Section": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "depth": {"type":"integer","minimum":1,"maximum":6},
+            "text": {"type":"string"},
+            "slug": {"type":"string","minLength":1},
+            "blockIndex": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["depth","text","slug","blockIndex"]
+        }
+      }
+    }
+  },
+  {
+    "name": "mayotray.markdown.audit",
+    "description": "Validate the entire document, frontmatter and derived indexes regardless of paging. Invalid snapshots are refused. Verify history sources in the host first.",
+    "mode": "inspect",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":1024},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1,"maxLength":256}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.markdown/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "markdown": {"type":"string","pattern":"^[^\\r]*$"},
+            "frontmatter": {"$ref":"#/$defs/Frontmatter"},
+            "sections": {"type":"array","items":{"$ref":"#/$defs/Section"}},
+            "tasks": {"type":"array","items":{"$ref":"#/$defs/Task"}},
+            "links": {"type":"array","items":{"$ref":"#/$defs/Link"}}
+          },
+          "required": ["engine","schema","tx","markdown","frontmatter","sections","tasks","links"]
+        },
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "Frontmatter": {"type":"object","additionalProperties":{"$ref":"#/$defs/MetaValue"},"propertyNames":{"pattern":"^[\\x00-\\x7F]+$"}},
+        "MetaValue": {
+          "oneOf": [{"$ref":"#/$defs/Scalar"},{"type":"array","items":{"$ref":"#/$defs/Scalar"}},{"$ref":"#/$defs/Frontmatter"}]
+        },
+        "Scalar": {
+          "oneOf": [{"type":"string"},{"type":"boolean"},{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}]
+        },
+        "Section": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "depth": {"type":"integer","minimum":1,"maximum":6},
+            "text": {"type":"string"},
+            "slug": {"type":"string","minLength":1},
+            "blockIndex": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["depth","text","slug","blockIndex"]
+        },
+        "Task": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "taskIndex": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "checked": {"type":"boolean"},
+            "text": {"type":"string"},
+            "sectionSlug": {"type":"string","minLength":1}
+          },
+          "required": ["taskIndex","checked","text"]
+        },
+        "Link": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"enum":["external","image","wikilink"]},
+            "target": {"type":"string"},
+            "label": {"type":"string"},
+            "heading": {"type":"string"}
+          },
+          "required": ["kind","target","label"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "$ref": "#/$defs/Audit",
+      "$defs": {
+        "Audit": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"tx":{"$ref":"#/$defs/Tx"},"clean":{"const":true}},
+          "required": ["tx","clean"]
+        },
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        }
+      }
+    }
+  },
+  {
+    "name": "mayotray.markdown.trace",
+    "description": "Page the path of ancestor headings from the root down to and including the requested section. Verify history sources in the host first.",
+    "mode": "inspect",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "slug": {"type":"string","minLength":1}
+      },
+      "required": ["source","limit","skip","slug"],
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":1024},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1,"maxLength":256}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.markdown/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "markdown": {"type":"string","pattern":"^[^\\r]*$"},
+            "frontmatter": {"$ref":"#/$defs/Frontmatter"},
+            "sections": {"type":"array","items":{"$ref":"#/$defs/Section"}},
+            "tasks": {"type":"array","items":{"$ref":"#/$defs/Task"}},
+            "links": {"type":"array","items":{"$ref":"#/$defs/Link"}}
+          },
+          "required": ["engine","schema","tx","markdown","frontmatter","sections","tasks","links"]
+        },
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "Frontmatter": {"type":"object","additionalProperties":{"$ref":"#/$defs/MetaValue"},"propertyNames":{"pattern":"^[\\x00-\\x7F]+$"}},
+        "MetaValue": {
+          "oneOf": [{"$ref":"#/$defs/Scalar"},{"type":"array","items":{"$ref":"#/$defs/Scalar"}},{"$ref":"#/$defs/Frontmatter"}]
+        },
+        "Scalar": {
+          "oneOf": [{"type":"string"},{"type":"boolean"},{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}]
+        },
+        "Section": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "depth": {"type":"integer","minimum":1,"maximum":6},
+            "text": {"type":"string"},
+            "slug": {"type":"string","minLength":1},
+            "blockIndex": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["depth","text","slug","blockIndex"]
+        },
+        "Task": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "taskIndex": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "checked": {"type":"boolean"},
+            "text": {"type":"string"},
+            "sectionSlug": {"type":"string","minLength":1}
+          },
+          "required": ["taskIndex","checked","text"]
+        },
+        "Link": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"enum":["external","image","wikilink"]},
+            "target": {"type":"string"},
+            "label": {"type":"string"},
+            "heading": {"type":"string"}
+          },
+          "required": ["kind","target","label"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "rows": {"type":"array","items":{"$ref":"#/$defs/Section"},"maxItems":256},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","rows","total","omitted"],
+      "$defs": {
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "Section": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "depth": {"type":"integer","minimum":1,"maximum":6},
+            "text": {"type":"string"},
+            "slug": {"type":"string","minLength":1},
+            "blockIndex": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["depth","text","slug","blockIndex"]
+        }
+      }
+    }
+  },
+  {
+    "name": "mayotray.markdown.impact",
+    "description": "Page descendant headings followed by tasks in the target section or its descendants, each in document order. Verify history sources in the host first.",
+    "mode": "inspect",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "slug": {"type":"string","minLength":1}
+      },
+      "required": ["source","limit","skip","slug"],
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":1024},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1,"maxLength":256}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.markdown/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "markdown": {"type":"string","pattern":"^[^\\r]*$"},
+            "frontmatter": {"$ref":"#/$defs/Frontmatter"},
+            "sections": {"type":"array","items":{"$ref":"#/$defs/Section"}},
+            "tasks": {"type":"array","items":{"$ref":"#/$defs/Task"}},
+            "links": {"type":"array","items":{"$ref":"#/$defs/Link"}}
+          },
+          "required": ["engine","schema","tx","markdown","frontmatter","sections","tasks","links"]
+        },
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "Frontmatter": {"type":"object","additionalProperties":{"$ref":"#/$defs/MetaValue"},"propertyNames":{"pattern":"^[\\x00-\\x7F]+$"}},
+        "MetaValue": {
+          "oneOf": [{"$ref":"#/$defs/Scalar"},{"type":"array","items":{"$ref":"#/$defs/Scalar"}},{"$ref":"#/$defs/Frontmatter"}]
+        },
+        "Scalar": {
+          "oneOf": [{"type":"string"},{"type":"boolean"},{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}]
+        },
+        "Section": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "depth": {"type":"integer","minimum":1,"maximum":6},
+            "text": {"type":"string"},
+            "slug": {"type":"string","minLength":1},
+            "blockIndex": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["depth","text","slug","blockIndex"]
+        },
+        "Task": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "taskIndex": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "checked": {"type":"boolean"},
+            "text": {"type":"string"},
+            "sectionSlug": {"type":"string","minLength":1}
+          },
+          "required": ["taskIndex","checked","text"]
+        },
+        "Link": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"enum":["external","image","wikilink"]},
+            "target": {"type":"string"},
+            "label": {"type":"string"},
+            "heading": {"type":"string"}
+          },
+          "required": ["kind","target","label"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "rows": {"type":"array","items":{"oneOf":[{"$ref":"#/$defs/Section"},{"$ref":"#/$defs/Task"}]},"maxItems":256},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","rows","total","omitted"],
+      "$defs": {
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "Section": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "depth": {"type":"integer","minimum":1,"maximum":6},
+            "text": {"type":"string"},
+            "slug": {"type":"string","minLength":1},
+            "blockIndex": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["depth","text","slug","blockIndex"]
+        },
+        "Task": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "taskIndex": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "checked": {"type":"boolean"},
+            "text": {"type":"string"},
+            "sectionSlug": {"type":"string","minLength":1}
+          },
+          "required": ["taskIndex","checked","text"]
+        }
+      }
+    }
+  },
+  {
+    "name": "mayotray.markdown.preview",
+    "description": "Apply one atomic edit batch to the selected transaction without committing. Return its full diff and post-change audit regardless of paging. Verify history sources in the host first.",
+    "mode": "inspect",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "ctx": {"$ref":"#/$defs/Context"},
+        "edits": {"type":"array","items":{"$ref":"#/$defs/Edit"},"minItems":1}
+      },
+      "required": ["source","limit","skip","ctx","edits"],
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":1024},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1,"maxLength":256}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.markdown/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "markdown": {"type":"string","pattern":"^[^\\r]*$"},
+            "frontmatter": {"$ref":"#/$defs/Frontmatter"},
+            "sections": {"type":"array","items":{"$ref":"#/$defs/Section"}},
+            "tasks": {"type":"array","items":{"$ref":"#/$defs/Task"}},
+            "links": {"type":"array","items":{"$ref":"#/$defs/Link"}}
+          },
+          "required": ["engine","schema","tx","markdown","frontmatter","sections","tasks","links"]
+        },
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "Frontmatter": {"type":"object","additionalProperties":{"$ref":"#/$defs/MetaValue"},"propertyNames":{"pattern":"^[\\x00-\\x7F]+$"}},
+        "MetaValue": {
+          "oneOf": [{"$ref":"#/$defs/Scalar"},{"type":"array","items":{"$ref":"#/$defs/Scalar"}},{"$ref":"#/$defs/Frontmatter"}]
+        },
+        "Scalar": {
+          "oneOf": [{"type":"string"},{"type":"boolean"},{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}]
+        },
+        "Section": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "depth": {"type":"integer","minimum":1,"maximum":6},
+            "text": {"type":"string"},
+            "slug": {"type":"string","minLength":1},
+            "blockIndex": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["depth","text","slug","blockIndex"]
+        },
+        "Task": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "taskIndex": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "checked": {"type":"boolean"},
+            "text": {"type":"string"},
+            "sectionSlug": {"type":"string","minLength":1}
+          },
+          "required": ["taskIndex","checked","text"]
+        },
+        "Link": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"enum":["external","image","wikilink"]},
+            "target": {"type":"string"},
+            "label": {"type":"string"},
+            "heading": {"type":"string"}
+          },
+          "required": ["kind","target","label"]
+        },
+        "Context": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "clockMs": {"$ref":"#/$defs/I64"},
+            "seed": {"$ref":"#/$defs/I64","pattern":"^[0-9]"},
+            "timeZone": {"const":"UTC"},
+            "tzVersion": {"const":"2026e"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"]
+        },
+        "I64": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical signed 64-bit decimal string."
+        },
+        "Edit": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"setMarkdown"},"source":{"type":"string"}},
+              "required": ["op","source"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "op": {"const":"setFrontmatterKey"},
+                "key": {"type":"string","minLength":1},
+                "value": {"$ref":"#/$defs/MetaValue"}
+              },
+              "required": ["op","key","value"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"deleteFrontmatterKey"},"key":{"type":"string","minLength":1}},
+              "required": ["op","key"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "op": {"const":"toggleTask"},
+                "taskIndex": {"type":"integer","minimum":0,"maximum":9007199254740991},
+                "checked": {"type":"boolean"}
+              },
+              "required": ["op","taskIndex"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"replaceSection"},"slug":{"type":"string","minLength":1},"markdown":{"type":"string"}},
+              "required": ["op","slug","markdown"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"appendToSection"},"slug":{"type":"string","minLength":1},"markdown":{"type":"string"}},
+              "required": ["op","slug","markdown"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "op": {"const":"insertBlock"},
+                "blockIndex": {"type":"integer","minimum":0,"maximum":9007199254740991},
+                "markdown": {"type":"string"}
+              },
+              "required": ["op","blockIndex","markdown"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "op": {"const":"replaceBlock"},
+                "blockIndex": {"type":"integer","minimum":0,"maximum":9007199254740991},
+                "markdown": {"type":"string"}
+              },
+              "required": ["op","blockIndex","markdown"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"deleteBlock"},"blockIndex":{"type":"integer","minimum":0,"maximum":9007199254740991}},
+              "required": ["op","blockIndex"]
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"diff":{"$ref":"#/$defs/MutationDiff"},"audit":{"$ref":"#/$defs/Audit"}},
+      "required": ["diff","audit"],
+      "$defs": {
+        "MutationDiff": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "v": {"const":1},
+            "baseTx": {"$ref":"#/$defs/Tx"},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "changedInputs": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "element": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "named": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {"namespace":{"const":"mayotray.markdown"},"key":{"enum":["document","frontmatter"]}},
+                        "required": ["namespace","key"]
+                      }
+                    },
+                    "required": ["named"]
+                  }
+                },
+                "required": ["element"]
+              },
+              "maxItems": 2,
+              "uniqueItems": true
+            },
+            "recomputedDependents": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "element": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "named": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {"namespace":{"const":"mayotray.markdown"},"key":{"enum":["sections","tasks","links"]}},
+                        "required": ["namespace","key"]
+                      }
+                    },
+                    "required": ["named"]
+                  }
+                },
+                "required": ["element"]
+              },
+              "maxItems": 3,
+              "uniqueItems": true
+            }
+          },
+          "required": ["v","baseTx","tx","changedInputs","recomputedDependents"]
+        },
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "Audit": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"tx":{"$ref":"#/$defs/Tx"},"clean":{"const":true}},
+          "required": ["tx","clean"]
+        }
+      }
+    }
+  },
+  {
+    "name": "mayotray.markdown.parse",
+    "description": "Call MarkdownClient.parse on Markdown text or a snapshot. Return frontmatter and page AST blocks in source order. Raw text has no tx. Verify history sources in the host first.",
+    "mode": "read",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"oneOf":[{"$ref":"#/$defs/Source"},{"type":"string"}]},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":1024},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1,"maxLength":256}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.markdown/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "markdown": {"type":"string","pattern":"^[^\\r]*$"},
+            "frontmatter": {"$ref":"#/$defs/Frontmatter"},
+            "sections": {"type":"array","items":{"$ref":"#/$defs/Section"}},
+            "tasks": {"type":"array","items":{"$ref":"#/$defs/Task"}},
+            "links": {"type":"array","items":{"$ref":"#/$defs/Link"}}
+          },
+          "required": ["engine","schema","tx","markdown","frontmatter","sections","tasks","links"]
+        },
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "Frontmatter": {"type":"object","additionalProperties":{"$ref":"#/$defs/MetaValue"},"propertyNames":{"pattern":"^[\\x00-\\x7F]+$"}},
+        "MetaValue": {
+          "oneOf": [{"$ref":"#/$defs/Scalar"},{"type":"array","items":{"$ref":"#/$defs/Scalar"}},{"$ref":"#/$defs/Frontmatter"}]
+        },
+        "Scalar": {
+          "oneOf": [{"type":"string"},{"type":"boolean"},{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}]
+        },
+        "Section": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "depth": {"type":"integer","minimum":1,"maximum":6},
+            "text": {"type":"string"},
+            "slug": {"type":"string","minLength":1},
+            "blockIndex": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["depth","text","slug","blockIndex"]
+        },
+        "Task": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "taskIndex": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "checked": {"type":"boolean"},
+            "text": {"type":"string"},
+            "sectionSlug": {"type":"string","minLength":1}
+          },
+          "required": ["taskIndex","checked","text"]
+        },
+        "Link": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"enum":["external","image","wikilink"]},
+            "target": {"type":"string"},
+            "label": {"type":"string"},
+            "heading": {"type":"string"}
+          },
+          "required": ["kind","target","label"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "frontmatter": {"$ref":"#/$defs/Frontmatter"},
+        "rows": {"type":"array","items":{"$ref":"#/$defs/Block"},"maxItems":256},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["frontmatter","rows","total","omitted"],
+      "$defs": {
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "Frontmatter": {"type":"object","additionalProperties":{"$ref":"#/$defs/MetaValue"},"propertyNames":{"pattern":"^[\\x00-\\x7F]+$"}},
+        "MetaValue": {
+          "oneOf": [{"$ref":"#/$defs/Scalar"},{"type":"array","items":{"$ref":"#/$defs/Scalar"}},{"$ref":"#/$defs/Frontmatter"}]
+        },
+        "Scalar": {
+          "oneOf": [{"type":"string"},{"type":"boolean"},{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}]
+        },
+        "Block": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"type":"string"},
+            "blockIndex": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "startByte": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "endByte": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "startLine": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "endLine": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "parent": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "depth": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "slug": {"type":"string","minLength":1},
+            "text": {"type":"string"},
+            "info": {"type":"string"},
+            "language": {"type":"string"},
+            "checked": {"type":"boolean"},
+            "taskIndex": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "ordered": {"type":"boolean"},
+            "tight": {"type":"boolean"},
+            "start": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "alignments": {"type":"array","items":{"type":"string"}},
+            "rows": {"type":"array","items":{"type":"array","items":{"$ref":"#/$defs/Cell"}}},
+            "inlines": {"type":"array","items":{"$ref":"#/$defs/Inline"}}
+          },
+          "required": ["kind","blockIndex","startByte","endByte","startLine","endLine"]
+        },
+        "Cell": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"text":{"type":"string"},"inlines":{"type":"array","items":{"$ref":"#/$defs/Inline"}}},
+          "required": ["text","inlines"]
+        },
+        "Inline": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"type":"string"},
+            "text": {"type":"string"},
+            "target": {"type":"string"},
+            "title": {"type":"string"},
+            "heading": {"type":"string"},
+            "safe": {"type":"boolean"}
+          },
+          "required": ["kind"]
+        }
+      }
+    }
+  },
+  {
+    "name": "mayotray.markdown.ast",
+    "description": "Call MarkdownClient.ast on Markdown text or a snapshot. Return frontmatter and page AST blocks in source order. Raw text has no tx. Verify history sources in the host first.",
+    "mode": "read",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"oneOf":[{"$ref":"#/$defs/Source"},{"type":"string"}]},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":1024},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1,"maxLength":256}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.markdown/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "markdown": {"type":"string","pattern":"^[^\\r]*$"},
+            "frontmatter": {"$ref":"#/$defs/Frontmatter"},
+            "sections": {"type":"array","items":{"$ref":"#/$defs/Section"}},
+            "tasks": {"type":"array","items":{"$ref":"#/$defs/Task"}},
+            "links": {"type":"array","items":{"$ref":"#/$defs/Link"}}
+          },
+          "required": ["engine","schema","tx","markdown","frontmatter","sections","tasks","links"]
+        },
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "Frontmatter": {"type":"object","additionalProperties":{"$ref":"#/$defs/MetaValue"},"propertyNames":{"pattern":"^[\\x00-\\x7F]+$"}},
+        "MetaValue": {
+          "oneOf": [{"$ref":"#/$defs/Scalar"},{"type":"array","items":{"$ref":"#/$defs/Scalar"}},{"$ref":"#/$defs/Frontmatter"}]
+        },
+        "Scalar": {
+          "oneOf": [{"type":"string"},{"type":"boolean"},{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}]
+        },
+        "Section": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "depth": {"type":"integer","minimum":1,"maximum":6},
+            "text": {"type":"string"},
+            "slug": {"type":"string","minLength":1},
+            "blockIndex": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["depth","text","slug","blockIndex"]
+        },
+        "Task": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "taskIndex": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "checked": {"type":"boolean"},
+            "text": {"type":"string"},
+            "sectionSlug": {"type":"string","minLength":1}
+          },
+          "required": ["taskIndex","checked","text"]
+        },
+        "Link": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"enum":["external","image","wikilink"]},
+            "target": {"type":"string"},
+            "label": {"type":"string"},
+            "heading": {"type":"string"}
+          },
+          "required": ["kind","target","label"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "frontmatter": {"$ref":"#/$defs/Frontmatter"},
+        "rows": {"type":"array","items":{"$ref":"#/$defs/Block"},"maxItems":256},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["frontmatter","rows","total","omitted"],
+      "$defs": {
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "Frontmatter": {"type":"object","additionalProperties":{"$ref":"#/$defs/MetaValue"},"propertyNames":{"pattern":"^[\\x00-\\x7F]+$"}},
+        "MetaValue": {
+          "oneOf": [{"$ref":"#/$defs/Scalar"},{"type":"array","items":{"$ref":"#/$defs/Scalar"}},{"$ref":"#/$defs/Frontmatter"}]
+        },
+        "Scalar": {
+          "oneOf": [{"type":"string"},{"type":"boolean"},{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}]
+        },
+        "Block": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"type":"string"},
+            "blockIndex": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "startByte": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "endByte": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "startLine": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "endLine": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "parent": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "depth": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "slug": {"type":"string","minLength":1},
+            "text": {"type":"string"},
+            "info": {"type":"string"},
+            "language": {"type":"string"},
+            "checked": {"type":"boolean"},
+            "taskIndex": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "ordered": {"type":"boolean"},
+            "tight": {"type":"boolean"},
+            "start": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "alignments": {"type":"array","items":{"type":"string"}},
+            "rows": {"type":"array","items":{"type":"array","items":{"$ref":"#/$defs/Cell"}}},
+            "inlines": {"type":"array","items":{"$ref":"#/$defs/Inline"}}
+          },
+          "required": ["kind","blockIndex","startByte","endByte","startLine","endLine"]
+        },
+        "Cell": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"text":{"type":"string"},"inlines":{"type":"array","items":{"$ref":"#/$defs/Inline"}}},
+          "required": ["text","inlines"]
+        },
+        "Inline": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"type":"string"},
+            "text": {"type":"string"},
+            "target": {"type":"string"},
+            "title": {"type":"string"},
+            "heading": {"type":"string"},
+            "safe": {"type":"boolean"}
+          },
+          "required": ["kind"]
+        }
+      }
+    }
+  },
+  {
+    "name": "mayotray.markdown.extract",
+    "description": "Extract frontmatter, headings, tasks, links, tags, fenced code and plain text as one row when skip is zero. Raw text has no tx. Verify history sources in the host first.",
+    "mode": "read",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"oneOf":[{"$ref":"#/$defs/Source"},{"type":"string"}]},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":1024},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1,"maxLength":256}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.markdown/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "markdown": {"type":"string","pattern":"^[^\\r]*$"},
+            "frontmatter": {"$ref":"#/$defs/Frontmatter"},
+            "sections": {"type":"array","items":{"$ref":"#/$defs/Section"}},
+            "tasks": {"type":"array","items":{"$ref":"#/$defs/Task"}},
+            "links": {"type":"array","items":{"$ref":"#/$defs/Link"}}
+          },
+          "required": ["engine","schema","tx","markdown","frontmatter","sections","tasks","links"]
+        },
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "Frontmatter": {"type":"object","additionalProperties":{"$ref":"#/$defs/MetaValue"},"propertyNames":{"pattern":"^[\\x00-\\x7F]+$"}},
+        "MetaValue": {
+          "oneOf": [{"$ref":"#/$defs/Scalar"},{"type":"array","items":{"$ref":"#/$defs/Scalar"}},{"$ref":"#/$defs/Frontmatter"}]
+        },
+        "Scalar": {
+          "oneOf": [{"type":"string"},{"type":"boolean"},{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}]
+        },
+        "Section": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "depth": {"type":"integer","minimum":1,"maximum":6},
+            "text": {"type":"string"},
+            "slug": {"type":"string","minLength":1},
+            "blockIndex": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["depth","text","slug","blockIndex"]
+        },
+        "Task": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "taskIndex": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "checked": {"type":"boolean"},
+            "text": {"type":"string"},
+            "sectionSlug": {"type":"string","minLength":1}
+          },
+          "required": ["taskIndex","checked","text"]
+        },
+        "Link": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"enum":["external","image","wikilink"]},
+            "target": {"type":"string"},
+            "label": {"type":"string"},
+            "heading": {"type":"string"}
+          },
+          "required": ["kind","target","label"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "rows": {"type":"array","items":{"$ref":"#/$defs/Extract"},"maxItems":1},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["rows","total","omitted"],
+      "$defs": {
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "Extract": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "frontmatter": {"$ref":"#/$defs/Frontmatter"},
+            "toc": {"type":"array","items":{"$ref":"#/$defs/Section"}},
+            "tasks": {"type":"array","items":{"$ref":"#/$defs/Task"}},
+            "links": {"type":"array","items":{"$ref":"#/$defs/Link"}},
+            "tags": {"type":"array","items":{"type":"string"}},
+            "codeBlocks": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"language":{"type":"string"},"content":{"type":"string"}},
+                "required": ["language","content"]
+              }
+            },
+            "plainText": {"type":"string"}
+          },
+          "required": ["frontmatter","toc","tasks","links","tags","codeBlocks","plainText"]
+        },
+        "Frontmatter": {"type":"object","additionalProperties":{"$ref":"#/$defs/MetaValue"},"propertyNames":{"pattern":"^[\\x00-\\x7F]+$"}},
+        "MetaValue": {
+          "oneOf": [{"$ref":"#/$defs/Scalar"},{"type":"array","items":{"$ref":"#/$defs/Scalar"}},{"$ref":"#/$defs/Frontmatter"}]
+        },
+        "Scalar": {
+          "oneOf": [{"type":"string"},{"type":"boolean"},{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}]
+        },
+        "Section": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "depth": {"type":"integer","minimum":1,"maximum":6},
+            "text": {"type":"string"},
+            "slug": {"type":"string","minLength":1},
+            "blockIndex": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["depth","text","slug","blockIndex"]
+        },
+        "Task": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "taskIndex": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "checked": {"type":"boolean"},
+            "text": {"type":"string"},
+            "sectionSlug": {"type":"string","minLength":1}
+          },
+          "required": ["taskIndex","checked","text"]
+        },
+        "Link": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"enum":["external","image","wikilink"]},
+            "target": {"type":"string"},
+            "label": {"type":"string"},
+            "heading": {"type":"string"}
+          },
+          "required": ["kind","target","label"]
+        }
+      }
+    }
+  },
+  {
+    "name": "mayotray.markdown.renderHtml",
+    "description": "Call MarkdownClient.renderHtml on Markdown text or a snapshot. Return a single text/html artifact when skip is zero. Raw text has no tx. Verify history sources in the host first.",
+    "mode": "export",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"oneOf":[{"$ref":"#/$defs/Source"},{"type":"string"}]},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":1024},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1,"maxLength":256}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.markdown/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "markdown": {"type":"string","pattern":"^[^\\r]*$"},
+            "frontmatter": {"$ref":"#/$defs/Frontmatter"},
+            "sections": {"type":"array","items":{"$ref":"#/$defs/Section"}},
+            "tasks": {"type":"array","items":{"$ref":"#/$defs/Task"}},
+            "links": {"type":"array","items":{"$ref":"#/$defs/Link"}}
+          },
+          "required": ["engine","schema","tx","markdown","frontmatter","sections","tasks","links"]
+        },
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "Frontmatter": {"type":"object","additionalProperties":{"$ref":"#/$defs/MetaValue"},"propertyNames":{"pattern":"^[\\x00-\\x7F]+$"}},
+        "MetaValue": {
+          "oneOf": [{"$ref":"#/$defs/Scalar"},{"type":"array","items":{"$ref":"#/$defs/Scalar"}},{"$ref":"#/$defs/Frontmatter"}]
+        },
+        "Scalar": {
+          "oneOf": [{"type":"string"},{"type":"boolean"},{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}]
+        },
+        "Section": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "depth": {"type":"integer","minimum":1,"maximum":6},
+            "text": {"type":"string"},
+            "slug": {"type":"string","minLength":1},
+            "blockIndex": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["depth","text","slug","blockIndex"]
+        },
+        "Task": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "taskIndex": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "checked": {"type":"boolean"},
+            "text": {"type":"string"},
+            "sectionSlug": {"type":"string","minLength":1}
+          },
+          "required": ["taskIndex","checked","text"]
+        },
+        "Link": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"enum":["external","image","wikilink"]},
+            "target": {"type":"string"},
+            "label": {"type":"string"},
+            "heading": {"type":"string"}
+          },
+          "required": ["kind","target","label"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {"mediaType":{"const":"text/html"},"html":{"type":"string"}},
+            "required": ["mediaType","html"]
+          },
+          "maxItems": 1
+        },
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["rows","total","omitted"],
+      "$defs": {
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        }
+      }
+    }
+  },
+  {
+    "name": "mayotray.markdown.renderMarkdown",
+    "description": "Call MarkdownClient.renderMarkdown on Markdown text or a snapshot. Return a single text/markdown artifact when skip is zero. Raw text has no tx. Verify history sources in the host first.",
+    "mode": "export",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"oneOf":[{"$ref":"#/$defs/Source"},{"type":"string"}]},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "$defs": {
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":1024},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"type":"string","enum":["revision","cut","tag"]},
+                    "id": {"type":"string","minLength":1,"maxLength":256}
+                  },
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.markdown/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "markdown": {"type":"string","pattern":"^[^\\r]*$"},
+            "frontmatter": {"$ref":"#/$defs/Frontmatter"},
+            "sections": {"type":"array","items":{"$ref":"#/$defs/Section"}},
+            "tasks": {"type":"array","items":{"$ref":"#/$defs/Task"}},
+            "links": {"type":"array","items":{"$ref":"#/$defs/Link"}}
+          },
+          "required": ["engine","schema","tx","markdown","frontmatter","sections","tasks","links"]
+        },
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "Frontmatter": {"type":"object","additionalProperties":{"$ref":"#/$defs/MetaValue"},"propertyNames":{"pattern":"^[\\x00-\\x7F]+$"}},
+        "MetaValue": {
+          "oneOf": [{"$ref":"#/$defs/Scalar"},{"type":"array","items":{"$ref":"#/$defs/Scalar"}},{"$ref":"#/$defs/Frontmatter"}]
+        },
+        "Scalar": {
+          "oneOf": [{"type":"string"},{"type":"boolean"},{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}]
+        },
+        "Section": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "depth": {"type":"integer","minimum":1,"maximum":6},
+            "text": {"type":"string"},
+            "slug": {"type":"string","minLength":1},
+            "blockIndex": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["depth","text","slug","blockIndex"]
+        },
+        "Task": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "taskIndex": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "checked": {"type":"boolean"},
+            "text": {"type":"string"},
+            "sectionSlug": {"type":"string","minLength":1}
+          },
+          "required": ["taskIndex","checked","text"]
+        },
+        "Link": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"enum":["external","image","wikilink"]},
+            "target": {"type":"string"},
+            "label": {"type":"string"},
+            "heading": {"type":"string"}
+          },
+          "required": ["kind","target","label"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {"mediaType":{"const":"text/markdown"},"markdown":{"type":"string"}},
+            "required": ["mediaType","markdown"]
+          },
+          "maxItems": 1
+        },
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["rows","total","omitted"],
+      "$defs": {
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        }
+      }
+    }
+  }
+]

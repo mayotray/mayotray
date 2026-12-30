@@ -1,0 +1,69 @@
+namespace mayotray.markdown
+
+priv fn collect_refs(mut out: Extract, mut seen: Set<str>, tokens: Vec<Inline>) {
+    for token in tokens {
+        if token.kind == "tag" {
+            let label = token.text ?? ""
+            if label.len() > 1 {
+                let name = label[1..label.len()]
+                if seen.insert(name.clone()) { out.tags.push(name.clone()) }
+            }
+        } else if token.target is .Some(target) {
+            let kind = match token.kind {
+                "wikilink" => "wikilink"
+                "image" => "image"
+                _ => "external"
+            }
+            out.links.push(Link { kind, target: target.clone(), label: token.text.clone() ?? "", heading: token.heading.clone() })
+        }
+    }
+}
+
+priv fn line(mut text: str, value: str) {
+    if !text.is_empty() && !text.ends_with("\n") { text.push("\n") }
+    text.push(value)
+}
+
+priv fn project(tree: Ast) -> Extract fails { Bound } {
+    let out = Extract { frontmatter: tree.frontmatter.clone() }
+    let seen: Set<str> = []
+    let section: Option<str> = .None
+    let repeated: u64 = 0
+    for block in tree.blocks {
+        if block.inlines is .Some(tokens) { collect_refs(mut out, mut seen, tokens) }
+        if block.checked is .Some(checked) {
+            if section is .Some(id) { repeated += id.len() }
+            bound("sectionReferences", repeated, MAX_EXPANSION)?
+            out.tasks.push(Task { task_index: out.tasks.len(), checked, section_slug: section.clone(), text: "" })
+        }
+        if block.rows is .Some(rows) {
+            for row in rows {
+                let text = ""
+                for cell in row {
+                    collect_refs(mut out, mut seen, cell.inlines)
+                    if !text.is_empty() { text.push("\t") }
+                    text.push(cell.text)
+                }
+                line(mut out.plain_text, text)
+            }
+        }
+        let .Some(text) = block.text else { continue }
+        line(mut out.plain_text, text)
+        if block.slug is .Some(id) {
+            section = .Some(id.clone())
+            out.toc.push(Section { block_index: block.block_index, depth: block.depth ?? 1, text: text.clone(), slug: id.clone() })
+        } else if block.kind == "code" {
+            out.code_blocks.push(CodeBlock { language: block.language.clone() ?? "", content: text.clone() })
+        }
+        if block.parent is .Some(parent) && parent < block.block_index {
+            if tree.blocks[parent].task_index is .Some(i) && i < out.tasks.len() {
+                line(mut out.tasks[i].text, text)
+            }
+        }
+    }
+    out
+}
+
+pub fn extract(source: str) -> Extract fails { Refusal, Bound } {
+    project(parse(source)?)?
+}

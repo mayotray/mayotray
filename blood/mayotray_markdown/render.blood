@@ -1,0 +1,181 @@
+namespace mayotray.markdown
+
+priv fn attribute(mut out: str, name: str, value: str) {
+    out.push(" $name=\"")
+    out.push(html.escape_attr(value))
+    out.push("\"")
+}
+
+priv fn destination(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if std.text.is_ascii_alnum(b) || b is '!' | '#' | '$' | '%' | '&' | '\'' | '(' | ')' | '*' | '+' |
+            ',' | '-' | '.' | '/' | ':' | ';' | '=' | '?' | '@' | '_' | '~' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_hex(b.to_u64(), 2, .Upper)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn write_link(mut out: str, token: Inline, image: bool) {
+    out.push(if image { "<img" } else { "<a" })
+    attribute(mut out, if image { "src" } else { "href" }, destination(token.target ?? ""))
+    if image { attribute(mut out, "alt", token.text ?? "") }
+    if token.title is .Some(title) { attribute(mut out, "title", title) }
+    out.push(if image { " />" } else { ">" })
+}
+
+priv fn write_inlines(mut out: str, tokens: Vec<Inline>) {
+    let images: u64 = 0
+    let anchor = false
+    for token in tokens {
+        if token.kind == "image" {
+            if images == 0 {
+                if token.safe ?? false { write_link(mut out, token, true) }
+                else { out.push(html.escape_text(token.text ?? "")) }
+            }
+            images += 1
+            continue
+        }
+        if images > 0 {
+            if token.kind == "endImage" { images -= 1 }
+            continue
+        }
+        match token.kind {
+            "emphasis" => out.push("<em>")
+            "endEmphasis" => out.push("</em>")
+            "strong" => out.push("<strong>")
+            "endStrong" => out.push("</strong>")
+            "strikethrough" => out.push("<del>")
+            "endStrikethrough" => out.push("</del>")
+            "hardBreak" => out.push("<br />\n")
+            "softBreak" => out.push("\n")
+            "code" => {
+                out.push("<code>")
+                out.push(html.escape_text(token.text ?? ""))
+                out.push("</code>")
+            }
+            "link" => {
+                anchor = token.safe ?? false
+                if anchor { write_link(mut out, token, false) }
+            }
+            "endLink" => {
+                if anchor { out.push("</a>") }
+                anchor = false
+            }
+            "autolink" => {
+                let link = !anchor && (token.safe ?? false)
+                if link { write_link(mut out, token, false) }
+                out.push(html.escape_text(token.text ?? ""))
+                if link { out.push("</a>") }
+            }
+            "wikilink" => {
+                out.push("<a class=\"wikilink\"")
+                let fragment = token.target.clone() ?? ""
+                if token.heading is .Some(heading) { fragment.push("#$heading") }
+                attribute(mut out, "href", destination("#$fragment"))
+                out.push(">")
+                out.push(html.escape_text(token.text ?? ""))
+                out.push("</a>")
+            }
+            _ => out.push(html.escape_text(token.text ?? ""))
+        }
+    }
+}
+
+priv fn write_table(mut out: str, rows: Vec<Vec<Cell>>, alignments: Vec<str>) {
+    out.push("<table>\n<thead>\n")
+    for i in 0..rows.len() {
+        if i == 1 { out.push("<tbody>\n") }
+        out.push("<tr>\n")
+        let tag = if i == 0 { "th" } else { "td" }
+        for j in 0..rows[i].len() {
+            out.push("<$tag")
+            if j < alignments.len() && alignments[j] != "none" { attribute(mut out, "align", alignments[j]) }
+            out.push(">")
+            write_inlines(mut out, rows[i][j].inlines)
+            out.push("</$tag>\n")
+        }
+        out.push("</tr>\n")
+        if i == 0 { out.push("</thead>\n") }
+    }
+    if rows.len() > 1 { out.push("</tbody>\n") }
+    out.push("</table>\n")
+}
+
+priv fn write_block(mut out: str, node: Block) {
+    match node.kind {
+        "heading" => {
+            let level = node.depth ?? 1
+            out.push("<h$level")
+            attribute(mut out, "id", node.slug ?? "")
+            out.push(">")
+            if node.inlines is .Some(tokens) { write_inlines(mut out, tokens) }
+            out.push("</h$level>\n")
+        }
+        "paragraph" => {
+            let tight = node.tight ?? false
+            if !tight { out.push("<p>") }
+            if node.inlines is .Some(tokens) { write_inlines(mut out, tokens) }
+            if !tight { out.push("</p>\n") }
+        }
+        "html" => out.push(html.escape_text(node.text ?? ""))
+        "thematicBreak" => out.push("<hr />\n")
+        "code" => {
+            out.push("<pre><code")
+            let lang = node.language ?? ""
+            if !lang.is_empty() { attribute(mut out, "class", "language-$lang") }
+            out.push(">")
+            out.push(html.escape_text(node.text ?? ""))
+            out.push("</code></pre>\n")
+        }
+        "table" => if node.rows is .Some(rows) { write_table(mut out, rows, node.alignments ?? []) }
+        "blockquote" => out.push("<blockquote>\n")
+        "list" => {
+            if node.start is .Some(start) {
+                if start == 1 { out.push("<ol>\n") } else { out.push("<ol start=\"$start\">\n") }
+            } else { out.push("<ul>\n") }
+        }
+        "listItem" => {
+            out.push("<li>")
+            if node.checked is .Some(checked) {
+                out.push(if checked { "<input checked=\"\" disabled=\"\" type=\"checkbox\"> " }
+                    else { "<input disabled=\"\" type=\"checkbox\"> " })
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn close_to(mut out: str, mut path: Vec<u64>, blocks: Vec<Block>, parent: Option<u64>) {
+    while !path.is_empty() && parent != .Some(path[path.len() - 1]) {
+        let index = path.pop() ?? return
+        match blocks[index].kind {
+            "blockquote" => out.push("</blockquote>\n")
+            "listItem" => out.push("</li>\n")
+            "list" => out.push(if blocks[index].ordered ?? false { "</ol>\n" } else { "</ul>\n" })
+            _ => {}
+        }
+    }
+}
+
+priv fn safe_html(tree: Ast) -> str {
+    let out = ""
+    let path: Vec<u64> = []
+    for node in tree.blocks {
+        close_to(mut out, mut path, tree.blocks, node.parent)
+        if node.kind is "list" | "listItem" | "blockquote" { path.push(node.block_index) }
+        if !out.is_empty() && !out.ends_with("\n") && !(node.kind == "paragraph" && (node.tight ?? false)) { out.push("\n") }
+        write_block(mut out, node)
+    }
+    close_to(mut out, mut path, tree.blocks, .None)
+    out
+}
+
+pub fn render_html(source: str) -> str fails { Refusal, Bound } {
+    safe_html(parse(source)?)
+}

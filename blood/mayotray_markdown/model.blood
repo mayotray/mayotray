@@ -1,0 +1,162 @@
+namespace mayotray.markdown
+
+pub const ENGINE: str = "mayotray.markdown/1"
+pub const SCHEMA: u32 = 1
+pub const MAX_SOURCE: u64 = 262144
+pub const MAX_DEPTH: u64 = 32
+pub const MAX_BLOCKS: u64 = 12000
+pub const MAX_INLINES: u64 = 48000
+pub const MAX_CELLS: u64 = 16384
+pub const MAX_EXPANSION: u64 = 1048576
+pub const MAX_EDITS: u64 = 64
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Refusal {
+    InvalidRequest
+    UnsupportedVersion
+    EngineMismatch
+    InvalidContext
+    InvalidSnapshot
+    Conflict
+    LimitExceeded
+    InvalidFrontmatter
+    UnknownTask
+    UnknownBlock
+    UnknownSection
+    InvalidEdit
+    Overflow
+}
+
+@derive(Eq, Show)
+pub struct Bound { pub reason: str, pub observed: u64, pub limit: u64 }
+
+priv fn bound(reason: str, observed: u64, limit: u64) fails { Bound } {
+    if observed > limit { fail Bound { reason: reason.clone(), observed, limit } }
+}
+
+@derive(std.Json)
+pub struct Inline {
+    @std.Json(omit_empty) pub heading: Option<str> = .None
+    pub kind: str
+    @std.Json(omit_empty) pub safe: Option<bool> = .None
+    @std.Json(omit_empty) pub target: Option<str> = .None
+    @std.Json(omit_empty) pub text: Option<str> = .None
+    @std.Json(omit_empty) pub title: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct Cell { pub inlines: Vec<Inline> = [], pub text: str = "" }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Block {
+    @std.Json(omit_empty) pub alignments: Option<Vec<str>> = .None
+    pub block_index: u64
+    @std.Json(omit_empty) pub checked: Option<bool> = .None
+    @std.Json(omit_empty) pub depth: Option<u64> = .None
+    pub end_byte: u64
+    pub end_line: u64
+    @std.Json(omit_empty) pub info: Option<str> = .None
+    @std.Json(omit_empty) pub inlines: Option<Vec<Inline>> = .None
+    pub kind: str
+    @std.Json(omit_empty) pub language: Option<str> = .None
+    @std.Json(omit_empty) pub ordered: Option<bool> = .None
+    @std.Json(omit_empty) pub parent: Option<u64> = .None
+    @std.Json(omit_empty) pub rows: Option<Vec<Vec<Cell>>> = .None
+    @std.Json(omit_empty) pub slug: Option<str> = .None
+    @std.Json(omit_empty) pub start: Option<u64> = .None
+    pub start_byte: u64
+    pub start_line: u64
+    @std.Json(omit_empty) pub task_index: Option<u64> = .None
+    @std.Json(omit_empty) pub text: Option<str> = .None
+    @std.Json(omit_empty) pub tight: Option<bool> = .None
+}
+
+@derive(std.Json)
+pub struct Ast { pub blocks: Vec<Block>, pub frontmatter: Frontmatter, pub source: str }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Section { pub block_index: u64, pub depth: u64, pub slug: str, pub text: str }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Link {
+    @std.Json(omit_empty) pub heading: Option<str> = .None
+    pub kind: str
+    pub label: str
+    pub target: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Task {
+    pub checked: bool
+    @std.Json(omit_empty) pub section_slug: Option<str> = .None
+    pub task_index: u64
+    pub text: str
+}
+
+@derive(std.Json)
+pub struct CodeBlock { pub content: str, pub language: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Extract {
+    pub code_blocks: Vec<CodeBlock> = []
+    pub frontmatter: Frontmatter
+    pub links: Vec<Link> = []
+    pub plain_text: str = ""
+    pub tags: Vec<str> = []
+    pub tasks: Vec<Task> = []
+    pub toc: Vec<Section> = []
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Snapshot {
+    pub engine: str
+    pub frontmatter: Frontmatter
+    pub links: Vec<Link>
+    pub markdown: str
+    pub schema: u32
+    pub sections: Vec<Section>
+    pub tasks: Vec<Task>
+    pub tx: str
+}
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
+pub enum Edit {
+    SetMarkdown { source: str }
+    SetFrontmatterKey { key: str, value: MetaValue }
+    DeleteFrontmatterKey { key: str }
+    ToggleTask { task_index: u64, checked: Option<bool> = .None }
+    ReplaceSection { slug: str, markdown: str }
+    AppendToSection { slug: str, markdown: str }
+    InsertBlock { block_index: u64, markdown: str }
+    ReplaceBlock { block_index: u64, markdown: str }
+    DeleteBlock { block_index: u64 }
+}
+
+@derive(std.Json)
+pub struct Named { pub key: str, pub r#namespace: str = "mayotray.markdown" }
+
+@derive(std.Json)
+pub struct Element { pub named: Named }
+
+@derive(std.Json)
+pub struct Change { pub element: Element }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MutationDiff {
+    pub base_tx: str
+    pub changed_inputs: Vec<Change>
+    pub recomputed_dependents: Vec<Change>
+    pub tx: str
+    pub v: u32 = 1
+}
+
+@derive(std.Json)
+pub struct Mutation { pub diff: MutationDiff, pub state: Snapshot }
