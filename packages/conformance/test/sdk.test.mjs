@@ -9,6 +9,7 @@ import { RUNTIME_MODULE_ID, rolldown } from "rolldown";
 import { parseAst } from "rolldown/parseAst";
 import { transformSync } from "rolldown/utils";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { interchangeSubpaths } from "../../../scripts/check-fast.contracts.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const workspace = join(root, "packages");
@@ -344,6 +345,21 @@ describe("packed public packages", () => {
     await expect(browserBundle(staging, "@mayotray/host/sqlite")).rejects.toThrow(/@mayotray\/host\/sqlite/);
   });
 
+  it("exposes HostError refusals from every packed interchange module", () => {
+    const entries = publicPackages.flatMap(({ manifest }) =>
+      interchangeSubpaths(manifest).map(key => manifest.name + key.slice(1)));
+    execFileSync(process.execPath, ["--input-type=module", "-e", `
+      import assert from "node:assert/strict";
+      import { HostError } from "@mayotray/host";
+      for (const specifier of process.argv.slice(1)) {
+        const exports = Object.entries(await import(specifier));
+        const errors = exports.filter(([key]) => /(?:Refusal|Error)$/.test(key));
+        assert(errors.length, specifier + ": missing refusal class");
+        for (const [key, Class] of errors) assert(Class.prototype instanceof HostError, specifier + ": " + key);
+      }
+    `, ...entries], { cwd: staging });
+  });
+
   describe.each(publicPackages)("$manifest.name", pkg => {
     const { dir, manifest } = pkg;
     const name = `@mayotray/${dir}`;
@@ -404,6 +420,14 @@ describe("packed public packages", () => {
       const path = packedPath();
       const packed = json(join(path, "package.json"));
       const shipped = packedFiles();
+      if (shipped.some(file => file.endsWith(".wasm"))) {
+        expect(packed.files).toContain("NOTICE");
+        const notice = dir === "sheet" ? "dist/wasm/NOTICE" : "NOTICE";
+        expect(read(join(path, notice))).toEqual(read(join(root, dir === "sheet" ? "blood/mayotray_sheet/NOTICE" : `packages/${dir}/NOTICE`)));
+        expect(read(join(path, "dist/wasm/NOTICE-runtime"))).toEqual(read(join(blood, "NOTICE-runtime")));
+        if (dir === "sheet") expect(read(join(path, "NOTICE-blood"))).toContain("Blood 0.0.26");
+        if (dir === "calendar") expect(read(join(path, notice))).toContain(read(join(blood, "mayotray_calendar/zone-data/NOTICE")));
+      }
       if (!cli) expect(packed.exports?.["."]).toBeDefined();
       for (const [key, value] of Object.entries(packed.exports ?? {})) {
         for (const target of exportTargets(value)) {
@@ -428,6 +452,7 @@ describe("packed public packages", () => {
         const { exports, dependencies, optionalDependencies, peerDependencies } = json(join(packedPath(), "package.json"));
         const catalogs = Object.keys(exports).filter(key => key === "./tools.json" || key.endsWith("/tools.json"));
         const required = ["./tools.json", ...variants.filter(({ subpath }) => subpath).map(({ subpath }) => `.${subpath}/tools.json`)];
+        for (const key of interchangeSubpaths(manifest)) required.push(`${key}/tools.json`);
         expect(catalogs).toEqual(expect.arrayContaining(required));
         for (const deps of [dependencies, optionalDependencies, peerDependencies]) {
           expect(Object.keys(deps ?? {}).filter(dependency => /(?:^|[/_-])(?:mcp|modelcontextprotocol)(?:$|[/_-])/i.test(dependency))).toEqual([]);

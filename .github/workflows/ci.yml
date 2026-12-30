@@ -30,10 +30,11 @@ jobs:
       - run: blood pkg fetch
       - run: blood check && blood lint && blood test
       - run: pnpm build && pnpm typecheck
+      - run: pnpm verify:consumer-dts
+      - run: pnpm wasm:manifest
+      - run: pnpm verify:eager-v8
       - name: Verify two-path Wasm reproducibility against the release build
-        run: |
-          pnpm wasm:manifest
-          pnpm wasm:verify-repro --quick --against-manifest dist/wasm-manifest.json
+        run: pnpm wasm:verify-repro --quick --against-manifest dist/wasm-manifest.json
       - name: Run all suites and require zero skipped tests
         run: |
           pnpm test --reporter=json --outputFile.json="$RUNNER_TEMP/tests.json"

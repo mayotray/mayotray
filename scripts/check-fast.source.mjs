@@ -1,5 +1,5 @@
 import { isBuiltin, SourceMap } from "node:module";
-import { dirname, posix, relative } from "node:path";
+import { dirname, matchesGlob, posix, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseSync, transformSync } from "rolldown/utils";
 import { exportLeaves, publicExport, wildcardMatch } from "./check-fast.contracts.mjs";
@@ -472,8 +472,121 @@ function checkTestWasmBuilds(ws, file, program) {
   }
 }
 
-export function checkScripts(ws, packages) {
+function uriTest(expr, path) {
+  const test = unwrap(expr);
+  if (test.type === "LogicalExpression" && test.operator === "||") return uriTest(test.left, path) || uriTest(test.right, path);
+  return test.type === "CallExpression" && test.callee.object?.name === path &&
+    propertyName(test.callee) === "startsWith" && stringValue(test.arguments[0]) === "file:";
+}
+
+function rejects(branch) {
+  const statement = branch.type === "BlockStatement" ? branch.body[0] : branch;
+  return statement?.type === "ThrowStatement" || statement?.type === "ReturnStatement" ||
+    statement?.type === "ExpressionStatement" && propertyName(statement.expression.callee) === "fail";
+}
+
+function checkGuards(file, node, ancestors, report) {
+  if (file === "packages/host/src/sqlite.ts" && node.type === "NewExpression" && node.callee.name === "DatabaseSync") {
+    const path = node.arguments[0]?.name;
+    const body = ancestors.findLast(functionNode)?.body.body ?? [];
+    const guarded = path && body.some(statement => statement.end <= node.start && statement.type === "IfStatement" &&
+      uriTest(statement.test, path) && rejects(statement.consequent));
+    if (!guarded) report(node.start, "sqlite-uri-guard", "DatabaseSync opens a path without refusing file: URIs",
+      'Reject path.startsWith("file:") before opening the database.');
+  }
+  if (node.type !== "CallExpression" || node.callee.object?.name !== "String" || propertyName(node.callee) !== "fromCodePoint") return;
+  const scope = ancestors.slice(ancestors.findLastIndex(functionNode) + 1);
+  for (const arg of node.arguments) {
+    const bounded = (test, operator = "<=") => {
+      const value = unwrap(test);
+      if (value?.type === "LogicalExpression") return bounded(value.left, operator) || bounded(value.right, operator);
+      return value?.type === "BinaryExpression" && value.end <= node.start && arg.name && value.left.name === arg.name &&
+        value.operator === operator && value.right.value === 0x10ffff;
+    };
+    const guarded = scope.some(parent =>
+      parent.type === "LogicalExpression" && parent.operator === "&&" && bounded(parent.left) ||
+      parent.type === "IfStatement" && parent.consequent.start <= node.start && node.end <= parent.consequent.end && bounded(parent.test) ||
+      parent.type === "BlockStatement" && parent.body.some(statement => statement.end <= node.start && (
+        statement.type === "IfStatement" && bounded(statement.test, ">") && rejects(statement.consequent) ||
+        statement.type === "ExpressionStatement" && statement.expression.type === "CallExpression" &&
+          ["check", "requireValue", "syntax", "assert"].includes(statement.expression.callee.name) &&
+          bounded(statement.expression.arguments[0]))));
+    if (!guarded) report(node.start, "xml-codepoint-guard", "String.fromCodePoint lacks a preceding scalar bound",
+      "Check the same value against 0x10ffff in this function before decoding.");
+  }
+}
+
+function checkCurrencies(ws, programs) {
+  const ledger = "packages/ledger/src/interchange.ts";
+  const statement = "packages/reconcile/src/statement.ts";
+  if (!programs.has(ledger) && !programs.has(statement)) return;
+  const report = (file, message) => ws.report(file, 0, "iso4217-currency-parity", message,
+    "Keep ISO 4217 minor units consistent across ledger and reconcile, including UYI at zero.");
+  function scales(file) {
+    const loop = programs.get(file)?.body.find(item => item.type === "ForOfStatement" &&
+      item.left.declarations?.[0]?.id.elements?.[1]?.name === "codes");
+    const map = new Map();
+    for (const row of unwrap(loop?.right)?.elements ?? []) {
+      const [exponent, codes] = row?.elements ?? [];
+      const text = stringValue(codes);
+      if (!Number.isInteger(exponent?.value) || !text) {
+        report(file, "Cannot read currency exponents");
+        continue;
+      }
+      for (const code of text.split(" ")) {
+        if (!/^[A-Z]{3}$/.test(code) || map.has(code)) report(file, `Invalid or duplicate currency: ${code}`);
+        map.set(code, exponent.value);
+      }
+    }
+    if (map.get("UYI") !== 0) report(file, "Missing UYI: 0 in the exponent table");
+    return map;
+  }
+  const fallback = [...nodes(programs.get(ledger))].find(node => node.type === "LogicalExpression" && node.operator === "??" &&
+    node.left.callee?.object?.name === "exponents" && propertyName(node.left.callee) === "get")?.right.value;
+  if (fallback !== 2) report(ledger, "Expected a two-digit default for ledger currencies");
+  const exceptions = scales(ledger);
+  const supported = scales(statement);
+  for (const [code, exponent] of supported) {
+    const digits = exceptions.get(code) ?? fallback;
+    if (digits !== exponent) report(statement, `${code}: ledger uses ${digits}, reconcile uses ${exponent}`);
+  }
+}
+
+function sourceFiles(ws, pkg) {
+  const files = Array.isArray(pkg.data.files) ? pkg.data.files.filter(file => typeof file === "string") : [];
+  return ws.files(pkg.path, file => {
+    if (!scriptFile(file)) return false;
+    const local = file.slice(pkg.path.length + 1);
+    if (/^src\//.test(local)) return true;
+    if (!/\.[cm]?jsx?$/.test(local)) return false;
+    return files.some(pattern => {
+      const path = pattern.replace(/^\.\//, "").replace(/\/$/, "");
+      return matchesGlob(local, path) || local.startsWith(`${path}/`);
+    });
+  });
+}
+
+function checkOrphans(ws, pkg, scripts, rootScripts) {
+  const referenced = new Set();
+  const commands = Object.values(pkg.data.scripts ?? {}).join("\n");
+  function visit(file) {
+    if (referenced.has(file) || !scripts.has(file)) return;
+    referenced.add(file);
+    for (const child of scripts.get(file)) visit(child);
+  }
+  for (const file of scripts.keys()) {
+    const local = file.slice(pkg.path.length + 1);
+    if (commands.includes(local) || rootScripts.includes(file)) visit(file);
+  }
+  for (const file of scripts.keys()) {
+    if (!referenced.has(file)) ws.report(file, 0, "pkg-orphan-scripts", "Package script is not referenced",
+      "Wire this script into package.json scripts or remove it.");
+  }
+}
+
+export function checkScripts(ws, packages, rootScripts = "") {
   const paths = [];
+  const currencies = new Map();
   const checkDurableKits = durableKitCheck(ws);
   const rpc = rpcClassCheck(ws);
   for (const pkg of packages.values()) {
@@ -505,12 +618,15 @@ export function checkScripts(ws, packages) {
         ![...browserEntries].some(path => wildcardMatch(path, name));
     };
 
+    const scripts = new Map();
     for (const dir of ["src", "scripts", "test"]) {
-      for (const file of ws.files(`${pkg.path}/${dir}`, scriptFile)) {
+      for (const file of dir === "src" ? sourceFiles(ws, pkg) : ws.files(`${pkg.path}/${dir}`, scriptFile)) {
         const code = ws.read(file);
         const ast = parseSource(ws, file, code);
         if (!ast) continue;
         const { program, comments } = ast;
+        if (dir === "scripts" && /^packages\/[^/]+\/scripts\/[^/]+\.mjs$/.test(file)) scripts.set(file, []);
+        if (file === "packages/ledger/src/interchange.ts" || file === "packages/reconcile/src/statement.ts") currencies.set(file, program);
         paths.push(file);
         const browser = dir === "src" && pkg.data.private !== true && !browserExceptions.has(pkg.dir) &&
           !isNodeEntry(file);
@@ -533,10 +649,17 @@ export function checkScripts(ws, packages) {
           if (pkg.dir === "host") checkAuthorize(ws, file, program);
         }
         const ancestors = [];
-        for (const node of nodes(program, browser ? ancestors : undefined)) {
+        for (const node of nodes(program, dir === "src" ? ancestors : undefined)) {
           rpc.visit(file, node);
           checkModuleReference(node, reference);
-          if (dir === "src") checkSdkSource(ws, packages, file, node);
+          if (scripts.has(file)) {
+            const target = stringValue(moduleSource(node));
+            if (target) scripts.get(file).push(relativeTarget(ws, file, target));
+          }
+          if (dir === "src") {
+            checkSdkSource(ws, packages, file, node);
+            checkGuards(file, node, ancestors, report);
+          }
           if (browser && node.type === "ImportExpression" && stringValue(node.source) === undefined) {
             report(node.start, "js-browser-dynamic", "Browser source uses a dynamic import that cannot be checked statically",
               "Use literal specifiers, one per supported module.");
@@ -572,7 +695,9 @@ export function checkScripts(ws, packages) {
         if (browser) checkAmbient(ws, file, code, identifiers);
       }
     }
+    checkOrphans(ws, pkg, scripts, rootScripts);
   }
+  checkCurrencies(ws, currencies);
   for (const dir of ["blood", "scripts", "examples"]) {
     for (const file of ws.files(dir, scriptFile)) {
       const ast = parseSource(ws, file, ws.read(file));

@@ -83,11 +83,12 @@ export async function buildWasm({ kit, artifacts, entrypoint, brotli = false }) 
       `Register ${kit}/${filename} in the Wasm manifest before building`);
   }
   const output = outputDirectory(kit);
+  mkdirSync(output, { recursive: true });
+  cpSync(join(root, "blood/NOTICE-runtime"), join(output, "NOTICE-runtime"));
   await withWasmWorkspace(Object.values(artifacts), async ({ blood, compile }) => {
     await blood("pkg", "fetch");
     for (const [filename, id] of Object.entries(artifacts)) {
       const bytes = await compile(id, entrypoint);
-      mkdirSync(output, { recursive: true });
       writeFileSync(join(output, filename), bytes);
       const compressed = brotli ? `; ${brotliSize(bytes)} Brotli q11 lgwin24` : "";
       console.log(`${filename}: ${bytes.length} bytes${compressed}; zero imports; six exports`);

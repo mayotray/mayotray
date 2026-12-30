@@ -72,7 +72,7 @@ priv fn wire_context(cursor: std.json.Cursor) -> Ctx fails { Refusal, std.json.B
     let seed = wire_unsigned(cursor.field("seed")?) catch { _ => fail .InvalidContext }
     let time_zone = cursor.field("timeZone")?.as_str() catch { _ => fail .InvalidContext }
     let tz_version = cursor.field("tzVersion")?.as_str() catch { _ => fail .InvalidContext }
-    if seed > std.i64.MAX.to_u64() || time_zone != "UTC" || tz_version != TZ_VERSION { fail .InvalidContext }
+    if seed > std.i64.MAX.to_u64() || time_zone != "UTC" || !mayotray.abi.portable_tz_version(tz_version) { fail .InvalidContext }
     Ctx { clock_ms, seed, time_zone, tz_version }
 }
 

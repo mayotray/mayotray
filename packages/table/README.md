@@ -122,7 +122,7 @@ The engine checks types, constraints and exact tagged values against the supplie
 | The packaged Blood 0.0.26 release guest has zero imports. Tests execute the bundled Wasm through `@mayotray/host`. | An audit or signature of every Wasm file supplied by a caller; authorization to install, execute, or send data. |
 | The fixtures exercise exact tagged values, sparse null/default behavior, atomic constraint refusals, sorting, and aggregate overflow. | SQL equivalence, numeric rounding policy for your business, or correctness of your source data. Check the outcomes you care about on your own fixtures. |
 | The host adapter and real Brain port exercise revision stamps, cold receipt replay, historical queries, and forward reversals. | A signed audit log, cross-document atomicity, unbounded history, or durable disks when using `MemoryStorage`. Validate your storage and authorization choices. |
-| v1 bounds snapshots to 2 MiB, edit batches to 4,096 entries, and read results to 10,000 rows or groups; a work or frame limit can refuse a smaller input. Context accepts `UTC` with `tzVersion: "2026e"`. | Timezone conversion, unlimited table sizes, or production latency guarantees. |
+| v1 bounds snapshots to 2 MiB, edit batches to 4,096 entries, and read results to 10,000 rows or groups; a work or frame limit can refuse a smaller input. Context accepts `UTC` with `tzVersion` of `2026e` or `2026f`. | Timezone conversion, unlimited table sizes, or production latency guarantees. |
 
 To reproduce the package checks in the mayotray workspace: build the workspace packages with `pnpm build`, then run `pnpm --filter @mayotray/table test`. The Table build injects the linker flag only into an isolated Blood workspace; no Wasm or generated files are checked in.
 

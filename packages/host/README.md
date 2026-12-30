@@ -29,6 +29,15 @@ npm install @mayotray/host
   CSV types. For a ready-to-use codec, use `@mayotray/table/csv` or
   `@mayotray/sheet/csv` with that kit's CSV Wasm.
 
+## Shared context
+
+For a `Ctx` shared across kits, use `timeZone: "UTC"` and `tzVersion` of
+`"2026e"` or `"2026f"` (`isPortableTzVersion` checks the label). Supply
+`clockMs` and `seed` as canonical decimal strings in the signed 64-bit range,
+with a nonnegative seed. Keep the label stable across a document's history.
+It is recorded for replay, not a switch for the embedded time zone data:
+Calendar's iCalendar importer uses 2026f and Sheet's clock uses 2026e.
+
 ## Local SQLite (Node 24)
 
 Neither the root nor `@mayotray/host/client` imports the driver. With the

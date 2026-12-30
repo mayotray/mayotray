@@ -1,4 +1,4 @@
-import type { Ctx, Tx } from "@mayotray/host";
+import type { Ctx, PortableTzVersion, Tx } from "@mayotray/host";
 
 export type { Ctx, Tx } from "@mayotray/host";
 
@@ -6,7 +6,7 @@ export const ENGINE = "mayotray.video/1";
 export const SCHEMA = 1;
 export const TICKS_PER_SECOND = 35_280_000;
 export type WasmSource = WebAssembly.Module | BufferSource;
-export type VideoContext = Ctx & { timeZone: "UTC"; tzVersion: "2026e" };
+export type VideoContext = Ctx & { timeZone: "UTC"; tzVersion: PortableTzVersion };
 
 export type Rate = { num: number; den: number };
 export type Geometry = {

@@ -92,6 +92,7 @@ mkdirSync(output, { recursive: true });
 if (!wasmOnly) mkdirSync(peers, { recursive: true });
 cpSync(join(source, "NOTICE"), join(output, "NOTICE"));
 cpSync(join(source, "zone-data/NOTICE"), join(output, "NOTICE-tzdata"));
+cpSync(join(root, "blood/NOTICE-runtime"), join(output, "NOTICE-runtime"));
 
 function buildTier(tier) {
   const packages = ["mayotray.sheet_wasm", ...(wasmOnly ? [] : ["mayotray.sheet_peer"])];

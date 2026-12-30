@@ -1,3 +1,4 @@
+import { isPortableTzVersion } from "@mayotray/host";
 import type { Snapshot } from "./types.js";
 
 const engineId = "mayotray.table/1";
@@ -26,5 +27,5 @@ export function metadata(value: unknown): value is Omit<Snapshot, "tables"> {
     /^(0|-?[1-9][0-9]{0,18})$/.test(value.ctx.clockMs) &&
     BigInt.asIntN(64, BigInt(value.ctx.clockMs)) === BigInt(value.ctx.clockMs) &&
     tx(value.ctx.seed) && BigInt(value.ctx.seed) < (1n << 63n) &&
-    value.ctx.timeZone === "UTC" && value.ctx.tzVersion === "2026e";
+    value.ctx.timeZone === "UTC" && isPortableTzVersion(value.ctx.tzVersion);
 }

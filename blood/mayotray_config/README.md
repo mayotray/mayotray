@@ -12,7 +12,7 @@ values, traces or Link cursors are persisted. `validate` requires canonical
 order. `audit` and `trace` can also diagnose structurally valid drafts.
 
 `dispatch` handles ABI v1 requests. Mutations and preview take a UTC context
-with tzVersion `2026e`, canonical i64 clockMs and nonnegative i64 seed strings.
+with tzVersion `2026e` or `2026f`, canonical i64 clockMs and nonnegative i64 seed strings.
 The frame cap is 8 MiB and 500,000 nodes, depth 16. A snapshot has at most
 16 layers, 128 vocabularies, 512 keys and 2,048 assignments. Each vocabulary
 or allowed set has at most 256 entries (2,048 members and 4,096 allowed
