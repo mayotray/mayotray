@@ -410,21 +410,11 @@ not match. Do not treat missing evidence as successful verification.
 There is no `mayotray.host` Blood package. `mayotray.abi` provides the canonical
 guest framing; `mayotray.brain` supplies pure history and revision kernels.
 `createWasmBrainPort` needs a Brain-capable guest, such as a compiled
-`@mayotray/brain/wasm/mayotray_brain.wasm`. The host patch does not change
-the Blood packages. From your Blood 0.0.26 project, use the released sources:
+`@mayotray/brain/wasm/mayotray_brain.wasm`. From your Blood 0.0.26 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_abi --name mayotray.abi github:mayotray/mayotray@v0.2.0
-blood pkg add --path blood/mayotray_brain --name mayotray.brain github:mayotray/mayotray@v0.2.0
-blood pkg fetch && blood check
-```
-
-The npm host patch is not a Git tag. Use the released commands above unless
-you have verified a matching source tag for the host version:
-
-```sh
-blood pkg add --path blood/mayotray_abi --name mayotray.abi github:mayotray/mayotray@v0.2.1
-blood pkg add --path blood/mayotray_brain --name mayotray.brain github:mayotray/mayotray@v0.2.1
+blood pkg add --path blood/mayotray_abi --name mayotray.abi github:mayotray/mayotray@v0.3.0
+blood pkg add --path blood/mayotray_brain --name mayotray.brain github:mayotray/mayotray@v0.3.0
 blood pkg fetch && blood check
 ```
 

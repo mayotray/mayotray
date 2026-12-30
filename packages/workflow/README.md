@@ -165,7 +165,7 @@ breach makes it unclean even if omitted from the page.
 From your Blood 0.0.26 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_workflow --name mayotray.workflow github:mayotray/mayotray@v0.2.0
+blood pkg add --path blood/mayotray_workflow --name mayotray.workflow github:mayotray/mayotray@v0.3.0
 blood pkg fetch && blood check
 ```
 

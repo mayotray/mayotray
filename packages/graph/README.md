@@ -208,7 +208,7 @@ or the typed refusal when no candidate exists.
 From your Blood 0.0.26 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_graph --name mayotray.graph github:mayotray/mayotray@v0.2.0
+blood pkg add --path blood/mayotray_graph --name mayotray.graph github:mayotray/mayotray@v0.3.0
 blood pkg fetch && blood check
 ```
 

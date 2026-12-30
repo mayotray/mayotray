@@ -11,7 +11,7 @@ export function createDurableDiagram({ wasm, store }: { wasm: WasmSource; store:
   const kit = createDiagram({ wasm });
   const host = createDurableHost({
     ...store,
-    build: store.build ?? "@mayotray/diagram@0.2.0",
+    build: store.build ?? "@mayotray/diagram@0.3.0",
     engine: engineId,
     tier: "core",
     kit,

@@ -17,7 +17,7 @@ export function createDurableTimesheets({ wasm, store }: DurableTimesheetsOption
     },
   };
   const host = createDurableHost({
-    ...store, build: store.build ?? "@mayotray/timesheets@0.2.0", engine: ENGINE, tier: "core", kit,
+    ...store, build: store.build ?? "@mayotray/timesheets@0.3.0", engine: ENGINE, tier: "core", kit,
   });
   const readAt = async (at: Tx | undefined) => (await host.read(at === undefined ? {} : { at })).state;
   return {
