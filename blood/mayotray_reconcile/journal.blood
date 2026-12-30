@@ -53,7 +53,9 @@ priv fn register(mut book: Book, item: Item) fails { Refusal, Bound } {
     if locked(book, item) { fail .PeriodClosed }
     if item.metadata is .Some(meta) {
         bound("metadata", meta.len(), 16)?
-        for key in meta.keys_view() {
+        let keys = meta.keys()
+        keys.sort()
+        for key in keys {
             if !valid_id(key) { fail .InvalidItem }
             if meta.get_view(key) is .Some(value) { bound("metadataValueBytes", value.len(), 512)? }
         }

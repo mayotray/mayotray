@@ -48,7 +48,7 @@ priv fn affected(link: LinkSpec, elements: Vec<ElementRef>, gap: bool) -> bool {
 pub fn plan_propagation(
     registry: LinkRegistry, source_doc: str, source_rev: Revision, changes: Vec<ChangedElement>, gap: bool
 ) -> PropagationPlan fails { LinkRefusal } {
-    validate_shape(registry)?
+    let _ = validate_shape(registry)?
     validate_revision(source_doc, source_rev)?
     let elements = change_elements(changes)?
     let selected = std.Vec.filled(registry.links.len(), false)
@@ -96,12 +96,13 @@ priv fn with_cursor(registry: LinkRegistry, move cursor: LinkCursor) -> LinkRegi
 pub fn ack_observed(
     registry: LinkRegistry, link_id: str, source_rev: Revision, changes: Vec<ChangedElement>, gap: bool
 ) -> LinkRegistry fails { LinkRefusal } {
-    validate_registry(registry)?
+    let pins = validated_pins(registry)?
     let link = registry.links[known_link(registry, link_id)?]
     if !link.enabled || !valid_revision(source_rev) || affected(link, change_elements(changes)?, gap) {
         fail .InvalidRequest
     }
     let cursor = cursor_for(registry, link_id)
+    remember_pin(mut pins, link.source.doc, source_rev)?
     observe(mut cursor, source_rev)?
     with_cursor(registry, move cursor)?
 }
@@ -135,14 +136,15 @@ pub fn record_delivery(
 }
 
 priv fn record_one(registry: LinkRegistry, entry: DeliveryRecord) -> LinkRegistry fails { LinkRefusal } {
-    validate_registry(registry)?
+    let pins = validated_pins(registry)?
     let link = registry.links[known_link(registry, entry.link_id)?]
     let cursor = cursor_for(registry, entry.link_id)
-    apply_record(mut cursor, link, entry)?
+    apply_record(mut cursor, link, entry, mut pins)?
     with_cursor(registry, move cursor)?
 }
 
-priv fn apply_record(mut cursor: LinkCursor, link: LinkSpec, entry: DeliveryRecord) fails { LinkRefusal } {
+priv fn apply_record(mut cursor: LinkCursor, link: LinkSpec, entry: DeliveryRecord, mut pins: Map<str, Revision>)
+    fails { LinkRefusal } {
     let link_id = entry.link_id
     let source_rev = entry.source_rev
     let outcome = entry.outcome
@@ -150,6 +152,7 @@ priv fn apply_record(mut cursor: LinkCursor, link: LinkSpec, entry: DeliveryReco
     let request_id = entry.request_id
     let mapping_version = entry.mapping_version
     if !valid_revision(source_rev) { fail .InvalidRequest }
+    remember_pin(mut pins, link.source.doc, source_rev)?
     if outcome is .Unchanged { target_tx } {
         if !link.enabled || request_id.is_some() || mapping_version.is_some() { fail .InvalidRequest }
         let .Some(target) = target_rev else { fail .InvalidRequest }
@@ -168,6 +171,7 @@ priv fn apply_record(mut cursor: LinkCursor, link: LinkSpec, entry: DeliveryReco
             request_id: request_id.clone(), mapping_version: mapping_version.clone()
         }
         if !valid_applied(record) { fail .InvalidRequest }
+        if target_rev is .Some(target) { remember_pin(mut pins, link.target.doc, target)? }
         applied = .Some(record)
     } else if outcome is .Deferred { reason } | .DeadLetter { reason } {
         if !valid_reason(reason) || target_rev.is_some() || request_id.is_some() || mapping_version.is_some() {
@@ -225,20 +229,12 @@ priv fn remember_pin(mut pins: Map<str, Revision>, doc: str, revision: Revision)
 
 pub fn record_deliveries(registry: LinkRegistry, deliveries: Vec<DeliveryRecord>) -> LinkRegistry fails { LinkRefusal } {
     if deliveries.len() > LINK_LIMIT { fail .LimitExceeded }
-    validate_registry(registry)?
+    let pins = validated_pins(registry)?
     let slots: Vec<LinkCursor> = Vec.with_capacity(registry.links.len())
-    let pins: Map<str, Revision> = Map.new()
     let at: u64 = 0
     for link in registry.links {
         if at < registry.cursors.len() && registry.cursors[at].link_id == link.id {
-            let cursor = registry.cursors[at]
-            if cursor.last_applied is .Some(last) {
-                remember_pin(mut pins, link.source.doc, last.source_rev)?
-                if last.target_rev is .Some(target) { remember_pin(mut pins, link.target.doc, target)? }
-            }
-            if cursor.observed_through is .Some(rev) { remember_pin(mut pins, link.source.doc, rev)? }
-            if cursor.retry is .Some(retry) { remember_pin(mut pins, link.source.doc, retry.source_rev)? }
-            slots.push(cursor.clone())
+            slots.push(registry.cursors[at].clone())
             at += 1
         } else {
             slots.push(LinkCursor { last_applied: .None, link_id: link.id.clone(), retry: .None })
@@ -248,13 +244,11 @@ pub fn record_deliveries(registry: LinkRegistry, deliveries: Vec<DeliveryRecord>
     for entry in deliveries {
         let i = known_link(registry, entry.link_id)?
         let link = registry.links[i]
+        apply_record(mut slots[i], link, entry, mut pins)?
         if through.lookup(link.source.doc) is .Some(tx) && entry.source_rev.tx < tx {
             fail .RegressiveDelivery { link_id: entry.link_id.clone() }
         }
-        apply_record(mut slots[i], link, entry)?
         through.insert(link.source.doc.clone(), entry.source_rev.tx)
-        remember_pin(mut pins, link.source.doc, entry.source_rev)?
-        if entry.target_rev is .Some(target) { remember_pin(mut pins, link.target.doc, target)? }
     }
     let cursors: Vec<LinkCursor> = []
     for cursor in move slots {

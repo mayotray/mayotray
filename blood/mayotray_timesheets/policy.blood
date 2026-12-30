@@ -100,7 +100,9 @@ priv fn check_entry(e: Entry, policy: LaborPolicy) -> Span fails { Refusal, Boun
         e.shift_id is .Some(id) && !valid_id(id) { fail .InvalidEntry }
     if e.metadata is .Some(meta) {
         bound("metadata", meta.len(), 16)?
-        for key in meta.keys_view() {
+        let keys = meta.keys()
+        keys.sort()
+        for key in keys {
             if !valid_id(key) { fail .InvalidEntry }
             if meta.get_view(key) is .Some(value) { bound("metadataValueBytes", value.len(), 512)? }
         }

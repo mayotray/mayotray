@@ -33,7 +33,7 @@ priv fn active_at(calendar: SlaCalendar, prefix: Vec<i64>, at: i64) -> i64 {
 priv fn count(mut meter: Meter, start: i64, end: i64) {
     if end <= start { return }
     if start < meter.stop { meter.elapsed += std.num.min(end, meter.stop) - start }
-    if meter.reached.is_none() {
+    if meter.remaining > 0 && meter.reached.is_none() {
         if end - start >= meter.remaining { meter.reached = .Some(start + meter.remaining) }
         else { meter.remaining -= end - start }
     }
@@ -41,9 +41,16 @@ priv fn count(mut meter: Meter, start: i64, end: i64) {
 
 priv fn walk(row: Entry, calendar: SlaCalendar, prefix: Vec<i64>, stop: i64, target: i64, stopped: bool) -> Meter {
     let meter = Meter { stop: active_at(calendar, prefix, stop), remaining: target }
-    let start = active_at(calendar, prefix, row.sla_started_at_ms ?? row.opened_at_ms)
+    let origin = row.sla_started_at_ms ?? row.opened_at_ms
+    if row.sla_carry is .Some(carry) {
+        origin = carry.through_ms
+        meter.elapsed = carry.resolution.elapsed_active_ms
+        meter.remaining -= meter.elapsed
+    }
+    let start = active_at(calendar, prefix, origin)
     let horizon = prefix[calendar.intervals.len()]
     for pause in row.pauses {
+        if pause.end_ms is .Some(end) && end <= origin { continue }
         if pause.start_ms > stop || stopped && pause.start_ms == stop { break }
         let hold = active_at(calendar, prefix, pause.start_ms)
         count(mut meter, start, hold)
@@ -75,6 +82,8 @@ priv fn clock(row: Entry, calendar: SlaCalendar, prefix: Vec<i64>, stop: i64, ta
     if m.reached is .Some(t) {
         let i = std.slice.partition_point<i64>(prefix) { total => total < t }
         due = .Some(calendar.intervals[i - 1].end_ms - (prefix[i] - t))
+    } else if row.sla_carry is .Some(carry) && carry.resolution.elapsed_active_ms >= target {
+        due = if carry.resolution.remaining_active_ms == 0 { carry.resolution.due_at_ms } else { .Some(row.opened_at_ms) }
     }
     let escalation_bps: Option<i64> = .None
     for tier in tiers {
@@ -120,8 +129,9 @@ priv fn clocks(state: Snapshot, book: Book, row: Entry, id: str, at: i64) -> Sla
     let prefix = book.calendar_ms[c]
     let end = row.closed_at_ms ?? at
     Sla {
-        first_response: clock(row, cal, prefix, row.first_response_at_ms ?? end, policy.first_response_target_ms,
-            policy.escalation_thresholds_bps, row.first_response_at_ms.is_some()),
+        first_response: if row.sla_carry is .Some(carry) { restore_clock(carry.first_response) }
+            else { clock(row, cal, prefix, row.first_response_at_ms ?? end, policy.first_response_target_ms,
+                policy.escalation_thresholds_bps, row.first_response_at_ms.is_some()) },
         item_id: row.item.id.clone(),
         resolution: clock(row, cal, prefix, end, policy.resolution_target_ms, policy.escalation_thresholds_bps, row.closed_at_ms.is_some())
     }

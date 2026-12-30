@@ -131,14 +131,31 @@ priv fn frame_kind(key: str, _depth: u64, kind: std.json.Kind) -> Option<mayotra
     .None
 }
 
-priv fn diagnose(mut parser: std.json.Pull, mut nodes: u64, depth: u64) fails { Bound, std.json.Bad } {
+priv fn diagnose(mut parser: std.json.Pull, mut nodes: u64, depth: u64, key: str = "") fails { Bound, std.json.Bad } {
     bound("frameDepth", depth, 12)?
     nodes += 1
     bound("frameNodes", nodes, mayotray.abi.MAX_NODES)?
     match parser.peek_kind()? {
         .Object => {
             parser.enter_object()?
-            while parser.next_field_key()?.is_some() { diagnose(mut parser, mut nodes, depth + 1)? }
+            if key == "metadata" {
+                let sizes: Vec<(str, u64)> = []
+                while parser.next_field_key()? is .Some(raw) {
+                    bound("metadata", sizes.len() + 1, 16)?
+                    bound("frameDepth", depth + 1, 12)?
+                    nodes += 1
+                    bound("frameNodes", nodes, mayotray.abi.MAX_NODES)?
+                    let name = std.json.key_str(raw)?
+                    sizes.push((move name, parser.read_str()?.len()))
+                }
+                sizes.sort()
+                for (_, size) in sizes { bound("stringBytes", size, 8192)? }
+                return
+            }
+            while parser.next_field_key()? is .Some(raw) {
+                let name = std.json.key_str(raw)?
+                diagnose(mut parser, mut nodes, depth + 1, name)?
+            }
         }
         .Array => {
             parser.enter_array()?

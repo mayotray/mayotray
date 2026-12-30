@@ -42,6 +42,7 @@ export type Entry = {
   firstResponseAtMs?: number;
   closedAtMs?: number;
   closedSla?: { firstResponse: ClosedClock; resolution: ClosedClock };
+  slaCarry?: { firstResponse: ClosedClock; resolution: ClosedClock; throughMs: number };
   reassignedAtMs?: number;
   slaStartedAtMs?: number;
 };

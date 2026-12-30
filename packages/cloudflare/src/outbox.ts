@@ -111,7 +111,7 @@ export class SqliteLinkOutbox {
     }
     transaction(this.storage, () => {
       const [pending] = this.storage.sql.exec(`SELECT 1 FROM mayotray_link_outbox
-        WHERE doc = ? AND source_tx = ? AND receipt IS NULL AND json_extract(envelope, '$.linkId') = ? LIMIT 1`,
+        WHERE doc = ? AND source_tx <= ? AND receipt IS NULL AND json_extract(envelope, '$.linkId') = ? LIMIT 1`,
       doc, sourceRev.tx.padStart(20, "0"), linkId);
       if (pending) throw new HostError("InvalidRequest", { linkId });
       const state = this.registry(doc);
@@ -184,8 +184,8 @@ export class SqliteLinkOutbox {
   acknowledge(doc: Doc, receipt: ReceiptEvidence): "acknowledged" | "duplicate" {
     const { sql } = this.storage;
     return transaction(this.storage, () => {
-      const [row] = sql.exec<{ envelope: string; receipt: string | null }>(
-        "SELECT envelope, receipt FROM mayotray_link_outbox WHERE doc = ? AND request_id = ?", doc, receipt.requestId,
+      const [row] = sql.exec<OutboxRow & { source_tx: string; receipt: string | null }>(
+        "SELECT id, source_tx, envelope, receipt FROM mayotray_link_outbox WHERE doc = ? AND request_id = ?", doc, receipt.requestId,
       );
       if (!row) throw new HostError("UnknownDelivery", { requestId: receipt.requestId });
       const delivery = parseCanonical(row.envelope) as Envelope;
@@ -198,6 +198,10 @@ export class SqliteLinkOutbox {
         }
         return "duplicate";
       }
+      const [earlier] = sql.exec(`SELECT 1 FROM mayotray_link_outbox
+        WHERE doc = ? AND (source_tx, id) < (?, ?) AND receipt IS NULL AND json_extract(envelope, '$.linkId') = ? LIMIT 1`,
+      doc, row.source_tx, row.id, delivery.linkId);
+      if (earlier) throw new HostError("OutOfOrderDelivery", { linkId: delivery.linkId, requestId: receipt.requestId });
       this.#saveRegistry(doc, this.link.recordDelivery({
         state: this.registry(doc), linkId: delivery.linkId, sourceRev: delivery.sourceRev,
         outcome: { kind: "applied", targetTx: receipt.tx, targetRev },

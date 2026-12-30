@@ -76,6 +76,20 @@ priv fn diagnose(mut p: std.json.Pull, mut nodes: u64, depth: u64, key: str) fai
     match p.peek_kind()? {
         .Object => {
             p.enter_object()?
+            if key == "metadata" {
+                let sizes: Vec<(str, u64)> = []
+                while p.next_field_key()? is .Some(raw) {
+                    bound("metadata", sizes.len() + 1, 16)?
+                    bound("frameDepth", depth + 1, mayotray.abi.MAX_DEPTH)?
+                    nodes += 1
+                    bound("frameNodes", nodes, mayotray.abi.MAX_NODES)?
+                    let name = std.json.key_str(raw)?
+                    sizes.push((move name, p.read_str()?.len()))
+                }
+                sizes.sort()
+                for (_, size) in sizes { bound("stringBytes", size, 512)? }
+                return
+            }
             while p.next_field_key()? is .Some(raw) {
                 let name = std.json.key_str(raw)?
                 diagnose(mut p, mut nodes, depth + 1, name)?

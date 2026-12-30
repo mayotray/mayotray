@@ -10,7 +10,7 @@ priv struct Pass {
     anchor: Side
     same_party: bool
     mixed: bool
-    window: i64
+    window: Option<i64>
     tolerance: i64
     group_size: u64
     pool: u64
@@ -33,7 +33,7 @@ priv fn configure(rule: Rule) -> Pass fails { Refusal, Bound } {
         exact_ref, anchor: if rule.kind == "n_to_1" { .Right } else { .Left },
         same_party: rule.match_counterparty ?? false,
         mixed: rule.allow_mixed_sign ?? false,
-        window: (rule.max_date_window_ms ?? exact(std.i64.MAX)).value,
+        window: if rule.max_date_window_ms is .Some(n) { .Some(n.value) } else { .None },
         tolerance: (rule.max_variance_minor ?? exact(0)).value,
         group_size: if subset { rule.max_group_size ?? 8 } else { 1 },
         pool: rule.max_candidates ?? 24, steps: rule.max_steps ?? MAX_STEPS
@@ -41,7 +41,7 @@ priv fn configure(rule: Rule) -> Pass fails { Refusal, Bound } {
     bound("maxGroupSize", pass.group_size, 8)?
     bound("maxCandidates", pass.pool, 24)?
     bound("maxSteps", pass.steps, MAX_STEPS)?
-    if pass.tolerance < 0 || pass.window < 0 || subset &&
+    if pass.tolerance < 0 || (pass.window ?? 0) < 0 || subset &&
         (pass.group_size < 2 || pass.pool < 2 || pass.steps == 0) { fail .InvalidRule }
     pass
 }
@@ -50,7 +50,7 @@ priv struct Choice {
     members: Vec<u64>
     delta: i64
     penalty: i64
-    distance: i64
+    distance: u64
     ordinal: u64
 }
 
@@ -62,7 +62,7 @@ priv struct Search {
 }
 
 priv fn consider(mut search: Search, pass: Pass, members: Vec<u64>, target: i64, sum: i64,
-    distance: i64) fails { Bound } {
+    distance: u64) fails { Bound } {
     let delta = if pass.anchor == .Left { sum.checked_sub(target) ?? return } else { target.checked_sub(sum) ?? return }
     if delta == std.i64.MIN { return }
     let penalty = if delta < 0 { -delta } else { delta }
@@ -75,7 +75,7 @@ priv fn consider(mut search: Search, pass: Pass, members: Vec<u64>, target: i64,
 @derive(Copy)
 priv struct Candidate {
     index: u64
-    distance: i64
+    distance: u64
     min_prefix: i64 = std.i64.MIN
     max_prefix: i64 = std.i64.MAX
 }
@@ -94,7 +94,7 @@ priv fn suffix_bounds(mut pool: Vec<Candidate>, book: Book, target: i64, toleran
 }
 
 priv fn subsets(mut search: Search, pass: Pass, book: Book, pool: Vec<Candidate>,
-    mut members: Vec<u64>, start: u64, sum: i64, distance: i64) fails { Refusal, Bound } {
+    mut members: Vec<u64>, start: u64, sum: i64, distance: u64) fails { Refusal, Bound } {
     let target = book.open[members[0]]
     for i in start..pool.len() {
         let candidate = pool[i]
@@ -182,14 +182,22 @@ priv fn count_pair(mut search: Search) fails { Bound } {
     bound("pairs", search.pairs, MAX_PAIRS)?
 }
 
+priv fn date_distance(x: i64, y: i64) -> u64 {
+    let earlier = std.num.min(x, y)
+    let later = std.num.max(x, y)
+    if earlier < 0 && later >= 0 { return earlier.unsigned_abs() + later.to_u64() }
+    (later - earlier).to_u64()
+}
+
 priv fn tolerance_pairs(mut search: Search, pass: Pass, state: Snapshot, book: Book,
     a: u64, bucket: Bucket) fails { Bound } {
     let amount = book.open[a]
     let date = state.items[a].item.date_ms.value
     let low = amount.saturating_sub(pass.tolerance)
     let high = amount.saturating_add(pass.tolerance)
-    let from = date.saturating_sub(pass.window)
-    let through = date.saturating_add(pass.window)
+    let window = pass.window ?? std.i64.MAX
+    let from = date.saturating_sub(window)
+    let through = date.saturating_add(window)
     let first = std.slice.partition_point<u64>(bucket.members) { i => book.open[i] < low }
     let end = std.slice.partition_point<u64>(bucket.members) { i => book.open[i] <= high }
     let start = std.slice.partition_point<u64>(bucket.by_date) { i => state.items[i].item.date_ms.value < from }
@@ -198,7 +206,7 @@ priv fn tolerance_pairs(mut search: Search, pass: Pass, state: Snapshot, book: B
         let b = if end - first <= stop - start { bucket.members[first + k] } else { bucket.by_date[start + k] }
         let other = state.items[b].item.date_ms.value
         if book.open[b] < low || book.open[b] > high || other < from || other > through { continue }
-        let gap = std.num.max(date, other).checked_sub(std.num.min(date, other)) ?? continue
+        let gap = date_distance(date, other)
         count_pair(mut search)?
         consider(mut search, pass, [a, b], amount, book.open[b], gap)?
     }
@@ -228,8 +236,8 @@ priv fn enumerate(mut search: Search, pass: Pass, state: Snapshot, book: Book, d
                 target < 0 && amount < target.saturating_sub(pass.tolerance)) { continue }
             let x = state.items[a].item.date_ms.value
             let y = state.items[b].item.date_ms.value
-            let distance = std.num.max(x, y).checked_sub(std.num.min(x, y)) ?? continue
-            if distance > pass.window { continue }
+            let distance = date_distance(x, y)
+            if pass.window is .Some(limit) && distance > limit.to_u64() { continue }
             bound("maxCandidates", pool.len() + 1, pass.pool)?
             pool.push(Candidate { index: b, distance })
         }

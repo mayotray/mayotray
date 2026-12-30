@@ -196,6 +196,7 @@ priv fn stage(mut state: Snapshot, mut book: Book, edit: Edit) fails { QueueErro
                 let n = policy_index(state, id)
                 if n == state.policies.len() || state.policies[n].id != id { fail .InvalidItem }
                 state.items[i].closed_sla = .Some(freeze(state, book, state.items[i], id))
+                state.items[i].sla_carry = .None
             }
         }
         .Cancel { item_id, at_ms } => {
@@ -210,6 +211,9 @@ priv fn stage(mut state: Snapshot, mut book: Book, edit: Edit) fails { QueueErro
             if !reset_sla && row.item.sla_policy_id.is_some() {
                 next.sla_started_at_ms = .Some(row.sla_started_at_ms ?? row.opened_at_ms)
                 next.first_response_at_ms = row.first_response_at_ms
+                next.sla_carry = if row.closed_sla is .Some(pair) {
+                    .Some(SlaCarry { first_response: pair.first_response, resolution: pair.resolution, through_ms: end })
+                } else { row.sla_carry.clone() }
                 next.pauses = row.pauses.clone()
                 if at_ms > end {
                     bound("pauses", next.pauses.len() + 1, 64)?

@@ -36,6 +36,18 @@ priv struct Placement {
     skipped_setup: bool = false
 }
 
+priv fn shorten_prefix(mut segments: Vec<Interval>, minimum: i64, amount: i64) {
+    let left = amount
+    let i = segments.len()
+    while left > 0 && i > 0 {
+        i -= 1
+        let spare = segments[i].end_ms - segments[i].start_ms - minimum
+        let take = std.num.min(left, spare)
+        segments[i].end_ms -= take
+        left -= take
+    }
+}
+
 priv fn placement(bands: Vec<Band>, job: Job, resource: Resource, release: i64, allow_short_tail: bool = false)
     -> Placement {
     let split = job.split_allowed ?? false
@@ -72,7 +84,12 @@ priv fn placement(bands: Vec<Band>, job: Job, resource: Resource, release: i64, 
         let duration = std.num.min(remaining, end - start)
         if !allow_short_tail && remaining >= minimum && duration < remaining && remaining - duration < minimum {
             duration = remaining - minimum
-            if duration < minimum { continue }
+            if duration < minimum {
+                if job.duration_ms / minimum < segments.len().to_i64() + 2 { continue }
+                shorten_prefix(mut segments, minimum, minimum - duration)
+                remaining += minimum - duration
+                duration = minimum
+            }
         }
         let finish = start + duration
         segments.push(Interval { start_ms: start, end_ms: finish })
