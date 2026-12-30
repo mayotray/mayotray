@@ -172,11 +172,10 @@ All numeric fields are safe integers; `tx` and ledger amounts are decimal
 strings. `TimesheetsError` extends `HostError`; limit details identify
 `reason`, `observed` and `limit`.
 
-Blood installation form (use a revision containing this experimental package;
-the package version does not imply an existing release tag contains it):
+From your Blood 0.0.26 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_timesheets --name mayotray.timesheets github:mayotray/mayotray@v0.2.0
+blood pkg add --path blood/mayotray_timesheets --name mayotray.timesheets github:mayotray/mayotray@v0.3.0
 ```
 
 ## Trust Boundary

@@ -31,7 +31,7 @@ function openWorkbook(wasm: WasmSource, {
   actor = "local",
   authorize = () => true,
   sampleContext = sample,
-  build = "@mayotray/sheet@0.2.0",
+  build = "@mayotray/sheet@0.3.0",
   brain: suppliedBrain,
   ...options
 }: WorkbookHostOptions) {

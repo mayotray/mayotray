@@ -9,7 +9,7 @@ export type DurableReconcileOptions = { wasm: WasmSource; store: DurableKitOptio
 
 export function createDurableReconcile({ wasm, store }: DurableReconcileOptions) {
   const client = createReconcile({ wasm });
-  const { build = "@mayotray/reconcile@0.2.0", ...config } = store;
+  const { build = "@mayotray/reconcile@0.3.0", ...config } = store;
   const kit: HostOptions["kit"] = {
     init({ ctx, names }) {
       if (names.length) throw new HostError("InvalidRequest");

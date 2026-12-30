@@ -196,11 +196,10 @@ an uncovered window, the first failing `asOfMs` boundary.
 Wasm quote with three tax rules, including input/output buffers but excluding
 JavaScript serialization.
 
-Blood 0.0.26, source workspace `blood/mayotray_rates`. Installation syntax
-for a distribution containing this package (not in the original tag):
+From your Blood 0.0.26 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_rates --name mayotray.rates github:mayotray/mayotray@v0.2.0
+blood pkg add --path blood/mayotray_rates --name mayotray.rates github:mayotray/mayotray@v0.3.0
 ```
 
 ## Trust Boundary

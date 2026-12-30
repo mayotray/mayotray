@@ -207,11 +207,10 @@ Arithmetic overflow is a refusal, never saturation; a single minimum-i64
 credit cannot be exported as a positive i64 ledger line. ABI v1 additionally
 limits frames to 8 MiB and 500,000 nodes.
 
-Blood installation form for a release containing this package (use a checkout
-for this unreleased addition; the existing v0.2.0 tag predates it):
+From your Blood 0.0.26 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_allocations --name mayotray.allocations github:mayotray/mayotray@v0.2.0
+blood pkg add --path blood/mayotray_allocations --name mayotray.allocations github:mayotray/mayotray@v0.3.0
 ```
 
 `pnpm --filter @mayotray/allocations bench` measures warm `getSchedule`

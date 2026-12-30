@@ -45,13 +45,13 @@ const order = kit.positions({ state: corrected.state, agreementId });
 
 The credit removes the dispute and reduces the gross claim to 1,200. `claim.unheldMinor` stays `"1200"`; `order.lines[0].backlog` stays `"40"`. Omitting `extinguishHolds` would reduce the unheld slice to 1,100 and leave the 100 dispute intact.
 
-For browser and Worker roots, pass preloaded bytes or a compiled module instead of importing `/node`. The bytes are exported at `@mayotray/commitments/wasm/commitments.wasm`. The package version is 0.2.0; use a workspace build until a release contains this package. The corresponding Blood install form for a tag containing the primitive is:
+For browser and Worker roots, pass preloaded bytes or a compiled module instead of importing `/node`. The bytes are exported at `@mayotray/commitments/wasm/commitments.wasm`.
+
+From your Blood 0.0.26 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_commitments --name mayotray.commitments github:mayotray/mayotray@v0.2.0
+blood pkg add --path blood/mayotray_commitments --name mayotray.commitments github:mayotray/mayotray@v0.3.0
 ```
-
-The original 0.2.0 tag predates this primitive. Use the checked-out `blood/mayotray_commitments` workspace member or substitute a commit containing it.
 
 ## Seven journal operations
 

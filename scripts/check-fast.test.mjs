@@ -23,7 +23,7 @@ npm install @mayotray/calc @mayotray/cli
 \`\`\`
 
 \`\`\`sh
-blood pkg add --path ${core} --name mayotray.calc github:mayotray/mayotray@v0.2.0
+blood pkg add --path ${core} --name mayotray.calc github:mayotray/mayotray@v0.3.0
 \`\`\`
 
 ## Trust Boundary
@@ -57,10 +57,10 @@ function fixture() {
     write(`${path}/LICENSE`, mit);
     write(`${path}/README.md`, readme);
   }
-  write(manifest, { ...publicMetadata, name: "@mayotray/calc", version: "0.2.0", kind: "primitive", license: "MIT",
+  write(manifest, { ...publicMetadata, name: "@mayotray/calc", version: "0.3.0", kind: "primitive", license: "MIT",
     exports: { ".": exportsAt("index"), "./node": exportsAt("node"), "./testing": exportsAt("probe"),
       "./data/*.json": "./data/*.json", "./tools.json": "./tools.json", "./package.json": "./package.json" } });
-  write(`${cli}/package.json`, { ...publicMetadata, name: "@mayotray/cli", license: "MIT", kind: "cli",
+  write(`${cli}/package.json`, { ...publicMetadata, name: "@mayotray/cli", version: "0.3.0", license: "MIT", kind: "cli",
     exports: { "./package.json": "./package.json" }, dependencies: { "@mayotray/calc": "workspace:^" } });
   write(`${cli}/src/registry.ts`, "const adapter = () => 1;\nexport const engines = { calc: adapter() };\n");
   write(descriptor, tools());
@@ -253,11 +253,23 @@ execFileSync("blood", ["build", "mayotray.calc_wasm", "--target", "wasm32-unknow
     expect(f.check().map(formatDiagnostic)).toEqual([]);
   });
 
+  it("requires one version across public packages, including host and CLI", () => {
+    const f = fixture();
+    const host = "packages/host/package.json";
+    f.write(host, { ...publicMetadata, name: "@mayotray/host", version: "0.3.1", license: "MIT" });
+    expect(hasRule(f, "pkg-version-uniform", host).fix).toContain("0.3.0");
+    f.update(host, data => { data.private = true; });
+    f.write("examples/demo/package.json", { name: "demo", version: "1.0.0", license: "MIT" });
+    expect(f.check().some(hit => hit.rule === "pkg-version-uniform")).toBe(false);
+    f.update(`${cli}/package.json`, data => { delete data.version; });
+    hasRule(f, "pkg-version-uniform", `${cli}/package.json`);
+  });
+
   it("catches a stale build label when the version is bumped", () => {
     const f = fixture();
-    f.write(source, 'export const build = `@mayotray/calc@0.2.1`;\n');
-    expect(hasRule(f, "sdk-build-version", source, 1).fix).toBe("Use @mayotray/calc@0.2.0.");
-    f.update(manifest, data => { data.version = "0.2.1"; });
+    f.write(source, 'export const build = `@mayotray/calc@0.3.1`;\n');
+    expect(hasRule(f, "sdk-build-version", source, 1).fix).toBe("Use @mayotray/calc@0.3.0.");
+    f.update(manifest, data => { data.version = "0.3.1"; });
     expect(f.check().some(hit => hit.rule === "sdk-build-version")).toBe(false);
   });
 

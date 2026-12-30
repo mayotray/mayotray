@@ -177,11 +177,10 @@ with unsafe HTML or support for unrelated extensions such as footnotes.
 
 ## Blood
 
-Blood is pinned to `0.0.26`. The versioned install form is shown for release
-tooling; until this primitive ships in a tag, build from the workspace instead.
+From your Blood 0.0.26 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_markdown --name mayotray.markdown github:mayotray/mayotray@v0.2.0
+blood pkg add --path blood/mayotray_markdown --name mayotray.markdown github:mayotray/mayotray@v0.3.0
 ```
 
 ## Trust Boundary
