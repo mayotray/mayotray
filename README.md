@@ -228,3 +228,31 @@ pnpm build && pnpm typecheck && pnpm test
 `pnpm test` includes the [contract-conformance suite](packages/conformance) and [property-based stress tests](packages/stress-tear). After building, run `pnpm examples:verify-parity` with Node and Bun to compare scenario outputs byte for byte.
 
 See [Wasm artifact identity and provenance](docs/WASM_PROVENANCE.md). Run `pnpm wasm:manifest` to record identities and ABI metadata for built Wasm artifacts. Run `pnpm wasm:verify-repro` to rebuild the selected artifacts in separate directories and compare their bytes.
+
+## Continuous Integration
+
+CI workflows run on [Blacksmith](https://www.blacksmith.sh/).
+
+<a href="https://www.blacksmith.sh/">
+  <img src=".github/assets/blacksmith-ci.png" alt="CI powered by Blacksmith" width="210" />
+</a>
+
+## Intentionality Software
+
+<a href="https://intentionality.software">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/intentionality-software-dark.png" />
+    <img src=".github/assets/intentionality-software-light.png" alt="Intentionality Software" width="200" />
+  </picture>
+</a>
+
+*Thoughtful tools for meaningful work.*
+
+- **[CanvasView](https://canvasview.dev)** — Shared canvases for teams and agents.
+- **[SeedSpec](https://seedspec.dev)** — Portable spec protocol for AI agents.
+- **[mayotray](https://mayotray.dev)** — Headless engines for apps and agents.
+- **[Bedstone](https://bedstone.dev)** — Self-hosted cryptographic artifact repositories.
+
+## License
+
+[MIT](LICENSE)
