@@ -1,8 +1,9 @@
-import { fields, HostError, isDigest, isRevision, isTx } from "./brain.js";
+import { fields, HostError, isRevision, isTx } from "./brain.js";
 import { canonical, parseCanonical } from "./canonical.js";
 import { receiptPruneCutoff, receiptPruneLimit } from "./compaction.js";
 import { legacyCommitDigest } from "./evidence.js";
 import { compareText, corrupt, orderedRows, patchRows, sameRevision } from "./history.js";
+import { checkProposal, validReceipt, validRequestId } from "./storage.js";
 import type {
   Checkpoint, CompactOptions, Decision, Doc, Entry, Proposal, Receipt, Revision, Row, StorageAdapter, Tx,
 } from "./types.js";
@@ -27,15 +28,6 @@ type StoredDocument = {
   receipts: Receipt[];
   prunedRequestIds?: string[];
 };
-
-function validRequestId(id: unknown): id is string {
-  return typeof id === "string" && id.length >= 1 && id.length <= 128 && !/[^A-Za-z0-9_-]/.test(id);
-}
-
-function validReceipt(receipt: Receipt): boolean {
-  return validRequestId(receipt?.requestId) &&
-    isTx(receipt.tx) && isDigest(receipt.fingerprint) && typeof receipt.result === "string";
-}
 
 function entriesBetween(document: Document, after: Tx, through: Tx): Entry[] {
   const entries: Entry[] = [];
@@ -157,7 +149,8 @@ export class MemoryStorage implements StorageAdapter {
         : { kind: "mismatch" };
     }
     const head = document?.head ?? null;
-    const { entry, receipt, checkpoint } = structuredClone(proposal);
+    const staged = structuredClone(proposal);
+    const { entry, receipt, checkpoint } = staged;
     if (entry.base !== null && !isRevision(entry.base)) corrupt();
     if (!sameRevision(head, entry.base)) return { kind: "conflict", head: structuredClone(head) };
     if (entry.commit) {
@@ -166,16 +159,8 @@ export class MemoryStorage implements StorageAdapter {
         return { kind: "conflict", head: await this.head(doc) };
       }
     } else if (this.headCommitDigest(doc) !== null) corrupt();
-    if (!isRevision(entry.revision) || !validReceipt(receipt) || receipt.tx !== entry.revision.tx ||
-        document?.entries.has(entry.revision.tx) ||
-        (head === null ? entry.revision.tx !== "0" || !checkpoint :
-          entry.revision.engine !== head.engine || BigInt(entry.revision.tx) !== BigInt(head.tx) + 1n)) {
-      corrupt();
-    }
-    parseCanonical(receipt.result);
-    parseCanonical(entry.operation);
-    parseCanonical(entry.context);
-    if (entry.diff !== null) parseCanonical(entry.diff);
+    checkProposal(head, staged);
+    if (document?.entries.has(entry.revision.tx)) corrupt();
     const rows = patchRows(document?.rows ?? [], entry.patch);
     const entries = new Map(document?.entries).set(entry.revision.tx, entry);
     const checkpoints = new Map(document?.checkpoints);

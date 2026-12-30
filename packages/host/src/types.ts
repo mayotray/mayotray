@@ -42,6 +42,7 @@ export type Checkpoint = { revision: Revision; rows: Row[]; header?: HistoryEntr
 export type Entry = {
   base: Revision | null;
   revision: Revision;
+  receiptId?: string;
   build: string;
   tier: string;
   operation: JsonText;

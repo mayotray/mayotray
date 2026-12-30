@@ -14,6 +14,114 @@ pnpm add @mayotray/host
 npm install @mayotray/host
 ```
 
+## Local SQLite (Node 24)
+
+`@mayotray/host/sqlite` uses the built-in `node:sqlite`. Neither the root
+nor `@mayotray/host/client` imports the driver. For example, with the
+optional `@mayotray/sheet` kit, this opens a document and initializes it
+with a stable request ID. Run it again to reopen the same document.
+
+```ts
+import { compileBuild } from "@mayotray/host";
+import { openSqliteDurableHost } from "@mayotray/host/sqlite";
+import { createBrainPort, createSheetKit } from "@mayotray/sheet";
+import { loadSheetWasm } from "@mayotray/sheet/node";
+
+const wasm = compileBuild(loadSheetWasm("tier0_calc"));
+const kit = createSheetKit(wasm);
+const { engine, tier } = kit.info();
+const doc = "forecast";
+using host = openSqliteDurableHost({
+  path: "books.sqlite", doc, actor: "local", kit, brain: createBrainPort(wasm),
+  engine, tier, build: "forecast-1", requireBuild: true,
+  authorize: ({ actor, doc: id }) => actor === "local" && id === doc,
+  sampleContext: () => ({ clockMs: "0", seed: "7", timeZone: "UTC", tzVersion: "2026e" }),
+});
+await host.create({ requestId: "init" });
+const { state, revision } = await host.read();
+```
+
+For multiple documents or an existing kit wrapper, use
+`using storage = createSqliteStore({ path: "books.sqlite", busyTimeoutMs: 5000 })`
+and pass `storage` to each host. The path selects the database; `doc` is the
+document ID within it. Finish pending operations and unsubscribe before
+`close()` or leaving the `using` scope. The store owns its `database` handle;
+reserve it for diagnostics or backup, not writes to the host tables.
+
+File databases use WAL, `synchronous=FULL` and foreign keys. `:memory:`
+uses SQLite's memory journal and lasts only for one connection. SQLite calls
+are synchronous and may block the calling thread up to the busy timeout
+(default 5,000 ms). Use local storage that supports SQLite locking. Each
+`BEGIN IMMEDIATE` write checks the prior receipt and full predecessor, then
+commits the head, journal, dirty rows, any checkpoint and the receipt together.
+After a lost reply, retry the **identical** request with the same `requestId`.
+On `Conflict`, read the new head and reconcile the edit before submitting it.
+
+## Revision subscriptions
+
+```ts
+const controller = new AbortController();
+const feed = host.subscribe(doc, { sinceRevision: revision, signal: controller.signal }, event => {
+  if (event.type === "resync_required") return reloadDocument(event.head);
+  return renderChange(event);
+});
+await feed.ready;
+await feed.poll();
+controller.abort();
+```
+
+Pass the full last-applied `{ tx, digest, engine }` to replay its successors.
+Without a cursor the stream starts at the first authorized head observation.
+The document must match the host's `doc`. `ready` waits for initial catch-up.
+Hosts sharing the **same storage object** wake subscribers after writes.
+Call `poll()` on your own schedule for other connections or processes. It
+shares the live cursor and the same verified, ordered journal pages as
+`changesSince`; overlapping polls and exact retries don't duplicate events.
+There is no background timer. Use `unsubscribe()` or abort the signal to stop.
+Await `ready` and `poll()` for errors; pass `onError` for live delivery errors.
+
+`revision` events include `docId`, `baseRevision`, `revision`, `tx`, the
+full kit `diff` even for truncated receipts, and `actor` and `receiptId`
+when available. `receiptId` is the request ID. Genesis has a null base and
+diff. A `resync_required` event carries `docId`, `sinceRevision`, `floor`
+(a transaction string), `head`, and reason `compacted` or `unknown_revision`.
+The cursor advances to that head; replace the committed baseline with a full
+read before applying later diffs. Corrupt history is an error, not a resync.
+
+## Sharing committed state and drafts
+
+```ts
+import { createSharedHostClient } from "@mayotray/host/client";
+
+const client = createSharedHostClient({ docId: doc, host });
+const leaveEditor = client.subscribeView(event => {
+  if (event.type === "error") return showError(event.error);
+  if (event.type === "remote_advance") showConflict(event);
+  renderEditor(event.latestState, event.draft);
+});
+const leaveForecast = client.subscribeView(event => {
+  if (event.type !== "error") renderForecast(event.latestState);
+});
+await client.poll();
+client.setDraft([{ op: "set", sheetId: 1, row: 1, col: 1, input: "25" }]);
+await client.commitDraft({ requestId: crypto.randomUUID() });
+leaveEditor();
+leaveForecast();
+```
+
+The first view reads the baseline and subscribes from that exact revision.
+The last unmount releases the subscription. Use `poll()` for remote commits,
+`refresh()` for an explicit full read and `getSnapshot()` for a detached copy.
+Views share reads, including one in-flight resync. The client compares both
+the read sequence and unsigned transaction number before accepting a result.
+
+`setDraft(edits)` keeps the original `baseRevision` through subsequent edits.
+A remote advance updates `latestRevision` and `latestState` without replacing
+the `draft`. `commitDraft` submits against that original base; a failed write
+leaves the draft intact. Use `clearDraft()` to discard it, or clear and set a
+reviewed replacement to explicitly rebase. A successful save clears only the
+version submitted, not edits made while it was in flight.
+
 ## Wasm discovery
 
 `loadEngine(module)` probes `{op:"info",v:1}` over the same zero-import Wasm
@@ -182,8 +290,8 @@ recovered from it. A retry with a stale base can now return `Conflict`.
 Spent request IDs remain reserved; reusing one for a new write returns
 `RequestMismatch`.
 
-`MemoryStorage` removes at most 1,000 old receipts per compaction and includes
-spent IDs in its export. Continue cleanup on subsequent floor advances.
+`MemoryStorage` and `createSqliteStore` remove at most 1,000 old results per
+compaction and retain spent IDs. Continue cleanup on subsequent floor advances.
 Adapters must advertise `supportsReceiptPruning: true` and apply the cutoff
 atomically with the floor update; otherwise the host rejects a pruning request
 with `CapabilityNotInstalled`. Ordinary compaction still works without it.
@@ -244,3 +352,12 @@ identify who authorized a mutation or prove that omitted history existed.
 The application owns trusted build and commit pins, authenticated authorization,
 durable storage, explicit context and transport. `MemoryStorage` is not
 persistent across process restarts.
+
+The local example assumes a single trusted user. Authenticate callers and
+authorize document reads, subscriptions and writes at your application
+boundary. Bind `actor`, `doc` and `authorize` to that trusted context, not
+to client claims. Subscriptions use the existing `changesSince` permission;
+the client also needs `read` and, for saves, `apply`. Share a client only
+within one document and access scope. For a remote UI supply a transport
+implementing `SharedHost` and enforce the same checks server-side. Neither
+a revision nor a request ID grants access.
