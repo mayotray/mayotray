@@ -1,0 +1,245 @@
+namespace mayotray.rates
+
+pub fn init() -> Snapshot {
+    Snapshot { engine: ENGINE, tables: [], schema: SCHEMA, tx: "0" }
+}
+
+priv fn unsigned(text: str) -> u64 fails { Refusal } {
+    let n = std.num.parse_u64(text) ?? fail .InvalidRequest
+    if "$n" != text { fail .InvalidRequest }
+    n
+}
+
+priv fn valid_id(text: str) -> bool {
+    if text.is_empty() || text.len() > 64 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(std.text.is_ascii_upper(c) || std.text.is_ascii_lower(c) ||
+            c >= '0' && c <= '9' || c is '-' | '_' | '.') { return false }
+    }
+    true
+}
+
+priv fn check_currency(code: str) fails { Refusal } {
+    if code.len() != 3 { fail .CurrencyMismatch }
+    for i in 0..3 {
+        if !std.text.is_ascii_upper(code.byte(i)) { fail .CurrencyMismatch }
+    }
+}
+
+priv fn changes(keys: Set<str>) -> Vec<Change> {
+    let ordered = keys.items()
+    ordered.sort()
+    let list: Vec<Change> = []
+    for key in move ordered {
+        list.push(Change { element: Element { named: Named { key, r#namespace: "mayotray.rates" } } })
+    }
+    list
+}
+
+priv fn check_map(values: Map<str, str>) fails { Refusal, Bound } {
+    bound("mapEntries", values.len(), 16)?
+    for key in values.keys_view() {
+        if !valid_id(key) { fail .InvalidRequest }
+        if values.get_view(key) is .Some(text) { bound("valueBytes", text.len(), 256)? }
+    }
+}
+
+priv fn check_version(id: str, start: Exact, end: Option<Exact>, dimensions: Map<str, str>,
+    metadata: Option<Map<str, str>>) fails { Refusal, Bound } {
+    if !valid_id(id) || end is .Some(to) && to.value <= start.value { fail .InvalidRule }
+    check_map(dimensions)?
+    if metadata is .Some(values) { check_map(values)? }
+}
+
+priv fn amount(n: Option<Exact>, fallback: i64 = 0) -> i64 {
+    if n is .Some(x) { return x.value }
+    fallback
+}
+
+priv fn check_rate(rule: RateRule) fails { Refusal, Bound } {
+    check_version(rule.id, rule.effective_from_ms, rule.effective_to_ms, rule.dimensions, rule.metadata)?
+    let p = rule.price
+    let tiered = p.mode is .GraduatedTiers | .CliffTiers
+    if (p.mode == .FlatUnit) != p.unit_rate_minor.is_some() || tiered != p.tiers.is_some() ||
+        (p.mode == .PercentBps) != p.rate_bps.is_some() || (p.mode == .FixedFee) != p.fee_minor.is_some() ||
+        p.mode == .MinMaxClamp && rule.min_minor.is_none() && rule.max_minor.is_none() ||
+        amount(p.unit_rate_minor) < 0 || amount(p.fee_minor) < 0 || amount(p.rate_bps) < 0 ||
+        amount(rule.min_minor) < 0 || amount(rule.min_minor) > amount(rule.max_minor, std.i64.MAX) {
+        fail .InvalidRule
+    }
+    if p.tiers is .Some(tiers) {
+        bound("tiers", tiers.len(), 32)?
+        if tiers.is_empty() { fail .InvalidRule }
+        let last: i64 = 0
+        for i in 0..tiers.len() {
+            if tiers[i].unit_rate_minor.value < 0 ||
+                (i + 1 == tiers.len()) != tiers[i].up_to_qty.is_none() { fail .InvalidRule }
+            if tiers[i].up_to_qty is .Some(stop) {
+                if stop.value <= last { fail .InvalidRule }
+                last = stop.value
+            }
+        }
+    }
+}
+
+priv fn check_tax(rule: TaxRule, ids: Set<str>) fails { Refusal, Bound } {
+    check_version(rule.id, rule.effective_from_ms, rule.effective_to_ms, rule.dimensions, rule.metadata)?
+    if !valid_id(rule.jurisdiction) || rule.rate_micro_bps.value < 0 ||
+        amount(rule.taxable_base_cap_minor) < 0 { fail .InvalidRule }
+    if rule.compound_on is .Some(deps) {
+        bound("compoundOn", deps.len(), MAX_TAX_RULES)?
+        let seen: Set<str> = []
+        for id in deps {
+            if !ids.contains(id) { fail .MissingDependency }
+            if !seen.insert(id.clone()) { fail .InvalidRule }
+        }
+    }
+    if rule.exempt_categories is .Some(categories) {
+        bound("exemptCategories", categories.len(), 64)?
+        let seen: Set<str> = []
+        for category in categories {
+            bound("categoryBytes", category.len(), 256)?
+            if category.is_empty() || !seen.insert(category.clone()) { fail .InvalidRule }
+        }
+    }
+}
+
+priv fn compare(a: str, start: Exact, b: str, other: Exact) -> Ordering {
+    if a == b { Ord.cmp(start.value, other.value) } else { std.text.cmp(a, b) }
+}
+
+priv fn ordered(order: Ordering) fails { Refusal } {
+    if order == .Equal { fail .DuplicateVersion }
+    if order != .Less { fail .InvalidSnapshot }
+}
+
+priv fn check_table(table: RateTable) fails { Refusal, Bound } {
+    if !valid_id(table.id) || table.rules.is_empty() && table.tax_rules.is_empty() { fail .InvalidRule }
+    check_currency(table.currency)?
+    bound("rules", table.rules.len(), MAX_RULES)?
+    bound("taxRules", table.tax_rules.len(), MAX_TAX_RULES)?
+    for i in 0..table.rules.len() {
+        let r = table.rules[i]
+        if i > 0 {
+            let prev = table.rules[i - 1]
+            ordered(compare(prev.id, prev.effective_from_ms, r.id, r.effective_from_ms))?
+        }
+        check_rate(r)?
+    }
+    let ids: Set<str> = []
+    for r in table.tax_rules { let _ = ids.insert(r.id.clone()) }
+    let dates: Set<i64> = []
+    for i in 0..table.tax_rules.len() {
+        let r = table.tax_rules[i]
+        if i > 0 {
+            let prev = table.tax_rules[i - 1]
+            ordered(compare(prev.id, prev.effective_from_ms, r.id, r.effective_from_ms))?
+        }
+        check_tax(r, ids)?
+        let _ = dates.insert(r.effective_from_ms.value)
+    }
+    for date in dates.items_view() { let _ = tax_order(table.tax_rules, date)? }
+}
+
+pub fn validate(state: Snapshot) fails { Refusal, Bound } {
+    if state.schema != SCHEMA { fail .UnsupportedVersion }
+    if state.engine != ENGINE { fail .EngineMismatch }
+    let _ = unsigned(state.tx)?
+    bound("tables", state.tables.len(), MAX_TABLES)?
+    let empty: [u8; 0] = []
+    let bytes: u64 = 0
+    std.Json.to_json(state, mut empty, mut bytes)
+    bound("snapshotBytes", bytes, 2097152)?
+    for i in 0..state.tables.len() {
+        if i > 0 && state.tables[i - 1].id >= state.tables[i].id { fail .InvalidSnapshot }
+        check_table(state.tables[i])?
+    }
+}
+
+priv fn sort_map(mut values: Map<str, str>) fails { Refusal } {
+    if values.len() < 2 { return }
+    let keys = values.keys()
+    keys.sort()
+    let sorted: Map<str, str> = []
+    for key in keys { sorted.insert(key.clone(), values.get(key) ?? fail .InvalidSnapshot) }
+    values = move sorted
+}
+
+priv fn order_maps(mut state: Snapshot) fails { Refusal } {
+    for table in mut state.tables {
+        for r in mut table.rules {
+            sort_map(mut r.dimensions)?
+            if r.metadata is .Some(values) {
+                let meta = values.clone()
+                sort_map(mut meta)?
+                r.metadata = .Some(move meta)
+            }
+        }
+        for r in mut table.tax_rules {
+            sort_map(mut r.dimensions)?
+            if r.metadata is .Some(values) {
+                let meta = values.clone()
+                sort_map(mut meta)?
+                r.metadata = .Some(move meta)
+            }
+        }
+    }
+}
+
+pub fn fork(state: Snapshot) -> Snapshot fails { Refusal, Bound } {
+    validate(state)?
+    let branch = state.clone()
+    branch.tx = "0"
+    order_maps(mut branch)?
+    branch
+}
+
+priv fn append(mut state: Snapshot, table: RateTable) fails { Refusal, Bound } {
+    if !valid_id(table.id) || table.rules.is_empty() && table.tax_rules.is_empty() { fail .InvalidRule }
+    for t in mut state.tables {
+        if t.id != table.id { continue }
+        if t.currency != table.currency { fail .CurrencyMismatch }
+        bound("rules", t.rules.len() + table.rules.len(), MAX_RULES)?
+        bound("taxRules", t.tax_rules.len() + table.tax_rules.len(), MAX_TAX_RULES)?
+        for r in table.rules { t.rules.push(r.clone()) }
+        for r in table.tax_rules { t.tax_rules.push(r.clone()) }
+        return
+    }
+    bound("tables", state.tables.len() + 1, MAX_TABLES)?
+    bound("rules", table.rules.len(), MAX_RULES)?
+    bound("taxRules", table.tax_rules.len(), MAX_TAX_RULES)?
+    state.tables.push(table.clone())
+}
+
+pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Mutation fails { Refusal, Bound } {
+    bound("edits", edits.len(), 64)?
+    if edits.is_empty() { fail .InvalidRequest }
+    validate(state)?
+    if state.tx != "$base_tx" { fail .Conflict }
+    if base_tx == std.u64.MAX { fail .Overflow }
+    let next = state.clone()
+    let inputs: Set<str> = []
+    let dependents: Set<str> = []
+    for edit in edits {
+        let .Append { table } = edit
+        append(mut next, table)?
+        let _ = inputs.insert("table/${table.id}")
+        for rule in table.rules { let _ = inputs.insert("rule/${table.id}/${rule.id}") }
+        for rule in table.tax_rules { let _ = inputs.insert("tax/${table.id}/${rule.id}") }
+        let _ = dependents.insert("quote/${table.id}")
+        if !table.tax_rules.is_empty() { let _ = dependents.insert("taxTotal/${table.id}") }
+    }
+    bound("changes", inputs.len() + dependents.len(), 4096)?
+    next.tx = "${base_tx + 1}"
+    next.tables.sort_by { a, b => std.text.cmp(a.id, b.id) }
+    for table in mut next.tables {
+        table.rules.sort_by { a, b => compare(a.id, a.effective_from_ms, b.id, b.effective_from_ms) }
+        table.tax_rules.sort_by { a, b => compare(a.id, a.effective_from_ms, b.id, b.effective_from_ms) }
+    }
+    validate(next)?
+    order_maps(mut next)?
+    let diff = MutationDiff { v: mayotray.abi.VERSION, base_tx: state.tx.clone(), tx: next.tx.clone(),
+        changed_inputs: changes(inputs), recomputed_dependents: changes(dependents) }
+    Mutation { diff, state: next }
+}

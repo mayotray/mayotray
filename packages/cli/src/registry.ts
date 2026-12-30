@@ -16,6 +16,7 @@ import { createDurablePipeline, pipelineWasmUrl } from "@mayotray/pipeline";
 import { createDurablePlan, planWasmUrl } from "@mayotray/plan";
 import { createDurablePolicy, policyWasmUrl } from "@mayotray/policy";
 import { createDurableQueue, queueWasmUrl } from "@mayotray/queue";
+import { createDurableRates, ratesWasmUrl } from "@mayotray/rates";
 import { createDurableReconcile, reconcileWasmUrl } from "@mayotray/reconcile";
 import { createDurableSchedule, scheduleWasmUrl } from "@mayotray/schedule";
 import { createDurableSearch, searchWasmUrl } from "@mayotray/search";
@@ -36,6 +37,7 @@ import { pipeline } from "./pipeline.js";
 import { inventory, plan } from "./planning.js";
 import { policy } from "./policy.js";
 import { queue } from "./queue.js";
+import { rates } from "./rates.js";
 import { reconcile } from "./reconcile.js";
 import { facts, search, table } from "./records.js";
 import { schedule } from "./schedule.js";
@@ -97,6 +99,7 @@ const engines = {
   plan: adapter(plan, (store, { calendar }) => createDurablePlan({ store, calendar, wasm: wasm(planWasmUrl) })),
   policy: adapter(policy, store => createDurablePolicy({ store, wasm: wasm(policyWasmUrl) })),
   queue: adapter(queue, store => createDurableQueue({ store, wasm: wasm(queueWasmUrl) })),
+  rates: adapter(rates, store => createDurableRates({ store, wasm: wasm(ratesWasmUrl) })),
   reconcile: adapter(reconcile, store => createDurableReconcile({ store, wasm: wasm(reconcileWasmUrl) })),
   schedule: adapter(schedule, store => createDurableSchedule({ store, wasm: wasm(scheduleWasmUrl) })),
   search: adapter(search, store => createDurableSearch({ store, wasm: wasm(searchWasmUrl) })),
@@ -121,7 +124,7 @@ export function primitive(state: Row, args: Options) {
   requireInput(!args.cell || kind === "sheet", "Use --cell only for Sheet trace");
   requireInput(!args.explicitDepth || kind === "sheet" || kind === "graph", "Use --depth with Sheet or Graph");
   requireInput(!args.query || ["table", "inventory", "search"].includes(kind) ||
-    ["sql", "video"].includes(kind) && ["audit", "preview"].includes(args.verb) ||
+    ["rates", "sql", "video"].includes(kind) && ["audit", "preview"].includes(args.verb) ||
     kind === "policy" && args.verb === "preview" ||
     kind === "graph" && ["trace", "impact"].includes(args.verb), `Unsupported --query for ${kind} ${args.verb}`);
   requireInput(args.verb !== "impact" || !args.set ||
