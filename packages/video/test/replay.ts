@@ -1,6 +1,9 @@
 import { canonical, compileBuild, createWasmBrainPort, MemoryStorage } from "@mayotray/host";
 import { createDurableVideo, createVideo, renderCacheKey, TICKS_PER_SECOND as second } from "@mayotray/video";
 import { lowerFFmpeg } from "@mayotray/video/ffmpeg";
+import { exportEdl, importEdl } from "@mayotray/video/edl";
+import { exportFcpxml, importFcpxml } from "@mayotray/video/fcpxml";
+import { exportOtio, importOtio } from "@mayotray/video/otio";
 
 const ctx = { clockMs: "0", seed: "1", timeZone: "UTC", tzVersion: "2026e" };
 const digest = `sha256:${"a".repeat(64)}`;
@@ -45,6 +48,12 @@ export async function replay(bytes: Uint8Array<ArrayBuffer>, brainWasm: WebAssem
     throw new Error("Timeline replay diverged");
   }
   const video = createVideo({ wasm: bytes });
+  const aligned = (await cold.snapshot({ at: "1" })).state;
+  const otio = exportOtio(state, profile);
+  const fcpxml = exportFcpxml(state, profile);
+  const edl = exportEdl(aligned);
+  if (canonical(importOtio(otio)) !== canonical(state) || canonical(importFcpxml(fcpxml)) !== canonical(state) ||
+      canonical(importEdl(edl)) !== canonical(aligned)) throw new Error("Interchange diverged");
   const retimed = video.apply({ state, baseTx: state.tx, ctx, edits: (["audio", "caption"] as const).map(track => ({
     op: "placeClip", clip: {
       id: track, digest, track, lane: 0, start: 0, sourceIn: 0, sourceOut: 3 * second, rate: { num: 3, den: 2 },
@@ -66,6 +75,6 @@ export async function replay(bytes: Uint8Array<ArrayBuffer>, brainWasm: WebAssem
   if (sample(second / 2).value !== 250_000) throw new Error("Historical sampling diverged");
   return canonical({
     revision, plan, original, graph: lowerFFmpeg(plan), captioned, sample: sample(second / 3), cacheKey: await renderCacheKey(plan),
-    restored, stored: new TextDecoder().decode(stored),
+    restored, stored: new TextDecoder().decode(stored), otio, fcpxml, edl,
   });
 }

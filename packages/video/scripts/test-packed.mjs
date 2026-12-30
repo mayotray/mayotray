@@ -27,6 +27,11 @@ try {
   const installed = join(scope, "video");
   const manifest = JSON.parse(readFileSync(join(installed, "package.json"), "utf8"));
   assert.deepEqual(Object.keys(manifest.dependencies), ["@mayotray/host"]);
+  for (const codec of ["otio", "fcpxml", "edl"]) {
+    const entry = manifest.exports[`./${codec}`];
+    assert.ok(existsSync(join(installed, entry.types)));
+    assert.doesNotMatch(readFileSync(join(installed, entry.default), "utf8"), /["']node:/);
+  }
   for (const file of ["README.md", "LICENSE", "NOTICE", "tools.json", "dist/index.d.ts", "dist/node.d.ts", "dist/ffmpeg.d.ts", "dist/wasm/video.wasm"]) {
     assert.ok(existsSync(join(installed, file)), `Video tarball omitted ${file}`);
   }

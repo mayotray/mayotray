@@ -104,6 +104,34 @@ assert.equal(vtt.text, "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nWelcome!\n\n");
 
 Each `{ lane, format, text }` is a separate UTF-8 sidecar, in lane order. Save or mux these files yourself; no cue text enters the filter graph, and caption-only assets add no media inputs. `exportCaptions` also works without lowering audio or video. Gaps and concurrent lanes are allowed. The profile rounding policy applies to **absolute timeline ticks** at millisecond precision. Zero-length rounded cues, animated captions, missing text, blank lines, NUL and text over 4,096 UTF-8 bytes per cue are refused. Line endings normalize to LF. WebVTT escapes `&`, `<` and `>`; SRT preserves text verbatim except that `-->` is refused. Include the text and format in any sidecar cache key: `renderCacheKey` only covers the plan.
 
+## Exchange cuts with an editor
+
+The optional codecs take a `Snapshot` and an optional `Profile` (default: 24 fps, 48 kHz, nearest) and return **text**. Imports return a `Snapshot`. They run without Wasm, a DOM, Node APIs or additional packages. Use the split shot above for OTIO and FCPXML, and the unsplit shot for EDL because its boundaries align at 24 fps:
+
+```js
+import { exportOtio, importOtio } from "@mayotray/video/otio";
+import { exportFcpxml, importFcpxml } from "@mayotray/video/fcpxml";
+import { exportEdl, importEdl } from "@mayotray/video/edl";
+
+const otio = exportOtio(cut.state, profile);
+const xml = exportFcpxml(cut.state, profile);
+for (const restored of [importOtio(otio), importFcpxml(xml)]) {
+  assert.deepEqual(restored, cut.state);
+  assert.equal(await renderCacheKey(video.compile({ state: restored, profile })), await renderCacheKey(plan));
+}
+
+const at24 = { ...profile, fps: { num: 24, den: 1 } };
+assert.deepEqual(importEdl(exportEdl(state, at24)), state);
+```
+
+- **OpenTimelineIO** uses `Timeline.1`, a stack of video/audio tracks per lane, explicit gaps, `Clip.1` external references and `Marker.2` points. Whole frames use the project rate. The exact numerator and denominator in metadata drive the conversion, not the decimal display rate. Subframe times use the native 35,280,000 Hz clock. A linear time warp carries a constant playback speed.
+- **FCPXML 1.11** uses rational seconds, for example `1001/24000s`. A full-length gap anchors connected asset clips: lanes 1–256 are video, −1 through −256 audio, and 257–512 disabled caption references. A linear `timeMap` records retiming. The bounded XML reader accepts this element and attribute vocabulary only, with no DTD, external entities or resource loading.
+- **CMX 3600 EDL** writes straight `V` and `A` cuts on reel `AX`, with clip names, digest/lane comments and marker records. All cut boundaries must be frame-aligned. Supported rates are 24, 25, 30, 50, 60, 24000/1001 and 30000/1001. At 30000/1001 the default is drop-frame (`00:00:59;29` → `00:01:00;02`); pass `{ dropFrame: false }` as the third argument for non-drop. Other rates use non-drop only. Retimes, curves, more than 999 events and 24-hour wrap are refused. Caption references are comments, not picture cuts.
+
+These are strict **round-trip profiles**, not general project readers. Native cut fields determine the imported edit. Preserve the `mayotray` metadata and comments: they carry information an editor cannot infer, including revision context, immutable asset metadata, unused assets, and markers outside a selected source interval. OTIO and FCPXML retain animation curves and offsets as metadata, not native editor effects. Caption references are disabled OTIO video tracks or FCPXML clips; export cue text separately. Other tools may discard metadata or flatten lanes. Unsupported constructs, unpinned media, inconsistent spans and inputs over 8 MiB throw instead of silently dropping data.
+
+Keep the original render profile for recompilation. Media references are `sha256:` identifiers, **not paths**; relinking and verifying the bytes are host responsibilities. Validate imported state with `video.validate({ state })` before use. Neither the embedded transaction number nor an interchange file authenticates history: persist native edits and snapshots through Brain.
+
 ## History, tools and native use
 
 `createDurableVideo({ wasm: compileBuild(bytes), store })` accepts `compileBuild` from `@mayotray/host` and forwards strict options such as `requireBuild: true`, `archive` and `resolveKit` in `store`. Use `slice` and detached `reexecute` with trusted pins. Historical `mapTime` and `sampleCurve` take `tx` alongside the tick `at`; `compile` and `affectedRanges` use `at` for the revision. The kit exposes `toRows`, `fromRows` and `validateDiff`.
