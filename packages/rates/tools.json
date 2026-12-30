@@ -1,0 +1,2011 @@
+[
+  {
+    "name": "mayotray.rates.inspect",
+    "description": "Validate the snapshot and page tables with counts of price versions, tax versions and compound references. Verify history sources in the host first. Omitted counts all rows outside the page.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "$defs": {
+        "I64": {
+          "type": "string",
+          "pattern": "^(?:0|-9223372036854775808|-?(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))))$"
+        },
+        "Amount": {"$ref":"#/$defs/I64","pattern":"^[0-9]"},
+        "Positive": {"$ref":"#/$defs/I64","pattern":"^[1-9]"},
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1(?:[0-7][0-9]{18}|8(?:[0-3][0-9]{17}|4(?:[0-3][0-9]{16}|4(?:[0-5][0-9]{15}|6(?:[0-6][0-9]{14}|7(?:[0-3][0-9]{13}|4(?:[0-3][0-9]{12}|40(?:[0-6][0-9]{10}|7(?:[0-2][0-9]{9}|3(?:[0-6][0-9]{8}|70(?:[0-8][0-9]{6}|9(?:[0-4][0-9]{5}|5(?:[0-4][0-9]{4}|5(?:0[0-9]{3}|1(?:[0-5][0-9]{2}|6(?:0[0-9]{1}|1[0-5])))))))))))))))))$"
+        },
+        "Id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+        "Dimensions": {"type":"object","propertyNames":{"$ref":"#/$defs/Id"},"additionalProperties":{"type":"string","maxLength":256},"maxProperties":16},
+        "Tier": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"upToQty":{"$ref":"#/$defs/Positive"},"unitRateMinor":{"$ref":"#/$defs/Amount"}},
+          "required": ["unitRateMinor"]
+        },
+        "OpenTier": {"type":"object","additionalProperties":false,"properties":{"unitRateMinor":{"$ref":"#/$defs/Amount"}},"required":["unitRateMinor"]},
+        "Tiers": {
+          "description": "Increasing whole-unit thresholds, ending with exactly one unbounded tier.",
+          "type": "array",
+          "items": {"$ref":"#/$defs/Tier"},
+          "minItems": 1,
+          "maxItems": 32,
+          "contains": {"$ref":"#/$defs/OpenTier"},
+          "maxContains": 1,
+          "anyOf": [
+            {"minItems":1,"maxItems":1,"prefixItems":[{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":2,"maxItems":2,"prefixItems":[true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":3,"maxItems":3,"prefixItems":[true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":4,"maxItems":4,"prefixItems":[true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":5,"maxItems":5,"prefixItems":[true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":6,"maxItems":6,"prefixItems":[true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":7,"maxItems":7,"prefixItems":[true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":8,"maxItems":8,"prefixItems":[true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":9,"maxItems":9,"prefixItems":[true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":10,"maxItems":10,"prefixItems":[true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":11,"maxItems":11,"prefixItems":[true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":12,"maxItems":12,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":13,"maxItems":13,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":14,"maxItems":14,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":15,"maxItems":15,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":16,"maxItems":16,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":17,"maxItems":17,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":18,"maxItems":18,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":19,"maxItems":19,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":20,"maxItems":20,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":21,"maxItems":21,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":22,"maxItems":22,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":23,"maxItems":23,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":24,"maxItems":24,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":25,"maxItems":25,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":26,"maxItems":26,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":27,"maxItems":27,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":28,"maxItems":28,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":29,"maxItems":29,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":30,"maxItems":30,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":31,"maxItems":31,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":32,"maxItems":32,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]}
+          ]
+        },
+        "Price": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"const":"flat_unit"},"unitRateMinor":{"$ref":"#/$defs/Amount"}},
+              "required": ["mode","unitRateMinor"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"type":"string","enum":["graduated_tiers","cliff_tiers"]},"tiers":{"$ref":"#/$defs/Tiers"}},
+              "required": ["mode","tiers"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"const":"percent_bps"},"rateBps":{"$ref":"#/$defs/Amount"}},
+              "required": ["mode","rateBps"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"const":"fixed_fee"},"feeMinor":{"$ref":"#/$defs/Amount"}},
+              "required": ["mode","feeMinor"]
+            },
+            {"type":"object","additionalProperties":false,"properties":{"mode":{"const":"min_max_clamp"}},"required":["mode"]}
+          ]
+        },
+        "RateRule": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "effectiveFromMs": {"$ref":"#/$defs/I64"},
+            "effectiveToMs": {"$ref":"#/$defs/I64"},
+            "dimensions": {"$ref":"#/$defs/Dimensions"},
+            "priority": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+            "price": {"$ref":"#/$defs/Price"},
+            "minMinor": {"$ref":"#/$defs/Amount"},
+            "maxMinor": {"$ref":"#/$defs/Amount"},
+            "metadata": {"$ref":"#/$defs/Dimensions"}
+          },
+          "required": ["id","effectiveFromMs","dimensions","priority","price"]
+        },
+        "TaxRule": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "effectiveFromMs": {"$ref":"#/$defs/I64"},
+            "effectiveToMs": {"$ref":"#/$defs/I64"},
+            "dimensions": {"$ref":"#/$defs/Dimensions"},
+            "jurisdiction": {"$ref":"#/$defs/Id"},
+            "rateMicroBps": {"$ref":"#/$defs/Amount","description":"Integer rate over 1000000; 82500 means 8.25%."},
+            "compoundOn": {
+              "type": "array",
+              "items": {"$ref":"#/$defs/Id"},
+              "minItems": 0,
+              "maxItems": 64,
+              "uniqueItems": true,
+              "description": "IDs of other active tax rules in this table."
+            },
+            "exemptCategories": {"type":"array","items":{"type":"string","minLength":1,"maxLength":256},"maxItems":64,"uniqueItems":true,"description":"Matches the taxCategory dimension."},
+            "taxableBaseCapMinor": {"$ref":"#/$defs/Amount"},
+            "metadata": {"$ref":"#/$defs/Dimensions"}
+          },
+          "required": ["id","effectiveFromMs","dimensions","jurisdiction","rateMicroBps"]
+        },
+        "RateTable": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "rules": {"type":"array","items":{"$ref":"#/$defs/RateRule"},"minItems":0,"maxItems":1024},
+            "taxRules": {"type":"array","items":{"$ref":"#/$defs/TaxRule"},"minItems":0,"maxItems":64}
+          },
+          "required": ["id","currency","rules","taxRules"],
+          "anyOf": [{"properties":{"rules":{"minItems":1}}},{"properties":{"taxRules":{"minItems":1}}}]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.rates/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "tables": {"type":"array","items":{"$ref":"#/$defs/RateTable"},"minItems":0,"maxItems":64,"uniqueItems":true,"description":"Table IDs must be unique."}
+          },
+          "required": ["engine","schema","tx","tables"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"type":"string","enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": {"$ref":"#/$defs/Id"},
+              "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+              "rules": {"type":"integer","minimum":0,"maximum":1024},
+              "taxRules": {"type":"integer","minimum":0,"maximum":64},
+              "compounds": {"type":"integer","minimum":0,"maximum":4096}
+            },
+            "required": ["id","currency","rules","taxRules","compounds"]
+          },
+          "minItems": 0,
+          "maxItems": 256
+        },
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","items","total","omitted"],
+      "$defs": {
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1(?:[0-7][0-9]{18}|8(?:[0-3][0-9]{17}|4(?:[0-3][0-9]{16}|4(?:[0-5][0-9]{15}|6(?:[0-6][0-9]{14}|7(?:[0-3][0-9]{13}|4(?:[0-3][0-9]{12}|40(?:[0-6][0-9]{10}|7(?:[0-2][0-9]{9}|3(?:[0-6][0-9]{8}|70(?:[0-8][0-9]{6}|9(?:[0-4][0-9]{5}|5(?:[0-4][0-9]{4}|5(?:0[0-9]{3}|1(?:[0-5][0-9]{2}|6(?:0[0-9]{1}|1[0-5])))))))))))))))))$"
+        },
+        "Id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.rates.audit",
+    "description": "Validate the rate tables and page refusal codes. Clean means the whole snapshot passed validation, not that a specific quote has a match. Verify history sources in the host first. Omitted counts all rows outside the page.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "$defs": {
+        "I64": {
+          "type": "string",
+          "pattern": "^(?:0|-9223372036854775808|-?(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))))$"
+        },
+        "Amount": {"$ref":"#/$defs/I64","pattern":"^[0-9]"},
+        "Positive": {"$ref":"#/$defs/I64","pattern":"^[1-9]"},
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1(?:[0-7][0-9]{18}|8(?:[0-3][0-9]{17}|4(?:[0-3][0-9]{16}|4(?:[0-5][0-9]{15}|6(?:[0-6][0-9]{14}|7(?:[0-3][0-9]{13}|4(?:[0-3][0-9]{12}|40(?:[0-6][0-9]{10}|7(?:[0-2][0-9]{9}|3(?:[0-6][0-9]{8}|70(?:[0-8][0-9]{6}|9(?:[0-4][0-9]{5}|5(?:[0-4][0-9]{4}|5(?:0[0-9]{3}|1(?:[0-5][0-9]{2}|6(?:0[0-9]{1}|1[0-5])))))))))))))))))$"
+        },
+        "Id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+        "Dimensions": {"type":"object","propertyNames":{"$ref":"#/$defs/Id"},"additionalProperties":{"type":"string","maxLength":256},"maxProperties":16},
+        "Tier": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"upToQty":{"$ref":"#/$defs/Positive"},"unitRateMinor":{"$ref":"#/$defs/Amount"}},
+          "required": ["unitRateMinor"]
+        },
+        "OpenTier": {"type":"object","additionalProperties":false,"properties":{"unitRateMinor":{"$ref":"#/$defs/Amount"}},"required":["unitRateMinor"]},
+        "Tiers": {
+          "description": "Increasing whole-unit thresholds, ending with exactly one unbounded tier.",
+          "type": "array",
+          "items": {"$ref":"#/$defs/Tier"},
+          "minItems": 1,
+          "maxItems": 32,
+          "contains": {"$ref":"#/$defs/OpenTier"},
+          "maxContains": 1,
+          "anyOf": [
+            {"minItems":1,"maxItems":1,"prefixItems":[{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":2,"maxItems":2,"prefixItems":[true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":3,"maxItems":3,"prefixItems":[true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":4,"maxItems":4,"prefixItems":[true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":5,"maxItems":5,"prefixItems":[true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":6,"maxItems":6,"prefixItems":[true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":7,"maxItems":7,"prefixItems":[true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":8,"maxItems":8,"prefixItems":[true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":9,"maxItems":9,"prefixItems":[true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":10,"maxItems":10,"prefixItems":[true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":11,"maxItems":11,"prefixItems":[true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":12,"maxItems":12,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":13,"maxItems":13,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":14,"maxItems":14,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":15,"maxItems":15,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":16,"maxItems":16,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":17,"maxItems":17,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":18,"maxItems":18,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":19,"maxItems":19,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":20,"maxItems":20,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":21,"maxItems":21,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":22,"maxItems":22,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":23,"maxItems":23,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":24,"maxItems":24,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":25,"maxItems":25,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":26,"maxItems":26,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":27,"maxItems":27,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":28,"maxItems":28,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":29,"maxItems":29,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":30,"maxItems":30,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":31,"maxItems":31,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":32,"maxItems":32,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]}
+          ]
+        },
+        "Price": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"const":"flat_unit"},"unitRateMinor":{"$ref":"#/$defs/Amount"}},
+              "required": ["mode","unitRateMinor"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"type":"string","enum":["graduated_tiers","cliff_tiers"]},"tiers":{"$ref":"#/$defs/Tiers"}},
+              "required": ["mode","tiers"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"const":"percent_bps"},"rateBps":{"$ref":"#/$defs/Amount"}},
+              "required": ["mode","rateBps"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"const":"fixed_fee"},"feeMinor":{"$ref":"#/$defs/Amount"}},
+              "required": ["mode","feeMinor"]
+            },
+            {"type":"object","additionalProperties":false,"properties":{"mode":{"const":"min_max_clamp"}},"required":["mode"]}
+          ]
+        },
+        "RateRule": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "effectiveFromMs": {"$ref":"#/$defs/I64"},
+            "effectiveToMs": {"$ref":"#/$defs/I64"},
+            "dimensions": {"$ref":"#/$defs/Dimensions"},
+            "priority": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+            "price": {"$ref":"#/$defs/Price"},
+            "minMinor": {"$ref":"#/$defs/Amount"},
+            "maxMinor": {"$ref":"#/$defs/Amount"},
+            "metadata": {"$ref":"#/$defs/Dimensions"}
+          },
+          "required": ["id","effectiveFromMs","dimensions","priority","price"]
+        },
+        "TaxRule": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "effectiveFromMs": {"$ref":"#/$defs/I64"},
+            "effectiveToMs": {"$ref":"#/$defs/I64"},
+            "dimensions": {"$ref":"#/$defs/Dimensions"},
+            "jurisdiction": {"$ref":"#/$defs/Id"},
+            "rateMicroBps": {"$ref":"#/$defs/Amount","description":"Integer rate over 1000000; 82500 means 8.25%."},
+            "compoundOn": {
+              "type": "array",
+              "items": {"$ref":"#/$defs/Id"},
+              "minItems": 0,
+              "maxItems": 64,
+              "uniqueItems": true,
+              "description": "IDs of other active tax rules in this table."
+            },
+            "exemptCategories": {"type":"array","items":{"type":"string","minLength":1,"maxLength":256},"maxItems":64,"uniqueItems":true,"description":"Matches the taxCategory dimension."},
+            "taxableBaseCapMinor": {"$ref":"#/$defs/Amount"},
+            "metadata": {"$ref":"#/$defs/Dimensions"}
+          },
+          "required": ["id","effectiveFromMs","dimensions","jurisdiction","rateMicroBps"]
+        },
+        "RateTable": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "rules": {"type":"array","items":{"$ref":"#/$defs/RateRule"},"minItems":0,"maxItems":1024},
+            "taxRules": {"type":"array","items":{"$ref":"#/$defs/TaxRule"},"minItems":0,"maxItems":64}
+          },
+          "required": ["id","currency","rules","taxRules"],
+          "anyOf": [{"properties":{"rules":{"minItems":1}}},{"properties":{"taxRules":{"minItems":1}}}]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.rates/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "tables": {"type":"array","items":{"$ref":"#/$defs/RateTable"},"minItems":0,"maxItems":64,"uniqueItems":true,"description":"Table IDs must be unique."}
+          },
+          "required": ["engine","schema","tx","tables"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"type":"string","enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "items": {
+          "type": "array",
+          "items": {"type":"object","additionalProperties":false,"properties":{"code":{"type":"string","minLength":1}},"required":["code"]},
+          "minItems": 0,
+          "maxItems": 256
+        },
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "clean": {"type":"boolean"}
+      },
+      "required": ["tx","items","total","omitted","clean"],
+      "$defs": {
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1(?:[0-7][0-9]{18}|8(?:[0-3][0-9]{17}|4(?:[0-3][0-9]{16}|4(?:[0-5][0-9]{15}|6(?:[0-6][0-9]{14}|7(?:[0-3][0-9]{13}|4(?:[0-3][0-9]{12}|40(?:[0-6][0-9]{10}|7(?:[0-2][0-9]{9}|3(?:[0-6][0-9]{8}|70(?:[0-8][0-9]{6}|9(?:[0-4][0-9]{5}|5(?:[0-4][0-9]{4}|5(?:0[0-9]{3}|1(?:[0-5][0-9]{2}|6(?:0[0-9]{1}|1[0-5])))))))))))))))))$"
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.rates.trace",
+    "description": "Page all versions of rule/TABLE/ID or tax/TABLE/ID, or price then tax versions of table/TABLE. Use evaluateQuote to see the price and taxes selected at a specific time. Verify history sources in the host first. Omitted counts all rows outside the page.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "target": {"type":"string","pattern":"^(?:table/[A-Za-z0-9_.-]{1,64}|(?:rule|tax)/[A-Za-z0-9_.-]{1,64}/[A-Za-z0-9_.-]{1,64})$"}
+      },
+      "required": ["source","limit","skip","target"],
+      "$defs": {
+        "I64": {
+          "type": "string",
+          "pattern": "^(?:0|-9223372036854775808|-?(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))))$"
+        },
+        "Amount": {"$ref":"#/$defs/I64","pattern":"^[0-9]"},
+        "Positive": {"$ref":"#/$defs/I64","pattern":"^[1-9]"},
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1(?:[0-7][0-9]{18}|8(?:[0-3][0-9]{17}|4(?:[0-3][0-9]{16}|4(?:[0-5][0-9]{15}|6(?:[0-6][0-9]{14}|7(?:[0-3][0-9]{13}|4(?:[0-3][0-9]{12}|40(?:[0-6][0-9]{10}|7(?:[0-2][0-9]{9}|3(?:[0-6][0-9]{8}|70(?:[0-8][0-9]{6}|9(?:[0-4][0-9]{5}|5(?:[0-4][0-9]{4}|5(?:0[0-9]{3}|1(?:[0-5][0-9]{2}|6(?:0[0-9]{1}|1[0-5])))))))))))))))))$"
+        },
+        "Id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+        "Dimensions": {"type":"object","propertyNames":{"$ref":"#/$defs/Id"},"additionalProperties":{"type":"string","maxLength":256},"maxProperties":16},
+        "Tier": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"upToQty":{"$ref":"#/$defs/Positive"},"unitRateMinor":{"$ref":"#/$defs/Amount"}},
+          "required": ["unitRateMinor"]
+        },
+        "OpenTier": {"type":"object","additionalProperties":false,"properties":{"unitRateMinor":{"$ref":"#/$defs/Amount"}},"required":["unitRateMinor"]},
+        "Tiers": {
+          "description": "Increasing whole-unit thresholds, ending with exactly one unbounded tier.",
+          "type": "array",
+          "items": {"$ref":"#/$defs/Tier"},
+          "minItems": 1,
+          "maxItems": 32,
+          "contains": {"$ref":"#/$defs/OpenTier"},
+          "maxContains": 1,
+          "anyOf": [
+            {"minItems":1,"maxItems":1,"prefixItems":[{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":2,"maxItems":2,"prefixItems":[true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":3,"maxItems":3,"prefixItems":[true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":4,"maxItems":4,"prefixItems":[true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":5,"maxItems":5,"prefixItems":[true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":6,"maxItems":6,"prefixItems":[true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":7,"maxItems":7,"prefixItems":[true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":8,"maxItems":8,"prefixItems":[true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":9,"maxItems":9,"prefixItems":[true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":10,"maxItems":10,"prefixItems":[true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":11,"maxItems":11,"prefixItems":[true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":12,"maxItems":12,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":13,"maxItems":13,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":14,"maxItems":14,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":15,"maxItems":15,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":16,"maxItems":16,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":17,"maxItems":17,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":18,"maxItems":18,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":19,"maxItems":19,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":20,"maxItems":20,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":21,"maxItems":21,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":22,"maxItems":22,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":23,"maxItems":23,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":24,"maxItems":24,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":25,"maxItems":25,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":26,"maxItems":26,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":27,"maxItems":27,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":28,"maxItems":28,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":29,"maxItems":29,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":30,"maxItems":30,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":31,"maxItems":31,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":32,"maxItems":32,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]}
+          ]
+        },
+        "Price": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"const":"flat_unit"},"unitRateMinor":{"$ref":"#/$defs/Amount"}},
+              "required": ["mode","unitRateMinor"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"type":"string","enum":["graduated_tiers","cliff_tiers"]},"tiers":{"$ref":"#/$defs/Tiers"}},
+              "required": ["mode","tiers"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"const":"percent_bps"},"rateBps":{"$ref":"#/$defs/Amount"}},
+              "required": ["mode","rateBps"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"const":"fixed_fee"},"feeMinor":{"$ref":"#/$defs/Amount"}},
+              "required": ["mode","feeMinor"]
+            },
+            {"type":"object","additionalProperties":false,"properties":{"mode":{"const":"min_max_clamp"}},"required":["mode"]}
+          ]
+        },
+        "RateRule": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "effectiveFromMs": {"$ref":"#/$defs/I64"},
+            "effectiveToMs": {"$ref":"#/$defs/I64"},
+            "dimensions": {"$ref":"#/$defs/Dimensions"},
+            "priority": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+            "price": {"$ref":"#/$defs/Price"},
+            "minMinor": {"$ref":"#/$defs/Amount"},
+            "maxMinor": {"$ref":"#/$defs/Amount"},
+            "metadata": {"$ref":"#/$defs/Dimensions"}
+          },
+          "required": ["id","effectiveFromMs","dimensions","priority","price"]
+        },
+        "TaxRule": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "effectiveFromMs": {"$ref":"#/$defs/I64"},
+            "effectiveToMs": {"$ref":"#/$defs/I64"},
+            "dimensions": {"$ref":"#/$defs/Dimensions"},
+            "jurisdiction": {"$ref":"#/$defs/Id"},
+            "rateMicroBps": {"$ref":"#/$defs/Amount","description":"Integer rate over 1000000; 82500 means 8.25%."},
+            "compoundOn": {
+              "type": "array",
+              "items": {"$ref":"#/$defs/Id"},
+              "minItems": 0,
+              "maxItems": 64,
+              "uniqueItems": true,
+              "description": "IDs of other active tax rules in this table."
+            },
+            "exemptCategories": {"type":"array","items":{"type":"string","minLength":1,"maxLength":256},"maxItems":64,"uniqueItems":true,"description":"Matches the taxCategory dimension."},
+            "taxableBaseCapMinor": {"$ref":"#/$defs/Amount"},
+            "metadata": {"$ref":"#/$defs/Dimensions"}
+          },
+          "required": ["id","effectiveFromMs","dimensions","jurisdiction","rateMicroBps"]
+        },
+        "RateTable": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "rules": {"type":"array","items":{"$ref":"#/$defs/RateRule"},"minItems":0,"maxItems":1024},
+            "taxRules": {"type":"array","items":{"$ref":"#/$defs/TaxRule"},"minItems":0,"maxItems":64}
+          },
+          "required": ["id","currency","rules","taxRules"],
+          "anyOf": [{"properties":{"rules":{"minItems":1}}},{"properties":{"taxRules":{"minItems":1}}}]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.rates/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "tables": {"type":"array","items":{"$ref":"#/$defs/RateTable"},"minItems":0,"maxItems":64,"uniqueItems":true,"description":"Table IDs must be unique."}
+          },
+          "required": ["engine","schema","tx","tables"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"type":"string","enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "items": {"type":"array","items":{"$ref":"#/$defs/VersionRow"},"minItems":0,"maxItems":256},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","items","total","omitted"],
+      "$defs": {
+        "I64": {
+          "type": "string",
+          "pattern": "^(?:0|-9223372036854775808|-?(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))))$"
+        },
+        "Amount": {"$ref":"#/$defs/I64","pattern":"^[0-9]"},
+        "Positive": {"$ref":"#/$defs/I64","pattern":"^[1-9]"},
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1(?:[0-7][0-9]{18}|8(?:[0-3][0-9]{17}|4(?:[0-3][0-9]{16}|4(?:[0-5][0-9]{15}|6(?:[0-6][0-9]{14}|7(?:[0-3][0-9]{13}|4(?:[0-3][0-9]{12}|40(?:[0-6][0-9]{10}|7(?:[0-2][0-9]{9}|3(?:[0-6][0-9]{8}|70(?:[0-8][0-9]{6}|9(?:[0-4][0-9]{5}|5(?:[0-4][0-9]{4}|5(?:0[0-9]{3}|1(?:[0-5][0-9]{2}|6(?:0[0-9]{1}|1[0-5])))))))))))))))))$"
+        },
+        "Id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+        "Dimensions": {"type":"object","propertyNames":{"$ref":"#/$defs/Id"},"additionalProperties":{"type":"string","maxLength":256},"maxProperties":16},
+        "Tier": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"upToQty":{"$ref":"#/$defs/Positive"},"unitRateMinor":{"$ref":"#/$defs/Amount"}},
+          "required": ["unitRateMinor"]
+        },
+        "OpenTier": {"type":"object","additionalProperties":false,"properties":{"unitRateMinor":{"$ref":"#/$defs/Amount"}},"required":["unitRateMinor"]},
+        "Tiers": {
+          "description": "Increasing whole-unit thresholds, ending with exactly one unbounded tier.",
+          "type": "array",
+          "items": {"$ref":"#/$defs/Tier"},
+          "minItems": 1,
+          "maxItems": 32,
+          "contains": {"$ref":"#/$defs/OpenTier"},
+          "maxContains": 1,
+          "anyOf": [
+            {"minItems":1,"maxItems":1,"prefixItems":[{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":2,"maxItems":2,"prefixItems":[true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":3,"maxItems":3,"prefixItems":[true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":4,"maxItems":4,"prefixItems":[true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":5,"maxItems":5,"prefixItems":[true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":6,"maxItems":6,"prefixItems":[true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":7,"maxItems":7,"prefixItems":[true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":8,"maxItems":8,"prefixItems":[true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":9,"maxItems":9,"prefixItems":[true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":10,"maxItems":10,"prefixItems":[true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":11,"maxItems":11,"prefixItems":[true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":12,"maxItems":12,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":13,"maxItems":13,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":14,"maxItems":14,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":15,"maxItems":15,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":16,"maxItems":16,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":17,"maxItems":17,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":18,"maxItems":18,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":19,"maxItems":19,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":20,"maxItems":20,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":21,"maxItems":21,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":22,"maxItems":22,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":23,"maxItems":23,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":24,"maxItems":24,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":25,"maxItems":25,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":26,"maxItems":26,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":27,"maxItems":27,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":28,"maxItems":28,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":29,"maxItems":29,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":30,"maxItems":30,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":31,"maxItems":31,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":32,"maxItems":32,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]}
+          ]
+        },
+        "Price": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"const":"flat_unit"},"unitRateMinor":{"$ref":"#/$defs/Amount"}},
+              "required": ["mode","unitRateMinor"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"type":"string","enum":["graduated_tiers","cliff_tiers"]},"tiers":{"$ref":"#/$defs/Tiers"}},
+              "required": ["mode","tiers"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"const":"percent_bps"},"rateBps":{"$ref":"#/$defs/Amount"}},
+              "required": ["mode","rateBps"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"const":"fixed_fee"},"feeMinor":{"$ref":"#/$defs/Amount"}},
+              "required": ["mode","feeMinor"]
+            },
+            {"type":"object","additionalProperties":false,"properties":{"mode":{"const":"min_max_clamp"}},"required":["mode"]}
+          ]
+        },
+        "RateRule": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "effectiveFromMs": {"$ref":"#/$defs/I64"},
+            "effectiveToMs": {"$ref":"#/$defs/I64"},
+            "dimensions": {"$ref":"#/$defs/Dimensions"},
+            "priority": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+            "price": {"$ref":"#/$defs/Price"},
+            "minMinor": {"$ref":"#/$defs/Amount"},
+            "maxMinor": {"$ref":"#/$defs/Amount"},
+            "metadata": {"$ref":"#/$defs/Dimensions"}
+          },
+          "required": ["id","effectiveFromMs","dimensions","priority","price"]
+        },
+        "TaxRule": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "effectiveFromMs": {"$ref":"#/$defs/I64"},
+            "effectiveToMs": {"$ref":"#/$defs/I64"},
+            "dimensions": {"$ref":"#/$defs/Dimensions"},
+            "jurisdiction": {"$ref":"#/$defs/Id"},
+            "rateMicroBps": {"$ref":"#/$defs/Amount","description":"Integer rate over 1000000; 82500 means 8.25%."},
+            "compoundOn": {
+              "type": "array",
+              "items": {"$ref":"#/$defs/Id"},
+              "minItems": 0,
+              "maxItems": 64,
+              "uniqueItems": true,
+              "description": "IDs of other active tax rules in this table."
+            },
+            "exemptCategories": {"type":"array","items":{"type":"string","minLength":1,"maxLength":256},"maxItems":64,"uniqueItems":true,"description":"Matches the taxCategory dimension."},
+            "taxableBaseCapMinor": {"$ref":"#/$defs/Amount"},
+            "metadata": {"$ref":"#/$defs/Dimensions"}
+          },
+          "required": ["id","effectiveFromMs","dimensions","jurisdiction","rateMicroBps"]
+        },
+        "VersionRow": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"key":{"type":"string","pattern":"^rule/[A-Za-z0-9_.-]{1,64}/[A-Za-z0-9_.-]{1,64}$"},"rule":{"$ref":"#/$defs/RateRule"}},
+              "required": ["key","rule"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"key":{"type":"string","pattern":"^tax/[A-Za-z0-9_.-]{1,64}/[A-Za-z0-9_.-]{1,64}$"},"rule":{"$ref":"#/$defs/TaxRule"}},
+              "required": ["key","rule"]
+            }
+          ]
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.rates.impact",
+    "description": "Page the totals and transitive compound tax selectors that may depend on table/TABLE, rule/TABLE/ID or tax/TABLE/ID. Includes all versions, without filtering by time or dimensions. Verify history sources in the host first. Omitted counts all rows outside the page.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "target": {"type":"string","pattern":"^(?:table/[A-Za-z0-9_.-]{1,64}|(?:rule|tax)/[A-Za-z0-9_.-]{1,64}/[A-Za-z0-9_.-]{1,64})$"}
+      },
+      "required": ["source","limit","skip","target"],
+      "$defs": {
+        "I64": {
+          "type": "string",
+          "pattern": "^(?:0|-9223372036854775808|-?(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))))$"
+        },
+        "Amount": {"$ref":"#/$defs/I64","pattern":"^[0-9]"},
+        "Positive": {"$ref":"#/$defs/I64","pattern":"^[1-9]"},
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1(?:[0-7][0-9]{18}|8(?:[0-3][0-9]{17}|4(?:[0-3][0-9]{16}|4(?:[0-5][0-9]{15}|6(?:[0-6][0-9]{14}|7(?:[0-3][0-9]{13}|4(?:[0-3][0-9]{12}|40(?:[0-6][0-9]{10}|7(?:[0-2][0-9]{9}|3(?:[0-6][0-9]{8}|70(?:[0-8][0-9]{6}|9(?:[0-4][0-9]{5}|5(?:[0-4][0-9]{4}|5(?:0[0-9]{3}|1(?:[0-5][0-9]{2}|6(?:0[0-9]{1}|1[0-5])))))))))))))))))$"
+        },
+        "Id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+        "Dimensions": {"type":"object","propertyNames":{"$ref":"#/$defs/Id"},"additionalProperties":{"type":"string","maxLength":256},"maxProperties":16},
+        "Tier": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"upToQty":{"$ref":"#/$defs/Positive"},"unitRateMinor":{"$ref":"#/$defs/Amount"}},
+          "required": ["unitRateMinor"]
+        },
+        "OpenTier": {"type":"object","additionalProperties":false,"properties":{"unitRateMinor":{"$ref":"#/$defs/Amount"}},"required":["unitRateMinor"]},
+        "Tiers": {
+          "description": "Increasing whole-unit thresholds, ending with exactly one unbounded tier.",
+          "type": "array",
+          "items": {"$ref":"#/$defs/Tier"},
+          "minItems": 1,
+          "maxItems": 32,
+          "contains": {"$ref":"#/$defs/OpenTier"},
+          "maxContains": 1,
+          "anyOf": [
+            {"minItems":1,"maxItems":1,"prefixItems":[{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":2,"maxItems":2,"prefixItems":[true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":3,"maxItems":3,"prefixItems":[true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":4,"maxItems":4,"prefixItems":[true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":5,"maxItems":5,"prefixItems":[true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":6,"maxItems":6,"prefixItems":[true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":7,"maxItems":7,"prefixItems":[true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":8,"maxItems":8,"prefixItems":[true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":9,"maxItems":9,"prefixItems":[true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":10,"maxItems":10,"prefixItems":[true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":11,"maxItems":11,"prefixItems":[true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":12,"maxItems":12,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":13,"maxItems":13,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":14,"maxItems":14,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":15,"maxItems":15,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":16,"maxItems":16,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":17,"maxItems":17,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":18,"maxItems":18,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":19,"maxItems":19,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":20,"maxItems":20,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":21,"maxItems":21,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":22,"maxItems":22,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":23,"maxItems":23,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":24,"maxItems":24,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":25,"maxItems":25,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":26,"maxItems":26,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":27,"maxItems":27,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":28,"maxItems":28,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":29,"maxItems":29,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":30,"maxItems":30,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":31,"maxItems":31,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":32,"maxItems":32,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]}
+          ]
+        },
+        "Price": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"const":"flat_unit"},"unitRateMinor":{"$ref":"#/$defs/Amount"}},
+              "required": ["mode","unitRateMinor"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"type":"string","enum":["graduated_tiers","cliff_tiers"]},"tiers":{"$ref":"#/$defs/Tiers"}},
+              "required": ["mode","tiers"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"const":"percent_bps"},"rateBps":{"$ref":"#/$defs/Amount"}},
+              "required": ["mode","rateBps"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"const":"fixed_fee"},"feeMinor":{"$ref":"#/$defs/Amount"}},
+              "required": ["mode","feeMinor"]
+            },
+            {"type":"object","additionalProperties":false,"properties":{"mode":{"const":"min_max_clamp"}},"required":["mode"]}
+          ]
+        },
+        "RateRule": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "effectiveFromMs": {"$ref":"#/$defs/I64"},
+            "effectiveToMs": {"$ref":"#/$defs/I64"},
+            "dimensions": {"$ref":"#/$defs/Dimensions"},
+            "priority": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+            "price": {"$ref":"#/$defs/Price"},
+            "minMinor": {"$ref":"#/$defs/Amount"},
+            "maxMinor": {"$ref":"#/$defs/Amount"},
+            "metadata": {"$ref":"#/$defs/Dimensions"}
+          },
+          "required": ["id","effectiveFromMs","dimensions","priority","price"]
+        },
+        "TaxRule": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "effectiveFromMs": {"$ref":"#/$defs/I64"},
+            "effectiveToMs": {"$ref":"#/$defs/I64"},
+            "dimensions": {"$ref":"#/$defs/Dimensions"},
+            "jurisdiction": {"$ref":"#/$defs/Id"},
+            "rateMicroBps": {"$ref":"#/$defs/Amount","description":"Integer rate over 1000000; 82500 means 8.25%."},
+            "compoundOn": {
+              "type": "array",
+              "items": {"$ref":"#/$defs/Id"},
+              "minItems": 0,
+              "maxItems": 64,
+              "uniqueItems": true,
+              "description": "IDs of other active tax rules in this table."
+            },
+            "exemptCategories": {"type":"array","items":{"type":"string","minLength":1,"maxLength":256},"maxItems":64,"uniqueItems":true,"description":"Matches the taxCategory dimension."},
+            "taxableBaseCapMinor": {"$ref":"#/$defs/Amount"},
+            "metadata": {"$ref":"#/$defs/Dimensions"}
+          },
+          "required": ["id","effectiveFromMs","dimensions","jurisdiction","rateMicroBps"]
+        },
+        "RateTable": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "rules": {"type":"array","items":{"$ref":"#/$defs/RateRule"},"minItems":0,"maxItems":1024},
+            "taxRules": {"type":"array","items":{"$ref":"#/$defs/TaxRule"},"minItems":0,"maxItems":64}
+          },
+          "required": ["id","currency","rules","taxRules"],
+          "anyOf": [{"properties":{"rules":{"minItems":1}}},{"properties":{"taxRules":{"minItems":1}}}]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.rates/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "tables": {"type":"array","items":{"$ref":"#/$defs/RateTable"},"minItems":0,"maxItems":64,"uniqueItems":true,"description":"Table IDs must be unique."}
+          },
+          "required": ["engine","schema","tx","tables"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"type":"string","enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {"key":{"type":"string","pattern":"^(?:(?:quote|taxTotal)/[A-Za-z0-9_.-]{1,64}|tax/[A-Za-z0-9_.-]{1,64}/[A-Za-z0-9_.-]{1,64})$"}},
+            "required": ["key"]
+          },
+          "minItems": 0,
+          "maxItems": 256
+        },
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","items","total","omitted"],
+      "$defs": {
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1(?:[0-7][0-9]{18}|8(?:[0-3][0-9]{17}|4(?:[0-3][0-9]{16}|4(?:[0-5][0-9]{15}|6(?:[0-6][0-9]{14}|7(?:[0-3][0-9]{13}|4(?:[0-3][0-9]{12}|40(?:[0-6][0-9]{10}|7(?:[0-2][0-9]{9}|3(?:[0-6][0-9]{8}|70(?:[0-8][0-9]{6}|9(?:[0-4][0-9]{5}|5(?:[0-4][0-9]{4}|5(?:0[0-9]{3}|1(?:[0-5][0-9]{2}|6(?:0[0-9]{1}|1[0-5])))))))))))))))))$"
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.rates.preview",
+    "description": "Speculatively append new tables or versions at the snapshot tx, preserving existing table currencies. Return the native diff and paged post-change audit without writing. Verify history sources in the host first. Omitted counts all rows outside the page.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "ctx": {"$ref":"#/$defs/Context"},
+        "edits": {"type":"array","items":{"$ref":"#/$defs/Edit"},"minItems":1,"maxItems":64}
+      },
+      "required": ["source","limit","skip","ctx","edits"],
+      "$defs": {
+        "I64": {
+          "type": "string",
+          "pattern": "^(?:0|-9223372036854775808|-?(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))))$"
+        },
+        "Amount": {"$ref":"#/$defs/I64","pattern":"^[0-9]"},
+        "Positive": {"$ref":"#/$defs/I64","pattern":"^[1-9]"},
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1(?:[0-7][0-9]{18}|8(?:[0-3][0-9]{17}|4(?:[0-3][0-9]{16}|4(?:[0-5][0-9]{15}|6(?:[0-6][0-9]{14}|7(?:[0-3][0-9]{13}|4(?:[0-3][0-9]{12}|40(?:[0-6][0-9]{10}|7(?:[0-2][0-9]{9}|3(?:[0-6][0-9]{8}|70(?:[0-8][0-9]{6}|9(?:[0-4][0-9]{5}|5(?:[0-4][0-9]{4}|5(?:0[0-9]{3}|1(?:[0-5][0-9]{2}|6(?:0[0-9]{1}|1[0-5])))))))))))))))))$"
+        },
+        "Id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+        "Dimensions": {"type":"object","propertyNames":{"$ref":"#/$defs/Id"},"additionalProperties":{"type":"string","maxLength":256},"maxProperties":16},
+        "Tier": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"upToQty":{"$ref":"#/$defs/Positive"},"unitRateMinor":{"$ref":"#/$defs/Amount"}},
+          "required": ["unitRateMinor"]
+        },
+        "OpenTier": {"type":"object","additionalProperties":false,"properties":{"unitRateMinor":{"$ref":"#/$defs/Amount"}},"required":["unitRateMinor"]},
+        "Tiers": {
+          "description": "Increasing whole-unit thresholds, ending with exactly one unbounded tier.",
+          "type": "array",
+          "items": {"$ref":"#/$defs/Tier"},
+          "minItems": 1,
+          "maxItems": 32,
+          "contains": {"$ref":"#/$defs/OpenTier"},
+          "maxContains": 1,
+          "anyOf": [
+            {"minItems":1,"maxItems":1,"prefixItems":[{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":2,"maxItems":2,"prefixItems":[true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":3,"maxItems":3,"prefixItems":[true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":4,"maxItems":4,"prefixItems":[true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":5,"maxItems":5,"prefixItems":[true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":6,"maxItems":6,"prefixItems":[true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":7,"maxItems":7,"prefixItems":[true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":8,"maxItems":8,"prefixItems":[true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":9,"maxItems":9,"prefixItems":[true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":10,"maxItems":10,"prefixItems":[true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":11,"maxItems":11,"prefixItems":[true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":12,"maxItems":12,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":13,"maxItems":13,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":14,"maxItems":14,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":15,"maxItems":15,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":16,"maxItems":16,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":17,"maxItems":17,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":18,"maxItems":18,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":19,"maxItems":19,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":20,"maxItems":20,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":21,"maxItems":21,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":22,"maxItems":22,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":23,"maxItems":23,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":24,"maxItems":24,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":25,"maxItems":25,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":26,"maxItems":26,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":27,"maxItems":27,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":28,"maxItems":28,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":29,"maxItems":29,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":30,"maxItems":30,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":31,"maxItems":31,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":32,"maxItems":32,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]}
+          ]
+        },
+        "Price": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"const":"flat_unit"},"unitRateMinor":{"$ref":"#/$defs/Amount"}},
+              "required": ["mode","unitRateMinor"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"type":"string","enum":["graduated_tiers","cliff_tiers"]},"tiers":{"$ref":"#/$defs/Tiers"}},
+              "required": ["mode","tiers"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"const":"percent_bps"},"rateBps":{"$ref":"#/$defs/Amount"}},
+              "required": ["mode","rateBps"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"const":"fixed_fee"},"feeMinor":{"$ref":"#/$defs/Amount"}},
+              "required": ["mode","feeMinor"]
+            },
+            {"type":"object","additionalProperties":false,"properties":{"mode":{"const":"min_max_clamp"}},"required":["mode"]}
+          ]
+        },
+        "RateRule": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "effectiveFromMs": {"$ref":"#/$defs/I64"},
+            "effectiveToMs": {"$ref":"#/$defs/I64"},
+            "dimensions": {"$ref":"#/$defs/Dimensions"},
+            "priority": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+            "price": {"$ref":"#/$defs/Price"},
+            "minMinor": {"$ref":"#/$defs/Amount"},
+            "maxMinor": {"$ref":"#/$defs/Amount"},
+            "metadata": {"$ref":"#/$defs/Dimensions"}
+          },
+          "required": ["id","effectiveFromMs","dimensions","priority","price"]
+        },
+        "TaxRule": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "effectiveFromMs": {"$ref":"#/$defs/I64"},
+            "effectiveToMs": {"$ref":"#/$defs/I64"},
+            "dimensions": {"$ref":"#/$defs/Dimensions"},
+            "jurisdiction": {"$ref":"#/$defs/Id"},
+            "rateMicroBps": {"$ref":"#/$defs/Amount","description":"Integer rate over 1000000; 82500 means 8.25%."},
+            "compoundOn": {
+              "type": "array",
+              "items": {"$ref":"#/$defs/Id"},
+              "minItems": 0,
+              "maxItems": 64,
+              "uniqueItems": true,
+              "description": "IDs of other active tax rules in this table."
+            },
+            "exemptCategories": {"type":"array","items":{"type":"string","minLength":1,"maxLength":256},"maxItems":64,"uniqueItems":true,"description":"Matches the taxCategory dimension."},
+            "taxableBaseCapMinor": {"$ref":"#/$defs/Amount"},
+            "metadata": {"$ref":"#/$defs/Dimensions"}
+          },
+          "required": ["id","effectiveFromMs","dimensions","jurisdiction","rateMicroBps"]
+        },
+        "RateTable": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "rules": {"type":"array","items":{"$ref":"#/$defs/RateRule"},"minItems":0,"maxItems":1024},
+            "taxRules": {"type":"array","items":{"$ref":"#/$defs/TaxRule"},"minItems":0,"maxItems":64}
+          },
+          "required": ["id","currency","rules","taxRules"],
+          "anyOf": [{"properties":{"rules":{"minItems":1}}},{"properties":{"taxRules":{"minItems":1}}}]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.rates/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "tables": {"type":"array","items":{"$ref":"#/$defs/RateTable"},"minItems":0,"maxItems":64,"uniqueItems":true,"description":"Table IDs must be unique."}
+          },
+          "required": ["engine","schema","tx","tables"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"type":"string","enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Context": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"clockMs":{"$ref":"#/$defs/I64"},"seed":{"$ref":"#/$defs/Amount"},"timeZone":{"const":"UTC"},"tzVersion":{"const":"2026e"}},
+          "required": ["clockMs","seed","timeZone","tzVersion"]
+        },
+        "Edit": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"op":{"const":"append"},"table":{"$ref":"#/$defs/RateTable"}},
+          "required": ["op","table"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"diff":{"$ref":"#/$defs/MutationDiff"},"audit":{"$ref":"#/$defs/Audit"}},
+      "required": ["diff","audit"],
+      "$defs": {
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1(?:[0-7][0-9]{18}|8(?:[0-3][0-9]{17}|4(?:[0-3][0-9]{16}|4(?:[0-5][0-9]{15}|6(?:[0-6][0-9]{14}|7(?:[0-3][0-9]{13}|4(?:[0-3][0-9]{12}|40(?:[0-6][0-9]{10}|7(?:[0-2][0-9]{9}|3(?:[0-6][0-9]{8}|70(?:[0-8][0-9]{6}|9(?:[0-4][0-9]{5}|5(?:[0-4][0-9]{4}|5(?:0[0-9]{3}|1(?:[0-5][0-9]{2}|6(?:0[0-9]{1}|1[0-5])))))))))))))))))$"
+        },
+        "ChangedInput": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "element": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "named": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "namespace": {"const":"mayotray.rates"},
+                    "key": {"type":"string","pattern":"^(?:table/[A-Za-z0-9_.-]{1,64}|(?:rule|tax)/[A-Za-z0-9_.-]{1,64}/[A-Za-z0-9_.-]{1,64})$"}
+                  },
+                  "required": ["namespace","key"]
+                }
+              },
+              "required": ["named"]
+            }
+          },
+          "required": ["element"]
+        },
+        "RecomputedDependent": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "element": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "named": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"namespace":{"const":"mayotray.rates"},"key":{"type":"string","pattern":"^(?:quote|taxTotal)/[A-Za-z0-9_.-]{1,64}$"}},
+                  "required": ["namespace","key"]
+                }
+              },
+              "required": ["named"]
+            }
+          },
+          "required": ["element"]
+        },
+        "MutationDiff": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "v": {"const":1},
+            "baseTx": {"$ref":"#/$defs/Tx"},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "changedInputs": {"type":"array","items":{"$ref":"#/$defs/ChangedInput"},"minItems":0,"maxItems":4096},
+            "recomputedDependents": {"type":"array","items":{"$ref":"#/$defs/RecomputedDependent"},"minItems":0,"maxItems":128}
+          },
+          "required": ["v","baseTx","tx","changedInputs","recomputedDependents"]
+        },
+        "Audit": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "tx": {"$ref":"#/$defs/Tx"},
+            "items": {
+              "type": "array",
+              "items": {"type":"object","additionalProperties":false,"properties":{"code":{"type":"string","minLength":1}},"required":["code"]},
+              "minItems": 0,
+              "maxItems": 256
+            },
+            "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "clean": {"type":"boolean"}
+          },
+          "required": ["tx","items","total","omitted","clean"]
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.rates.evaluateQuote",
+    "description": "Price quantities (qty divided by qtyScale) and calculate taxes from the host table at asOfMs. Percent and clamp prices require baseMinor. Page line traces after evaluation; totals, jurisdictions and tax trace cover the full request. Verify history sources in the host first. Omitted counts all rows outside the page.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "tableId": {"$ref":"#/$defs/Id"},
+        "asOfMs": {"$ref":"#/$defs/I64"},
+        "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+        "rounding": {"type":"string","enum":["half_even","half_up","floor","ceil"]},
+        "taxRounding": {"type":"string","enum":["per_line","document_aggregate"]},
+        "lines": {"type":"array","items":{"$ref":"#/$defs/QuoteLine"},"minItems":1,"maxItems":1024}
+      },
+      "required": ["source","limit","skip","tableId","asOfMs","currency","rounding","taxRounding","lines"],
+      "$defs": {
+        "I64": {
+          "type": "string",
+          "pattern": "^(?:0|-9223372036854775808|-?(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))))$"
+        },
+        "Amount": {"$ref":"#/$defs/I64","pattern":"^[0-9]"},
+        "Positive": {"$ref":"#/$defs/I64","pattern":"^[1-9]"},
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1(?:[0-7][0-9]{18}|8(?:[0-3][0-9]{17}|4(?:[0-3][0-9]{16}|4(?:[0-5][0-9]{15}|6(?:[0-6][0-9]{14}|7(?:[0-3][0-9]{13}|4(?:[0-3][0-9]{12}|40(?:[0-6][0-9]{10}|7(?:[0-2][0-9]{9}|3(?:[0-6][0-9]{8}|70(?:[0-8][0-9]{6}|9(?:[0-4][0-9]{5}|5(?:[0-4][0-9]{4}|5(?:0[0-9]{3}|1(?:[0-5][0-9]{2}|6(?:0[0-9]{1}|1[0-5])))))))))))))))))$"
+        },
+        "Id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+        "Dimensions": {"type":"object","propertyNames":{"$ref":"#/$defs/Id"},"additionalProperties":{"type":"string","maxLength":256},"maxProperties":16},
+        "Tier": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"upToQty":{"$ref":"#/$defs/Positive"},"unitRateMinor":{"$ref":"#/$defs/Amount"}},
+          "required": ["unitRateMinor"]
+        },
+        "OpenTier": {"type":"object","additionalProperties":false,"properties":{"unitRateMinor":{"$ref":"#/$defs/Amount"}},"required":["unitRateMinor"]},
+        "Tiers": {
+          "description": "Increasing whole-unit thresholds, ending with exactly one unbounded tier.",
+          "type": "array",
+          "items": {"$ref":"#/$defs/Tier"},
+          "minItems": 1,
+          "maxItems": 32,
+          "contains": {"$ref":"#/$defs/OpenTier"},
+          "maxContains": 1,
+          "anyOf": [
+            {"minItems":1,"maxItems":1,"prefixItems":[{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":2,"maxItems":2,"prefixItems":[true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":3,"maxItems":3,"prefixItems":[true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":4,"maxItems":4,"prefixItems":[true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":5,"maxItems":5,"prefixItems":[true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":6,"maxItems":6,"prefixItems":[true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":7,"maxItems":7,"prefixItems":[true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":8,"maxItems":8,"prefixItems":[true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":9,"maxItems":9,"prefixItems":[true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":10,"maxItems":10,"prefixItems":[true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":11,"maxItems":11,"prefixItems":[true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":12,"maxItems":12,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":13,"maxItems":13,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":14,"maxItems":14,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":15,"maxItems":15,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":16,"maxItems":16,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":17,"maxItems":17,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":18,"maxItems":18,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":19,"maxItems":19,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":20,"maxItems":20,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":21,"maxItems":21,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":22,"maxItems":22,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":23,"maxItems":23,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":24,"maxItems":24,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":25,"maxItems":25,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":26,"maxItems":26,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":27,"maxItems":27,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":28,"maxItems":28,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":29,"maxItems":29,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":30,"maxItems":30,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":31,"maxItems":31,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":32,"maxItems":32,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]}
+          ]
+        },
+        "Price": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"const":"flat_unit"},"unitRateMinor":{"$ref":"#/$defs/Amount"}},
+              "required": ["mode","unitRateMinor"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"type":"string","enum":["graduated_tiers","cliff_tiers"]},"tiers":{"$ref":"#/$defs/Tiers"}},
+              "required": ["mode","tiers"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"const":"percent_bps"},"rateBps":{"$ref":"#/$defs/Amount"}},
+              "required": ["mode","rateBps"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"const":"fixed_fee"},"feeMinor":{"$ref":"#/$defs/Amount"}},
+              "required": ["mode","feeMinor"]
+            },
+            {"type":"object","additionalProperties":false,"properties":{"mode":{"const":"min_max_clamp"}},"required":["mode"]}
+          ]
+        },
+        "RateRule": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "effectiveFromMs": {"$ref":"#/$defs/I64"},
+            "effectiveToMs": {"$ref":"#/$defs/I64"},
+            "dimensions": {"$ref":"#/$defs/Dimensions"},
+            "priority": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+            "price": {"$ref":"#/$defs/Price"},
+            "minMinor": {"$ref":"#/$defs/Amount"},
+            "maxMinor": {"$ref":"#/$defs/Amount"},
+            "metadata": {"$ref":"#/$defs/Dimensions"}
+          },
+          "required": ["id","effectiveFromMs","dimensions","priority","price"]
+        },
+        "TaxRule": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "effectiveFromMs": {"$ref":"#/$defs/I64"},
+            "effectiveToMs": {"$ref":"#/$defs/I64"},
+            "dimensions": {"$ref":"#/$defs/Dimensions"},
+            "jurisdiction": {"$ref":"#/$defs/Id"},
+            "rateMicroBps": {"$ref":"#/$defs/Amount","description":"Integer rate over 1000000; 82500 means 8.25%."},
+            "compoundOn": {
+              "type": "array",
+              "items": {"$ref":"#/$defs/Id"},
+              "minItems": 0,
+              "maxItems": 64,
+              "uniqueItems": true,
+              "description": "IDs of other active tax rules in this table."
+            },
+            "exemptCategories": {"type":"array","items":{"type":"string","minLength":1,"maxLength":256},"maxItems":64,"uniqueItems":true,"description":"Matches the taxCategory dimension."},
+            "taxableBaseCapMinor": {"$ref":"#/$defs/Amount"},
+            "metadata": {"$ref":"#/$defs/Dimensions"}
+          },
+          "required": ["id","effectiveFromMs","dimensions","jurisdiction","rateMicroBps"]
+        },
+        "RateTable": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "rules": {"type":"array","items":{"$ref":"#/$defs/RateRule"},"minItems":0,"maxItems":1024},
+            "taxRules": {"type":"array","items":{"$ref":"#/$defs/TaxRule"},"minItems":0,"maxItems":64}
+          },
+          "required": ["id","currency","rules","taxRules"],
+          "anyOf": [{"properties":{"rules":{"minItems":1}}},{"properties":{"taxRules":{"minItems":1}}}]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.rates/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "tables": {"type":"array","items":{"$ref":"#/$defs/RateTable"},"minItems":0,"maxItems":64,"uniqueItems":true,"description":"Table IDs must be unique."}
+          },
+          "required": ["engine","schema","tx","tables"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"type":"string","enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "QuoteLine": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "dimensions": {"$ref":"#/$defs/Dimensions"},
+            "discountMinor": {"$ref":"#/$defs/Amount"},
+            "exemptionCertRef": {"type":"string","minLength":1,"maxLength":128},
+            "exemptionRef": {"type":"string","minLength":1,"maxLength":128},
+            "qty": {"$ref":"#/$defs/Amount"},
+            "qtyScale": {"$ref":"#/$defs/Positive"},
+            "baseMinor": {"$ref":"#/$defs/Amount","description":"Required for percent_bps and min_max_clamp prices."}
+          },
+          "required": ["id","dimensions","qty","qtyScale"],
+          "not": {"properties":{"exemptionCertRef":true,"exemptionRef":true},"required":["exemptionCertRef","exemptionRef"]}
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "subtotalMinor": {"$ref":"#/$defs/Amount"},
+        "discountMinor": {"$ref":"#/$defs/Amount"},
+        "taxMinor": {"$ref":"#/$defs/Amount"},
+        "totalMinor": {"$ref":"#/$defs/Amount"},
+        "lines": {"type":"array","items":{"$ref":"#/$defs/LineResult"},"minItems":0,"maxItems":256},
+        "total": {"type":"integer","minimum":0,"maximum":1024},
+        "omitted": {"type":"integer","minimum":0,"maximum":1024},
+        "jurisdictions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {"jurisdiction":{"$ref":"#/$defs/Id"},"taxMinor":{"$ref":"#/$defs/Amount"}},
+            "required": ["jurisdiction","taxMinor"]
+          },
+          "minItems": 0,
+          "maxItems": 64
+        },
+        "trace": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "tableId": {"$ref":"#/$defs/Id"},
+            "asOfMs": {"$ref":"#/$defs/I64"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "rounding": {"type":"string","enum":["half_even","half_up","floor","ceil"]},
+            "taxRounding": {"type":"string","enum":["per_line","document_aggregate"]},
+            "taxes": {"type":"array","items":{"$ref":"#/$defs/TaxTotal"},"minItems":0,"maxItems":64}
+          },
+          "required": ["tableId","asOfMs","currency","rounding","taxRounding","taxes"]
+        }
+      },
+      "required": ["tx","subtotalMinor","discountMinor","taxMinor","totalMinor","lines","total","omitted","jurisdictions","trace"],
+      "$defs": {
+        "I64": {
+          "type": "string",
+          "pattern": "^(?:0|-9223372036854775808|-?(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))))$"
+        },
+        "Amount": {"$ref":"#/$defs/I64","pattern":"^[0-9]"},
+        "Positive": {"$ref":"#/$defs/I64","pattern":"^[1-9]"},
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1(?:[0-7][0-9]{18}|8(?:[0-3][0-9]{17}|4(?:[0-3][0-9]{16}|4(?:[0-5][0-9]{15}|6(?:[0-6][0-9]{14}|7(?:[0-3][0-9]{13}|4(?:[0-3][0-9]{12}|40(?:[0-6][0-9]{10}|7(?:[0-2][0-9]{9}|3(?:[0-6][0-9]{8}|70(?:[0-8][0-9]{6}|9(?:[0-4][0-9]{5}|5(?:[0-4][0-9]{4}|5(?:0[0-9]{3}|1(?:[0-5][0-9]{2}|6(?:0[0-9]{1}|1[0-5])))))))))))))))))$"
+        },
+        "Id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+        "Slice": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "tier": {"type":"integer","minimum":0,"maximum":31},
+            "qty": {"$ref":"#/$defs/Amount"},
+            "unitRateMinor": {"$ref":"#/$defs/Amount"},
+            "remainder": {"$ref":"#/$defs/Amount"}
+          },
+          "required": ["tier","qty","unitRateMinor","remainder"]
+        },
+        "PriceTrace": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "effectiveFromMs": {"$ref":"#/$defs/I64"},
+            "effectiveToMs": {"$ref":"#/$defs/I64"},
+            "mode": {"type":"string","enum":["flat_unit","graduated_tiers","cliff_tiers","percent_bps","fixed_fee","min_max_clamp"]},
+            "priority": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+            "specificity": {"type":"integer","minimum":0,"maximum":16},
+            "slices": {"type":"array","items":{"$ref":"#/$defs/Slice"},"minItems":0,"maxItems":32},
+            "denominator": {"$ref":"#/$defs/Positive"},
+            "remainder": {"$ref":"#/$defs/Amount"},
+            "roundedMinor": {"$ref":"#/$defs/Amount"}
+          },
+          "required": ["id","effectiveFromMs","mode","priority","specificity","slices","denominator","remainder","roundedMinor"]
+        },
+        "TaxTrace": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "effectiveFromMs": {"$ref":"#/$defs/I64"},
+            "effectiveToMs": {"$ref":"#/$defs/I64"},
+            "jurisdiction": {"$ref":"#/$defs/Id"},
+            "rateMicroBps": {"$ref":"#/$defs/Amount","description":"Integer rate over 1000000; 82500 means 8.25%."},
+            "taxableBaseMinor": {"$ref":"#/$defs/Amount"},
+            "compoundedMinor": {"$ref":"#/$defs/Amount"},
+            "remainder": {"$ref":"#/$defs/Amount"},
+            "taxMinor": {"$ref":"#/$defs/Amount"},
+            "exemptionCertRef": {"type":"string","minLength":1,"maxLength":128},
+            "exemptCategory": {"type":"string","minLength":1}
+          },
+          "required": ["id","effectiveFromMs","jurisdiction","rateMicroBps","taxableBaseMinor","compoundedMinor","remainder","taxMinor"]
+        },
+        "LineResult": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "subtotalMinor": {"$ref":"#/$defs/Amount"},
+            "discountMinor": {"$ref":"#/$defs/Amount"},
+            "taxMinor": {"$ref":"#/$defs/Amount"},
+            "totalMinor": {"$ref":"#/$defs/Amount"},
+            "trace": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"price":{"$ref":"#/$defs/PriceTrace"},"taxes":{"type":"array","items":{"$ref":"#/$defs/TaxTrace"},"minItems":0,"maxItems":64}},
+              "required": ["price","taxes"]
+            }
+          },
+          "required": ["id","subtotalMinor","discountMinor","taxMinor","totalMinor","trace"]
+        },
+        "TaxTotal": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "effectiveFromMs": {"$ref":"#/$defs/I64"},
+            "effectiveToMs": {"$ref":"#/$defs/I64"},
+            "jurisdiction": {"$ref":"#/$defs/Id"},
+            "remainder": {"$ref":"#/$defs/Amount"},
+            "taxMinor": {"$ref":"#/$defs/Amount"}
+          },
+          "required": ["id","effectiveFromMs","jurisdiction","remainder","taxMinor"]
+        }
+      }
+    },
+    "mode": "read"
+  },
+  {
+    "name": "mayotray.rates.evaluateTax",
+    "description": "Calculate taxes from the host table on line bases without selecting prices. A certificate exempts all taxes; exempt categories match taxCategory. Page line traces after evaluation; totals, jurisdictions and tax trace cover the full request. Verify history sources in the host first. Omitted counts all rows outside the page.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "tableId": {"$ref":"#/$defs/Id"},
+        "asOfMs": {"$ref":"#/$defs/I64"},
+        "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+        "rounding": {"type":"string","enum":["half_even","half_up","floor","ceil"]},
+        "taxRounding": {"type":"string","enum":["per_line","document_aggregate"]},
+        "lines": {"type":"array","items":{"$ref":"#/$defs/TaxLine"},"minItems":1,"maxItems":1024}
+      },
+      "required": ["source","limit","skip","tableId","asOfMs","currency","rounding","taxRounding","lines"],
+      "$defs": {
+        "I64": {
+          "type": "string",
+          "pattern": "^(?:0|-9223372036854775808|-?(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))))$"
+        },
+        "Amount": {"$ref":"#/$defs/I64","pattern":"^[0-9]"},
+        "Positive": {"$ref":"#/$defs/I64","pattern":"^[1-9]"},
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1(?:[0-7][0-9]{18}|8(?:[0-3][0-9]{17}|4(?:[0-3][0-9]{16}|4(?:[0-5][0-9]{15}|6(?:[0-6][0-9]{14}|7(?:[0-3][0-9]{13}|4(?:[0-3][0-9]{12}|40(?:[0-6][0-9]{10}|7(?:[0-2][0-9]{9}|3(?:[0-6][0-9]{8}|70(?:[0-8][0-9]{6}|9(?:[0-4][0-9]{5}|5(?:[0-4][0-9]{4}|5(?:0[0-9]{3}|1(?:[0-5][0-9]{2}|6(?:0[0-9]{1}|1[0-5])))))))))))))))))$"
+        },
+        "Id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+        "Dimensions": {"type":"object","propertyNames":{"$ref":"#/$defs/Id"},"additionalProperties":{"type":"string","maxLength":256},"maxProperties":16},
+        "Tier": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"upToQty":{"$ref":"#/$defs/Positive"},"unitRateMinor":{"$ref":"#/$defs/Amount"}},
+          "required": ["unitRateMinor"]
+        },
+        "OpenTier": {"type":"object","additionalProperties":false,"properties":{"unitRateMinor":{"$ref":"#/$defs/Amount"}},"required":["unitRateMinor"]},
+        "Tiers": {
+          "description": "Increasing whole-unit thresholds, ending with exactly one unbounded tier.",
+          "type": "array",
+          "items": {"$ref":"#/$defs/Tier"},
+          "minItems": 1,
+          "maxItems": 32,
+          "contains": {"$ref":"#/$defs/OpenTier"},
+          "maxContains": 1,
+          "anyOf": [
+            {"minItems":1,"maxItems":1,"prefixItems":[{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":2,"maxItems":2,"prefixItems":[true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":3,"maxItems":3,"prefixItems":[true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":4,"maxItems":4,"prefixItems":[true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":5,"maxItems":5,"prefixItems":[true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":6,"maxItems":6,"prefixItems":[true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":7,"maxItems":7,"prefixItems":[true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":8,"maxItems":8,"prefixItems":[true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":9,"maxItems":9,"prefixItems":[true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":10,"maxItems":10,"prefixItems":[true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":11,"maxItems":11,"prefixItems":[true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":12,"maxItems":12,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":13,"maxItems":13,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":14,"maxItems":14,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":15,"maxItems":15,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":16,"maxItems":16,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":17,"maxItems":17,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":18,"maxItems":18,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":19,"maxItems":19,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":20,"maxItems":20,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":21,"maxItems":21,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":22,"maxItems":22,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":23,"maxItems":23,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":24,"maxItems":24,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":25,"maxItems":25,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":26,"maxItems":26,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":27,"maxItems":27,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":28,"maxItems":28,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":29,"maxItems":29,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":30,"maxItems":30,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":31,"maxItems":31,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]},
+            {"minItems":32,"maxItems":32,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/OpenTier"}]}
+          ]
+        },
+        "Price": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"const":"flat_unit"},"unitRateMinor":{"$ref":"#/$defs/Amount"}},
+              "required": ["mode","unitRateMinor"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"type":"string","enum":["graduated_tiers","cliff_tiers"]},"tiers":{"$ref":"#/$defs/Tiers"}},
+              "required": ["mode","tiers"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"const":"percent_bps"},"rateBps":{"$ref":"#/$defs/Amount"}},
+              "required": ["mode","rateBps"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"mode":{"const":"fixed_fee"},"feeMinor":{"$ref":"#/$defs/Amount"}},
+              "required": ["mode","feeMinor"]
+            },
+            {"type":"object","additionalProperties":false,"properties":{"mode":{"const":"min_max_clamp"}},"required":["mode"]}
+          ]
+        },
+        "RateRule": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "effectiveFromMs": {"$ref":"#/$defs/I64"},
+            "effectiveToMs": {"$ref":"#/$defs/I64"},
+            "dimensions": {"$ref":"#/$defs/Dimensions"},
+            "priority": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+            "price": {"$ref":"#/$defs/Price"},
+            "minMinor": {"$ref":"#/$defs/Amount"},
+            "maxMinor": {"$ref":"#/$defs/Amount"},
+            "metadata": {"$ref":"#/$defs/Dimensions"}
+          },
+          "required": ["id","effectiveFromMs","dimensions","priority","price"]
+        },
+        "TaxRule": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "effectiveFromMs": {"$ref":"#/$defs/I64"},
+            "effectiveToMs": {"$ref":"#/$defs/I64"},
+            "dimensions": {"$ref":"#/$defs/Dimensions"},
+            "jurisdiction": {"$ref":"#/$defs/Id"},
+            "rateMicroBps": {"$ref":"#/$defs/Amount","description":"Integer rate over 1000000; 82500 means 8.25%."},
+            "compoundOn": {
+              "type": "array",
+              "items": {"$ref":"#/$defs/Id"},
+              "minItems": 0,
+              "maxItems": 64,
+              "uniqueItems": true,
+              "description": "IDs of other active tax rules in this table."
+            },
+            "exemptCategories": {"type":"array","items":{"type":"string","minLength":1,"maxLength":256},"maxItems":64,"uniqueItems":true,"description":"Matches the taxCategory dimension."},
+            "taxableBaseCapMinor": {"$ref":"#/$defs/Amount"},
+            "metadata": {"$ref":"#/$defs/Dimensions"}
+          },
+          "required": ["id","effectiveFromMs","dimensions","jurisdiction","rateMicroBps"]
+        },
+        "RateTable": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "rules": {"type":"array","items":{"$ref":"#/$defs/RateRule"},"minItems":0,"maxItems":1024},
+            "taxRules": {"type":"array","items":{"$ref":"#/$defs/TaxRule"},"minItems":0,"maxItems":64}
+          },
+          "required": ["id","currency","rules","taxRules"],
+          "anyOf": [{"properties":{"rules":{"minItems":1}}},{"properties":{"taxRules":{"minItems":1}}}]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.rates/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "tables": {"type":"array","items":{"$ref":"#/$defs/RateTable"},"minItems":0,"maxItems":64,"uniqueItems":true,"description":"Table IDs must be unique."}
+          },
+          "required": ["engine","schema","tx","tables"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"type":"string","enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "TaxLine": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "dimensions": {"$ref":"#/$defs/Dimensions"},
+            "discountMinor": {"$ref":"#/$defs/Amount"},
+            "exemptionCertRef": {"type":"string","minLength":1,"maxLength":128},
+            "exemptionRef": {"type":"string","minLength":1,"maxLength":128},
+            "baseMinor": {"$ref":"#/$defs/Amount"}
+          },
+          "required": ["id","dimensions","baseMinor"],
+          "not": {"properties":{"exemptionCertRef":true,"exemptionRef":true},"required":["exemptionCertRef","exemptionRef"]}
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "subtotalMinor": {"$ref":"#/$defs/Amount"},
+        "discountMinor": {"$ref":"#/$defs/Amount"},
+        "taxMinor": {"$ref":"#/$defs/Amount"},
+        "totalMinor": {"$ref":"#/$defs/Amount"},
+        "lines": {"type":"array","items":{"$ref":"#/$defs/LineResult"},"minItems":0,"maxItems":256},
+        "total": {"type":"integer","minimum":0,"maximum":1024},
+        "omitted": {"type":"integer","minimum":0,"maximum":1024},
+        "jurisdictions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {"jurisdiction":{"$ref":"#/$defs/Id"},"taxMinor":{"$ref":"#/$defs/Amount"}},
+            "required": ["jurisdiction","taxMinor"]
+          },
+          "minItems": 0,
+          "maxItems": 64
+        },
+        "trace": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "tableId": {"$ref":"#/$defs/Id"},
+            "asOfMs": {"$ref":"#/$defs/I64"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "rounding": {"type":"string","enum":["half_even","half_up","floor","ceil"]},
+            "taxRounding": {"type":"string","enum":["per_line","document_aggregate"]},
+            "taxes": {"type":"array","items":{"$ref":"#/$defs/TaxTotal"},"minItems":0,"maxItems":64}
+          },
+          "required": ["tableId","asOfMs","currency","rounding","taxRounding","taxes"]
+        }
+      },
+      "required": ["tx","subtotalMinor","discountMinor","taxMinor","totalMinor","lines","total","omitted","jurisdictions","trace"],
+      "$defs": {
+        "I64": {
+          "type": "string",
+          "pattern": "^(?:0|-9223372036854775808|-?(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))))$"
+        },
+        "Amount": {"$ref":"#/$defs/I64","pattern":"^[0-9]"},
+        "Positive": {"$ref":"#/$defs/I64","pattern":"^[1-9]"},
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1(?:[0-7][0-9]{18}|8(?:[0-3][0-9]{17}|4(?:[0-3][0-9]{16}|4(?:[0-5][0-9]{15}|6(?:[0-6][0-9]{14}|7(?:[0-3][0-9]{13}|4(?:[0-3][0-9]{12}|40(?:[0-6][0-9]{10}|7(?:[0-2][0-9]{9}|3(?:[0-6][0-9]{8}|70(?:[0-8][0-9]{6}|9(?:[0-4][0-9]{5}|5(?:[0-4][0-9]{4}|5(?:0[0-9]{3}|1(?:[0-5][0-9]{2}|6(?:0[0-9]{1}|1[0-5])))))))))))))))))$"
+        },
+        "Id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+        "TaxTrace": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "effectiveFromMs": {"$ref":"#/$defs/I64"},
+            "effectiveToMs": {"$ref":"#/$defs/I64"},
+            "jurisdiction": {"$ref":"#/$defs/Id"},
+            "rateMicroBps": {"$ref":"#/$defs/Amount","description":"Integer rate over 1000000; 82500 means 8.25%."},
+            "taxableBaseMinor": {"$ref":"#/$defs/Amount"},
+            "compoundedMinor": {"$ref":"#/$defs/Amount"},
+            "remainder": {"$ref":"#/$defs/Amount"},
+            "taxMinor": {"$ref":"#/$defs/Amount"},
+            "exemptionCertRef": {"type":"string","minLength":1,"maxLength":128},
+            "exemptCategory": {"type":"string","minLength":1}
+          },
+          "required": ["id","effectiveFromMs","jurisdiction","rateMicroBps","taxableBaseMinor","compoundedMinor","remainder","taxMinor"]
+        },
+        "LineResult": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "subtotalMinor": {"$ref":"#/$defs/Amount"},
+            "discountMinor": {"$ref":"#/$defs/Amount"},
+            "taxMinor": {"$ref":"#/$defs/Amount"},
+            "totalMinor": {"$ref":"#/$defs/Amount"},
+            "trace": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"taxes":{"type":"array","items":{"$ref":"#/$defs/TaxTrace"},"minItems":0,"maxItems":64}},
+              "required": ["taxes"]
+            }
+          },
+          "required": ["id","subtotalMinor","discountMinor","taxMinor","totalMinor","trace"]
+        },
+        "TaxTotal": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "effectiveFromMs": {"$ref":"#/$defs/I64"},
+            "effectiveToMs": {"$ref":"#/$defs/I64"},
+            "jurisdiction": {"$ref":"#/$defs/Id"},
+            "remainder": {"$ref":"#/$defs/Amount"},
+            "taxMinor": {"$ref":"#/$defs/Amount"}
+          },
+          "required": ["id","effectiveFromMs","jurisdiction","remainder","taxMinor"]
+        }
+      }
+    },
+    "mode": "read"
+  }
+]

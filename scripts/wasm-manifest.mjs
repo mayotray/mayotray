@@ -27,6 +27,7 @@ const catalog = {
   plan: ["plan"],
   policy: ["mayotray_policy"],
   queue: ["queue"],
+  rates: ["rates"],
   reconcile: ["reconcile"],
   schedule: ["schedule"],
   search: ["mayotray_search"],

@@ -23,6 +23,7 @@ import { createWorkflow, workflowWasmUrl } from "@mayotray/workflow";
 import { history } from "./history.mjs";
 import { records } from "./records.mjs";
 import { planning } from "./planning.mjs";
+import { rates } from "./rates.mjs";
 import { inventory } from "./inventory.mjs";
 import { policy } from "./policy.mjs";
 import { measured } from "./measured.mjs";
@@ -127,7 +128,7 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
     captures++;
   }
   try {
-    const suite = { history, records, planning, inventory, measured, emulate, pipeline, policy, slides, sql, video, config, csv }[group];
+    const suite = { history, records, planning, rates, inventory, measured, emulate, pipeline, policy, slides, sql, video, config, csv }[group];
     if (suite) await suite(run, save, check);
     if (group === "allocations") {
       const wasm = load(allocationsWasmUrl);
@@ -554,4 +555,5 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
 }
 
 export const groups = ["inputs", "sheet", "walk", "ledger", "calendar", "workflow", "doc", "diagram", "graph", "proof",
+  "rates",
   "allocations", "records", "planning", "inventory", "history", "measured", "emulate", "pipeline", "policy", "slides", "sql", "video", "config", "csv", "pdf"];

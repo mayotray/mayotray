@@ -1,0 +1,136 @@
+namespace mayotray.rates
+
+@derive(Copy)
+priv struct Fraction { whole: i64 = 0, remainder: i64 = 0 }
+
+priv fn product(a: i64, b: i64, denominator: i64) -> Fraction fails { Refusal } {
+    let wide = a.to_u64().mul_wide(b.to_u64())
+    let (q, r) = std.u64.div_rem_wide(wide, denominator.to_u64()) catch { _ => fail .Overflow }
+    if q > std.i64.MAX.to_u64() { fail .Overflow }
+    Fraction { whole: q.to_i64(), remainder: r.to_i64() }
+}
+
+priv fn accumulate(mut sum: Fraction, part: Fraction, denominator: i64) fails { Refusal } {
+    sum.whole = sum.whole.checked_add(part.whole) ?? fail .Overflow
+    let gap = denominator - part.remainder
+    if sum.remainder >= gap {
+        sum.remainder -= gap
+        sum.whole = sum.whole.checked_add(1) ?? fail .Overflow
+    } else {
+        sum.remainder += part.remainder
+    }
+}
+
+priv fn round(value: Fraction, denominator: i64, mode: Rounding) -> i64 fails { Refusal } {
+    let r = value.remainder
+    let complement = denominator - r
+    let up = match mode {
+        .Ceil => r > 0
+        .Floor => false
+        .HalfUp => r >= complement
+        .HalfEven => r > complement || r == complement && value.whole % 2 == 1
+    }
+    if up { value.whole.checked_add(1) ?? fail .Overflow } else { value.whole }
+}
+
+priv fn matches(dimensions: Map<str, str>, line: Line) -> bool {
+    for key in dimensions.keys_view() {
+        let .Some(needed) = dimensions.get_view(key) else { return false }
+        let .Some(actual) = line.dimensions.get_view(key) else { return false }
+        if needed != actual { return false }
+    }
+    true
+}
+
+priv fn active_rates(rules: Vec<RateRule>, as_of: i64) -> Vec<u64> {
+    let active: Vec<u64> = []
+    for i in 0..rules.len() {
+        let rule = rules[i]
+        if rule.effective_from_ms.value > as_of || rule.effective_to_ms is .Some(end) && end.value <= as_of { continue }
+        if i + 1 < rules.len() && rules[i + 1].id == rule.id &&
+            rules[i + 1].effective_from_ms.value <= as_of { continue }
+        active.push(i)
+    }
+    active
+}
+
+priv fn select_rule(rules: Vec<RateRule>, active: Vec<u64>, line: Line) -> u64 fails { Refusal } {
+    let best = rules.len()
+    let tied = false
+    for i in active {
+        let rule = rules[i]
+        if !matches(rule.dimensions, line) { continue }
+        let n = rule.dimensions.len()
+        if best == rules.len() || n > rules[best].dimensions.len() ||
+            n == rules[best].dimensions.len() && rule.priority > rules[best].priority {
+            best = i
+            tied = false
+        } else if n == rules[best].dimensions.len() && rule.priority == rules[best].priority {
+            tied = true
+        }
+    }
+    if best == rules.len() { fail .NoRate }
+    if tied { fail .AmbiguousRate }
+    best
+}
+
+priv fn slice(mut trace: PriceTrace, index: u64, qty: i64, rate: Exact) -> Fraction fails { Refusal } {
+    let part = product(qty, rate.value, trace.denominator.value)?
+    trace.slices.push(Slice { qty: exact(qty), remainder: exact(part.remainder), tier: index, unit_rate_minor: rate })
+    part
+}
+
+priv fn brackets(mut trace: PriceTrace, tiers: Vec<Tier>, qty: i64) -> Fraction fails { Refusal } {
+    let scale = trace.denominator.value
+    let value = Fraction {}
+    let start: i64 = 0
+    for i in 0..tiers.len() {
+        let stop = qty
+        if tiers[i].up_to_qty is .Some(upper) && upper.value <= qty / scale {
+            stop = upper.value * scale
+        }
+        if trace.mode == .CliffTiers && stop < qty { continue }
+        let part = slice(mut trace, i, stop - start, tiers[i].unit_rate_minor)?
+        accumulate(mut value, part, scale)?
+        if stop == qty { break }
+        start = stop
+    }
+    value
+}
+
+priv fn calculate(rule: RateRule, line: Line, mode: Rounding) -> (i64, PriceTrace) fails { Refusal } {
+    let qty = amount(line.qty, -1)
+    let scale = amount(line.qty_scale)
+    if qty < 0 || scale <= 0 { fail .InvalidLine }
+    let price = rule.price
+    let trace = PriceTrace {
+        denominator: exact(scale), effective_from_ms: rule.effective_from_ms, effective_to_ms: rule.effective_to_ms,
+        id: rule.id.clone(), mode: price.mode, priority: rule.priority, remainder: exact(0),
+        rounded_minor: exact(0), slices: [], specificity: rule.dimensions.len()
+    }
+    let value = match price.mode {
+        .FlatUnit => slice(mut trace, 0, qty, price.unit_rate_minor ?? fail .InvalidRule)?
+        .GraduatedTiers | .CliffTiers => {
+            let .Some(tiers) = price.tiers else { fail .InvalidRule }
+            brackets(mut trace, tiers, qty)?
+        }
+        .PercentBps => {
+            let base = line.base_minor ?? fail .InvalidLine
+            trace.denominator = exact(10000)
+            product(base.value, amount(price.rate_bps), 10000)?
+        }
+        .FixedFee => {
+            trace.denominator = exact(1)
+            Fraction { whole: amount(price.fee_minor) }
+        }
+        .MinMaxClamp => {
+            let base = line.base_minor ?? fail .InvalidLine
+            trace.denominator = exact(1)
+            Fraction { whole: base.value }
+        }
+    }
+    trace.remainder = exact(value.remainder)
+    let rounded = round(value, trace.denominator.value, mode)?
+    trace.rounded_minor = exact(rounded)
+    (std.num.clamp(rounded, amount(rule.min_minor), amount(rule.max_minor, std.i64.MAX)), trace)
+}

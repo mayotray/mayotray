@@ -108,6 +108,19 @@ export const durableFixtures = {
       { op: "enqueue", item: { id: "case", createdAtMs: 0, priority: 1, requiredSkills: ["support"], slaPolicyId: "p" } },
     ],
   },
+  rates: {
+    open: options("createDurableRates"),
+    edits: () => [{ op: "append", table: {
+      id: "retail", currency: "USD",
+      rules: [{ id: "parts", dimensions: { sku: "bolt" }, priority: 1, effectiveFromMs: "0",
+        price: { mode: "graduated_tiers", tiers: [{ upToQty: "5", unitRateMinor: "120" }, { unitRateMinor: "100" }] } }],
+      taxRules: [
+        { id: "base", jurisdiction: "region", dimensions: {}, effectiveFromMs: "0", rateMicroBps: "50000" },
+        { id: "local", jurisdiction: "city", dimensions: {}, effectiveFromMs: "0", rateMicroBps: "10000",
+          compoundOn: ["base"], exemptCategories: ["food"] },
+      ],
+    } }],
+  },
   reconcile: {
     open: options("createDurableReconcile"),
     edits: () => [

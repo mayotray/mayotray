@@ -29,6 +29,7 @@ const loadSdk = {
   plan: () => Promise.all([import("@mayotray/plan"), import("@mayotray/plan/node")]),
   policy: () => Promise.all([import("@mayotray/policy"), import("@mayotray/policy/node")]),
   queue: () => Promise.all([import("@mayotray/queue"), import("@mayotray/queue/node")]),
+  rates: () => Promise.all([import("@mayotray/rates"), import("@mayotray/rates/node")]),
   reconcile: () => Promise.all([import("@mayotray/reconcile"), import("@mayotray/reconcile/node")]),
   schedule: () => Promise.all([import("@mayotray/schedule"), import("@mayotray/schedule/node")]),
   search: () => Promise.all([import("@mayotray/search"), import("@mayotray/search/node")]),
