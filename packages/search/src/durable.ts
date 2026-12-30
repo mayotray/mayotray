@@ -10,7 +10,7 @@ export type DurableSearchOptions = { wasm: WasmSource; store: DurableKitOptions 
 
 export function createDurableSearch({ wasm, store }: DurableSearchOptions) {
   const search = createSearch({ wasm });
-  const { build = "@mayotray/search@0.2.0", ...config } = store;
+  const { build = "@mayotray/search@0.3.0", ...config } = store;
   const kit: HostOptions["kit"] = {
     init({ ctx, names }) {
       if (names.length !== 0) throw new SearchError("InvalidRequest");

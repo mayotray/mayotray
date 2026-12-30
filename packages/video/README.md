@@ -141,7 +141,7 @@ Keep the original render profile for recompilation. Media references are `sha256
 From your Blood 0.0.28 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_video --name mayotray.video github:mayotray/mayotray@v0.2.0
+blood pkg add --path blood/mayotray_video --name mayotray.video github:mayotray/mayotray@v0.3.0
 ```
 
 ## Trust Boundary

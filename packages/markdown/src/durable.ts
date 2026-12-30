@@ -9,7 +9,7 @@ export type DurableMarkdownOptions = { wasm: WasmSource; store: DurableKitOption
 
 export function createDurableMarkdown({ wasm, store }: DurableMarkdownOptions) {
   const client = createMarkdown({ wasm });
-  const { build = "@mayotray/markdown@0.2.0", ...config } = store;
+  const { build = "@mayotray/markdown@0.3.0", ...config } = store;
   const kit: HostOptions["kit"] = {
     init({ ctx, names }) {
       if (names.length) throw new MarkdownError("InvalidRequest");

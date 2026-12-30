@@ -36,7 +36,7 @@ export function createEmulateKit(options: EmulateOptions) {
 
 export function createDurableEmulate({ wasm, store }: DurableEmulateOptions) {
   const kit = createEmulateKit({ wasm });
-  const { build = "@mayotray/emulate@0.2.0", ...config } = store;
+  const { build = "@mayotray/emulate@0.3.0", ...config } = store;
   const host = createDurableHost<Snapshot, Edit, MutationDiff, WorldConfig>({ ...config, engine: engineId, tier: "full", build, kit });
   const stateAt = async (input: Read) => (await host.read(input)).state;
   return {

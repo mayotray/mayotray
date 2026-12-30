@@ -54,8 +54,8 @@ a floor beyond the head raises `CorruptHistory`. The caller can use
 From your Blood 0.0.28 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_abi --name mayotray.abi github:mayotray/mayotray@v0.2.0
-blood pkg add --path blood/mayotray_brain --name mayotray.brain github:mayotray/mayotray@v0.2.0
+blood pkg add --path blood/mayotray_abi --name mayotray.abi github:mayotray/mayotray@v0.3.0
+blood pkg add --path blood/mayotray_brain --name mayotray.brain github:mayotray/mayotray@v0.3.0
 blood pkg fetch && blood check
 ```
 

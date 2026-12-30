@@ -71,7 +71,7 @@ Use `createN8nCodec().import(workflow)` or `.export(definition)` from `@mayotray
 Install the Blood source with:
 
 ```sh
-blood pkg add --path blood/mayotray_pipeline --name mayotray.pipeline github:mayotray/mayotray@v0.2.0
+blood pkg add --path blood/mayotray_pipeline --name mayotray.pipeline github:mayotray/mayotray@v0.3.0
 ```
 
 ## Trust Boundary

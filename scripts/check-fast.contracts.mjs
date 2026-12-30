@@ -279,8 +279,7 @@ function codecSubpaths({ name, exports }) {
 
 const mentions = (text, specifier) => new RegExp(`${specifier}(?![\\w/-])`).test(text);
 
-function checkDocsCatalog(ws, packages) {
-  const published = [...packages.values()].filter(pkg => pkg.path.startsWith("packages/") && pkg.data.private !== true);
+function checkDocsCatalog(ws, published) {
   for (const file of ["README.md", ".agents/skills/mayotray/SKILL.md"]) {
     const text = ws.read(file) ?? "";
     for (const { data, dir } of published) {
@@ -441,7 +440,10 @@ export function checkContracts(ws, packages) {
   const root = jsonDoc(ws, "package.json");
   if (root && record(root.data)) checkManifest(ws, { ...root, path: "." });
   checkReleaseNotices(ws);
-  checkDocsCatalog(ws, packages);
+  const published = [...packages.values()].filter(pkg => pkg.path.startsWith("packages/") && pkg.data.private !== true);
+  checkDocsCatalog(ws, published);
+  const versions = Map.groupBy(published, pkg => pkg.data.version);
+  const release = [...versions].sort((a, b) => b[1].length - a[1].length)[0]?.[0];
   for (const name of Object.keys(root?.data?.devDependencies ?? {})) {
     if (name.startsWith(sdk)) root.report(["devDependencies", name], "pkg-root-sdk-dependency",
       `Root devDependencies declares ${name}`, "Declare it in the workspace package that uses it.");
@@ -465,7 +467,7 @@ export function checkContracts(ws, packages) {
     }
   }
   const primitives = new Set(
-    [...packages.values()].filter(pkg => pkg.data.private !== true && pkg.data.kind === "primitive" && pkg.path.startsWith("packages/") &&
+    published.filter(pkg => pkg.data.kind === "primitive" &&
       ws.read(`blood/mayotray_${pkg.dir}/package.blood`) !== undefined).map(pkg => `mayotray.${pkg.dir}`),
   );
   for (const pkg of packages.values()) {
@@ -484,6 +486,10 @@ export function checkContracts(ws, packages) {
     }
     if (data.name !== `${sdk}${dir}`) report(["name"], "pkg-name", `Expected package name ${sdk}${dir}`, `Set name to "${sdk}${dir}".`);
     const nonempty = value => typeof value === "string" && value.trim().length !== 0;
+    if (!nonempty(data.version) || data.version !== release) {
+      report(["version"], "pkg-version-uniform", `${data.name} must share the public package release version`,
+        nonempty(release) ? `Set version to "${release}" across all public packages.` : "Set one version across all public packages.");
+    }
     if (!nonempty(data.description)) {
       report(["description"], "pkg-description", "Public package has no description", "Add a non-empty package description.");
     }

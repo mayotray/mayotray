@@ -107,7 +107,7 @@ For strict history, pass `compileBuild(loadTableWasm())` from `@mayotray/host` a
 From your Blood 0.0.28 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_table --name mayotray.table github:mayotray/mayotray@v0.2.0
+blood pkg add --path blood/mayotray_table --name mayotray.table github:mayotray/mayotray@v0.3.0
 blood pkg fetch && blood check
 ```
 
@@ -205,7 +205,7 @@ Each CSV input or output is bounded to 1 MiB, 10,000 records (including the head
 From your Blood 0.0.28 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_csv --name mayotray.csv github:mayotray/mayotray@v0.2.0
+blood pkg add --path blood/mayotray_csv --name mayotray.csv github:mayotray/mayotray@v0.3.0
 blood pkg fetch && blood check
 ```
 
