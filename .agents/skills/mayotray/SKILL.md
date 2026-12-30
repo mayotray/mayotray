@@ -29,6 +29,7 @@ types and `exports` before writing an adapter; never import its internals.
 | Substrate | `@mayotray/host` | Wasm execution, storage adapters, durable edits, receipts, subscriptions and replay |
 | Substrate | `@mayotray/brain` | Plan transactions and verify revision chains and retained reads |
 | Substrate | `@mayotray/link` | Route selector changes between documents and check settlement |
+| Substrate | `@mayotray/tray` | Declare cell-to-slot links and let Host+Link keep the documents in sync |
 | Substrate | `@mayotray/cloudflare` | Durable Object SQLite storage, delivery outbox and realtime catch-up |
 | Core primitives | `@mayotray/ledger` | Double-entry postings, reversals and account balances |
 | Core primitives | `@mayotray/inventory` | Stock movements, reservations, lot valuation and build capacity |

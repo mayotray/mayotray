@@ -7,7 +7,7 @@ import { parseAst } from "rolldown/parseAst";
 import { nodes, propertyName } from "./check-fast.source.mjs";
 
 const sdk = "@mayotray/";
-const infra = new Set(["host", "cloudflare"]);
+const infra = new Set(["host", "cloudflare", "tray"]);
 const kinds = new Set(["primitive", "composed", "cli"]);
 const runtime = /\.[cm]?jsx?$/;
 const declaration = /\.d\.[cm]?ts$/;

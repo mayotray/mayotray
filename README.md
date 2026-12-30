@@ -92,7 +92,7 @@ Blood engines (`mayotray.*`) live in [`blood/`](blood/); TypeScript packages (`@
 
 ### Package Catalog
 
-The 34 public packages in the [`@mayotray` npm scope](https://www.npmjs.com/org/mayotray) are installed separately; take only what you need. Use the documentation at the [release tag](https://github.com/mayotray/mayotray/tags) matching your installed version. `main` can describe packages and subpaths that are not in a release yet.
+The 35 public packages in the [`@mayotray` npm scope](https://www.npmjs.com/org/mayotray) are installed separately; take only what you need. Use the documentation at the [release tag](https://github.com/mayotray/mayotray/tags) matching your installed version. `main` can describe packages and subpaths that are not in a release yet.
 
 #### Substrate
 
@@ -101,6 +101,7 @@ The 34 public packages in the [`@mayotray` npm scope](https://www.npmjs.com/org/
 | [`@mayotray/host`](packages/host) | — | Wasm loading, durable commits and detached replay over caller-supplied storage. Includes `@mayotray/host/sqlite` (local SQLite store), `@mayotray/host/client` (shared subscriptions and drafts) and `@mayotray/host/csv` (shared CSV codec types). |
 | [`@mayotray/brain`](packages/brain) | [`mayotray.brain`](blood/mayotray_brain) | Revision history, commit planning and retained history verification. |
 | [`@mayotray/link`](packages/link) | [`mayotray.link`](blood/mayotray_link) | Cross-primitive bindings, propagation planning and Cut settlement. |
+| [`@mayotray/tray`](packages/tray) | — | Declarative delivery runtime over Host and Link. In-memory and local SQLite coordinators; Cloudflare is out of scope. |
 | [`@mayotray/cloudflare`](packages/cloudflare) | — | Durable Object storage, delivery outbox, search projection and realtime catch-up. |
 
 [`mayotray.abi`](blood/mayotray_abi) defines the canonical JSON framing and shared types beneath every engine.
@@ -204,6 +205,7 @@ History and replay use canonical native snapshots, not external file bytes. Code
 
 ## Runnable Examples
 
+- [Declarative tray forecast](examples/tray-forecast): one sheet feeds two decks and a memo through `@mayotray/tray` links; a `#DIV/0!` blocks PPTX until the input is fixed.
 - [Calendar + Sheet operating model](examples/calendar-sheet-ops): book a client job, recalculate margin, and compare staffing plans without changing the live schedule.
 - [Offline harness inspection and approval](examples/pi-durable-inspection): catch a workbook error before approving a deck and release it with checkable evidence.
 - [Offline MCP bridge](examples/mcp-bridge): discover tool descriptors, check a pinned schedule, and publish an audited ICS artifact with an explicit loss report.

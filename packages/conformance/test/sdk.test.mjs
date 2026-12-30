@@ -42,10 +42,12 @@ const nodeSubpath = /(?:^|\/)node(?:\/|$)/;
 const infrastructureSubpaths = new Map([
   ["@mayotray/host", new Set(["./testing", "./sqlite"])],
   ["@mayotray/cloudflare", new Set(["./outbox", "./realtime", "./search"])],
+  ["@mayotray/tray", new Set(["./sqlite"])],
 ]);
 const infrastructureBlood = new Map([
   ["@mayotray/host", ["mayotray.brain"]],
   ["@mayotray/cloudflare", ["mayotray.sheet.xlsx"]],
+  ["@mayotray/tray", ["mayotray.link"]],
 ]);
 const sheetTiers = ["tier0_calc", "tier1_table", "tier2_finance", "tier3_full"];
 
@@ -447,7 +449,7 @@ describe("packed public packages", () => {
       expect(violations, violations.join("\n")).toEqual([]);
     });
 
-    if (!["cli", "cloudflare"].includes(dir)) {
+    if (!["cli", "cloudflare", "tray"].includes(dir)) {
       it("packs plain JSON tool catalogs and bundles them without SDK or Node code", async () => {
         const { exports, dependencies, optionalDependencies, peerDependencies } = json(join(packedPath(), "package.json"));
         const catalogs = Object.keys(exports).filter(key => key === "./tools.json" || key.endsWith("/tools.json"));
