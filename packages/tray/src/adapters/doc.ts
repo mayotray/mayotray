@@ -1,13 +1,35 @@
 import { resolveBuild } from "@mayotray/host";
-import type { MutationDiff } from "@mayotray/doc";
+import type { MutationDiff, SlotBinding, Snapshot } from "@mayotray/doc";
 import { createDurableDoc } from "@mayotray/doc";
 import { TrayError } from "../error.js";
 import { endpointOf, slotElement, slotKeyOf } from "../endpoints.js";
 import { asDurable } from "../host.js";
 import type { AdapterStore, EngineAdapter, OpenedEngine, WasmSource } from "../types.js";
+import type { TargetHints } from "../values.js";
 
 function isDiff(value: unknown): value is MutationDiff {
   return value !== null && typeof value === "object" && "changedInputs" in value && "recomputedDependents" in value;
+}
+
+function bindingsOf(state: Snapshot): Map<string, SlotBinding> {
+  const found = new Map<string, SlotBinding>();
+  for (const node of state.doc_nodes) {
+    for (const block of node.blocks) {
+      for (const row of block.rows) {
+        for (const part of row) {
+          if (part.kind === "slot") found.set(part.slot.slotKey, part.slot);
+        }
+      }
+    }
+  }
+  return found;
+}
+
+function hintsOf(binding: SlotBinding | undefined): TargetHints {
+  if (!binding) return {};
+  return binding.format === undefined
+    ? { expected: binding.expected }
+    : { expected: binding.expected, format: binding.format };
 }
 
 export function createDocAdapter(wasm: WasmSource): EngineAdapter {
@@ -36,6 +58,10 @@ export function createDocAdapter(wasm: WasmSource): EngineAdapter {
           return [...diff.changedInputs, ...diff.recomputedDependents];
         },
         async dependencies() { return []; },
+        async targetHints(element) {
+          const { state } = await document.read();
+          return hintsOf(bindingsOf(state).get(slotKeyOf(element)));
+        },
         async readScalar(element, at) {
           const slotKey = slotKeyOf(element);
           const { state } = await document.read(at === undefined ? {} : { at });

@@ -1,8 +1,7 @@
 import { expect, it } from "vitest";
 import { createPptxCodec, PptxError } from "@mayotray/slides/pptx";
 import { loadSlidesPptxWasm } from "@mayotray/slides/pptx/node";
-import { openTray } from "../src/index.js";
-import type { SheetHandle, SlotHandle } from "../src/index.js";
+import { openTray, type SlotHandle } from "../src/index.js";
 import { authorize, deckEdits, memoEdits, wasm } from "./harness.js";
 
 const codec = createPptxCodec({ wasm: loadSlidesPptxWasm() });
@@ -13,10 +12,10 @@ function exportDeck(handle: SlotHandle) {
 
 it("feeds two decks and a doc from one sheet, blocks PPTX on #DIV/0!, then recovers", async () => {
   const tray = await openTray({ wasm: wasm(), actor: "analyst", authorize });
-  const model = await tray.create("sheet", "model") as SheetHandle;
-  const q1 = await tray.create("slides", "q1", { edits: deckEdits("Q1") }) as SlotHandle;
-  const board = await tray.create("slides", "board", { edits: deckEdits("Board") }) as SlotHandle;
-  const memo = await tray.create("doc", "memo", { edits: memoEdits() }) as SlotHandle;
+  const model = await tray.create("sheet", "model");
+  const q1 = await tray.create("slides", "q1", { edits: deckEdits("Q1") });
+  const board = await tray.create("slides", "board", { edits: deckEdits("Board") });
+  const memo = await tray.create("doc", "memo", { edits: memoEdits() });
 
   await model.set("B4", "=B2*B3");
   await model.set("B5", "=B4/B2");

@@ -3,8 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { createSqliteStore } from "@mayotray/host/sqlite";
-import { openTray } from "../src/index.js";
-import type { SheetHandle, SlotHandle } from "../src/index.js";
+import { isSheetHandle, isSlotHandle, openTray } from "../src/index.js";
 import { createSqliteCoordinator, openSqliteTray } from "../src/sqlite.js";
 import type { TrayCoordinator } from "../src/index.js";
 import { authorize, deckEdits, wasm } from "./harness.js";
@@ -22,6 +21,7 @@ function crashingCoordinator(inner: TrayCoordinator, crash: () => boolean): Tray
     pending: () => inner.pending(),
     staged: requestId => inner.staged(requestId),
     acknowledge: requestId => inner.acknowledge(requestId),
+    dropPending: linkId => inner.dropPending(linkId),
     failures: () => inner.failures(),
     recordFailure: failure => inner.recordFailure(failure),
     clearFailure: linkId => inner.clearFailure(linkId),
@@ -34,16 +34,19 @@ it("reopens SQLite and keeps settled links", async () => {
   const guests = wasm();
   {
     using tray = await openSqliteTray({ path, wasm: guests, actor: "analyst", authorize });
-    const model = await tray.create("sheet", "model") as SheetHandle;
-    const deck = await tray.create("slides", "q1", { edits: deckEdits("Q1") }) as SlotHandle;
+    const model = await tray.create("sheet", "model");
+    const deck = await tray.create("slides", "q1", { edits: deckEdits("Q1") });
     await model.set("B2", "42");
     await tray.link(model.cell("B2"), deck.slot("revenue"));
     expect((await tray.status()).settled).toBe(true);
     expect(await deck.read("revenue")).toEqual(await model.read("B2"));
   }
   using cold = await openSqliteTray({ path, wasm: guests, actor: "analyst", authorize });
-  const model = cold.open("model") as SheetHandle;
-  const deck = cold.open("q1") as SlotHandle;
+  const model = cold.open("model");
+  const deck = cold.open("q1");
+  expect(isSheetHandle(model)).toBe(true);
+  expect(isSlotHandle(deck)).toBe(true);
+  if (!isSheetHandle(model) || !isSlotHandle(deck)) throw new Error("reopened handles");
   expect((await cold.status()).settled).toBe(true);
   expect(await deck.read("revenue")).toEqual(await model.read("B2"));
   await model.set("B2", "99");
@@ -60,8 +63,8 @@ it("replays a frozen command after a crash between commit and registry ack", asy
     wasm: guests, actor: "analyst", authorize, storage,
     coordinator: crashingCoordinator(createSqliteCoordinator(storage), () => crash),
   });
-  const model = await tray.create("sheet", "model") as SheetHandle;
-  const deck = await tray.create("slides", "q1", { edits: deckEdits("Q1") }) as SlotHandle;
+  const model = await tray.create("sheet", "model");
+  const deck = await tray.create("slides", "q1", { edits: deckEdits("Q1") });
   await model.set("B2", "7");
   crash = true;
   await expect(tray.link(model.cell("B2"), deck.slot("revenue"))).rejects.toThrow("simulated crash");
@@ -69,8 +72,9 @@ it("replays a frozen command after a crash between commit and registry ack", asy
   storage.close();
 
   using restored = await openSqliteTray({ path, wasm: guests, actor: "analyst", authorize });
-  const live = restored.open("q1") as SlotHandle;
-  const source = restored.open("model") as SheetHandle;
+  const live = restored.open("q1");
+  const source = restored.open("model");
+  if (!isSlotHandle(live) || !isSheetHandle(source)) throw new Error("restored handles");
   const status = await restored.settle();
   expect(status.settled).toBe(true);
   expect(await live.read("revenue")).toEqual(await source.read("B2"));

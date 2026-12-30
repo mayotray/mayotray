@@ -68,6 +68,7 @@ export function createSqliteCoordinator(storage: SqliteStore): TrayCoordinator {
   const pendingRows = database.prepare(`SELECT envelope FROM mayotray_tray_outbox
     WHERE receipt IS NULL ORDER BY source_tx, request_id`);
   const ackOutbox = database.prepare("UPDATE mayotray_tray_outbox SET receipt = ? WHERE request_id = ? AND receipt IS NULL");
+  const deletePending = database.prepare("DELETE FROM mayotray_tray_outbox WHERE request_id = ? AND receipt IS NULL");
   const selectFailures = database.prepare("SELECT failure FROM mayotray_tray_failures ORDER BY link_id");
   const upsertFailure = database.prepare(`INSERT INTO mayotray_tray_failures (link_id, failure) VALUES (?, ?)
     ON CONFLICT (link_id) DO UPDATE SET failure = excluded.failure`);
@@ -120,6 +121,14 @@ export function createSqliteCoordinator(storage: SqliteStore): TrayCoordinator {
     },
     acknowledge(requestId) {
       transaction(() => ackOutbox.run("acked", requestId));
+    },
+    dropPending(linkId) {
+      transaction(() => {
+        for (const row of pendingRows.all()) {
+          const delivery = decode<StagedDelivery>(row.envelope);
+          if (delivery.linkId === linkId) deletePending.run(delivery.requestId);
+        }
+      });
     },
     failures() {
       return [...selectFailures.all()].map(row => decode<DeliveryFailure>(row.failure));

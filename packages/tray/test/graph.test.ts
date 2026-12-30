@@ -1,12 +1,11 @@
 import { expect, it } from "vitest";
 import { LinkRefusal } from "@mayotray/link";
 import { openTray } from "../src/index.js";
-import type { SheetHandle, SlotHandle } from "../src/index.js";
 import { authorize, deckEdits, wasm } from "./harness.js";
 
 it("rejects a cycle and leaves the registry untouched", async () => {
   const tray = await openTray({ wasm: wasm(), actor: "analyst", authorize });
-  const model = await tray.create("sheet", "model") as SheetHandle;
+  const model = await tray.create("sheet", "model");
   await model.set("A1", "1");
   await model.set("B1", "2");
   await tray.link(model.cell("A1"), model.cell("B1"));
@@ -21,10 +20,10 @@ it("rejects a cycle and leaves the registry untouched", async () => {
 
 it("fans in two sheets onto one deck and chains sheet to sheet", async () => {
   const tray = await openTray({ wasm: wasm(), actor: "analyst", authorize });
-  const west = await tray.create("sheet", "west") as SheetHandle;
-  const east = await tray.create("sheet", "east") as SheetHandle;
-  const mirror = await tray.create("sheet", "mirror") as SheetHandle;
-  const deck = await tray.create("slides", "combo", { edits: deckEdits("Combo") }) as SlotHandle;
+  const west = await tray.create("sheet", "west");
+  const east = await tray.create("sheet", "east");
+  const mirror = await tray.create("sheet", "mirror");
+  const deck = await tray.create("slides", "combo", { edits: deckEdits("Combo") });
   await west.set("A1", "10");
   await east.set("A1", "TRUE");
   await tray.install({
@@ -49,8 +48,8 @@ it("fans in two sheets onto one deck and chains sheet to sheet", async () => {
 
 it("delivers every cell value kind, including blanks and typed errors", async () => {
   const tray = await openTray({ wasm: wasm(), actor: "analyst", authorize });
-  const src = await tray.create("sheet", "src") as SheetHandle;
-  const dst = await tray.create("sheet", "dst") as SheetHandle;
+  const src = await tray.create("sheet", "src");
+  const dst = await tray.create("sheet", "dst");
   await src.set("A1", "TRUE");
   await src.set("A2", "hi");
   await src.set("A3", "4");

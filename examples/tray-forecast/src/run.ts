@@ -6,7 +6,6 @@ import { loadSlidesWasm } from "@mayotray/slides/node";
 import { createPptxCodec, PptxError } from "@mayotray/slides/pptx";
 import { loadSlidesPptxWasm } from "@mayotray/slides/pptx/node";
 import { openTray } from "@mayotray/tray";
-import type { SheetHandle, SlotHandle } from "@mayotray/tray";
 
 const cover = (title: string) => ({
   op: "setDeck" as const,
@@ -61,10 +60,10 @@ export async function runScenario() {
       doc: loadDocWasm(),
     },
   });
-  const model = await tray.create("sheet", "model") as SheetHandle;
-  const q1 = await tray.create("slides", "q1", { edits: [cover("Q1 review")] }) as SlotHandle;
-  const board = await tray.create("slides", "board", { edits: [cover("Board pack")] }) as SlotHandle;
-  const doc = await tray.create("doc", "memo", { edits: [memo] }) as SlotHandle;
+  const model = await tray.create("sheet", "model");
+  const q1 = await tray.create("slides", "q1", { edits: [cover("Q1 review")] });
+  const board = await tray.create("slides", "board", { edits: [cover("Board pack")] });
+  const doc = await tray.create("doc", "memo", { edits: [memo] });
   await model.set("B4", "=B2*B3");
   await model.set("B5", "=B4/B2");
   await tray.install({

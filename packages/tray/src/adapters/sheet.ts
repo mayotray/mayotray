@@ -37,7 +37,8 @@ export function createSheetAdapter(wasm: WasmSource): EngineAdapter {
         },
         async dependencies() {
           const { state } = await book.snapshot();
-          return formulaDependencies(doc, state);
+          const { cycles } = await book.integrity();
+          return formulaDependencies(doc, state, cycles);
         },
         async readScalar(element, at) {
           if (!("sheetCell" in element)) throw new TrayError("InvalidEndpoint", { element });

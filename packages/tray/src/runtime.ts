@@ -1,5 +1,5 @@
 import { createBrain } from "@mayotray/brain";
-import { canonical, HostError, MemoryStorage, parseCanonical } from "@mayotray/host";
+import { canonical, MemoryStorage, parseCanonical } from "@mayotray/host";
 import type { Ctx, Doc, Revision, StorageAdapter, Tx } from "@mayotray/host";
 import { createLink } from "@mayotray/link";
 import type { Change, CutCheck, Dependency, Endpoint, LinkClient, LinkRegistry, LinkSpec, Scalar } from "@mayotray/link";
@@ -8,8 +8,10 @@ import { createSheetAdapter } from "./adapters/sheet.js";
 import { createSlidesAdapter } from "./adapters/slides.js";
 import { a1, addrOf, linkId, resolveDecl, sheetCell, slotElement } from "./endpoints.js";
 import { TrayError } from "./error.js";
+import { classifyFailure, codeOf, cyclePath } from "./failures.js";
 import { createMemoryCoordinator, type TrayCoordinator } from "./store.js";
-import { applyTransform } from "./transforms.js";
+import { applyTransform, parseTransform, transformKind } from "./transforms.js";
+import { coerceForExpectation, compatibleTransform } from "./values.js";
 import type {
   Authorization, CellRef, CreateInit, DurableEngine, EngineAdapter, EngineHandle, EngineKind, LinkDecl,
   DeliveryFailure, OpenedEngine, Settlement, SheetHandle, SlotHandle, StagedDelivery, TrayEvent, TraySubscription, TrayWasm,
@@ -17,9 +19,7 @@ import type {
 
 export const defaultTrayContext: Ctx = { clockMs: "0", seed: "1", timeZone: "UTC", tzVersion: "2026e" };
 const maxPasses = 32;
-const terminal = new Set([
-  "ErrorValueBlocked", "TypeMismatch", "UnboundSlot", "StaleRevision", "InvalidScalar", "InvalidTransform", "InvalidEndpoint",
-]);
+const maxConflictRetries = 3;
 
 export type TrayOptions = {
   wasm: TrayWasm;
@@ -36,8 +36,10 @@ export type TrayOptions = {
 export interface Tray {
   readonly storage: StorageAdapter;
   readonly planner: LinkClient;
+  create(kind: "sheet", doc: Doc, init?: CreateInit): Promise<SheetHandle>;
+  create(kind: "slides" | "doc", doc: Doc, init?: CreateInit): Promise<SlotHandle>;
   create(kind: EngineKind, doc: Doc, init?: CreateInit): Promise<SheetHandle | SlotHandle>;
-  open(doc: Doc): EngineHandle;
+  open(doc: Doc): SheetHandle | SlotHandle;
   host(doc: Doc): DurableEngine;
   documents(): readonly { doc: Doc; kind: EngineKind }[];
   link(source: Endpoint, target: Endpoint, options?: { id?: string; transform?: string; enabled?: boolean }): Promise<Settlement>;
@@ -50,10 +52,6 @@ export interface Tray {
 }
 
 export type { CreateInit, EngineHandle, SheetHandle, SlotHandle };
-
-function codeOf(error: unknown): string | undefined {
-  if (error !== null && typeof error === "object" && "code" in error && typeof error.code === "string") return error.code;
-}
 
 function revisionOf(receipt: string): Revision {
   let parsed: unknown;
@@ -80,6 +78,10 @@ function emptyCut(): CutCheck {
   return { blockers: [], consistent: true, settled: true };
 }
 
+function sameEndpoint(left: Endpoint, right: Endpoint) {
+  return canonical(left) === canonical(right);
+}
+
 export async function openTray(options: TrayOptions): Promise<Tray> {
   const actor = options.actor ?? "local";
   const storage = options.storage ?? new MemoryStorage();
@@ -100,13 +102,20 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
   const feeds = new Map<Doc, ReturnType<DurableEngine["subscribe"]>>();
   const listeners = new Set<(event: TrayEvent) => void | Promise<void>>();
   let busy = Promise.resolve();
+  const skip = new Set<string>();
 
   const store = {
     storage, actor, brain, requireBuild, build, authorize, sampleContext,
   };
 
   function emit(event: TrayEvent) {
-    for (const listener of listeners) void Promise.resolve(listener(event));
+    for (const listener of listeners) {
+      try {
+        void Promise.resolve(listener(event)).catch(() => undefined);
+      } catch {
+        /* a failing subscriber must not break delivery */
+      }
+    }
   }
 
   function watch(opened: OpenedEngine) {
@@ -197,50 +206,66 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
     emit({ type: "failed", failure });
   }
 
-  async function applyStaged(staged: StagedDelivery, target: OpenedEngine): Promise<"applied" | "conflict" | "terminal"> {
+  function mappingOf(linkId: string) {
+    const transform = coordinator.registry().links.find(item => item.id === linkId)?.transform;
+    return transform ? { mappingVersion: transform } : {};
+  }
+
+  function record(state: LinkRegistry, linkId: string, sourceRev: Revision, outcome: Parameters<LinkClient["recordDelivery"]>[0]["outcome"]) {
+    return link.recordDelivery({ state, linkId, sourceRev, outcome });
+  }
+
+  async function applyStaged(staged: StagedDelivery, target: OpenedEngine, attempt = 0): Promise<"applied" | "conflict" | "failed"> {
     const command = parseCanonical(staged.command) as { requestId: string; baseTx: Tx; edits: unknown[] };
+    let receipt: string;
     try {
-      const receipt = await target.host.apply(command);
+      receipt = await target.host.apply(command);
+    } catch (error) {
+      const code = codeOf(error) ?? "DeliveryFailed";
+      if (code === "Conflict" && attempt < maxConflictRetries) {
+        const head = await target.host.head();
+        const next = { ...command, baseTx: head.tx };
+        coordinator.stage({ ...staged, targetBase: head, command: canonical(next) });
+        return "conflict";
+      }
+      const classified = classifyFailure(code);
+      const deadLetter = classified === "terminal" || classified === "authorization";
+      try {
+        coordinator.saveRegistry(record(coordinator.registry(), staged.linkId, staged.sourceRev, {
+          kind: deadLetter ? "deadLetter" : "deferred", reason: code,
+        }));
+        coordinator.acknowledge(staged.requestId);
+      } catch (cause) {
+        if (codeOf(cause) !== "RegressiveDelivery" && codeOf(cause) !== "InvalidRequest") {
+          fail({
+            linkId: staged.linkId, sourceRev: staged.sourceRev, reason: code, code, class: classified, deadLetter: false,
+          });
+          return "failed";
+        }
+        coordinator.acknowledge(staged.requestId);
+      }
+      const cursor = coordinator.registry().cursors.find(item => item.linkId === staged.linkId);
+      fail({
+        linkId: staged.linkId, sourceRev: staged.sourceRev, reason: code, code, class: classified, deadLetter,
+        ...(cursor?.retry ? { attempts: cursor.retry.attempts } : {}),
+      });
+      return "failed";
+    }
+    try {
       const targetRev = revisionOf(receipt);
-      const mappingVersion = coordinator.registry().links.find(item => item.id === staged.linkId)?.transform;
-      coordinator.saveRegistry(link.recordDelivery({
-        state: coordinator.registry(),
-        linkId: staged.linkId,
-        sourceRev: staged.sourceRev,
-        outcome: {
-          kind: "applied",
-          targetTx: targetRev.tx,
-          targetRev,
-          requestId: staged.requestId,
-          ...(mappingVersion ? { mappingVersion } : {}),
-        },
+      coordinator.saveRegistry(record(coordinator.registry(), staged.linkId, staged.sourceRev, {
+        kind: "applied", targetTx: targetRev.tx, targetRev, requestId: staged.requestId, ...mappingOf(staged.linkId),
       }));
       coordinator.acknowledge(staged.requestId);
       coordinator.clearFailure(staged.linkId);
       emit({ type: "delivery", linkId: staged.linkId, sourceRev: staged.sourceRev, targetRev });
       return "applied";
     } catch (error) {
-      const code = codeOf(error) ?? "DeliveryFailed";
-      if (code === "Conflict") {
-        const head = await target.host.head();
-        const next = { ...command, baseTx: head.tx };
-        coordinator.stage({ ...staged, targetBase: head, command: canonical(next) });
-        fail({ linkId: staged.linkId, sourceRev: staged.sourceRev, reason: "target head moved", code, deadLetter: false });
-        return "conflict";
-      }
-      if (terminal.has(code) || error instanceof TrayError && terminal.has(error.code)) {
-        coordinator.saveRegistry(link.recordDelivery({
-          state: coordinator.registry(),
-          linkId: staged.linkId,
-          sourceRev: staged.sourceRev,
-          outcome: { kind: "deadLetter", reason: code },
-        }));
+      if (codeOf(error) === "RegressiveDelivery") {
         coordinator.acknowledge(staged.requestId);
-        fail({ linkId: staged.linkId, sourceRev: staged.sourceRev, reason: code, code, deadLetter: true });
-        return "terminal";
+        coordinator.clearFailure(staged.linkId);
+        return "applied";
       }
-      if (code === "Forbidden") throw error instanceof HostError ? error : new TrayError("Forbidden", { doc: target.doc });
-      fail({ linkId: staged.linkId, sourceRev: staged.sourceRev, reason: code, code, deadLetter: false });
       throw error;
     }
   }
@@ -248,23 +273,22 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
   async function drainPending(): Promise<boolean> {
     let progressed = false;
     for (const staged of coordinator.pending()) {
+      if (skip.has(staged.linkId)) continue;
       const target = engine(staged.targetDoc);
-      const result = await applyStaged(staged, target);
-      if (result === "applied") progressed = true;
+      let result = await applyStaged(staged, target);
       if (result === "conflict") {
         const retry = coordinator.staged(staged.requestId);
-        if (retry) {
-          const again = await applyStaged(retry, target);
-          if (again === "applied") progressed = true;
-        }
+        if (retry) result = await applyStaged(retry, target, 1);
       }
+      if (result === "applied") progressed = true;
+      if (result === "failed") skip.add(staged.linkId);
     }
     return progressed;
   }
 
   async function planSource(source: OpenedEngine): Promise<boolean> {
     const registry = coordinator.registry();
-    const outgoing = link.linksFrom(registry, source.doc).filter(spec => spec.enabled);
+    const outgoing = link.linksFrom(registry, source.doc).filter(spec => spec.enabled && !skip.has(spec.id));
     if (outgoing.length === 0) return false;
     const sourceRev = await source.host.head();
     let uncovered = false;
@@ -282,8 +306,14 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
     }
     let changes: Change[] = [];
     if (!uncovered && minTx !== undefined && minTx < BigInt(sourceRev.tx)) {
-      const journal = await source.host.changesSince({ tx: String(minTx) });
-      changes = journal.changes.flatMap(entry => source.projectChanges(entry.diff));
+      try {
+        const journal = await source.host.changesSince({ tx: String(minTx) });
+        changes = journal.changes.flatMap(entry => source.projectChanges(entry.diff));
+      } catch (error) {
+        if (codeOf(error) !== "ChangesUnavailable") throw error;
+        uncovered = true;
+        changes = [];
+      }
     }
     const plan = link.plan({
       state: registry, sourceDoc: source.doc, sourceRev, changes, gap: uncovered,
@@ -291,24 +321,30 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
     let progressed = false;
     const delivered = new Set<string>();
     for (const delivery of plan.deliveries) {
+      if (skip.has(delivery.link.id)) continue;
       delivered.add(delivery.link.id);
       const target = engine(delivery.link.target.doc);
       let value: Scalar;
       try {
-        value = applyTransform(
+        const raw = applyTransform(
           delivery.link.transform,
           link.validateScalar(await source.readScalar(delivery.link.source.element, sourceRev.tx)),
         );
+        const hints = await target.targetHints?.(delivery.link.target.element) ?? {};
+        value = coerceForExpectation(raw, hints);
       } catch (error) {
         const code = codeOf(error) ?? "DeliveryFailed";
-        coordinator.saveRegistry(link.recordDelivery({
-          state: coordinator.registry(),
-          linkId: delivery.link.id,
-          sourceRev,
-          outcome: { kind: "deadLetter", reason: code },
-        }));
-        fail({ linkId: delivery.link.id, sourceRev, reason: code, code, deadLetter: true });
-        progressed = true;
+        const classified = classifyFailure(code);
+        const deadLetter = classified === "terminal";
+        try {
+          coordinator.saveRegistry(record(coordinator.registry(), delivery.link.id, sourceRev, {
+            kind: deadLetter ? "deadLetter" : "deferred", reason: code,
+          }));
+        } catch (cause) {
+          if (codeOf(cause) !== "RegressiveDelivery" && codeOf(cause) !== "InvalidRequest") throw cause;
+        }
+        fail({ linkId: delivery.link.id, sourceRev, reason: code, code, class: classified, deadLetter });
+        skip.add(delivery.link.id);
         continue;
       }
       const head = await target.host.head();
@@ -330,18 +366,18 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
         command: canonical(command),
       };
       coordinator.stage(staged);
-      const result = await applyStaged(staged, target);
-      if (result === "applied") progressed = true;
+      let result = await applyStaged(staged, target);
       if (result === "conflict") {
         const retry = coordinator.staged(delivery.requestId);
-        if (retry && await applyStaged(retry, target) === "applied") progressed = true;
+        if (retry) result = await applyStaged(retry, target, 1);
       }
-      if (result === "terminal") progressed = true;
+      if (result === "applied") progressed = true;
+      if (result === "failed") skip.add(delivery.link.id);
     }
     if (!uncovered && changes.length > 0) {
       let observed = coordinator.registry();
       for (const spec of outgoing) {
-        if (delivered.has(spec.id)) continue;
+        if (delivered.has(spec.id) || skip.has(spec.id)) continue;
         if (coordinator.pending().some(item => item.linkId === spec.id)) continue;
         const cursor = observed.cursors.find(item => item.linkId === spec.id);
         const covered = cursor?.observedThrough?.tx ?? cursor?.lastApplied?.sourceRev.tx;
@@ -358,13 +394,47 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
     return progressed;
   }
 
+  function isolateCycle(error: unknown) {
+    const path = cyclePath(error);
+    if (path.length === 0) throw error;
+    for (const id of path) {
+      skip.add(id);
+      const cursor = coordinator.registry().cursors.find(item => item.linkId === id);
+      const sourceRev = cursor?.lastApplied?.sourceRev ?? cursor?.observedThrough ?? { tx: "0", digest: "0".repeat(64), engine: "mayotray.tray/1" };
+      fail({
+        linkId: id, sourceRev, reason: "CycleDetected", code: "CycleDetected", class: "terminal", deadLetter: false,
+      });
+    }
+  }
+
   async function drain(): Promise<Settlement> {
+    skip.clear();
     for (let pass = 0; pass < maxPasses; pass++) {
       const pending = await drainPending();
-      link.validate(coordinator.registry(), await dependencies());
+      try {
+        link.validate(coordinator.registry(), await dependencies());
+      } catch (error) {
+        if (codeOf(error) !== "CycleDetected") throw error;
+        isolateCycle(error);
+      }
       let planned = false;
       for (const opened of engines.values()) {
-        if (await planSource(opened)) planned = true;
+        try {
+          if (await planSource(opened)) planned = true;
+        } catch (error) {
+          if (codeOf(error) === "CycleDetected") {
+            isolateCycle(error);
+            continue;
+          }
+          if (codeOf(error) === "Forbidden") {
+            fail({
+              linkId: opened.doc, sourceRev: await opened.host.head(),
+              reason: "Forbidden", code: "Forbidden", class: "authorization", deadLetter: false,
+            });
+            continue;
+          }
+          throw error;
+        }
       }
       if (!pending && !planned) return report();
     }
@@ -372,18 +442,52 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
   }
 
   function specOf(source: Endpoint, target: Endpoint, options: { id?: string; transform?: string; enabled?: boolean } = {}): LinkSpec {
+    const transform = options.transform ?? "";
+    parseTransform(transform);
     return {
       id: options.id === undefined ? linkId(source, target) : linkId(source, target, options.id),
       source,
       target,
       enabled: options.enabled ?? true,
       mode: "push",
-      transform: options.transform ?? "",
+      transform,
     };
   }
 
+  async function assertCompatible(spec: LinkSpec) {
+    const target = engine(spec.target.doc);
+    const hints = await target.targetHints?.(spec.target.element) ?? {};
+    if (!compatibleTransform(transformKind(spec.transform), hints.expected)) {
+      throw new TrayError("IncompatibleLink", {
+        transform: spec.transform, expected: hints.expected, target: spec.target,
+      });
+    }
+  }
+
+  function assertUniqueTarget(specs: LinkSpec[], registry: LinkRegistry) {
+    const enabled = [...registry.links.filter(item => item.enabled), ...specs.filter(item => item.enabled)];
+    for (let i = 0; i < enabled.length; i++) {
+      for (let j = i + 1; j < enabled.length; j++) {
+        if (enabled[i]!.id !== enabled[j]!.id && sameEndpoint(enabled[i]!.target, enabled[j]!.target)) {
+          throw new TrayError("DuplicateTarget", { target: enabled[i]!.target, links: [enabled[i]!.id, enabled[j]!.id] });
+        }
+      }
+    }
+  }
+
   async function addLinks(specs: LinkSpec[]): Promise<Settlement> {
-    coordinator.saveRegistry(link.add(coordinator.registry(), specs, await dependencies()));
+    for (const spec of specs) await assertCompatible(spec);
+    assertUniqueTarget(specs, coordinator.registry());
+    const deps = await dependencies();
+    try {
+      coordinator.saveRegistry(link.add(coordinator.registry(), specs, deps));
+    } catch (error) {
+      if (codeOf(error) !== "CycleDetected") throw error;
+      const path = cyclePath(error);
+      if (specs.some(spec => path.includes(spec.id))) throw error;
+      coordinator.saveRegistry(link.add(coordinator.registry(), specs, []));
+      isolateCycle(error);
+    }
     return drain();
   }
 
@@ -423,6 +527,28 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
 
   for (const record of coordinator.documents()) mount(record.kind, record.doc);
 
+  async function create(kind: EngineKind, doc: Doc, init: CreateInit = {}): Promise<SheetHandle | SlotHandle> {
+    const opened = mount(kind, doc);
+    const requestId = init.requestId ?? `create_${doc}`.replace(/[^A-Za-z0-9_-]+/g, "_").slice(0, 128);
+    let created = false;
+    try {
+      await opened.host.create({ requestId });
+      created = true;
+    } catch (error) {
+      if (codeOf(error) !== "Conflict") throw error;
+    }
+    if (created && init.edits && init.edits.length > 0) {
+      const head = await opened.host.head();
+      await opened.host.apply({
+        requestId: `${requestId}-setup`.slice(0, 128),
+        baseTx: head.tx,
+        edits: init.edits,
+        txMeta: { cause: "event" },
+      });
+    }
+    return handleFor(opened);
+  }
+
   const tray: Tray = {
     storage,
     planner: link,
@@ -432,25 +558,7 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
     open(doc) {
       return handleFor(engine(doc));
     },
-    async create(kind: EngineKind, doc: Doc, init: CreateInit = {}) {
-      const opened = mount(kind, doc);
-      const requestId = init.requestId ?? `create_${doc}`.replace(/[^A-Za-z0-9_-]+/g, "_").slice(0, 128);
-      try {
-        await opened.host.create({ requestId });
-      } catch (error) {
-        if (codeOf(error) !== "Conflict") throw error;
-      }
-      if (init.edits && init.edits.length > 0) {
-        const head = await opened.host.head();
-        await opened.host.apply({
-          requestId: `${requestId}-setup`.slice(0, 128),
-          baseTx: head.tx,
-          edits: init.edits,
-          txMeta: { cause: "event" },
-        });
-      }
-      return handleFor(opened);
-    },
+    create: create as Tray["create"],
     link(source, target, options) {
       return exclusive(() => addLinks([specOf(source, target, options)]));
     },
@@ -458,6 +566,7 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
       await exclusive(async () => {
         coordinator.saveRegistry(link.remove(coordinator.registry(), id));
         coordinator.clearFailure(id);
+        coordinator.dropPending(id);
       });
     },
     install({ links: decls }) {

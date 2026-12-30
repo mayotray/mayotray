@@ -56,6 +56,12 @@ Use `createSheetKit(bytesOrModule)` instead for stateless operations over
 caller-owned snapshots. `createWorkbook` defaults to in-memory storage and a
 permissive local policy; supply production storage and authorization explicitly.
 
+`formulaGraph(state)` walks stored formulas (ranges, whole rows/columns,
+defined names, quoted sheets) without executing them. `INDIRECT`/`OFFSET`/
+`LET`/`LAMBDA` are listed on `uncertain`. `kit.integrity({ state })` remains
+the engine’s cycle report; `formulaGraphWithoutCycles(state, cycles)` drops
+edges whose output sits in those groups.
+
 ## Import and export XLSX
 
 `@mayotray/sheet/xlsx` has no filesystem, network or platform-specific

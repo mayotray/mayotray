@@ -64,12 +64,22 @@ to zero or text.
 
 | `transform` | Result |
 | --- | --- |
-| `""` or `identity` | unchanged scalar |
+| `""` or `identity` | unchanged scalar (see slot coercion below) |
 | `number` / `number:N` | text with `N` fraction digits (default 2) |
 | `currency` / `currency:USD` | text `USD 1.25` with two fraction digits |
+| `i64` | exact integer as `{ kind: "i64Decimal" }` |
+| `minor` / `minor:N` | integer minor units at scale `N` (default 2) |
 
 Non-finite numbers become `{ kind: "errorCode", value: "#NUM!" }`. Unknown
-names refuse with `InvalidTransform`.
+names refuse with `InvalidTransform` **when the link is declared**, not later
+in the delivery loop.
+
+Doc targets coerce identity values to the slot’s `expected` kind without
+changing tagged errors: a number becomes decimal text on a `text` slot, and
+an exact two-decimal amount becomes `i64Decimal` minor units on
+`currency_minor` (12 → `"1200"`). `date` and `asset_uri` still require text.
+A transform that cannot produce the slot’s kind is `IncompatibleLink` at
+create time. Two enabled links may not share a target (`DuplicateTarget`).
 
 ## Settlement and subscriptions
 
@@ -83,7 +93,20 @@ names refuse with `InvalidTransform`.
   host.
 
 Creating a link delivers the current source value (`gap: true` full resync).
-Later edits use the source diff, including recomputed dependents.
+Later edits use the source diff, including recomputed dependents. A compacted
+journal (`ChangesUnavailable`) also forces `gap: true`. Edits made through
+`tray.host(doc).apply` are picked up on the next `settle()` or
+`subscribe().poll()`.
+
+`create("sheet", doc)` returns a `SheetHandle` (no cast). Recreating an
+existing document reopens it and does **not** replay `init.edits`.
+`subscribe` listeners run after commit; a throwing listener is ignored.
+
+Formula edges come from `@mayotray/sheet`’s `formulaGraph` (ranges, whole
+rows/columns, defined names, quoted sheets) plus `integrity()` so cyclic
+formula cells are not fed to Link. `INDIRECT`/`OFFSET` remain approximate.
+A cycle introduced by a later formula edit is isolated on `status().failed`
+and does not block unrelated links.
 
 ## Persistence and crash recovery
 
@@ -93,11 +116,20 @@ revertible domain rows. The drain **stages** a frozen command before
 receipt is treated as success. Domain commit and registry update are **not**
 one atomic transaction.
 
-Target `Conflict` restages the same request against the current head and
-retries once. `ErrorValueBlocked`, `TypeMismatch`, `UnboundSlot` and
-`StaleRevision` become a `deadLetter` for that source revision (visible on
-`status().failed`); a later source revision can recover. `Forbidden` is not
-swallowed.
+Target `Conflict` restages the same request against the current head a few
+times. Apply errors are classified and **isolated per link**:
+
+| Class | Codes | Link outcome |
+| --- | --- | --- |
+| terminal | `ErrorValueBlocked`, `TypeMismatch`, `UnboundSlot`, `StaleRevision`, … | `deadLetter` for that source revision |
+| authorization | `Forbidden` | recorded, not retried, other links continue |
+| transient | `Conflict`, `ResourceExhausted`, `ChangesUnavailable`, unknown | `deferred`; Link caps retries at 5 |
+
+A successful target `apply` is never turned into a delivery failure because
+registry persistence threw; the outbox row stays pending and the same
+`requestId` is retried. `unlink` drops that link’s pending rows. `Forbidden`
+on a source `set` still throws; `Forbidden` on a **delivery** does not wedge
+the tray.
 
 ## Local SQLite (Node 24)
 
@@ -123,11 +155,15 @@ blood pkg fetch && blood check
 ## Trust Boundary
 
 Tray plans with `@mayotray/link`, writes through each document’s durable host,
-and honors that host’s `authorize` callback. It does not authenticate actors,
-verify that a mapped value equals the source, or claim atomicity across the
-domain journal and the coordinator tables. The application owns trusted
-builds, pins, storage paths and who may call `apply`. `MemoryStorage` is not
-durable across process restarts.
+and honors that host’s `authorize` callback. The default `authorize` is
+`({ actor }) => actor === options.actor` (default actor `"local"`): it does
+not inspect `doc` or `action`. The default `sampleContext` is
+`defaultTrayContext` (`clockMs: "0"`, `seed: "1"`, UTC / 2026e) so local
+runs are reproducible; production callers should pass both. Tray does not
+authenticate actors, verify that a mapped value equals the source, or claim
+atomicity across the domain journal and the coordinator tables. The
+application owns trusted builds, pins, storage paths and who may call
+`apply`. `MemoryStorage` is not durable across process restarts.
 
 ## Verified to Do What?
 
@@ -135,9 +171,9 @@ durable across process restarts.
 | --- | --- |
 | One sheet can fan-out to two slide decks and a doc through declarative links; an input edit and its formula dependents update all three. | Cloudflare / Durable Object deployment, other engines, or a hosted control plane. |
 | `#DIV/0!` stays a tagged `errorCode`, binds on slides so PPTX export throws `ErrorValueBlocked`, dead-letters a doc text slot, and recovers on the next good source revision. | A particular product policy for every target type, or that export codecs are part of Tray. |
-| Fan-in, sheet-to-sheet chains, and `CycleDetected` on a back edge. | Automatic discovery of hidden formulas or links the caller did not declare. |
+| Fan-in, sheet-to-sheet chains, `CycleDetected` on a back edge, and range interiors such as `SUM(A1:A10)`. A later formula cycle is isolated instead of wedging the tray. | Dynamic formulas (`INDIRECT`, `OFFSET`) or links the caller did not declare. |
 | SQLite restart reapplies pending outbox rows without duplicate domain commits; a crash after `commit` before the registry ack is healed by the same `requestId`. | Cross-store atomicity, exactly-once external effects, or a distributed lock. |
-| `number` / `currency` transforms preserve `errorCode` and format finite numbers as text. | Localization, rounding modes beyond `toFixed`, or caller-defined transform scripts. |
+| `number` / `currency` / `i64` / `minor` preserve `errorCode`. A number linked into a doc text or `currency_minor` slot works without a transform. | Localization, banker’s rounding, or caller-defined transform scripts. |
 
 Re-check mappings and `authorize` when the build, documents, or accessible
 data change. From the workspace, run `pnpm --filter @mayotray/tray test`

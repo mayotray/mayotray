@@ -42,6 +42,20 @@ export function deckEdits(title: string): { op: "setDeck"; deck: { title: string
   return [{ op: "setDeck", deck: { title }, slides: [cover] }];
 }
 
+export function memoCurrencyEdits(): DocEdit[] {
+  return [{
+    op: "setTemplate",
+    root: { kind: "document", title: "Cash" },
+    nodes: [{
+      kind: "section", id: "summary", title: "Cash",
+      blocks: [{ kind: "paragraph", id: "net", rows: [[{ kind: "slot", slot: {
+        slotKey: "net", expected: "currency_minor", format: "USD",
+        fallback: { kind: "i64Decimal", value: "0" },
+      } }]] }],
+    }],
+  }];
+}
+
 export function memoEdits(): DocEdit[] {
   return [{
     op: "setTemplate",

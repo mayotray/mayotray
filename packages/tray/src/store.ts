@@ -15,6 +15,7 @@ export interface TrayCoordinator {
   pending(): StagedDelivery[];
   staged(requestId: string): StagedDelivery | undefined;
   acknowledge(requestId: string): void;
+  dropPending(linkId: string): void;
   failures(): DeliveryFailure[];
   recordFailure(failure: DeliveryFailure): void;
   clearFailure(linkId: string): void;
@@ -70,6 +71,11 @@ export function createMemoryCoordinator(): TrayCoordinator {
       const row = outbox.get(requestId);
       if (!row) return;
       row.receipt = "acked";
+    },
+    dropPending(linkId) {
+      for (const [requestId, row] of outbox) {
+        if (row.linkId === linkId && row.receipt === null) outbox.delete(requestId);
+      }
     },
     failures: () => [...failed.values()].map(clone),
     recordFailure(failure) { failed.set(failure.linkId, clone(failure)); },

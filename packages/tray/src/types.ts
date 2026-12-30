@@ -1,5 +1,7 @@
 import type { BrainPort, CommitPin, Ctx, Doc, Revision, StorageAdapter, Tx, TxMeta } from "@mayotray/host";
 import type { Change, CutCheck, ElementRef, Endpoint, LinkRegistry, LinkSpec, Scalar } from "@mayotray/link";
+import type { FailureClass } from "./failures.js";
+import type { SlotExpectation, TargetHints } from "./values.js";
 
 export type WasmSource = WebAssembly.Module | BufferSource;
 export type EngineKind = "sheet" | "slides" | "doc";
@@ -56,6 +58,7 @@ export type OpenedEngine = {
   dependencies(): Promise<import("@mayotray/link").Dependency[]>;
   readScalar(element: ElementRef, at?: Tx): Promise<Scalar>;
   writeEdits(element: ElementRef, value: Scalar, sourceDoc: Doc, sourceRev: Revision): unknown[];
+  targetHints?(element: ElementRef): Promise<TargetHints>;
 };
 
 export type EngineAdapter = {
@@ -89,7 +92,9 @@ export type DeliveryFailure = {
   sourceRev: Revision;
   reason: string;
   code: string;
+  class: FailureClass;
   deadLetter: boolean;
+  attempts?: number;
 };
 
 export type Settlement = {
@@ -132,4 +137,12 @@ export type SlotHandle = EngineHandle & {
   read(key: string): Promise<Scalar>;
 };
 
-export type { Change, CutCheck, ElementRef, Endpoint, LinkRegistry, LinkSpec, Scalar };
+export function isSheetHandle(handle: EngineHandle): handle is SheetHandle {
+  return handle.kind === "sheet";
+}
+
+export function isSlotHandle(handle: EngineHandle): handle is SlotHandle {
+  return handle.kind === "slides" || handle.kind === "doc";
+}
+
+export type { Change, CutCheck, ElementRef, Endpoint, LinkRegistry, LinkSpec, Scalar, SlotExpectation, TargetHints };
