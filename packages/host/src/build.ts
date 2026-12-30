@@ -6,8 +6,16 @@ const builds = new WeakMap<WebAssembly.Module, Build>();
 let observing: Set<WebAssembly.Module> | undefined;
 
 function copyBytes(source: BufferSource) {
-  return ArrayBuffer.isView(source)
-    ? new Uint8Array(source.buffer, source.byteOffset, source.byteLength).slice() : new Uint8Array(source.slice(0));
+  try {
+    if (ArrayBuffer.isView(source)) return new Uint8Array(source.buffer, source.byteOffset, source.byteLength).slice();
+    return new Uint8Array(ArrayBuffer.prototype.slice.call(source, 0));
+  } catch (cause) {
+    const hint = "Pass a Uint8Array or ArrayBuffer, or supply a WebAssembly.Module to loadEngine." +
+      (source instanceof URL ? " For a URL, use await (await fetch(url)).arrayBuffer()." : "");
+    const error = new HostError("InvalidWasmSource", { hint }, { cause });
+    error.message += `: ${hint}`;
+    throw error;
+  }
 }
 
 export function compileBuild(source: BufferSource): WebAssembly.Module {

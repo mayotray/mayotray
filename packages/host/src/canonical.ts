@@ -108,9 +108,26 @@ export function canonical(root: unknown): string {
   return result;
 }
 
-export function parseCanonical(text: string): unknown {
+function exceedsBytes(text: string, maxBytes: number) {
+  let bytes = text.length;
+  if (bytes > maxBytes) return true;
+  if (bytes * 3 <= maxBytes) return false;
+  for (let i = 0; i < text.length; i++) {
+    const point = text.codePointAt(i)!;
+    if (point < 0x80) continue;
+    bytes += point < 0x800 ? 1 : 2;
+    if (bytes > maxBytes) return true;
+    if (point > 0xffff) i++;
+  }
+  return false;
+}
+
+export function parseCanonical(text: string, maxBytes = 32 * 1024 * 1024): unknown {
+  if (typeof text !== "string") invalid();
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new RangeError("Invalid maxBytes");
+  if (exceedsBytes(text, maxBytes)) throw new RangeError("Canonical JSON exceeds maxBytes");
   const value: unknown = JSON.parse(text);
-  if (typeof text !== "string" || !text.isWellFormed()) invalid();
+  if (!text.isWellFormed()) invalid();
   let at = 0;
 
   function stringToken(): string | undefined {

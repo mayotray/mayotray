@@ -52,6 +52,21 @@ function outcome<T>(call: () => T) {
   }
 }
 
+it("bounds UTF-8 bytes before parsing and accepts an 8 MiB canonical object", () => {
+  const MiB = 1024 * 1024;
+  const value = "x".repeat(8 * MiB - 8);
+  expect(parseCanonical(`{"v":"${value}"}`)).toEqual({ v: value });
+  expect(() => parseCanonical("!".repeat(32 * MiB + 1))).toThrow(RangeError);
+  for (const text of ['"abc"', '"é"', '"中"', '"😀"', '"é😀中"']) {
+    const size = new TextEncoder().encode(text).length;
+    expect(parseCanonical(text, size)).toBe(JSON.parse(text));
+    expect(() => parseCanonical(text, size - 1)).toThrow(RangeError);
+  }
+  for (const limit of [NaN, Infinity, -1, 0.5, 2 ** 53]) {
+    expect(() => parseCanonical("0", limit)).toThrow(RangeError);
+  }
+});
+
 it("matches reference bytes and refusals for 1,000 seeded trees and mutated wires", () => {
   let seed = 127;
   const random = (limit: number) => {

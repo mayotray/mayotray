@@ -44,6 +44,12 @@ export function createSharedHostClient<S, E, D>({ docId, host }: { docId: Doc; h
   let generation = 0;
   let updating: Promise<void> | undefined;
 
+  function nextGeneration() {
+    updating = undefined;
+    accepted = ++sequence;
+    return ++generation;
+  }
+
   function snapshot(): ViewSnapshot<S, E> | undefined {
     if (!baseline) return;
     return structuredClone({
@@ -88,15 +94,17 @@ export function createSharedHostClient<S, E, D>({ docId, host }: { docId: Doc; h
   function synchronize(force = false): Promise<void> {
     if (updating) return updating;
     if (!force && baseline && target && sameRevision(baseline.revision, target)) return Promise.resolve();
+    const current = generation;
     updating = (async () => {
       try {
         let requested;
         do {
           requested = target;
           await refresh();
-        } while (requested !== target && target && (!baseline || !sameRevision(baseline.revision, target)));
+        } while (generation === current && requested !== target && target &&
+          (!baseline || !sameRevision(baseline.revision, target)));
       } finally {
-        updating = undefined;
+        if (generation === current) updating = undefined;
       }
     })();
     return updating;
@@ -112,7 +120,10 @@ export function createSharedHostClient<S, E, D>({ docId, host }: { docId: Doc; h
     } else {
       advance(event.revision);
     }
-    if (!updating) void synchronize(event.type === "resync_required").catch(report);
+    const current = generation;
+    if (!updating) void synchronize(event.type === "resync_required").catch(error => {
+      if (generation === current) report(error);
+    });
   }
 
   async function mount(current: number) {
@@ -127,7 +138,7 @@ export function createSharedHostClient<S, E, D>({ docId, host }: { docId: Doc; h
 
   function ensureMounted() {
     if (mounting || !views.size) return mounting;
-    const current = ++generation;
+    const current = nextGeneration();
     mounting = mount(current);
     void mounting.catch(error => {
       if (generation !== current) return;
@@ -146,8 +157,7 @@ export function createSharedHostClient<S, E, D>({ docId, host }: { docId: Doc; h
     if (baseline) view({ type: "state", ...snapshot()! });
     return () => {
       if (!views.delete(listener) || views.size) return;
-      generation++;
-      accepted = ++sequence;
+      nextGeneration();
       subscription?.unsubscribe();
       subscription = undefined;
       mounting = undefined;
@@ -155,9 +165,12 @@ export function createSharedHostClient<S, E, D>({ docId, host }: { docId: Doc; h
   }
 
   async function poll() {
-    await ensureMounted();
+    const ready = ensureMounted();
+    const current = generation;
+    await ready;
+    if (generation !== current) return;
     await subscription?.poll();
-    await synchronize();
+    if (generation === current) await synchronize();
   }
 
   function setDraft(edits: E[]) {
@@ -189,8 +202,12 @@ export function createSharedHostClient<S, E, D>({ docId, host }: { docId: Doc; h
       throw error;
     }
     committing = undefined;
-    if (saving === draft) clearDraft();
-    await synchronize();
+    try {
+      if (saving === draft) clearDraft();
+      await synchronize();
+    } catch (cause) {
+      throw new HostError("RefreshFailed", { committed: true, receipt: result, cause }, { cause });
+    }
     return result;
   }
 

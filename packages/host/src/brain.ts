@@ -34,7 +34,7 @@ export function isRevision(value: unknown): value is Revision {
 export function createWasmBrainPort(source: WebAssembly.Module | { wasm: WebAssembly.Module | BufferSource }): Required<BrainPort>;
 export function createWasmBrainPort(module: WebAssembly.Module): Required<BrainPort>;
 export function createWasmBrainPort(source: WebAssembly.Module | { wasm: WebAssembly.Module | BufferSource }): Required<BrainPort> {
-  const module = resolveBuild("wasm" in source ? source.wasm : source);
+  const module = resolveBuild(source && typeof source === "object" && "wasm" in source ? source.wasm : source);
   function call(op: string, input: object): unknown {
     if (Object.hasOwn(input, "v") || Object.hasOwn(input, "op")) throw new HostError("InvalidRequest");
     let request: Uint8Array;
