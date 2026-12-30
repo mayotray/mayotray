@@ -18,6 +18,14 @@ export const durableFixtures = {
     open: positional("createDurableCalendar"),
     edits: () => [{ op: "createCalendar", calendar: { id: "team", name: "Team" } }],
   },
+  commitments: {
+    open: options("createDurableCommitments"),
+    edits: () => [
+      { action: "offer", agreementId: "po", currency: "USD", counterpartyId: "shop",
+        lines: [{ lineId: "a", direction: "inbound", itemRef: "bolt", unit: "ea", qtyOffered: "5", unitPriceMinor: "20" }] },
+      { action: "commit", agreementId: "po" },
+    ],
+  },
   config: {
     wasm: "mayotray_config.wasm",
     open: options("createDurableConfig"),

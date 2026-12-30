@@ -4,6 +4,7 @@ import { createBrain } from "@mayotray/brain";
 import type { Snapshot as Sheet } from "@mayotray/sheet";
 import { allocationsWasmUrl, createDurableAllocations } from "@mayotray/allocations";
 import { calendarWasmUrl, createDurableCalendar } from "@mayotray/calendar";
+import { commitmentsWasmUrl, createDurableCommitments } from "@mayotray/commitments";
 import { configWasmUrl, createDurableConfig } from "@mayotray/config";
 import { createDurableDiagram, diagramWasmUrl } from "@mayotray/diagram";
 import { createDurableDoc, docWasmUrl } from "@mayotray/doc";
@@ -30,6 +31,7 @@ import { createDurableVideo, videoWasmUrl } from "@mayotray/video";
 import { createDurableWorkflow, workflowWasmUrl } from "@mayotray/workflow";
 import { allocations } from "./allocations.js";
 import { calendar } from "./calendar.js";
+import { commitments } from "./commitments.js";
 import { config } from "./config.js";
 import { context, requireDomain, requireInput, wasm, type Options, type Report, type Row } from "./contract.js";
 import { diagram } from "./diagram.js";
@@ -91,6 +93,7 @@ const engines = {
     async () => (await import("./sheet.js")).workbook()),
   allocations: adapter(allocations, store => createDurableAllocations({ store, wasm: wasm(allocationsWasmUrl) })),
   calendar: adapter(calendar, store => createDurableCalendar({ store, wasm: wasm(calendarWasmUrl) })),
+  commitments: adapter(commitments, store => createDurableCommitments({ store, wasm: wasm(commitmentsWasmUrl) })),
   config: adapter(config, store => createDurableConfig({ store, wasm: wasm(configWasmUrl) })),
   diagram: adapter(diagram, store => createDurableDiagram({ store, wasm: wasm(diagramWasmUrl) })),
   doc: adapter(doc, store => createDurableDoc({ store, wasm: wasm(docWasmUrl) })),
@@ -130,7 +133,7 @@ export function primitive(state: Row, args: Options) {
   requireInput(!args.cell || kind === "sheet", "Use --cell only for Sheet trace");
   requireInput(!args.explicitDepth || kind === "sheet" || kind === "graph", "Use --depth with Sheet or Graph");
   requireInput(!args.query || ["table", "inventory", "search"].includes(kind) ||
-    ["rates", "sql", "video"].includes(kind) && ["audit", "preview"].includes(args.verb) ||
+    ["commitments", "rates", "sql", "video"].includes(kind) && ["audit", "preview"].includes(args.verb) ||
     kind === "policy" && args.verb === "preview" ||
     kind === "graph" && ["trace", "impact"].includes(args.verb), `Unsupported --query for ${kind} ${args.verb}`);
   requireInput(args.verb !== "impact" || !args.set ||

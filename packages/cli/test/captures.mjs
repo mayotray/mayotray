@@ -11,6 +11,7 @@ import { brainWasmUrl, createBrain } from "@mayotray/brain";
 import { createWorkbook } from "@mayotray/sheet";
 import { createXlsxCodec, xlsxWasmUrl } from "@mayotray/sheet/xlsx";
 import { calendarEvent, createCalendar, calendarWasmUrl, localDateTime } from "@mayotray/calendar";
+import { commitmentsWasmUrl, createCommitments } from "@mayotray/commitments";
 import { createDiagram, diagramWasmUrl } from "@mayotray/diagram";
 import { createDoc, docWasmUrl } from "@mayotray/doc";
 import { createDocxCodec } from "@mayotray/doc/docx";
@@ -247,6 +248,25 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
       assert.equal(result.audit.counts.done, 1);
       run(["audit", "-"], { ...state, todos: [{}] }, 2);
       run(["trace", "-", "--target", "missing"], state, 2);
+    }
+    if (group === "commitments") {
+      const kit = createCommitments({ wasm: load(commitmentsWasmUrl) });
+      const agreementId = "po";
+      const { state } = kit.apply({ ...kit.init({ ctx }), ctx, baseTx: "0", edits: [
+        { action: "offer", agreementId, currency: "USD", counterpartyId: "vendor",
+          lines: [{ lineId: "a", direction: "inbound", itemRef: "bolt", unit: "ea", qtyOffered: "1", unitPriceMinor: "20" }] },
+        { action: "commit", agreementId },
+        { action: "claim", agreementId, id: "bill", lines: [{ lineId: "a", qty: "1", amountMinor: "20" }] },
+      ] });
+      const query = canonical({ claimId: "bill" });
+      assert.equal(run(["inspect", "-"], state).items[0].backlog, "20");
+      assert.equal(run(["trace", "-", "--target", "po"], state).counts.total, 3);
+      assert.equal(run(["impact", "-", "--target", "po"], state).items[0].unclaimedPerformance, "-1");
+      assert.equal(run(["audit", "-", "--query", query], state, 2).items[0].compliance.performance, false);
+      const edit = { action: "fulfill", agreementId, id: "r", lines: [{ lineId: "a", qty: "1" }] };
+      const result = run(["preview", save("po", state), "--set", canonical(edit), "--query", query], "");
+      assert.equal(result.audit.ok, true);
+      assert.equal(result.diff.tx, "2");
     }
     if (group === "inputs") {
       check(["inspect", join(dir, "absent")], "", 1, { summary: "I/O ENOENT" });
@@ -633,4 +653,5 @@ export const groups = ["inputs", "sheet", "walk", "ledger", "calendar", "workflo
   "markdown",
   "rates",
   "todos",
+  "commitments",
   "allocations", "records", "planning", "inventory", "history", "measured", "emulate", "pipeline", "policy", "slides", "sql", "video", "config", "csv", "pdf"];

@@ -1,0 +1,262 @@
+namespace mayotray.commitments
+
+priv fn allowed(expected: i64, bps: u32) -> i64 {
+    let rate = bps.to_i64()
+    (expected / 10000) * rate + (expected % 10000) * rate / 10000
+}
+
+priv fn supported(qty: i64, basis: i64, tolerance: Tolerance) -> bool {
+    qty - basis <= allowed(basis, tolerance.qty_over_bps)
+}
+
+priv fn priced(variance: i64, expected: i64, tolerance: Tolerance) -> bool {
+    let limit = std.num.max(tolerance.abs_minor.value, allowed(expected, tolerance.price_bps))
+    variance >= -limit && variance <= limit
+}
+
+priv fn compliance(t: Tally, qty: i64, variance: i64, basis: i64, routing: bool) -> Compliance {
+    let tolerance = t.line.tolerance ?? Tolerance {}
+    Compliance {
+        order: supported(qty, t.committed - t.released, tolerance),
+        performance: supported(qty, t.fulfilled, tolerance),
+        price: priced(variance, basis, tolerance), routing,
+        tendered: supported(qty, t.tendered, tolerance)
+    }
+}
+
+priv fn position(t: Tally, order_only: bool, routing: bool) -> Position fails { Refusal } {
+    let price = t.line.unit_price_minor.value
+    let basis = product(t.claimed_qty, price)?
+    let variance = t.claimed_minor - basis
+    let accrued = product(t.fulfilled, price)? - t.claimed_minor
+    let promised = t.committed - t.released
+    let checks = compliance(t, t.claimed_qty, variance, basis, routing)
+    let tolerance = t.line.tolerance ?? Tolerance {}
+    let complete = promised - t.claimed_qty <= allowed(promised, tolerance.qty_under_bps)
+    let matched = t.claimed_qty == t.fulfilled || order_only && t.tendered == 0
+    Position {
+        accrued: exact(accrued), advance: exact(std.num.max(0, -accrued)),
+        awaiting: exact(promised - t.tendered), backlog: exact(promised - t.fulfilled),
+        claimed_minor: exact(t.claimed_minor), claimed_qty: exact(t.claimed_qty),
+        closed: matched && complete && t.tendered == t.fulfilled && checks.order && checks.price && routing,
+        committed: exact(t.committed), compliance: checks, fulfilled: exact(t.fulfilled),
+        in_inspection: exact(t.tendered - t.fulfilled), line: t.line.clone(), offered: t.line.qty_offered,
+        on_offer: exact(t.line.qty_offered.value - t.committed), released: exact(t.released), tendered: exact(t.tendered),
+        unclaimed_order: exact(promised - t.claimed_qty), unclaimed_performance: exact(t.fulfilled - t.claimed_qty),
+        unclaimed_tendered: exact(t.tendered - t.claimed_qty), variance_minor: exact(variance)
+    }
+}
+
+priv struct Usage {
+    qty: Map<str, i64> = []
+    routed: Map<str, i64> = []
+    excess: Set<str> = []
+}
+
+priv fn fully_covered(leg: Leg) -> bool {
+    let available = leg.qty
+    for id in leg.routes.keys() {
+        let n = leg.routes.get(id) ?? 0
+        if n > available { return false }
+        available -= n
+    }
+    true
+}
+
+priv fn usage(order: Order, count: u64) -> Usage fails { Refusal } {
+    let totals = Usage {}
+    for i in 0..count {
+        let demand = order.claims[i]
+        if demand.credits is .Some(_) { continue }
+        for leg in demand.legs {
+            let .Some(line) = leg.charge.line_id else { continue }
+            let n = totals.qty.get(line) ?? 0
+            totals.qty.insert(line.clone(), add(n, leg.qty)?)
+            if !fully_covered(leg) { let _ = totals.excess.insert(line.clone()) }
+            for id in leg.routes.keys() {
+                let key = "$id/$line"
+                let used = add(totals.routed.get(key) ?? 0, leg.routes.get(id) ?? fail .BadRouting)?
+                totals.routed.insert(key.clone(), used)
+                if used > (order.receipts.get(key) ?? 0) { let _ = totals.excess.insert(line.clone()) }
+            }
+        }
+    }
+    totals
+}
+
+pub fn positions(state: Snapshot, agreement_id: str, order_only_lines: Option<Vec<str>> = .None) -> Positions fails { Refusal } {
+    let details = Details {}
+    let book = open_state(state, mut details)?
+    let order = book.orders[book.positions.get(agreement_id) ?? fail .NotFound]
+    let services: Set<str> = []
+    if order_only_lines is .Some(ids) {
+        bound(ids.len(), MAX_LINES, "orderOnlyLines", mut details)?
+        for id in ids {
+            if !order.keys.contains(id) { fail .NotFound }
+            if !services.insert(id.clone()) { fail .DuplicateId }
+        }
+    }
+    let used = usage(order, order.claims.len())?
+    let rows: Vec<Position> = []
+    let active = false
+    let done = true
+    let closed = true
+    for t in order.lines {
+        let id = t.line.line_id
+        let row = position(t, services.contains(id), !used.excess.contains(id))?
+        if t.committed > 0 { active = true }
+        if row.backlog.value > 0 || !supported(t.fulfilled, t.committed - t.released, t.line.tolerance ?? Tolerance {}) { done = false }
+        if !row.closed { closed = false }
+        rows.push(move row)
+    }
+    Positions {
+        agreement_id: agreement_id.clone(), closed: active && closed, committed_minor: exact(order.value),
+        counterparty_id: order.counterparty_id.clone(), currency: order.currency.clone(), fulfilled: active && done,
+        in_force: active, lines: rows, valid_until_ms: order.valid_until_ms, value_ceiling_minor: order.ceiling
+    }
+}
+
+priv fn sum_tags(mut totals: Map<str, i64>, holds: Map<str, i64>) fails { Refusal } {
+    for tag in holds.keys() {
+        let prior = totals.get(tag) ?? 0
+        totals.insert(tag.clone(), add(prior, holds.get(tag) ?? 0)?)
+    }
+}
+
+priv fn slices(holds: Map<str, i64>) -> Vec<HoldSlice> {
+    let rows: Vec<HoldSlice> = []
+    let tags = holds.keys()
+    tags.sort()
+    for tag in move tags {
+        let n = holds.get(tag) ?? 0
+        if n > 0 { rows.push(HoldSlice { amount_minor: exact(n), tag }) }
+    }
+    rows
+}
+
+priv fn leg_standing(order: Order, leg: Leg, used: Usage, negative: bool) -> LegStanding fails { Refusal } {
+    let charge = leg.charge
+    let key = leg_key(charge)?
+    let row = LegStanding {
+        against: [], amount_minor: charge.amount_minor, direction: leg.direction, held_by_tag: slices(leg.holds),
+        leg_id: key.to_owned(), line_id: charge.line_id.clone(), qty: charge.qty, remaining_minor: exact(leg.amount),
+        remaining_qty: exact(leg.qty), unheld_minor: exact(leg.amount - leg.held),
+        compliance: Compliance { order: false, performance: false, tendered: false, price: false },
+        variance_minor: charge.amount_minor
+    }
+    if charge.line_id is .None { return row }
+    let t = order.lines[order.keys.get(key) ?? fail .NotFound]
+    let qty = used.qty.get(key) ?? 0
+    row.unclaimed_order = .Some(exact(t.committed - t.released - qty))
+    row.unclaimed_performance = .Some(exact(t.fulfilled - qty))
+    row.unclaimed_tendered = .Some(exact(t.tendered - qty))
+    let ids = leg.routes.keys()
+    ids.sort()
+    let routing = negative || fully_covered(leg)
+    for id in move ids {
+        let n = leg.routes.get(id) ?? fail .BadRouting
+        if n == 0 { continue }
+        let receipt = "$id/$key"
+        if (used.routed.get(receipt) ?? 0) > (order.receipts.get(receipt) ?? 0) { routing = false }
+        row.against.push(Route { fulfillment_id: id, qty: exact(n) })
+    }
+    let basis = product(if negative { charge.qty.value } else { leg.qty }, t.line.unit_price_minor.value)?
+    let variance = (if negative { charge.amount_minor.value } else { leg.amount }) - basis
+    row.variance_minor = exact(variance)
+    row.compliance = compliance(t, qty, variance, if negative { -basis } else { basis }, routing)
+    row
+}
+
+pub fn standing(state: Snapshot, claim_id: str) -> Standing fails { Refusal } {
+    let details = Details {}
+    let book = open_state(state, mut details)?
+    let order = book.orders[book.claim_orders.get(claim_id) ?? fail .NotFound]
+    let i = order.claim_ids.get(claim_id) ?? fail .NotFound
+    let demand = order.claims[i]
+    let used = usage(order, i + 1)?
+    let tags: Map<str, i64> = []
+    let remaining: i64 = 0
+    let unheld: i64 = 0
+    let checks = Compliance {}
+    let rows: Vec<LegStanding> = []
+    for leg in demand.legs {
+        let row = leg_standing(order, leg, used, demand.credits is .Some(_))?
+        if !row.compliance.order { checks.order = false }
+        if !row.compliance.performance { checks.performance = false }
+        if !row.compliance.price { checks.price = false }
+        if !row.compliance.tendered { checks.tendered = false }
+        if !row.compliance.routing { checks.routing = false }
+        sum_tags(mut tags, leg.holds)?
+        remaining = add(remaining, leg.amount)?
+        unheld = add(unheld, row.unheld_minor.value)?
+        rows.push(move row)
+    }
+    Standing {
+        agreement_id: order.id.clone(), claim_id: claim_id.clone(), compliance: checks, credits: demand.credits.clone(),
+        currency: order.currency.clone(), held_by_tag: slices(tags), legs: rows, remaining_minor: exact(remaining),
+        unheld_minor: exact(unheld)
+    }
+}
+
+priv struct Bucket {
+    row: Exposure
+    tags: Map<str, i64> = []
+}
+
+priv fn bucket(mut groups: Map<str, Bucket>, currency: str, direction: Direction) -> Bucket {
+    let suffix = if direction == .Inbound { "in" } else { "out" }
+    groups.remove("$currency/$suffix") ?? Bucket {
+        row: Exposure { currency: currency.clone(), direction, held_by_tag: [] }
+    }
+}
+
+priv fn store(mut groups: Map<str, Bucket>, move group: Bucket) {
+    let suffix = if group.row.direction == .Inbound { "in" } else { "out" }
+    let key = "${group.row.currency}/$suffix"
+    groups.insert(key, group)
+}
+
+pub fn exposure(state: Snapshot) -> Vec<Exposure> fails { Refusal } {
+    let details = Details {}
+    let book = open_state(state, mut details)?
+    let groups: Map<str, Bucket> = []
+    for order in book.orders {
+        for t in order.lines {
+            let group = bucket(mut groups, order.currency, t.line.direction)
+            let price = t.line.unit_price_minor.value
+            let accrued = product(t.fulfilled, price)? - t.claimed_minor
+            let backlog = product(std.num.max(0, t.committed - t.released - t.fulfilled), price)?
+            group.row.backlog = exact(add(group.row.backlog.value, backlog)?)
+            let unbilled = product(std.num.max(0, t.fulfilled - t.claimed_qty), price)?
+            group.row.unbilled = exact(add(group.row.unbilled.value, unbilled)?)
+            group.row.unearned = exact(add(group.row.unearned.value, std.num.max(0, -accrued))?)
+            store(mut groups, move group)
+        }
+        for demand in order.claims {
+            if demand.credits is .Some(_) { continue }
+            for leg in demand.legs {
+                let group = bucket(mut groups, order.currency, leg.direction)
+                group.row.unheld = exact(add(group.row.unheld.value, leg.amount - leg.held)?)
+                sum_tags(mut group.tags, leg.holds)?
+                store(mut groups, move group)
+            }
+        }
+    }
+    let keys = groups.keys()
+    keys.sort()
+    let rows: Vec<Exposure> = []
+    for key in keys {
+        let group = groups.remove(key) ?? fail .NotFound
+        group.row.held_by_tag = slices(group.tags)
+        rows.push(move group.row)
+    }
+    rows
+}
+
+pub fn to_ledger_movements(state: Snapshot, event_index: u64) -> Vec<Movement> fails { Refusal } {
+    let details = Details {}
+    let output = Output {}
+    let _ = replay(state, .Some(event_index), mut output, mut details)?
+    if event_index >= state.events.len() { fail .NotFound }
+    move output.rows
+}

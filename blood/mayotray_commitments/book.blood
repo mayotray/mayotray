@@ -1,0 +1,203 @@
+namespace mayotray.commitments
+
+priv struct Tally {
+    line: Line
+    committed: i64 = 0
+    released: i64 = 0
+    tendered: i64 = 0
+    fulfilled: i64 = 0
+    claimed_qty: i64 = 0
+    claimed_minor: i64 = 0
+}
+
+priv struct Leg {
+    charge: Charge
+    direction: Direction
+    qty: i64
+    amount: i64
+    routes: Map<str, i64> = []
+    held: i64 = 0
+    holds: Map<str, i64> = []
+}
+
+priv struct Demand {
+    id: str
+    credits: Option<str>
+    keys: Map<str, u64> = []
+    legs: Vec<Leg> = []
+}
+
+priv struct Order {
+    id: str
+    counterparty_id: str
+    currency: str
+    valid_until_ms: Option<Exact> = .None
+    ceiling: Option<Exact> = .None
+    value: i64 = 0
+    lines: Vec<Tally> = []
+    keys: Map<str, u64> = []
+    receipts: Map<str, i64> = []
+    claims: Vec<Demand> = []
+    claim_ids: Map<str, u64> = []
+}
+
+priv struct Book {
+    orders: Vec<Order> = []
+    positions: Map<str, u64> = []
+    event_ids: Set<str> = []
+    claim_orders: Map<str, u64> = []
+}
+
+priv struct Output {
+    capture: bool = false
+    index: u64 = 0
+    rows: Vec<Movement> = []
+}
+
+priv fn emit(mut output: Output, order: Order, direction: Direction, key: str, src: str, dst: str, qty: i64,
+    value: i64, variance: i64 = 0, tag: Option<str> = .None) {
+    if !output.capture { return }
+    output.rows.push(Movement {
+        agreement_id: order.id.clone(), currency: order.currency.clone(), direction, event_index: output.index,
+        from_stage: src.clone(), leg_id: key.clone(), qty: exact(qty), tag: tag.clone(), to_stage: dst.clone(),
+        value_minor: exact(value), variance_minor: exact(variance)
+    })
+}
+
+priv fn transfer(mut output: Output, order: Order, line: Line, src: str, dst: str, qty: i64) fails { Refusal } {
+    if qty != 0 {
+        emit(mut output, order, line.direction, line.line_id, src, dst, qty, product(qty, line.unit_price_minor.value)?)
+    }
+}
+
+priv fn offer(mut order: Order, items: Vec<Line>, until: Option<Exact>, ceiling: Option<Exact>,
+    mut output: Output, mut details: Details) fails { Refusal } {
+    bound(items.len(), MAX_LINES, "lines", mut details)?
+    if ceiling is .Some(limit) {
+        if limit.value < order.value { fail .BelowCommitted }
+        order.ceiling = ceiling
+    }
+    order.valid_until_ms = until
+    let seen: Set<str> = []
+    for line in items {
+        identify(line.line_id, mut details)?
+        text(line.unit, mut details)?
+        text(line.item_ref, mut details)?
+        if !seen.insert(line.line_id.clone()) { fail .DuplicateId }
+        if line.unit_price_minor.value < 0 { fail .InvalidPrice }
+        if line.tolerance is .Some(t) {
+            if t.qty_over_bps > 10000 || t.qty_under_bps > 10000 || t.price_bps > 10000 || t.abs_minor.value < 0 {
+                fail .InvalidTolerance
+            }
+        }
+        let qty = line.qty_offered.value
+        if qty < 0 { fail .BelowCommitted }
+        let _ = product(qty, line.unit_price_minor.value)?
+        if order.keys.lookup(line.line_id) is .Some(i) {
+            let t = order.lines[i]
+            if qty < t.committed { fail .BelowCommitted }
+            let prior = t.line
+            if line.unit != prior.unit || line.item_ref != prior.item_ref || line.direction != prior.direction ||
+                line.unit_price_minor != prior.unit_price_minor {
+                if t.committed > 0 { fail .TermsImmutable }
+                let _ = product(t.tendered, line.unit_price_minor.value)?
+                let _ = product(t.claimed_qty, line.unit_price_minor.value)?
+                transfer(mut output, order, prior, "outside", "offered", -prior.qty_offered.value)?
+                transfer(mut output, order, line, "outside", "offered", qty)?
+            } else {
+                transfer(mut output, order, line, "outside", "offered", qty - prior.qty_offered.value)?
+            }
+            order.lines[i].line = line.clone()
+        } else {
+            bound(order.lines.len() + 1, MAX_LINES, "lines", mut details)?
+            transfer(mut output, order, line, "outside", "offered", qty)?
+            order.keys.insert(line.line_id.clone(), order.lines.len())
+            order.lines.push(Tally { line: line.clone() })
+        }
+    }
+}
+
+priv fn commit_line(mut order: Order, i: u64, qty: i64, mut output: Output) fails { Refusal } {
+    let t = order.lines[i]
+    if qty < 0 || qty > t.line.qty_offered.value - t.committed { fail .ExceedsOffer }
+    transfer(mut output, order, t.line, "offered", "awaiting", qty)?
+    let value = product(qty, t.line.unit_price_minor.value)?
+    order.value = add(order.value, value)?
+    order.lines[i].committed += qty
+}
+
+priv fn check_ceiling(order: Order) fails { Refusal } {
+    if order.ceiling is .Some(limit) && order.value > limit.value { fail .ExceedsCeiling }
+}
+
+priv fn commit(mut order: Order, plan: Option<Vec<Qty>>, now: i64, mut output: Output, mut details: Details) fails { Refusal } {
+    if order.valid_until_ms is .Some(end) && now > end.value { fail .Expired }
+    if plan is .Some(items) {
+        lines(items.len(), mut details)?
+        let seen: Set<str> = []
+        for item in items {
+            if !seen.insert(item.line_id.clone()) { fail .DuplicateId }
+            let i = order.keys.get(item.line_id) ?? fail .NotFound
+            commit_line(mut order, i, item.qty.value, mut output)?
+        }
+    } else {
+        for i in 0..order.lines.len() {
+            let qty = order.lines[i].line.qty_offered.value - order.lines[i].committed
+            if qty != 0 { commit_line(mut order, i, qty, mut output)? }
+        }
+    }
+    check_ceiling(order)?
+}
+
+priv fn perform(mut order: Order, edit: Edit, items: Vec<Qty>, reason: Option<str>,
+    mut output: Output, mut details: Details) fails { Refusal } {
+    if reason is .Some(note) { text(note, mut details)? }
+    lines(items.len(), mut details)?
+    let seen: Set<str> = []
+    for item in items {
+        let line_id = item.line_id
+        if !seen.insert(line_id.clone()) { fail .DuplicateId }
+        let i = order.keys.get(line_id) ?? fail .NotFound
+        let t = order.lines[i]
+        let n = item.qty.value
+        if n == 0 { fail .InvalidQuantity }
+        match edit {
+            .Tender { .. } => {
+                let next = add(t.tendered, n)?
+                if next < t.fulfilled { fail .ExceedsPending }
+                let _ = product(next, t.line.unit_price_minor.value)?
+                transfer(mut output, order, t.line, "awaiting", "inspection", n)?
+                order.lines[i].tendered = next
+            }
+            .Fulfill { id, reverses, .. } => {
+                let next = add(t.fulfilled, n)?
+                if next > t.tendered {
+                    transfer(mut output, order, t.line, "awaiting", "inspection", next - t.tendered)?
+                }
+                let _ = product(std.num.max(next, 0), t.line.unit_price_minor.value)?
+                if n < 0 {
+                    let .Some(receipt) = reverses else { fail .BadReference }
+                    let key = "$receipt/$line_id"
+                    let left = order.receipts.get(key) ?? fail .BadReference
+                    if n < -left { fail .ExceedsReferenced }
+                    order.receipts.insert(key.clone(), left + n)
+                } else {
+                    if reverses is .Some(_) { fail .BadReference }
+                }
+                order.receipts.insert("$id/$line_id", std.num.max(0, n))
+                transfer(mut output, order, t.line, "inspection", "fulfilled", n)?
+                order.lines[i].fulfilled = next
+                if next > order.lines[i].tendered { order.lines[i].tendered = next }
+            }
+            .Release { .. } => {
+                if n < -t.released || n > std.num.max(0, t.committed - t.released - t.tendered) { fail .ExceedsOpen }
+                transfer(mut output, order, t.line, "awaiting", "released", n)?
+                let delta = product(n, t.line.unit_price_minor.value)?
+                order.value = add(order.value, -delta)?
+                order.lines[i].released += n
+            }
+            _ => fail .InvalidRequest
+        }
+    }
+    check_ceiling(order)?
+}

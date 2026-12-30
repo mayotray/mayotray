@@ -7,6 +7,7 @@ const modules = {
   table: new WebAssembly.Module(readFileSync(new URL(import.meta.resolve("@mayotray/table/wasm/table.wasm")))),
   facts: new WebAssembly.Module(readFileSync(new URL(import.meta.resolve("@mayotray/facts/wasm/facts.wasm")))),
   calendar: new WebAssembly.Module(readFileSync(new URL(import.meta.resolve("@mayotray/calendar/wasm/calendar.wasm")))),
+  commitments: new WebAssembly.Module(readFileSync(new URL(import.meta.resolve("@mayotray/commitments/wasm/commitments.wasm")))),
   inventory: new WebAssembly.Module(readFileSync(new URL(import.meta.resolve("@mayotray/inventory/wasm/inventory.wasm")))),
 };
 const ctx = { clockMs: "0", seed: "1", timeZone: "UTC", tzVersion: "2026e" };
@@ -24,6 +25,7 @@ it.each([
     "activeAt", "addBusinessDays", "apply", "expand", "exportIcs", "findConflicts", "fork", "freeBusy", "importIcs", "init",
     "nextTransitions", "proposalDelta", "proposeSlots", "scheduleNextAfterCompletion", "solarTimes", "trace", "transition", "validate",
   ]],
+  ["commitments", ["apply", "exposure", "fork", "init", "positions", "standing", "toLedgerMovements", "validate"]],
   ["inventory", ["apply", "checkReorders", "checkpoint", "explode", "fork", "init", "stock", "validate"]],
 ] as const)("discovers and executes a storage-agnostic %s guest", (kit, capabilities) => {
   const module = modules[kit];

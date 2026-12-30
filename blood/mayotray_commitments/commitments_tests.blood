@@ -1,0 +1,130 @@
+namespace mayotray.commitments
+
+priv fn unit_line(qty: i64 = 100, price: i64 = 20, key: str = "a") -> Line {
+    Line {
+        direction: .Inbound, item_ref: "bolt", line_id: key.clone(), qty_offered: exact(qty),
+        unit: "each", unit_price_minor: exact(price)
+    }
+}
+
+priv fn quote(move line: Line) -> Edit {
+    .Offer {
+        agreement_id: "po", counterparty_id: "vendor", currency: "USD", lines: [line],
+        valid_until_ms: .Some(exact(50)), value_ceiling_minor: .None
+    }
+}
+
+priv fn accept() -> Edit { .Commit { agreement_id: "po", lines: .None } }
+
+priv fn amount(n: i64) -> Vec<Qty> { [Qty { line_id: "a", qty: exact(n) }] }
+
+priv fn present(n: i64) -> Edit { .Tender { agreement_id: "po", lines: amount(n), reason: .None } }
+
+priv fn delivery(id: str, n: i64, reverses: Option<str> = .None) -> Edit {
+    .Fulfill { agreement_id: "po", id: id.clone(), lines: amount(n), reason: .None, reverses: reverses.clone() }
+}
+
+priv fn bill(n: i64, value: i64) -> Edit {
+    .Claim { agreement_id: "po", credits: .None, id: "bill", lines: [
+        Charge { line_id: .Some("a"), qty: exact(n), amount_minor: exact(value) }
+    ] }
+}
+
+test "revision, expiry refusal, split receipt, replacement and price credit" {
+    let d = Details {}
+    let proposal = apply(init(), 0, 1, [quote(unit_line(90)), quote(unit_line())], mut d)?.state
+    assert (try apply(proposal, 1, 51, [accept()], mut d)).err() is .Some(.Expired)
+    let partial = apply(proposal, 1, 50, [accept(), present(70), delivery("r1", 60), present(-10)], mut d)?.state
+    let first = positions(partial, "po")?.lines[0]
+    assert first.backlog.value == 40 && first.unclaimed_performance.value == 60 && first.in_inspection.value == 0
+    let invoiced = apply(partial, 2, 70, [delivery("r2", 40), bill(100, 2200)], mut d)?.state
+    assert !standing(invoiced, "bill")?.compliance.price
+    let clean = apply(invoiced, 3, 71, [.Claim {
+        agreement_id: "po", credits: .Some("bill"), id: "allowance", lines: [
+            Charge { line_id: .Some("a"), qty: exact(0), amount_minor: exact(-200) }
+        ]
+    }], mut d)?.state
+    assert standing(clean, "bill")?.compliance.price
+    assert positions(clean, "po")?.closed
+    assert std.json.decode<Snapshot>(std.json.encode(clean))? == clean
+    assert to_ledger_movements(clean, 8)?[0].variance_minor.value == -200
+}
+
+test "inspection dispositions and receipt-bound returns conserve obligation" {
+    let d = Details {}
+    let pending = apply(init(), 0, 0, [
+        quote(unit_line()), accept(), present(89), delivery("r", 80), present(-9),
+        .Release { agreement_id: "po", lines: amount(9), reason: .Some("waived") },
+        .Release { agreement_id: "po", lines: amount(11), reason: .Some("short") }
+    ], mut d)?.state
+    let revocation = delivery("return", -45, .Some("r"))
+    let returned = apply(pending, 1, 0, [revocation.clone(), present(-45)], mut d)?.state
+    let b = positions(returned, "po")?.lines[0]
+    assert b.released.value == 20 && b.fulfilled.value == 35 && b.backlog.value == 45
+    assert exposure(returned)?[0].unbilled.value == 700
+    assert (try apply(returned, 2, 0, [revocation], mut d)).err() is .Some(.DuplicateId)
+    assert (try apply(returned, 2, 0, [delivery("again", -36, .Some("r"))], mut d)).err() is .Some(.ExceedsReferenced)
+}
+
+test "two way tolerances do not bypass a missing receipt or unsafe arithmetic" {
+    let d = Details {}
+    let item = unit_line()
+    item.tolerance = .Some(Tolerance { qty_over_bps: 100, price_bps: 500 })
+    let state = apply(init(), 0, 0, [quote(move item), accept(), bill(101, 2121)], mut d)?.state
+    let checks = standing(state, "bill")?.compliance
+    assert checks.order && checks.price && !checks.performance && !checks.tendered
+    assert allowed(std.i64.MAX, 10000) == std.i64.MAX
+    assert (try apply(init(), 0, 0, [quote(unit_line(std.i64.MAX))], mut d)).err() is .Some(.Overflow)
+    assert (try std.json.decode<Exact>("1")).is_err()
+    assert (try std.json.decode<Exact>("\"01\"")).is_err()
+    assert (try std.json.decode<Exact>("\"9223372036854775808\"")).is_err()
+    assert dispatch(std.bytes.of_str(r#"{"op":"info","v":1,"v":1}"#)).contains("InvalidRequest")
+}
+
+test "one thousand distinct lines retain exact totals segregated by currency" {
+    let d = Details {}
+    let edits: Vec<Edit> = []
+    for code in ["EUR", "USD"] {
+        let items: Vec<Line> = []
+        let inspected: Vec<Qty> = []
+        let accepted: Vec<Qty> = []
+        let rejected: Vec<Qty> = []
+        for i in 0..500 {
+            items.push(unit_line(100, if code == "EUR" { 20 } else { 10 }, "line-$i"))
+            inspected.push(Qty { line_id: "line-$i", qty: exact(70) })
+            accepted.push(Qty { line_id: "line-$i", qty: exact(60) })
+            rejected.push(Qty { line_id: "line-$i", qty: exact(-10) })
+        }
+        edits.push(.Offer {
+            agreement_id: code.clone(), counterparty_id: "vendor", currency: code.clone(),
+            lines: items, valid_until_ms: .None, value_ceiling_minor: .None
+        })
+        edits.push(.Commit { agreement_id: code.clone(), lines: .None })
+        edits.push(.Tender { agreement_id: code.clone(), lines: inspected, reason: .None })
+        edits.push(.Fulfill { agreement_id: code.clone(), id: "r-$code", lines: accepted, reason: .None, reverses: .None })
+        edits.push(.Tender { agreement_id: code.clone(), lines: rejected, reason: .Some("damaged") })
+    }
+    let state = apply(init(), 0, 0, edits, mut d)?.state
+    let rows = exposure(state)?
+    assert rows.len() == 2 && rows[0].currency == "EUR" && rows[1].currency == "USD"
+    assert rows[0].unbilled.value == 600000 && rows[1].unbilled.value == 300000
+    assert rows[0].backlog.value == 400000 && rows[1].backlog.value == 200000
+}
+
+test "a full credit cannot strand or implicitly discharge a hold" {
+    let d = Details {}
+    let state = apply(init(), 0, 0, [
+        quote(unit_line()), accept(), bill(100, 2000),
+        .Hold { agreement_id: "po", amount_minor: exact(100), claim_id: "bill", leg_id: "a", tag: "dispute" }
+    ], mut d)?.state
+    let charge = Charge { line_id: .Some("a"), qty: exact(-100), amount_minor: exact(-2000) }
+    let bad = Edit.Claim { agreement_id: "po", id: "credit", credits: .Some("bill"), lines: [charge.clone()] }
+    assert (try apply(state, 1, 1, [bad], mut d)).err() is .Some(.ExceedsUnheld)
+    assert standing(state, "bill")?.unheld_minor.value == 1900
+    charge.extinguish_holds = .Some([HoldSlice { tag: "dispute", amount_minor: exact(100) }])
+    let clean = apply(state, 1, 1, [
+        .Claim { agreement_id: "po", id: "credit", credits: .Some("bill"), lines: [charge] }
+    ], mut d)?.state
+    let remaining = standing(clean, "bill")?
+    assert remaining.held_by_tag.is_empty() && remaining.unheld_minor.value == 0
+}
