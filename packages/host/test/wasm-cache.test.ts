@@ -28,6 +28,19 @@ afterEach(() => {
   configureWasmCache(defaults);
 });
 
+it("never frees or reuses a cached guest after a trap", () => {
+  const wasm = module();
+  const first = guest(1);
+  const load = vi.spyOn(abi, "instantiateABI").mockReturnValueOnce(first).mockReturnValue(guest(1));
+  expect(call(wasm)).toEqual(reply);
+  const free = vi.spyOn(first, "blood_free");
+  vi.spyOn(first, "run").mockImplementation(() => { throw new WebAssembly.RuntimeError("retired"); });
+  expect(() => call(wasm)).toThrow(new abi.EngineError("EngineTrap"));
+  expect(free).not.toHaveBeenCalled();
+  expect(call(wasm)).toEqual(reply);
+  expect(load).toHaveBeenCalledTimes(2);
+});
+
 it("retains a guest that grows past the default budget, evicting every older guest", () => {
   expect(configureWasmCache()).toEqual(defaults);
   const growing = guest(2);

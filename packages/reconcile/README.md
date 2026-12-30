@@ -242,7 +242,7 @@ from the workspace root for warm guest medians, p95 and memory pages. Pass
 the previous 4,096-item release Wasm path as the sole argument to measure its
 refusals on the same inputs; those timings are not successful matches.
 
-Blood 0.0.26, source workspace `blood/mayotray_reconcile`. Installation command
+Blood 0.0.28, source workspace `blood/mayotray_reconcile`. Installation command
 for a distribution containing this package (not present in the original tag):
 
 ```sh

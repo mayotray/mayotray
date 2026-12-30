@@ -112,7 +112,7 @@ mayotray inspect scene.json --json
 mayotray trace scene.json --target node/c --json
 ```
 
-From your Blood 0.0.26 project, run:
+From your Blood 0.0.28 project, run:
 
 ```sh
 blood pkg add --path blood/mayotray_diagram --name mayotray.diagram github:mayotray/mayotray@v0.2.0

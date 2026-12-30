@@ -144,8 +144,8 @@ describe("mayotray Wasm artifact manifest", () => {
         wasmImports: 0,
         wasmExports: expected,
         toolchain: {
-          blood: "0.0.26",
-          bloodCommit: "33f2e756",
+          blood: "0.0.28",
+          bloodCommit: "b6a0044a",
           lld: "18.1.3",
           node: "24.22.3",
           pnpm: packageManager.slice("pnpm@".length),

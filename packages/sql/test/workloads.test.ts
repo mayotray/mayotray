@@ -59,26 +59,23 @@ function benchmark(state: Snapshot, sql: string) {
   const capacity = Math.min(8 * 1024 ** 2, Math.max(65536, input.length * 3));
   const ptr = wasm.blood_alloc(input.length, 16);
   const out = wasm.blood_alloc(capacity, 16);
-  try {
-    new Uint8Array(wasm.memory.buffer, ptr, input.length).set(input);
-    const samples: number[] = [];
-    let length = 0;
-    for (let i = 0; i < 4; i++) {
-      const start = performance.now();
-      length = wasm.mayotray_run(ptr, input.length, out, capacity);
-      if (i) samples.push(performance.now() - start);
-    }
-    expect(length).toBeGreaterThan(0);
-    expect(length).toBeLessThanOrEqual(capacity);
-    const result = JSON.parse(new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, out, length)));
-    expect(result.ok).toBe(true);
-    expect(wasm.memory.buffer.byteLength).toBeLessThan(64 * 1024 ** 2);
-    console.info({ sql, medianMs: samples.sort((a, b) => a - b)[1], pages: wasm.memory.buffer.byteLength / 65536 });
-    return result.value.rows as Cell[][];
-  } finally {
-    wasm.blood_free(out, capacity);
-    wasm.blood_free(ptr, input.length);
+  new Uint8Array(wasm.memory.buffer, ptr, input.length).set(input);
+  const samples: number[] = [];
+  let length = 0;
+  for (let i = 0; i < 4; i++) {
+    const start = performance.now();
+    length = wasm.mayotray_run(ptr, input.length, out, capacity);
+    if (i) samples.push(performance.now() - start);
   }
+  expect(length).toBeGreaterThan(0);
+  expect(length).toBeLessThanOrEqual(capacity);
+  const result = JSON.parse(new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, out, length)));
+  expect(result.ok).toBe(true);
+  expect(wasm.memory.buffer.byteLength).toBeLessThan(64 * 1024 ** 2);
+  console.info({ sql, medianMs: samples.sort((a, b) => a - b)[1], pages: wasm.memory.buffer.byteLength / 65536 });
+  wasm.blood_free(out, capacity);
+  wasm.blood_free(ptr, input.length);
+  return result.value.rows as Cell[][];
 }
 
 it("joins 5,000 × 1,000 in source order, probes composite keys and pushes filters before fan-out", () => {

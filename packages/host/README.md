@@ -411,7 +411,7 @@ There is no `mayotray.host` Blood package. `mayotray.abi` provides the canonical
 guest framing; `mayotray.brain` supplies pure history and revision kernels.
 `createWasmBrainPort` needs a Brain-capable guest, such as a compiled
 `@mayotray/brain/wasm/mayotray_brain.wasm`. The host patch does not change
-the Blood packages. From your Blood 0.0.26 project, use the released sources:
+the Blood packages. From your Blood 0.0.28 project, use the released sources:
 
 ```sh
 blood pkg add --path blood/mayotray_abi --name mayotray.abi github:mayotray/mayotray@v0.2.0

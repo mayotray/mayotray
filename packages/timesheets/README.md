@@ -2,7 +2,7 @@
 
 Experimental `kind: "primitive"` for labor rules, paid leave and job costs. One
 immutable policy and one host-selected currency per journal. All calculations
-run in `mayotray.timesheets`, a pure Blood 0.0.26 engine with zero Wasm imports.
+run in `mayotray.timesheets`, a pure Blood 0.0.28 engine with zero Wasm imports.
 The root accepts bytes or a compiled module; only `/node` reads the file.
 
 ## Install

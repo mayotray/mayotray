@@ -6,7 +6,7 @@ Headless, pure Blood full-text search. A snapshot contains the revision, search 
 
 ## Matching and scoring
 
-Tokenization uses maximal runs of Unicode alphanumeric scalars and simple lowercase from pinned Blood 0.0.26. It is locale-independent and does not normalize accents, do multi-scalar case folding, stem words, or segment unspaced languages. Exact mode matches whole normalized tokens. Prefix mode matches the start of a token. Configured stop words are normalized, deduplicated and omitted from term matching and field lengths. A query with no lexical tokens browses the index; a query whose lexical tokens are all stop words has no hits. Other queries match at least one active term. Repeated terms count once in BM25; overlapping prefixes count as distinct terms.
+Tokenization uses maximal runs of Unicode alphanumeric scalars and simple lowercase from pinned Blood 0.0.28. It is locale-independent and does not normalize accents, do multi-scalar case folding, stem words, or segment unspaced languages. Exact mode matches whole normalized tokens. Prefix mode matches the start of a token. Configured stop words are normalized, deduplicated and omitted from term matching and field lengths. A query with no lexical tokens browses the index; a query whose lexical tokens are all stop words has no hits. Other queries match at least one active term. Repeated terms count once in BM25; overlapping prefixes count as distinct terms.
 
 The score is a nonnegative integer in millionths. Statistics cover the whole snapshot, independently of filters and pagination. For each active term, let `N` be the number of documents and `df` the number of documents containing a match in any field. The IDF is a fixed-point approximation of `ln(2*(N+1)/(2*df+1))`:
 

@@ -1,6 +1,6 @@
 # mayotray.commitments
 
-Pure Blood 0.0.26 primitive for commercial commitments. Its only dependency is `mayotray.abi`. The `mayotray.commitments_wasm` wrapper exports `mayotray_run`; neither package requires storage or ambient time.
+Pure Blood 0.0.28 primitive for commercial commitments. Its only dependency is `mayotray.abi`. The `mayotray.commitments_wasm` wrapper exports `mayotray_run`; neither package requires storage or ambient time.
 
 Start with `init()`. Call `apply(state, base_tx, clock_ms, edits, mut details)` for a new snapshot and change selectors. Keep the original on refusal. The only edits are `Offer`, `Commit`, `Tender`, `Fulfill`, `Release`, `Claim` and `Hold`. The event log records clocks, explicit receipt allocations, credits and hold tags. `validate` and all reads replay the same checks.
 

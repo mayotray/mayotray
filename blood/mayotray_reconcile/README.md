@@ -1,6 +1,6 @@
 # mayotray.reconcile
 
-Pure Blood 0.0.26 primitive. `apply` checks and stages one atomic edit batch;
+Pure Blood 0.0.28 primitive. `apply` checks and stages one atomic edit batch;
 `validate` reconstructs all balances and close certificates from the event
 journal. `propose_matches`, `certificate` and `to_ledger_postings` are reads.
 The zero-import ABI v1 adapter lives in `mayotray.reconcile_wasm`.

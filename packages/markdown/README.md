@@ -177,7 +177,7 @@ with unsafe HTML or support for unrelated extensions such as footnotes.
 
 ## Blood
 
-Blood is pinned to `0.0.26`. The versioned install form is shown for release
+Blood is pinned to `0.0.28`. The versioned install form is shown for release
 tooling; until this primitive ships in a tag, build from the workspace instead.
 
 ```sh

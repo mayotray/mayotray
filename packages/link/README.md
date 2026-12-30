@@ -105,7 +105,7 @@ settled Cut, empty plan or successful observation.
 
 ## Install the Blood library
 
-From your Blood 0.0.26 project, run:
+From your Blood 0.0.28 project, run:
 
 ```sh
 blood pkg add --path blood/mayotray_link --name mayotray.link github:mayotray/mayotray@v0.2.0

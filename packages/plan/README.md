@@ -268,7 +268,7 @@ live writes.
 
 ## Install the Blood library
 
-From your Blood 0.0.26 project, run:
+From your Blood 0.0.28 project, run:
 
 ```sh
 blood pkg add --path blood/mayotray_plan --name mayotray.plan github:mayotray/mayotray@v0.2.0
