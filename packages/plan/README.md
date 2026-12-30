@@ -60,6 +60,70 @@ const plan = createPlan({ wasm: await response.arrayBuffer() });
 `createPlan` also accepts a compiled `WebAssembly.Module`. Keep the exact Wasm
 build and its inputs with a decision you may need to check later.
 
+## Exchange a project as MSPDI XML
+
+`@mayotray/plan/mspdi` reads and writes a bounded task profile in the
+`http://schemas.microsoft.com/project` namespace. The codec itself needs
+neither Wasm nor a DOM. Apply the returned edits to a new plan to check the
+schedule; keep `project` alongside it for a document round trip.
+
+```js
+import { createPlan } from "@mayotray/plan";
+import { loadPlanWasm } from "@mayotray/plan/node";
+import { importMspdi, exportMspdi } from "@mayotray/plan/mspdi";
+
+const source = `<Project xmlns="http://schemas.microsoft.com/project">
+  <Name>Release</Name><StartDate>2026-03-06T09:00:00</StartDate>
+  <Tasks>
+    <Task><UID>42</UID><ID>1</ID><Name>Build</Name><Duration>PT8H0M0S</Duration></Task>
+    <Task><UID>7</UID><ID>2</ID><Name>Launch</Name><Milestone>1</Milestone>
+      <PredecessorLink><PredecessorUID>42</PredecessorUID><Type>1</Type>
+        <LinkLag>600</LinkLag><LagFormat>5</LagFormat></PredecessorLink>
+    </Task>
+  </Tasks>
+</Project>`;
+const { project, edits } = importMspdi(source);
+const plan = createPlan({ wasm: loadPlanWasm() });
+const ctx = { clockMs: "0", seed: "1", timeZone: "UTC", tzVersion: "2026e" };
+const empty = plan.init({ ctx, calendar: project.calendar }).state;
+const { state } = plan.apply({ state: empty, baseTx: empty.tx, ctx, edits });
+const { xml, losses } = exportMspdi(project);
+console.log(plan.schedule({ state }).makespan, losses.length, importMspdi(xml).edits.length);
+// 9 0 2
+```
+
+- `project.tasks` retains document order, numeric `uid` and `rowId`, names,
+  notes, WBS, outline numbers and levels, summary and milestone flags, planned
+  `start`/`finish` and numbered baseline dates and durations. Summary rows
+  describe groups, not additional work. Only leaves become `upsertTask` edits.
+  Planned dates are not constraints, and XML baselines are not snapshots for
+  `compare`. Actual dates and `ASAP`, `MSO`, `MFO`, `SNET`, `FNLT` constraints
+  do enter the schedule. The engine checks their feasibility.
+- Links use **UID**, not display ID or name. Types `0/1/2/3` mean `FF/FS/SF/SS`.
+  `LinkLag` is signed tenths of a minute (600 per working hour).
+  `Duration` uses `PT` hours, minutes and seconds. Durations, lags, actuals,
+  constraints and the project start must resolve to whole hours; no rounding.
+  Dates are local `YYYY-MM-DDThh:mm:ss`, interpreted with the caller's `ctx`.
+  `StartDate` sets the opening hour; `MinutesPerDay` defaults to 480 on a
+  Monday–Friday week. Task durations normalize to hours at that day length.
+- `exportMspdi(state)` also accepts a native snapshot. It uses task IDs as
+  names and assigns numeric UIDs, retaining nonmatching native IDs in the
+  `Text1` custom field aliased `mayotray.plan.id`. It does not invent planned
+  dates, restore absent document metadata, or embed revision or context data.
+  The XML header defaults to `SaveVersion` 14 and `CurrencyCode` USD; costs
+  are outside this profile.
+- Both calls throw `PlanInterchangeError` (a `HostError` with `code` and
+  `details.location` / `details.detail`) by default on a lossy conversion.
+  Pass `{ partial: true }` as the second argument to review `losses` for
+  omitted elements, resources, assignments, delays or custom calendar rules.
+  Malformed or unsafe XML, unsupported attributes, inexact units, duplicate
+  IDs, cycles and missing, external or summary predecessors still fail.
+  Limits include 8 MiB of UTF-8 XML, 32 levels, 1,024 rows and 8,192 links.
+  DTDs and custom entities are forbidden.
+
+`@mayotray/plan/mspdi/tools.json` provides the two JSON Schema 2020-12
+descriptors. The host resolves artifact references and pages the losses.
+
 ## Worked edge cases
 
 ### A Friday finish is not a Tuesday start
