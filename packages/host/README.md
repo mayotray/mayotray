@@ -25,14 +25,6 @@ payloads are still owned by the kit. Legacy Sheet and Link supply their existing
 metadata and do not advertise capabilities or hooks. `kind` is npm catalog
 metadata for engine kits, not a field in an ABI v1 discovery reply.
 
-The host caches at most four idle guest instances and 16 MiB of their linear
-memory, evicting least recently used modules first. Larger guests are not
-cached. Call `engine.dispose?.()` or `disposeWasm(module)` after a burst to
-drop that module's shared idle instance. The return value indicates whether
-an instance was removed. Existing clients remain valid and instantiate a
-fresh guest on the next call. Compiled modules and build identity are
-unaffected. Disposal drops references; the runtime schedules reclamation.
-
 The byte-oriented `run(module, bytes, options)` API still defaults to Sheet
 on legacy modules, accepts the explicit Link and Sheet entrypoints, and also
 recognizes `mayotray_run`. Each module must export exactly one engine entrypoint.
@@ -41,6 +33,38 @@ To build the standalone Table, Facts, and Calendar modules from the monorepo:
 ```sh
 pnpm --filter @mayotray/host build:wasm /absolute/path/to/output
 ```
+
+## Idle Wasm cache
+
+Reuse the same compiled `WebAssembly.Module` across calls. By default the
+host keeps up to four idle guests, evicting the least recently used first
+to fit a 16 MiB linear-memory budget. **The newest guest always stays warm
+when caching is enabled.** If it alone exceeds the budget, it replaces all
+older guests. A 19.25 MiB guest can therefore handle repeated edits without
+being instantiated again. The byte budget is not a hard memory limit.
+
+To alternate between large guests, set a budget that fits their combined
+linear memory. Configure once at startup: all clients using the same copy
+of `@mayotray/host` share the policy.
+
+```ts
+import { configureWasmCache } from "@mayotray/host";
+
+const policy = configureWasmCache({ maxIdleBytes: 64 * 1024 * 1024 });
+```
+
+`configureWasmCache()` with no arguments reads the policy. Updates accept
+nonnegative safe integers, preserve omitted limits and evict excess guests
+immediately. Both forms return the active frozen policy. To restore earlier
+limits, save that policy and pass it back to `configureWasmCache`.
+`maxIdleBytes: 0` still keeps the newest guest. Set
+`maxIdleInstances: 0` to clear the cache and disable retention.
+
+Call `engine.dispose?.()` or `disposeWasm(module)` after a burst to drop
+that module's shared idle instance. The return value indicates whether an
+instance was removed. Existing clients remain valid and instantiate a fresh
+guest on the next call. Compiled modules and build identity are unaffected.
+Disposal drops references; the runtime schedules reclamation.
 
 ## Revision-stamped hooks
 
@@ -195,11 +219,20 @@ not match. Do not treat missing evidence as successful verification.
 There is no `mayotray.host` Blood package. `mayotray.abi` provides the canonical
 guest framing; `mayotray.brain` supplies pure history and revision kernels.
 `createWasmBrainPort` needs a Brain-capable guest, such as a compiled
-`@mayotray/brain/wasm/mayotray_brain.wasm`. From your Blood 0.0.26 project, run:
+`@mayotray/brain/wasm/mayotray_brain.wasm`. The host patch does not change
+the Blood packages. From your Blood 0.0.26 project, use the released sources:
 
 ```sh
 blood pkg add --path blood/mayotray_abi --name mayotray.abi github:mayotray/mayotray@v0.2.0
 blood pkg add --path blood/mayotray_brain --name mayotray.brain github:mayotray/mayotray@v0.2.0
+blood pkg fetch && blood check
+```
+
+To pin the matching host source tag instead, once `v0.2.1` is available:
+
+```sh
+blood pkg add --path blood/mayotray_abi --name mayotray.abi github:mayotray/mayotray@v0.2.1
+blood pkg add --path blood/mayotray_brain --name mayotray.brain github:mayotray/mayotray@v0.2.1
 blood pkg fetch && blood check
 ```
 
