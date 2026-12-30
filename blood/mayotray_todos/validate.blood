@@ -1,0 +1,192 @@
+namespace mayotray.todos
+
+priv fn unsigned(text: str) -> u64 fails { Refusal } {
+    let n = std.num.parse_u64(text) ?? fail .InvalidRequest
+    if "$n" != text { fail .InvalidRequest }
+    n
+}
+
+priv fn check_id(text: str) fails { Refusal } {
+    if text.is_empty() || text.len() > 64 { fail .InvalidId }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(std.text.is_ascii_upper(c) || std.text.is_ascii_lower(c) ||
+            c >= '0' && c <= '9' || c is '-' | '_' | '.') { fail .InvalidId }
+    }
+}
+
+priv fn check_text(value: str, max: u64 = 512) fails { Refusal, Bound } {
+    bound("textBytes", value.len(), max)?
+    if value.trim().is_empty() { fail .InvalidRequest }
+}
+
+priv fn check_metadata(input: Option<Map<str, str>>) fails { Refusal, Bound } {
+    let .Some(map) = input else { return }
+    bound("metadata", map.len(), 16)?
+    for key in map.keys_view() {
+        check_id(key)?
+        if map.get_view(key) is .Some(value) { bound("metadataValueBytes", value.len(), 512)? }
+    }
+}
+
+priv fn canonicalize(mut input: Option<Map<str, str>>) fails { Refusal } {
+    let .Some(map) = input else { return }
+    if map.len() < 2 { return }
+    let keys = map.keys()
+    keys.sort()
+    let ordered: Map<str, str> = []
+    for key in keys {
+        let value = map.get(key) ?? fail .InvalidSnapshot
+        ordered.insert(key.clone(), move value)
+    }
+    input = .Some(move ordered)
+}
+
+priv fn normalize(mut state: Snapshot) fails { Refusal } {
+    for list in mut state.lists { canonicalize(mut list.metadata)? }
+    for todo in mut state.todos { canonicalize(mut todo.metadata)? }
+}
+
+priv fn check_list(list: List) fails { Refusal, Bound } {
+    check_id(list.id)?
+    check_text(list.name)?
+    check_metadata(list.metadata)?
+}
+
+priv fn check_section(section: Section) fails { Refusal, Bound } {
+    check_id(section.id)?
+    check_text(section.name)?
+    check_rank(section.rank)?
+}
+
+priv fn check_ref(reference: ExternalRef) fails { Refusal, Bound } {
+    check_id(reference.kind)?
+    check_text(reference.id, 256)?
+}
+
+priv fn check_todo(todo: Todo) fails { Refusal, Bound } {
+    check_id(todo.id)?
+    check_text(todo.title)?
+    check_rank(todo.rank)?
+    check_metadata(todo.metadata)?
+    if todo.priority < 0 || todo.priority > 4 { fail .InvalidRequest }
+    if (todo.status is .Done) != todo.completed_at_ms.is_some() { fail .InvalidSnapshot }
+    if todo.assignee is .Some(person) { check_id(person)? }
+    if todo.notes is .Some(notes) { bound("notesBytes", notes.len(), 8192)? }
+    if todo.recurring_from_id is .Some(source) {
+        check_id(source)?
+        if source == todo.id { fail .InvalidRecurrence }
+    }
+    if todo.recurrence is .Some(rule) {
+        if rule.interval.value <= 0 || (rule.mode is .FromDue && todo.due_at_ms.is_none()) ||
+            (rule.remaining_count ?? 0) < 0 { fail .InvalidRecurrence }
+        bound("remainingCount", (rule.remaining_count ?? 0).to_u64(), 1000000000)?
+    }
+    bound("labels", todo.labels.len(), 32)?
+    for label in todo.labels { check_text(label, 128)? }
+    if todo.external_refs is .Some(refs) {
+        bound("externalRefs", refs.len(), 32)?
+        for reference in refs { check_ref(reference)? }
+    }
+    bound("checklist", todo.checklist.len(), MAX_CHECKLIST)?
+    let seen: Set<str> = []
+    for item in todo.checklist {
+        check_id(item.id)?
+        if !seen.insert(item.id.clone()) { fail .DuplicateId }
+        check_text(item.text)?
+    }
+}
+
+priv struct Index {
+    lists: Map<str, u64> = []
+    sections: Map<str, u64> = []
+    todos: Map<str, u64> = []
+    predecessors: Set<str> = []
+}
+
+priv fn ancestors(state: Snapshot, index: Index, start: u64) -> Vec<u64> fails { Refusal, Bound, Cycle } {
+    let chain: Vec<u64> = [start]
+    let i = start
+    while state.todos[i].parent_id is .Some(parent) {
+        i = index.todos.get(parent) ?? fail .InvalidParent
+        if state.todos[i].list_id != state.todos[start].list_id { fail .InvalidParent }
+        if chain.contains(i) {
+            let path: Vec<str> = []
+            for j in chain {
+                if j == i || !path.is_empty() { path.push(state.todos[j].id.clone()) }
+            }
+            path.push(parent.clone())
+            fail Cycle { path }
+        }
+        bound("depth", chain.len(), MAX_DEPTH)?
+        chain.push(i)
+    }
+    chain
+}
+
+priv fn check_section_ref(state: Snapshot, index: Index, list_id: str, section: Option<str>) fails { Refusal } {
+    if section is .Some(id) {
+        let i = index.sections.get(id) ?? fail .UnknownSection
+        if state.sections[i].list_id != list_id { fail .UnknownSection }
+    }
+}
+
+priv fn snapshot_index(state: Snapshot) -> Index fails { Refusal, Bound, Cycle } {
+    if state.engine != ENGINE { fail .EngineMismatch }
+    if state.schema != SCHEMA { fail .UnsupportedVersion }
+    let _ = unsigned(state.tx)?
+    bound("lists", state.lists.len(), 256)?
+    bound("sections", state.sections.len(), 1024)?
+    bound("todos", state.todos.len(), MAX_TODOS)?
+    let empty: [u8; 0] = []
+    let bytes: u64 = 0
+    std.Json.to_json(state, mut empty, mut bytes)
+    bound("snapshotBytes", bytes, MAX_SNAPSHOT)?
+    let index = Index {}
+    for i in 0..state.lists.len() {
+        check_list(state.lists[i])?
+        if i > 0 && state.lists[i - 1].id >= state.lists[i].id { fail .InvalidSnapshot }
+        index.lists.insert(state.lists[i].id.clone(), i)
+    }
+    for i in 0..state.sections.len() {
+        let row = state.sections[i]
+        check_section(row)?
+        if i > 0 && state.sections[i - 1].id >= row.id { fail .InvalidSnapshot }
+        if !index.lists.contains(row.list_id) { fail .UnknownList }
+        index.sections.insert(row.id.clone(), i)
+    }
+    let ranks: Set<str> = []
+    for i in 0..state.todos.len() {
+        let row = state.todos[i]
+        check_todo(row)?
+        if i > 0 && state.todos[i - 1].id >= row.id { fail .InvalidSnapshot }
+        if !index.lists.contains(row.list_id) { fail .UnknownList }
+        check_section_ref(state, index, row.list_id, row.section_id)?
+        if row.recurring_from_id is .Some(source) && !index.predecessors.insert(source.clone()) { fail .InvalidRecurrence }
+        let section = row.section_id.clone() ?? ""
+        if !ranks.insert("${row.list_id}/$section/${row.rank}") { fail .InvalidRank }
+        index.todos.insert(row.id.clone(), i)
+    }
+    for i in 0..state.todos.len() {
+        if state.todos[i].parent_id.is_some() { let _ = ancestors(state, index, i)? }
+        if state.todos[i].recurring_from_id is .Some(source) && index.todos.lookup(source) is .Some(j) &&
+            state.todos[i].list_id != state.todos[j].list_id { fail .InvalidRecurrence }
+    }
+    index
+}
+
+pub fn validate(state: Snapshot) fails { Refusal, Bound, Cycle } {
+    let _ = snapshot_index(state)?
+}
+
+pub fn init() -> Snapshot {
+    Snapshot { engine: ENGINE, schema: SCHEMA, lists: [], sections: [], todos: [], tx: "0" }
+}
+
+pub fn fork(state: Snapshot) -> Snapshot fails { Refusal, Bound, Cycle } {
+    validate(state)?
+    let copy = state.clone()
+    normalize(mut copy)?
+    copy.tx = "0"
+    copy
+}

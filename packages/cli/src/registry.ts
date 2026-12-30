@@ -24,6 +24,7 @@ import { createDurableSlides, slidesWasmUrl } from "@mayotray/slides";
 import { createDurableSql, sqlWasmUrl } from "@mayotray/sql";
 import { createDurableTable, tableWasmUrl } from "@mayotray/table";
 import { createDurableTimesheets, timesheetsWasmUrl } from "@mayotray/timesheets";
+import { createDurableTodos, todosWasmUrl } from "@mayotray/todos";
 import { createDurableVideo, videoWasmUrl } from "@mayotray/video";
 import { createDurableWorkflow, workflowWasmUrl } from "@mayotray/workflow";
 import { allocations } from "./allocations.js";
@@ -44,6 +45,7 @@ import { schedule } from "./schedule.js";
 import { slides } from "./slides.js";
 import { sql } from "./sql.js";
 import { timesheets } from "./timesheets.js";
+import { todos } from "./todos.js";
 import { video } from "./video.js";
 
 export function historyPort() {
@@ -107,6 +109,7 @@ const engines = {
   sql: adapter(sql, store => createDurableSql({ store, wasm: wasm(sqlWasmUrl) })),
   table: adapter(table, store => createDurableTable({ store, wasm: wasm(tableWasmUrl) })),
   timesheets: adapter(timesheets, store => createDurableTimesheets({ store, wasm: wasm(timesheetsWasmUrl) })),
+  todos: adapter(todos, store => createDurableTodos({ store, wasm: wasm(todosWasmUrl) })),
   video: adapter(video, store => createDurableVideo({ store, wasm: wasm(videoWasmUrl) })),
   workflow: adapter(workflow, (store, { blueprint }) => createDurableWorkflow({ store, blueprint, wasm: wasm(workflowWasmUrl) })),
 };

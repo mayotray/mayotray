@@ -1,0 +1,77 @@
+namespace mayotray.todos
+
+@derive(std.Json)
+pub struct Named { pub key: str, pub r#namespace: str }
+
+@derive(std.Json)
+pub struct Element { pub named: Named }
+
+@derive(std.Json)
+pub struct Change { pub element: Element }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MutationDiff {
+    pub base_tx: str
+    pub changed_inputs: Vec<Change>
+    pub recomputed_dependents: Vec<Change>
+    pub tx: str
+    pub v: u32
+}
+
+@derive(std.Json)
+pub struct Mutation { pub diff: MutationDiff, pub state: Snapshot }
+
+priv struct Stage {
+    state: Snapshot
+    index: Index
+    clock: i64
+    inputs: Set<str> = []
+    dependents: Set<str> = []
+    rebalanced: u64 = 0
+    spawned_bytes: u64 = 0
+    next_id: u64 = 0
+}
+
+priv fn mark(mut stage: Stage, key: str, list: str) {
+    let _ = stage.inputs.insert(key.clone())
+    let _ = stage.dependents.insert("tree/$list")
+    let _ = stage.dependents.insert("summary")
+}
+
+priv fn touch(mut stage: Stage, i: u64) {
+    let id = stage.state.todos[i].id.clone()
+    let list = stage.state.todos[i].list_id.clone()
+    mark(mut stage, "todo/$id", list)
+}
+
+priv fn changes(keys: Set<str>) -> Vec<Change> {
+    let ordered = keys.items()
+    ordered.sort()
+    let list: Vec<Change> = []
+    for key in move ordered {
+        list.push(Change { element: Element { named: Named { key, r#namespace: "mayotray.todos" } } })
+    }
+    list
+}
+
+pub fn apply(state: Snapshot, base_tx: u64, clock: i64, edits: Vec<Edit>) -> Mutation fails { Refusal, Bound, Cycle } {
+    bound("edits", edits.len(), MAX_EDITS)?
+    if edits.is_empty() { fail .InvalidRequest }
+    let index = snapshot_index(state)?
+    if state.tx != "$base_tx" { fail .Conflict }
+    if base_tx == std.u64.MAX { fail .Overflow }
+    let stage = Stage { state: state.clone(), index, clock }
+    stage.state.tx = "${base_tx + 1}"
+    for edit in edits { stage_edit(mut stage, edit)? }
+    stage.state.lists.sort_by { a, b => Ord.cmp(a.id, b.id) }
+    stage.state.sections.sort_by { a, b => Ord.cmp(a.id, b.id) }
+    stage.state.todos.sort_by { a, b => Ord.cmp(a.id, b.id) }
+    normalize(mut stage.state)?
+    validate(stage.state)?
+    let diff = MutationDiff {
+        base_tx: state.tx.clone(), changed_inputs: changes(stage.inputs),
+        recomputed_dependents: changes(stage.dependents), tx: stage.state.tx.clone(), v: mayotray.abi.VERSION
+    }
+    Mutation { state: stage.state, diff }
+}

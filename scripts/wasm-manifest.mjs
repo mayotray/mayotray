@@ -36,6 +36,7 @@ const catalog = {
   sql: ["mayotray_sql"],
   table: ["csv", "table"],
   timesheets: ["timesheets"],
+  todos: ["todos"],
   video: ["video"],
   workflow: ["workflow"],
 };

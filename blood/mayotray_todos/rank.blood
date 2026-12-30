@@ -1,0 +1,102 @@
+namespace mayotray.todos
+
+priv const DIGITS: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+priv fn check_rank(rank: str) fails { Refusal, Bound } {
+    bound("rankBytes", rank.len(), MAX_RANK)?
+    if rank.is_empty() { fail .InvalidRank }
+    for i in 0..rank.len() {
+        let c = rank.byte(i)
+        if !(std.text.is_ascii_upper(c) || std.text.is_ascii_lower(c) || c >= '0' && c <= '9') {
+            fail .InvalidRank
+        }
+    }
+}
+
+priv fn digit(rank: str, i: u64) -> u64 {
+    let byte = rank.byte(i).to_u64()
+    if byte <= 57 { return byte - 48 }
+    if byte <= 90 { return byte - 55 }
+    byte - 61
+}
+
+priv fn spaced(n: u64) -> str {
+    let rank = ""
+    let places: [u64; 4] = [238328, 3844, 62, 1]
+    for divisor in places {
+        let d = n / divisor % 62
+        rank.push(DIGITS[d..d + 1])
+    }
+    rank.push("V")
+    rank
+}
+
+priv fn midpoint(lower: str, upper: str) -> Option<str> {
+    if upper.is_empty() {
+        let n: u64 = 0
+        for i in 0..4 {
+            n *= 62
+            if i < lower.len() { n += digit(lower, i) }
+        }
+        if n < 14776335 { return .Some(spaced(n + 1)) }
+    }
+    let result = ""
+    let free = upper.is_empty()
+    for i in 0..MAX_RANK {
+        if !free && i >= upper.len() { return .None }
+        let lo = if i < lower.len() { digit(lower, i) } else { 0 }
+        let hi = if free { 62 } else { digit(upper, i) }
+        if hi > lo + 1 {
+            let d = (hi + lo) / 2
+            result.push(DIGITS[d..d + 1])
+            return .Some(move result)
+        }
+        if hi > lo { free = true }
+        result.push(DIGITS[lo..lo + 1])
+    }
+    .None
+}
+
+priv fn anchor(stage: Stage, todo: Todo, id: Option<str>) -> str fails { Refusal } {
+    let .Some(key) = id else { return "" }
+    let i = stage.index.todos.get(key) ?? fail .InvalidPosition
+    let row = stage.state.todos[i]
+    if row.id == todo.id || row.list_id != todo.list_id || row.section_id != todo.section_id { fail .InvalidPosition }
+    row.rank.clone()
+}
+
+priv fn place(mut stage: Stage, todo: Todo, before: Option<str>, after: Option<str>) -> str fails { Refusal, Bound } {
+    let hi = anchor(stage, todo, before)?
+    let lo = anchor(stage, todo, after)?
+    if !hi.is_empty() && lo >= hi { fail .InvalidPosition }
+    let peers: Vec<u64> = []
+    for i in 0..stage.state.todos.len() {
+        let other = stage.state.todos[i]
+        if other.list_id != todo.list_id || other.section_id != todo.section_id || other.id == todo.id { continue }
+        peers.push(i)
+        if after.is_none() {
+            if other.rank > lo && (hi.is_empty() || other.rank < hi) { lo = other.rank.clone() }
+        } else if other.rank > lo && (hi.is_empty() || other.rank < hi) {
+            if before.is_some() { fail .InvalidPosition }
+            hi = other.rank.clone()
+        }
+    }
+    if midpoint(lo, hi) is .Some(key) { return key }
+    stage.rebalanced += peers.len()
+    bound("rebalanced", stage.rebalanced, 16384)?
+    let rows = stage.state.todos
+    peers.sort_by { a, b => Ord.cmp(rows[a].rank, rows[b].rank) }
+    let insertion: u64 = 0
+    for i in peers {
+        if rows[i].rank <= lo { insertion += 1 }
+    }
+    for j in 0..peers.len() {
+        let i = peers[j]
+        let key = spaced(if j < insertion { j + 1 } else { j + 2 })
+        if stage.state.todos[i].rank != key {
+            stage.state.todos[i].rank = move key
+            touch(mut stage, i)
+        }
+    }
+    spaced(insertion + 1)
+}

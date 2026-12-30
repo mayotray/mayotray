@@ -1,0 +1,188 @@
+namespace mayotray.todos
+
+pub struct Query {
+    pub list_id: Option<str> = .None
+    pub section_id: Option<str> = .None
+    pub parent_id: Option<str> = .None
+    pub status: Option<Status> = .None
+    pub assignee: Option<str> = .None
+    pub label: Option<str> = .None
+    pub due_before_ms: Option<Exact> = .None
+    pub due_after_ms: Option<Exact> = .None
+    pub overdue_as_of_ms: Option<Exact> = .None
+    pub external_ref: Option<ExternalRef> = .None
+    pub include_archived: bool = false
+    pub limit: u64 = 100
+    pub cursor: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Page {
+    pub items: Vec<Todo>
+    @std.Json(omit_empty) pub next_cursor: Option<str> = .None
+}
+
+priv fn overdue(todo: Todo, as_of: i64) -> bool {
+    if todo.status is .Done | .Cancelled { return false }
+    if todo.due_at_ms is .Some(due) { return due.value < as_of }
+    false
+}
+
+priv fn matches(todo: Todo, filter: Query) -> bool {
+    if filter.list_id is .Some(id) && todo.list_id != id { return false }
+    if filter.section_id is .Some(id) && (todo.section_id.clone() ?? "") != id { return false }
+    if filter.parent_id is .Some(id) && (todo.parent_id.clone() ?? "") != id { return false }
+    if filter.status is .Some(status) && todo.status != status { return false }
+    if filter.assignee is .Some(person) && (todo.assignee.clone() ?? "") != person { return false }
+    if filter.label is .Some(label) && !todo.labels.contains(label) { return false }
+    if filter.due_before_ms is .Some(end) && (todo.due_at_ms ?? end).value >= end.value { return false }
+    if filter.due_after_ms is .Some(start) && (todo.due_at_ms ?? start).value <= start.value { return false }
+    if filter.overdue_as_of_ms is .Some(at) && !overdue(todo, at.value) { return false }
+    if filter.external_ref is .Some(reference) {
+        let .Some(refs) = todo.external_refs else { return false }
+        if !refs.contains(reference) { return false }
+    }
+    true
+}
+
+priv struct Position { at: u64, section: str, rank: str, id: str }
+
+priv fn ordered(state: Snapshot, index: Index, filter: Query) -> Vec<Position> fails { Refusal } {
+    let rows: Vec<Position> = []
+    for i in 0..state.todos.len() {
+        let todo = state.todos[i]
+        if !matches(todo, filter) { continue }
+        let list = index.lists.get(todo.list_id) ?? fail .UnknownList
+        if !filter.include_archived && state.lists[list].archived { continue }
+        let section = if todo.section_id is .Some(id) {
+            let pos = index.sections.get(id) ?? fail .UnknownSection
+            state.sections[pos].rank.clone()
+        } else { "" }
+        rows.push(Position { at: i, section, rank: todo.rank.clone(), id: todo.id.clone() })
+    }
+    rows.sort_by { a, b =>
+        if a.section != b.section { Ord.cmp(a.section, b.section) }
+        else if a.rank != b.rank { Ord.cmp(a.rank, b.rank) }
+        else { Ord.cmp(a.id, b.id) }
+    }
+    rows
+}
+
+pub fn query(state: Snapshot, filter: Query) -> Page fails { Refusal, Bound, Cycle } {
+    let index = snapshot_index(state)?
+    bound("limit", filter.limit, 500)?
+    if filter.limit == 0 { fail .InvalidRequest }
+    if filter.external_ref is .Some(reference) { check_ref(reference)? }
+    let result = Page { items: [] }
+    let found = filter.cursor.is_none()
+    for row in ordered(state, index, filter)? {
+        if !found {
+            if filter.cursor is .Some(id) && id == row.id { found = true }
+            continue
+        }
+        if result.items.len() == filter.limit {
+            result.next_cursor = .Some(result.items[filter.limit - 1].id.clone())
+            break
+        }
+        let todo = state.todos[row.at].clone()
+        canonicalize(mut todo.metadata)?
+        result.items.push(move todo)
+    }
+    if !found { fail .InvalidPosition }
+    result
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Node {
+    pub checklist_done: u64
+    pub checklist_total: u64
+    pub depth: u64
+    pub subtask_done: u64 = 0
+    pub subtask_total: u64 = 0
+    pub todo: Todo
+}
+
+@derive(std.Json)
+pub struct Tree { pub nodes: Vec<Node> }
+
+priv fn visit(state: Snapshot, children: Vec<Vec<u64>>, i: u64, depth: u64, mut nodes: Vec<Node>) fails { Refusal } {
+    let todo = state.todos[i].clone()
+    canonicalize(mut todo.metadata)?
+    let done: u64 = 0
+    for item in todo.checklist { if item.done { done += 1 } }
+    let at = nodes.len()
+    nodes.push(Node { depth, checklist_done: done, checklist_total: todo.checklist.len(), todo })
+    for child in children[i] {
+        let next = nodes.len()
+        visit(state, children, child, depth + 1, mut nodes)?
+        nodes[at].subtask_total += 1 + nodes[next].subtask_total
+        nodes[at].subtask_done += nodes[next].subtask_done
+        if state.todos[child].status is .Done { nodes[at].subtask_done += 1 }
+        nodes[at].checklist_total += nodes[next].checklist_total
+        nodes[at].checklist_done += nodes[next].checklist_done
+    }
+}
+
+pub fn tree(state: Snapshot, list_id: str) -> Tree fails { Refusal, Bound, Cycle } {
+    let index = snapshot_index(state)?
+    if !index.lists.contains(list_id) { fail .UnknownList }
+    let children = Vec.filled<Vec<u64>>(state.todos.len(), [])
+    let roots: Vec<u64> = []
+    let filter = Query { list_id: .Some(list_id.clone()), include_archived: true }
+    for position in ordered(state, index, filter)? {
+        if state.todos[position.at].parent_id is .Some(id) {
+            let parent = index.todos.get(id) ?? fail .InvalidParent
+            children[parent].push(position.at)
+        } else { roots.push(position.at) }
+    }
+    let nodes: Vec<Node> = []
+    for i in roots { visit(state, children, i, 0, mut nodes)? }
+    Tree { nodes }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Summary {
+    pub by_assignee: Map<str, u64> = []
+    pub by_list: Map<str, u64> = []
+    pub by_priority: Map<str, u64> = []
+    pub by_status: Map<str, u64> = []
+    pub overdue: u64 = 0
+    pub total: u64 = 0
+}
+
+priv fn count(mut counts: Map<str, u64>, key: str) {
+    let n = counts.get(key) ?? 0
+    counts.insert(key.clone(), n + 1)
+}
+
+pub fn summary(state: Snapshot, as_of_ms: i64) -> Summary fails { Refusal, Bound, Cycle } {
+    validate(state)?
+    let result = Summary { total: state.todos.len() }
+    for list in state.lists { result.by_list.insert(list.id.clone(), 0) }
+    for priority in 0..5 { result.by_priority.insert("$priority", 0) }
+    for status in ["cancelled", "done", "in_progress", "open"] { result.by_status.insert(status.clone(), 0) }
+    let assignees: Map<str, u64> = []
+    for todo in state.todos {
+        let status = match todo.status {
+            .Open => "open"
+            .InProgress => "in_progress"
+            .Done => "done"
+            .Cancelled => "cancelled"
+        }
+        count(mut result.by_status, status)
+        count(mut result.by_list, todo.list_id)
+        count(mut result.by_priority, "${todo.priority}")
+        count(mut assignees, todo.assignee.clone() ?? "")
+        if overdue(todo, as_of_ms) { result.overdue += 1 }
+    }
+    let people = assignees.keys()
+    people.sort()
+    for key in people {
+        let n = assignees.get(key) ?? fail .InvalidSnapshot
+        result.by_assignee.insert(key.clone(), n)
+    }
+    result
+}
