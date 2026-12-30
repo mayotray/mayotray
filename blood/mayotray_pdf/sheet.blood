@@ -14,6 +14,7 @@ priv struct SheetWire {
     names: Vec<mayotray.sheet.Name>
     cells: Vec<SheetCell>
     spills: Vec<mayotray.sheet.Spill>
+    @std.Json(omit_empty) formats: Vec<mayotray.sheet.Format> = []
 }
 
 @derive(std.Json)
@@ -72,7 +73,7 @@ priv fn check_sheet_literal(input: str, value: mayotray.sheet.Value) fails { Err
 priv fn sheet_snapshot(snapshot: str) -> mayotray.sheet.Snapshot fails { Error } {
     if snapshot.len() > mayotray.sheet.SNAPSHOT_LIMIT { fail .LimitExceeded }
     let wire = std.json.decode<SheetWire>(snapshot) catch { _ => fail .InvalidSnapshot }
-    if wire.sheets.len() > 32 || wire.cells.len() > mayotray.sheet.READ_LIMIT { fail .LimitExceeded }
+    if wire.sheets.len() > 32 || wire.cells.len() > mayotray.sheet.READ_LIMIT || wire.formats.len() > mayotray.sheet.READ_LIMIT { fail .LimitExceeded }
     let ctx = wire.ctx.decode_stored() catch { _ => fail .InvalidSnapshot }
     let name_bytes: u64 = 0
     for name in wire.names { name_bytes += name.name.len() + name.formula.len() }
@@ -94,7 +95,7 @@ priv fn sheet_snapshot(snapshot: str) -> mayotray.sheet.Snapshot fails { Error }
     let book = mayotray.sheet.Snapshot {
         schema: wire.schema, engine: wire.engine, tx: sheet_revision(wire.tx)?, calc_tx: sheet_revision(wire.calc_tx)?,
         ctx, locale: wire.locale, date_system: wire.date_system, sheets: wire.sheets,
-        names: wire.names, cells, spills: wire.spills
+        names: wire.names, cells, spills: wire.spills, formats: wire.formats
     }
     let _ = mayotray.sheet.validate_stored(book) catch {
         mayotray.sheet.Refusal.LimitExceeded { .. } | mayotray.sheet.Refusal.FormulaNestingExceeded { .. } =>
