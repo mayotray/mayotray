@@ -22,6 +22,14 @@
   fields stay omitted. A conflicting retry cannot rewrite the breadcrumbs.
   The cursor is a watermark, not an audit log: store a copy with the target
   commit for historical attribution.
+- `record_deliveries(registry, deliveries)` / `link.recordDeliveries` takes
+  up to 1,024 `DeliveryRecord` values (`{linkId, sourceRev, outcome}` on
+  the wire). It validates the registry once, stages results in input order
+  by link slot, then returns only populated cursors in link ID order. An
+  invalid entry refuses the entire batch. Source txs must be nondecreasing
+  per source document in the batch; repeated document/tx pins must agree
+  across the registry and results. Keep the host's actual writes and
+  durable command reconciliation separate from this registry update.
 - `link.validateScalar` checks and returns a `scalar` with `kind` and `value`.
   `blank` has no value. `text` and `bool` preserve strings and booleans;
   `floatBits` is 16 lowercase hex digits, `i64Decimal` a canonical signed
@@ -29,6 +37,16 @@
   numbers, errors, units, dates or identities.
 
 ## Observations without deliveries
+
+`MAX_CHANGES` accepts 65,536 changes per complete diff, subject to the ABI's
+8 MiB frame and 500,000 request node limits. The older `CHANGE_LIMIT` remains a 4,096-entry budget
+for producers that import it to bound their own mutations; it is not a
+limit on Link input. `plan` indexes large diffs by sorted canonical names.
+For cells and ranges it sweeps changes by first row and subscriptions by
+last row, retaining the greatest ending row over each column interval.
+Rows are keyed by sheet, so entries on earlier sheets cannot match.
+This avoids comparing every change to every subscription. A graph whose
+targets never feed source documents is already in delivery order by ID.
 
 `link.plan` is a read, not an acknowledgement. For each enabled link whose
 selector did **not** overlap, send the same complete source diff to the v1
@@ -51,10 +69,20 @@ The host supplies a complete, ordered feed, including derived changes.
 Only the next transaction may be acknowledged (start with `"0"` if there
 is no cursor); retrying the same observation is idempotent. A conflicting
 revision at a known tx is refused. A gap, overlap, disabled link, skipped
-revision, pending retry or dead letter cannot be acknowledged as a no-op.
-Use a real delivery for a relevant change or full resync. An observation
+revision, pending retry or dead letter cannot be acknowledged by `ackObserved`.
+Use a delivery for a relevant change or full resync. An observation
 does not authorize any write. The host must reconcile outstanding requests
 and serialize updates to the registry.
+
+For a relevant change at A5, the host may verify that its mapped value is
+already identical at B8. Send `outcome: {kind: "unchanged", targetTx: "8",
+targetRev: b8}` to either delivery operation. In Blood, use
+`.Unchanged { target_tx: 8 }` with `target_rev: .Some(b8)`. This requires
+an enabled link, contiguous source coverage and a previous application
+with that exact target tx, digest and engine. It cannot skip a pending
+retry or dead letter. Only `observedThrough` advances; no new target
+receipt or provenance is fabricated. Link verifies pin equality, **not**
+the mapping or value comparison. The host must authenticate both reads.
 
 ## Checking a cut
 

@@ -1,0 +1,75 @@
+namespace mayotray.link
+
+test "unchanged advances only contiguous coverage at the exact previous target pin" {
+    let initial = add_link(empty_registry(), edge("ab", "A", "B"))?
+    let state = record_delivery(initial, "ab", rev(4), .Applied { target_tx: 8 }, .Some(rev(8)), .Some("write"), .Some("v1"))?
+    let unchanged = DeliveryOutcome.Unchanged { target_tx: 8 }
+    let next = record_delivery(state, "ab", rev(5), unchanged, .Some(rev(8)))?
+    assert next.cursors[0].last_applied == state.cursors[0].last_applied
+    assert next.cursors[0].observed_through == .Some(rev(5))
+    assert cut(next, 4, 8)?.settled && cut(next, 5, 8)?.settled
+    assert cut(next, 5, 7)? == blocked(.TargetBehind, true)
+    assert record_delivery(next, "ab", rev(5), unchanged, .Some(rev(8)))? == next
+    assert plan_propagation(next, "A", rev(5), [change(cell(1, 1, 1))], false)?.deliveries.is_empty()
+    let other = std.text.repeat("b", 64)
+    assert (try record_delivery(next, "ab", rev(5), unchanged, .Some(rev(8, other)))) is .Err(.RevisionMismatch { tx: 8 })
+    assert (try record_delivery(next, "ab", rev(5, other), unchanged, .Some(rev(8)))) is .Err(.RevisionMismatch { tx: 5 })
+    assert (try record_delivery(next, "ab", rev(4), unchanged, .Some(rev(8)))) is .Err(.RegressiveDelivery { .. })
+    assert (try record_delivery(state, "ab", rev(6), unchanged, .Some(rev(8)))) is .Err(.InvalidRequest)
+    assert (try record_delivery(state, "ab", rev(5), unchanged)) is .Err(.InvalidRequest)
+    assert (try record_delivery(state, "ab", rev(5), unchanged, .Some(rev(8)), .Some("write"))) is .Err(.InvalidRequest)
+    for tx in [7u64, 9u64] {
+        assert (try record_delivery(state, "ab", rev(5), .Unchanged { target_tx: tx }, .Some(rev(tx)))) is .Err(.RegressiveDelivery { .. })
+    }
+    let legacy = record_delivery(initial, "ab", rev(4), .Applied { target_tx: 8 })?
+    let pending = record_delivery(state, "ab", rev(5), .Deferred { reason: "offline" })?
+    let dead = record_delivery(state, "ab", rev(5), .DeadLetter { reason: "blocked" })?
+    let disabled = set_enabled(state, "ab", false)?
+    for denied in [initial, legacy, pending, dead, disabled] {
+        assert (try record_delivery(denied, "ab", rev(5), unchanged, .Some(rev(8)))) is .Err(.InvalidRequest)
+    }
+}
+
+priv fn receipt(id: str, source: u64, target: u64) -> DeliveryRecord {
+    DeliveryRecord {
+        link_id: id.clone(), source_rev: rev(source), outcome: .Applied { target_tx: target }, target_rev: .Some(rev(target))
+    }
+}
+
+test "ordered batch stages sparse cursors, retries and unchanged results exactly like serial calls" {
+    let state = add_links(empty_registry(), [edge("a", "A", "B"), edge("b", "A", "C"), edge("c", "D", "E")])?
+    let state = ack_observed(state, "a", rev(0), [], false)?
+    let entries: Vec<DeliveryRecord> = [
+        receipt("b", 1, 7), DeliveryRecord { link_id: "a", source_rev: rev(1), outcome: .Deferred { reason: "offline" } },
+        receipt("a", 1, 8), DeliveryRecord {
+            link_id: "b", source_rev: rev(2), outcome: .Unchanged { target_tx: 7 }, target_rev: .Some(rev(7))
+        },
+        DeliveryRecord { link_id: "a", source_rev: rev(2), outcome: .DeadLetter { reason: "unmapped" } }
+    ]
+    let serial = state.clone()
+    for item in entries {
+        serial = record_delivery(serial, item.link_id, item.source_rev, item.outcome, item.target_rev)?
+    }
+    assert record_deliveries(state, entries)? == serial
+    assert record_deliveries(serial, [])? == serial
+    assert serial.cursors.map { c => c.link_id.clone() } == ["a", "b"]
+    assert serial.cursors[1].observed_through == .Some(rev(2))
+    validate_registry(serial)?
+}
+
+test "batch rejects late invalid entries, out-of-order sources and contradictory pins across links atomically" {
+    let state = add_links(empty_registry(), [edge("a", "A", "B"), edge("b", "A", "B")])?
+    assert (try record_deliveries(state, [receipt("a", 3, 1), receipt("missing", 3, 2)])) is .Err(.UnknownLink { .. })
+    assert (try record_deliveries(state, [receipt("a", 3, 1), receipt("b", 2, 2)])) is .Err(.RegressiveDelivery { .. })
+    assert (try record_deliveries(state, [receipt("a", 3, 2), receipt("a", 4, 2)])) is .Err(.RegressiveDelivery { .. })
+    let bad = receipt("b", 3, 1)
+    bad.source_rev.digest = std.text.repeat("f", 64)
+    assert (try record_deliveries(state, [receipt("a", 3, 1), bad])) is .Err(.RevisionMismatch { tx: 3 })
+    let conflict = receipt("b", 3, 1)
+    conflict.target_rev = .Some(rev(1, std.text.repeat("b", 64)))
+    assert (try record_deliveries(state, [receipt("a", 3, 1), conflict.clone()])) is .Err(.RevisionMismatch { tx: 1 })
+    let saved = record_deliveries(state, [receipt("a", 3, 1)])?
+    assert (try record_deliveries(saved, [conflict])) is .Err(.RevisionMismatch { tx: 1 })
+    assert (try record_deliveries(state, std.Vec.filled(1025, receipt("a", 3, 1)))) is .Err(.LimitExceeded)
+    assert state.cursors.is_empty()
+}

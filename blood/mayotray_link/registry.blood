@@ -124,6 +124,17 @@ priv fn cycle_path(links: Vec<LinkSpec>, remaining: Vec<u32>) -> Vec<str> {
 }
 
 priv fn topological_order(links: Vec<LinkSpec>, selected: Vec<bool>) -> Vec<u64> fails { LinkRefusal } {
+    let sources: Set<str> = Set.new()
+    let order: Vec<u64> = []
+    for link in links {
+        if link.enabled { let _ = sources.insert(link.source.doc.clone()) }
+    }
+    if !links.any({ link => link.enabled && sources.contains(link.target.doc) }) {
+        for i in 0..links.len() {
+            if links[i].enabled { order.push(i) }
+        }
+        return order
+    }
     let indegree = std.Vec.filled(links.len(), 0u32)
     let pending = std.Vec.filled(links.len(), false)
     let count: u64 = 0
@@ -135,7 +146,6 @@ priv fn topological_order(links: Vec<LinkSpec>, selected: Vec<bool>) -> Vec<u64>
             if links[j].enabled && feeds(links[i], links[j]) { indegree[j] += 1 }
         }
     }
-    let order: Vec<u64> = []
     while order.len() < count {
         let next = links.len()
         for i in 0..links.len() {

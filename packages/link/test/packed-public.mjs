@@ -33,7 +33,13 @@ export async function runPublicPackageChecks({ sheet, xlsx, link }) {
   registry = links.recordDelivery({
     state: registry, linkId: "a-b", sourceRev, outcome: { kind: "applied", targetTx: "0", targetRev: sourceRev },
   });
+  const unchanged = links.recordDeliveries({
+    state: registry, deliveries: [
+      { linkId: "a-b", sourceRev: revision, outcome: { kind: "unchanged", targetTx: "0", targetRev: sourceRev } },
+    ],
+  });
   registry = links.ackObserved({ state: registry, linkId: "a-b", sourceRev: revision, changes: [{ element: named("other") }] });
+  if (canonical(unchanged) !== canonical(registry)) throw new Error("Unchanged delivery lost provenance or coverage");
   const check = links.checkCut({
     state: registry,
     members: [{ doc: "a", tx: revision.tx, digest: revision.digest }, { doc: "b", tx: "0", digest: anchor.stateDigest }],

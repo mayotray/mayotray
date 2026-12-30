@@ -3,6 +3,8 @@ namespace mayotray.link
 @derive(Copy)
 priv struct Rect { sheet_id: u32, r1: u32, c1: u32, r2: u32, c2: u32 }
 
+priv const COLUMNS: u32 = 16384
+
 priv fn rectangle(element: ElementRef) -> Option<Rect> {
     match element {
         .SheetCell { sheet_id, row, col } => .Some(Rect { sheet_id, r1: row, c1: col, r2: row, c2: col })
@@ -61,7 +63,7 @@ priv fn valid_namespace(name: str) -> bool {
 priv fn valid_element(element: ElementRef) -> bool {
     if rectangle(element) is .Some(rect) {
         return rect.sheet_id > 0 && rect.r1 > 0 && rect.r1 <= rect.r2 && rect.r2 <= 1048576 &&
-            rect.c1 > 0 && rect.c1 <= rect.c2 && rect.c2 <= 16384
+            rect.c1 > 0 && rect.c1 <= rect.c2 && rect.c2 <= COLUMNS
     }
     match element {
         .SheetName { name } => valid_text(name, 1024) && std.text.upper(name).len() <= 1024

@@ -1,0 +1,70 @@
+namespace mayotray.link
+
+@derive(Copy)
+priv struct GridQuery { rect: Rect, index: u64 }
+
+@derive(Copy)
+priv struct ColumnMax { full: u64 = 0, partial: u64 = 0 }
+
+priv fn start_row(rect: Rect) -> u64 { (rect.sheet_id.to_u64() << 32) + rect.r1.to_u64() }
+
+priv fn end_row(rect: Rect) -> u64 { (rect.sheet_id.to_u64() << 32) + rect.r2.to_u64() }
+
+priv fn mark_columns(mut tree: Vec<ColumnMax>, rect: Rect, node: u64 = 1, lo: u32 = 1, hi: u32 = COLUMNS) {
+    tree[node].partial = std.num.max(tree[node].partial, end_row(rect))
+    if rect.c1 <= lo && hi <= rect.c2 {
+        tree[node].full = std.num.max(tree[node].full, end_row(rect))
+        return
+    }
+    let mid = (lo + hi) / 2
+    if rect.c1 <= mid { mark_columns(mut tree, rect, node * 2, lo, mid) }
+    if rect.c2 > mid { mark_columns(mut tree, rect, node * 2 + 1, mid + 1, hi) }
+}
+
+priv fn hits_columns(tree: Vec<ColumnMax>, rect: Rect, node: u64 = 1, lo: u32 = 1, hi: u32 = COLUMNS) -> bool {
+    if tree[node].partial < start_row(rect) { return false }
+    if tree[node].full >= start_row(rect) || rect.c1 <= lo && hi <= rect.c2 { return true }
+    let mid = (lo + hi) / 2
+    rect.c1 <= mid && hits_columns(tree, rect, node * 2, lo, mid) ||
+        rect.c2 > mid && hits_columns(tree, rect, node * 2 + 1, mid + 1, hi)
+}
+
+priv fn select_overlaps(links: Vec<LinkSpec>, move elements: Vec<ElementRef>, mut selected: Vec<bool>) {
+    let queries: Vec<GridQuery> = []
+    let eligible: Vec<u64> = []
+    for i in 0..links.len() {
+        if selected[i] { eligible.push(i) }
+    }
+    if eligible.len() <= 4 || elements.len() <= 4 {
+        for i in eligible { selected[i] = affected(links[i], elements, false) }
+        return
+    }
+    let names: Vec<ElementRef> = []
+    let grid: Vec<Rect> = []
+    for element in move elements {
+        if rectangle(element) is .Some(rect) { grid.push(rect) } else { names.push(element) }
+    }
+    names.sort()
+    for i in eligible {
+        let watched = links[i].source.element
+        if rectangle(watched) is .Some(rect) {
+            selected[i] = false
+            queries.push(GridQuery { rect, index: i })
+        } else {
+            let at = std.slice.partition_point<ElementRef>(names) { name => name < watched }
+            selected[i] = at < names.len() && names[at] == watched
+        }
+    }
+    if grid.is_empty() || queries.is_empty() { return }
+    grid.sort_by { a, b => start_row(a).cmp(start_row(b)) }
+    queries.sort_by { a, b => end_row(a.rect).cmp(end_row(b.rect)) }
+    let tree = std.Vec.filled(COLUMNS.to_u64() * 2, ColumnMax {})
+    let at: u64 = 0
+    for query in queries {
+        while at < grid.len() && start_row(grid[at]) <= end_row(query.rect) {
+            mark_columns(mut tree, grid[at])
+            at += 1
+        }
+        selected[query.index] = hits_columns(tree, query.rect)
+    }
+}

@@ -97,6 +97,32 @@ test "wire refusal carries only typed, canonical cycle details" {
         r#"{"code":"CycleDetected","details":{"path":["a","b","a"]},"ok":false,"v":1}"#
 }
 
+test "batch wire closes each record and never exposes a partial registry" {
+    let state = sample_state()
+    let first = std.json.encode(to_revision(rev(1)))
+    let second = std.json.encode(to_revision(rev(2)))
+    let target = std.json.encode(to_revision(rev(8)))
+    let fields = "\"targetRev\":$target,\"targetTx\":\"8\""
+    let applied = "{\"linkId\":\"r-1\",\"outcome\":{\"kind\":\"applied\",$fields},\"sourceRev\":$first}"
+    let same = "{\"linkId\":\"r-1\",\"outcome\":{\"kind\":\"unchanged\",$fields},\"sourceRev\":$second}"
+    let request = "{\"deliveries\":[$applied,$same],\"op\":\"link.recordDeliveries\",\"state\":$state,\"v\":1}"
+    let stored = value_of(dispatch(request))?
+    assert stored.contains("\"lastApplied\":{\"sourceRev\":$first,$fields},\"linkId\":\"r-1\",\"observedThrough\":$second")
+    for bad in [
+        same.replace("\"linkId\":", "\"op\":\"ignored\",\"linkId\":"),
+        same.replace("\"targetRev\":$target,", ""),
+        same.replace("\"targetTx\":\"8\"", "\"targetTx\":\"08\""),
+        same.replace("unchanged", "unknown"),
+        same.replace("\"kind\":", "\"reason\":\"ignored\",\"kind\":")
+    ] {
+        assert dispatch(request.replace(same, bad)) == BAD_FRAME
+    }
+    assert dispatch(request.replace(same, same.replace("r-1", "absent"))) ==
+        r#"{"code":"UnknownLink","details":{"linkId":"absent"},"ok":false,"v":1}"#
+    let repeated = std.text.repeat("$same,", LINK_LIMIT - 1)
+    assert dispatch(request.replace(same, "$repeated$same")) == LIMIT
+}
+
 test "wire accepts legacy receipts and emits canonical sparse observations and cut results at u64 max" {
     let state = sample_state()
     let before = std.json.encode(to_revision(rev(std.u64.MAX - 1)))
@@ -166,7 +192,7 @@ test "wire rejects malformatted revision identity, invalid cursor shapes and cha
     assert dispatch("{\"op\":\"link.validate\",\"state\":$mismatched,\"v\":1}") ==
         r#"{"code":"InvalidRegistry","details":{},"ok":false,"v":1}"#
     let change_json = r#"{"element":{"sheetName":{"name":"x"}}}"#
-    let repeated = std.text.repeat("$change_json,", CHANGE_LIMIT)
+    let repeated = std.text.repeat("$change_json,", MAX_CHANGES)
     let changes = "[$repeated$change_json]"
     assert dispatch("{\"changes\":$changes,\"op\":\"link.projectSearchEvents\",\"sourceDoc\":\"book\",\"sourceRev\":$r,\"v\":1}") == LIMIT
 }

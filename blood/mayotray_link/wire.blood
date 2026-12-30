@@ -62,9 +62,14 @@ priv struct WirePlan { deliveries: Vec<Delivery>, source_doc: str, source_rev: W
 @std.Json(deny_unknown_fields, tag: "kind", rename_all: "camelCase", rename_all_fields: "camelCase")
 priv enum WireOutcome {
     Applied { target_tx: str, target_rev: Option<WireRevision>, request_id: Option<str>, mapping_version: Option<str> }
+    Unchanged { target_tx: str, target_rev: WireRevision }
     Deferred { reason: str }
     DeadLetter { reason: str }
 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+priv struct WireDeliveryRecord { link_id: str, source_rev: WireRevision, outcome: WireOutcome }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -117,6 +122,8 @@ priv enum Request {
     Plan { v: u32, state: WireRegistry, source_doc: str, source_rev: WireRevision, changes: Vec<ChangedElement>, gap: bool }
     @std.Json(rename: "link.recordDelivery")
     RecordDelivery { v: u32, state: WireRegistry, link_id: str, source_rev: WireRevision, outcome: WireOutcome }
+    @std.Json(rename: "link.recordDeliveries")
+    RecordDeliveries { v: u32, state: WireRegistry, deliveries: Vec<WireDeliveryRecord> }
     @std.Json(rename: "link.ackObserved")
     AckObserved { v: u32, state: WireRegistry, link_id: str, source_rev: WireRevision, changes: Vec<ChangedElement>, gap: bool }
     @std.Json(rename: "link.checkCut")
@@ -199,14 +206,24 @@ pub fn to_registry(registry: LinkRegistry) -> WireRegistry {
     WireRegistry { cursors, links: registry.links.clone(), schema: registry.schema }
 }
 
-priv fn record(registry: LinkRegistry, id: str, rev: Revision, wire: WireOutcome) -> LinkRegistry fails { LinkRefusal } {
-    match wire {
+priv fn from_record(move wire: WireDeliveryRecord) -> DeliveryRecord fails { LinkRefusal } {
+    let link_id = wire.link_id
+    let source_rev = from_revision(wire.source_rev)?
+    match move wire.outcome {
         .Applied { target_tx, target_rev, request_id, mapping_version } => {
-            record_delivery(registry, id, rev, .Applied { target_tx: unsigned(target_tx)? },
-                optional_revision(target_rev)?, request_id, mapping_version)?
+            DeliveryRecord {
+                link_id, source_rev, outcome: .Applied { target_tx: unsigned(target_tx)? },
+                target_rev: optional_revision(target_rev)?, request_id, mapping_version
+            }
         }
-        .Deferred { reason } => record_delivery(registry, id, rev, .Deferred { reason: reason.clone() })?
-        .DeadLetter { reason } => record_delivery(registry, id, rev, .DeadLetter { reason: reason.clone() })?
+        .Unchanged { target_tx, target_rev } => {
+            DeliveryRecord {
+                link_id, source_rev, outcome: .Unchanged { target_tx: unsigned(target_tx)? },
+                target_rev: .Some(from_revision(target_rev)?)
+            }
+        }
+        .Deferred { reason } => DeliveryRecord { link_id, source_rev, outcome: .Deferred { reason } }
+        .DeadLetter { reason } => DeliveryRecord { link_id, source_rev, outcome: .DeadLetter { reason } }
     }
 }
 
@@ -220,9 +237,9 @@ priv fn refusal(code: str, move details: Details = Details {}) -> str {
 
 priv fn array_limit(key: str, _depth: u64) -> u64 {
     match key {
-        "links" | "cursors" | "dependencies" => LINK_LIMIT
-        "sourceHeads" | "members" => HEAD_LIMIT
-        _ => CHANGE_LIMIT
+        "links" | "cursors" | "dependencies" | "deliveries" => LINK_LIMIT
+        "changes" => MAX_CHANGES
+        _ => HEAD_LIMIT
     }
 }
 
@@ -279,7 +296,13 @@ priv fn route(input: [u8]) -> str fails { LinkRefusal, std.json.Bad } {
             success(WirePlan { deliveries: plan.deliveries, source_doc: plan.source_doc, source_rev: to_revision(plan.source_rev) })
         }
         .RecordDelivery { state, link_id, source_rev, outcome, .. } => {
-            success(to_registry(record(from_registry(state)?, link_id, from_revision(source_rev)?, outcome)?))
+            let entry = from_record(WireDeliveryRecord { link_id, source_rev, outcome })?
+            success(to_registry(record_one(from_registry(state)?, entry)?))
+        }
+        .RecordDeliveries { state, deliveries, .. } => {
+            let entries: Vec<DeliveryRecord> = Vec.with_capacity(deliveries.len())
+            for wire in move deliveries { entries.push(from_record(move wire)?) }
+            success(to_registry(record_deliveries(from_registry(state)?, entries)?))
         }
         .AckObserved { state, link_id, source_rev, changes, gap, .. } => {
             success(to_registry(ack_observed(from_registry(state)?, link_id, from_revision(source_rev)?, changes, gap)?))
@@ -308,11 +331,15 @@ priv fn route(input: [u8]) -> str fails { LinkRefusal, std.json.Bad } {
             success(result)
         }
         .ProjectSearchEvents { source_doc, source_rev, changes, .. } => {
-            let events = project_search_events(source_doc, from_revision(source_rev)?, changes)?
             let result: Vec<WireSearch> = []
-            for event in events {
-                result.push(WireSearch { endpoint: event.endpoint.clone(), revision: to_revision(event.revision) })
-            }
+            let scratch: [u8; 0] = []
+            let bytes: u64 = 0
+            visit_search_events(source_doc, from_revision(source_rev)?, changes) { move event =>
+                let row = WireSearch { endpoint: event.endpoint, revision: to_revision(event.revision) }
+                std.Json.to_json(row, mut scratch, mut bytes)
+                if bytes > mayotray.abi.FRAME_LIMIT { fail .LimitExceeded }
+                result.push(row)
+            }?
             success(result)
         }
     }
