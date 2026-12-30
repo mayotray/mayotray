@@ -49,7 +49,32 @@ Use a batch for initial setup. A refusal leaves the supplied registry untouched.
 
 **On Friday, keep more than a watermark.** Supply `targetRev`, `requestId` and `mappingVersion` when calling `recordDelivery`. Copy the resulting source/target revision pair into a durable journal, then follow exact revisions and each target's committed diff to find cells and facts affected by a bad revision. The current cursor alone cannot answer that question after it advances.
 
-**Acknowledge a non-overlapping change without writing the target.** Call `link.ackObserved({ state, linkId, sourceRev, changes })` with the complete, next source diff for that link. Persist the returned registry: `observedThrough` advances, but `lastApplied` still names the most recent delivery. An overlapping change, a gap or a pending delivery cannot be acknowledged as a no-op.
+**Acknowledge a non-overlapping change without writing the target.** Call `link.ackObserved({ state, linkId, sourceRev, changes })` with the complete, next source diff for that link. Persist the returned registry: `observedThrough` advances, but `lastApplied` still names the most recent delivery. `ackObserved` refuses an overlap, gap or pending delivery. `plan`, `ackObserved` and `projectSearchEvents` accept up to 65,536 changes within the 500,000-node request and 8 MiB request/reply limits. Include changed inputs and recomputed dependents together; never truncate the diff. If a diff exceeds the limits, request a full resync with `gap: true, changes: []` instead of acknowledging a partial observation.
+
+**The watched selector changed, but the mapped value did not.** For example, a Markdown edit invalidated the entire task list, but the particular checkbox this binding mirrors is still checked. Verify the task identity, mapping and value against trusted source and target reads, serialized with other deliveries. Only then report `unchanged` with the target revision you actually read:
+
+```ts
+const next = link.recordDelivery({
+  state, linkId, sourceRev,
+  outcome: { kind: "unchanged", targetTx: targetRev.tx, targetRev },
+});
+```
+
+This advances `observedThrough` by one source transaction and leaves the original `lastApplied` receipt intact. The target's tx, digest **and engine** must match that receipt's `targetRev`; a legacy `targetTx` alone is insufficient. Repeating the observation is safe. A disabled link, skipped revision, outstanding retry or dead letter cannot be bypassed. Do not use `applied` for this case: a new application must advance the target.
+
+**Record fan-out once.** After resolving each delivery, submit up to 1,024 results as one ordered batch. Each entry has the same fields as `recordDelivery` except `state`:
+
+```ts
+const updated = link.recordDeliveries({
+  state,
+  deliveries: [
+    { linkId: "mirror", sourceRev, outcome: { kind: "unchanged", targetTx: targetRev.tx, targetRev } },
+    { linkId: "report", sourceRev, outcome: { kind: "deferred", reason: "temporarily offline" } },
+  ],
+});
+```
+
+Order entries by nondecreasing source tx **per source document**, even across different links. A repeated link sees its earlier results. Pins at the same document and tx must agree. One refusal rejects the entire registry update; it does not roll back external writes. Persist the returned registry atomically and retain pending commands for reconciliation. To compare SDK timings and registry bytes against serial acknowledgements on a synthetic 1,024-link fixture, run `pnpm --filter @mayotray/link bench --serial` after building the workspace.
 
 `link.checkCut({ state, members })` takes `{ doc, tx, digest }` pins and returns `consistent`, `settled` and a typed list of blockers. Settlement covers all enabled links in the supplied registry. The host still verifies the pins, persists the registry, and serializes deliveries and observations.
 
@@ -89,7 +114,7 @@ blood pkg fetch && blood check
 
 ## Trust Boundary
 
-Link checks plans, scalar tags and settlement against the supplied graph, registry and revisions. It cannot authenticate a pin, prove the caller supplied every dependency or authorize delivery. The host owns trusted build and commit pins, authenticated authorization, durable cursor and command storage, and delivery transport.
+Link checks plans, scalar tags and settlement against the supplied graph, registry and revisions. It cannot authenticate a pin, verify the mapped values are equal, prove the caller supplied every dependency or authorize delivery. The host owns trusted build and commit pins, authenticated authorization, durable cursor and command storage, and delivery transport.
 
 ## Verified to Do What?
 

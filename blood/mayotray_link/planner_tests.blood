@@ -145,3 +145,50 @@ test "search feed deduplicates selector identity and sorts grid coordinates nume
     assert project_search_events("book", src, [])?.is_empty()
     assert (try project_search_events("book", src, [change(cell(1, 0, 0))])) == .Err(LinkRefusal.InvalidRequest)
 }
+
+test "complete large diffs plan and acknowledge through 65536 selectors without truncation" {
+    let state = add_links(empty_registry(), [
+        link("hit", ep("A", named("key8193")), ep("B", named("output"))),
+        link("miss", ep("A", named("absent")), ep("C", named("output")))
+    ])?
+    let changes: Vec<ChangedElement> = []
+    for size in [8194u64, 16384u64, 40962u64, 65536u64] {
+        for i in changes.len()..size { changes.push(change(named("key$i"))) }
+        let plan = plan_propagation(state, "A", rev(0), changes, false)?
+        assert plan.deliveries.map { d => d.link.id.clone() } == ["hit"]
+        let observed = ack_observed(state, "miss", rev(0), changes, false)?
+        assert observed.cursors[0].observed_through == .Some(rev(0))
+        assert (try ack_observed(state, "hit", rev(0), changes, false)) is .Err(.InvalidRequest)
+    }
+    changes.push(change(named("overflow")))
+    assert (try plan_propagation(state, "A", rev(0), changes, false)) is .Err(.LimitExceeded)
+    assert (try ack_observed(state, "miss", rev(0), changes, false)) is .Err(.LimitExceeded)
+}
+
+test "indexed planning agrees with pairwise overlap on mixed names, cells and inclusive ranges" {
+    let changes: Vec<ChangedElement> = [
+        change(.SheetName { name: "résumé" }), change(named("a", "b")), change(cell(3, 1048576, 16384)),
+        change(area(1, 11, 1, 11, 16384)), change(area(2, 4, 34, 7, 63)), change(cell(1, 3, 2))
+    ]
+    let watches: Vec<ElementRef> = [
+        .SheetName { name: "RÉSUMÉ" }, named("a"), named("a", "b"), named("A", "b"),
+        cell(3, 1048576, 16384), cell(3, 1048575, 16384), area(3, 1, 1, 1048576, 16384),
+        area(4, 1, 1, 1048576, 16384), cell(1, 11, 16384), area(1, 12, 1, 13, 16384)
+    ]
+    for i in 0..160u32 {
+        let row = (i * 23) % 14 + 1
+        let col = (i * 37) % 80 + 1
+        watches.push(area(i % 4 + 1, row, col, row + i % 5, col + i % 7))
+    }
+    let links: Vec<LinkSpec> = []
+    for i in 0..watches.len() {
+        links.push(link("w$i", ep("A", watches[i].clone()), ep("B", named("$i"))))
+    }
+    let registry = add_links(empty_registry(), links)?
+    let expected: Vec<str> = []
+    for spec in registry.links {
+        if changes.any({ c => selector_overlaps(spec.source.element, c.element) }) { expected.push(spec.id.clone()) }
+    }
+    let plan = plan_propagation(registry, "A", rev(0), changes, false)?
+    assert plan.deliveries.map { d => d.link.id.clone() } == expected
+}

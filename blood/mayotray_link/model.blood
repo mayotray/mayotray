@@ -4,6 +4,7 @@ pub const SCHEMA: u32 = 1
 pub const ENGINE: str = "mayotray.link/1"
 pub const LINK_LIMIT: u64 = 1024
 pub const CHANGE_LIMIT: u64 = 4096
+pub const MAX_CHANGES: u64 = 65536
 pub const HEAD_LIMIT: u64 = 4096
 pub const MAX_RETRIES: u32 = 5
 
@@ -92,8 +93,19 @@ pub struct PropagationPlan {
 @derive(Eq, Show)
 pub enum DeliveryOutcome {
     Applied { target_tx: u64 }
+    Unchanged { target_tx: u64 }
     Deferred { reason: str }
     DeadLetter { reason: str }
+}
+
+@derive(Eq, Show)
+pub struct DeliveryRecord {
+    pub link_id: str
+    pub source_rev: Revision
+    pub outcome: DeliveryOutcome
+    pub target_rev: Option<Revision> = .None
+    pub request_id: Option<str> = .None
+    pub mapping_version: Option<str> = .None
 }
 
 @derive(Eq, Show)

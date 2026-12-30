@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { createLink, LinkRefusal, linkWasmUrl } from "@mayotray/link";
-import type { Dependency, ElementRef, LinkSpec, Scalar } from "@mayotray/link";
+import type { DeliveryRecord, Dependency, ElementRef, LinkSpec, Scalar } from "@mayotray/link";
 import { tableWasmUrl } from "@mayotray/table";
 import type { Revision } from "@mayotray/host";
 
@@ -102,5 +102,93 @@ describe("packaged Link v1", () => {
     });
     expect(() => link.checkCut({ state, members: [source, source] }))
       .toThrow(expect.objectContaining({ code: "InvalidRequest" }));
+  });
+
+  it("processes complete large diffs through the last selector and keeps the frame and count limits", () => {
+    const named = (key: string) => ({ named: { namespace: "mayotray.reconcile", key } });
+    const sizes = [8194, 16_384, 40_962, 65_536];
+    const changes = Array.from({ length: 65_536 }, (_, i) => ({ element: named(`item/${i}`) }));
+    const specs = [...sizes.map(size => `item/${size - 1}`), "absent"].map((key, i) => ({
+      ...subscription, id: `edge${i}`, source: { doc: "bank", element: named(key) },
+    }));
+    const state = link.add(link.init(), specs);
+    const sourceRev = rev("0");
+    for (const [index, size] of sizes.entries()) {
+      const input = { state, sourceRev, changes: changes.slice(0, size) };
+      const plan = link.plan({ ...input, sourceDoc: "bank" });
+      expect(plan.deliveries.map(d => d.link.id)).toEqual(specs.slice(0, index + 1).map(spec => spec.id));
+      expect(link.ackObserved({ ...input, linkId: "edge4" }).cursors[0]?.observedThrough).toEqual(sourceRev);
+      expect(() => link.ackObserved({ ...input, linkId: `edge${index}` }))
+        .toThrow(expect.objectContaining({ code: "InvalidRequest" }));
+    }
+    for (const overflow of [
+      [...changes, { element: named("extra") }],
+      Array(16_384).fill({ element: named("a".repeat(512)) }),
+      Array(65_536).fill({ element: { sheetRange: { sheetId: 1, r1: 1, r2: 1, c1: 1, c2: 2 } } }),
+    ]) {
+      expect(() => link.plan({ state, sourceDoc: "bank", sourceRev, changes: overflow }))
+        .toThrow(expect.objectContaining({ code: "LimitExceeded" }));
+      expect(() => link.ackObserved({ state, linkId: "edge4", sourceRev, changes: overflow }))
+        .toThrow(expect.objectContaining({ code: "LimitExceeded" }));
+    }
+    expect(() => link.projectSearchEvents({ sourceDoc: "bank", sourceRev, changes }))
+      .toThrow(expect.objectContaining({ code: "LimitExceeded" }));
+  }, 20_000);
+
+  it("settles an overlap only with an explicit unchanged outcome and an identical, pinned target", () => {
+    const { ack, lastApplied, targetRev } = observedFixture();
+    const { sourceRev, state, linkId } = ack;
+    const changes = [{ element: subscription.source.element }];
+    expect(link.plan({ state, sourceDoc: "quote", sourceRev, changes }).deliveries).toHaveLength(1);
+    const outcome = { kind: "unchanged", targetTx: targetRev.tx, targetRev } as const;
+    const input = { linkId, state, sourceRev, outcome };
+    expect(() => link.recordDelivery({ ...input, outcome: { ...outcome, kind: "applied" } }))
+      .toThrow(expect.objectContaining({ code: "RegressiveDelivery" }));
+    const next = link.recordDelivery(input);
+    expect(next.cursors).toEqual([{ linkId, lastApplied, retry: null, observedThrough: sourceRev }]);
+    expect(link.recordDelivery({ ...input, state: next })).toEqual(next);
+    expect(link.plan({ state: next, sourceDoc: "quote", sourceRev, changes }).deliveries).toEqual([]);
+    const members = [{ doc: "quote", tx: "5", digest: sourceRev.digest }, { doc: "report", tx: "8", digest: targetRev.digest }];
+    expect(link.checkCut({ state: next, members }).settled).toBe(true);
+    for (const invalid of [
+      { kind: "unchanged", targetTx: "8" },
+      { ...outcome, targetTx: "7", targetRev: rev("7") },
+      { ...outcome, targetTx: "9", targetRev: rev("9") },
+      { ...outcome, targetTx: "08" },
+      { ...outcome, targetRev: { ...targetRev, digest: "f".repeat(64) } },
+      { ...outcome, targetRev: { ...targetRev, engine: "mayotray.table/1" } },
+      { ...outcome, requestId: "fake" },
+    ]) {
+      expect(() => link.recordDelivery({ ...input, outcome: invalid } as DeliveryRecord & { state: typeof state })).toThrow(LinkRefusal);
+    }
+  });
+
+  it("records 1,024 ordered results atomically, including full receipts and late refusals", () => {
+    const state = link.add(link.init(), Array.from({ length: 1024 }, (_, i) => ({ ...subscription, id: `link${i}` })));
+    const sourceRev = rev("1"), targetRev = rev("2");
+    const input = { sourceDoc: "quote", sourceRev, changes: [{ element: cell(1) }] };
+    const plan = link.plan({ state, ...input });
+    const deliveries: DeliveryRecord[] = plan.deliveries.toReversed().map(({ link: { id: linkId }, requestId }) => ({
+      linkId, sourceRev, outcome: { kind: "applied", targetRev, targetTx: targetRev.tx, requestId, mappingVersion: "v1" },
+    }));
+    expect(deliveries).toHaveLength(1024);
+    const next = link.recordDeliveries({ state, deliveries });
+    expect(next.cursors.map(c => c.linkId)).toEqual(state.links.map(spec => spec.id));
+    expect(next.cursors[0]?.lastApplied).toEqual({
+      sourceRev, targetRev, targetTx: "2", requestId: plan.deliveries[0]?.requestId, mappingVersion: "v1",
+    });
+    expect(link.plan({ state: next, ...input }).deliveries).toEqual([]);
+    expect(link.recordDeliveries({ state: next, deliveries })).toEqual(next);
+    const first = deliveries[0]!;
+    expect(() => link.recordDeliveries({ state, deliveries: [...deliveries, first] }))
+      .toThrow(expect.objectContaining({ code: "LimitExceeded" }));
+    expect(() => link.recordDeliveries({ state, deliveries: deliveries.with(-1, { ...first, linkId: "missing" }) }))
+      .toThrow(expect.objectContaining({ code: "UnknownLink" }));
+    expect(() => link.recordDeliveries({ state, deliveries: deliveries.with(-1, { ...first, sourceRev: rev("0") }) }))
+      .toThrow(expect.objectContaining({ code: "RegressiveDelivery" }));
+    expect(() => link.recordDeliveries({ state, deliveries: deliveries.with(-1, {
+      ...deliveries.at(-1)!, sourceRev: { ...sourceRev, digest: "b".repeat(64) },
+    }) })).toThrow(expect.objectContaining({ code: "RevisionMismatch" }));
+    expect(state.cursors).toEqual([]);
   });
 });

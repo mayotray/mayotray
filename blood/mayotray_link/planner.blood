@@ -5,8 +5,8 @@ priv fn validate_revision(doc: str, revision: Revision) fails { LinkRefusal } {
 }
 
 priv fn change_elements(changes: Vec<ChangedElement>) -> Vec<ElementRef> fails { LinkRefusal } {
-    if changes.len() > CHANGE_LIMIT { fail .LimitExceeded }
-    let elements: Vec<ElementRef> = []
+    if changes.len() > MAX_CHANGES { fail .LimitExceeded }
+    let elements: Vec<ElementRef> = Vec.with_capacity(changes.len())
     for change in changes {
         if !valid_element(change.element) { fail .InvalidRequest }
         elements.push(canonical_element(change.element))
@@ -58,8 +58,9 @@ pub fn plan_propagation(
         let at = cursor_position(registry.cursors, link.id)
         if at < registry.cursors.len() && registry.cursors[at].link_id == link.id &&
             !can_deliver(registry.cursors[at], source_rev)? { continue }
-        selected[i] = affected(link, elements, gap)
+        selected[i] = true
     }
+    if !gap { select_overlaps(registry.links, move elements, mut selected) }
     let order = topological_order(registry.links, selected)?
     let deliveries: Vec<Delivery> = []
     let action: Action = if gap { .FullResync } else { .Deliver }
@@ -101,15 +102,19 @@ pub fn ack_observed(
         fail .InvalidRequest
     }
     let cursor = cursor_for(registry, link_id)
+    observe(mut cursor, source_rev)?
+    with_cursor(registry, move cursor)?
+}
+
+priv fn observe(mut cursor: LinkCursor, source_rev: Revision) fails { LinkRefusal } {
     check_source(cursor, source_rev)?
-    if cursor.observed_through == .Some(source_rev.clone()) { return registry.clone() }
+    if cursor.observed_through == .Some(source_rev.clone()) { return }
     if cursor.retry.is_some() { fail .InvalidRequest }
     if coverage(cursor) is .Some(tx) {
-        if source_rev.tx <= tx { fail .RegressiveDelivery { link_id: link_id.clone() } }
+        if source_rev.tx <= tx { fail .RegressiveDelivery { link_id: cursor.link_id.clone() } }
         if source_rev.tx - tx != 1 { fail .InvalidRequest }
     } else if source_rev.tx != 0 { fail .InvalidRequest }
     cursor.observed_through = .Some(source_rev.clone())
-    with_cursor(registry, move cursor)?
 }
 
 priv fn valid_applied(last: AppliedDelivery) -> bool {
@@ -123,9 +128,39 @@ pub fn record_delivery(
     registry: LinkRegistry, link_id: str, source_rev: Revision, outcome: DeliveryOutcome,
     target_rev: Option<Revision> = .None, request_id: Option<str> = .None, mapping_version: Option<str> = .None
 ) -> LinkRegistry fails { LinkRefusal } {
+    record_one(registry, DeliveryRecord {
+        link_id: link_id.clone(), source_rev: source_rev.clone(), outcome: outcome.clone(),
+        target_rev: target_rev.clone(), request_id: request_id.clone(), mapping_version: mapping_version.clone()
+    })?
+}
+
+priv fn record_one(registry: LinkRegistry, entry: DeliveryRecord) -> LinkRegistry fails { LinkRefusal } {
     validate_registry(registry)?
-    let _ = known_link(registry, link_id)?
+    let link = registry.links[known_link(registry, entry.link_id)?]
+    let cursor = cursor_for(registry, entry.link_id)
+    apply_record(mut cursor, link, entry)?
+    with_cursor(registry, move cursor)?
+}
+
+priv fn apply_record(mut cursor: LinkCursor, link: LinkSpec, entry: DeliveryRecord) fails { LinkRefusal } {
+    let link_id = entry.link_id
+    let source_rev = entry.source_rev
+    let outcome = entry.outcome
+    let target_rev = entry.target_rev
+    let request_id = entry.request_id
+    let mapping_version = entry.mapping_version
     if !valid_revision(source_rev) { fail .InvalidRequest }
+    if outcome is .Unchanged { target_tx } {
+        if !link.enabled || request_id.is_some() || mapping_version.is_some() { fail .InvalidRequest }
+        let .Some(target) = target_rev else { fail .InvalidRequest }
+        let .Some(last) = cursor.last_applied else { fail .InvalidRequest }
+        let .Some(prior) = last.target_rev else { fail .InvalidRequest }
+        if !valid_revision(target) || target.tx != target_tx { fail .InvalidRequest }
+        if target_tx != last.target_tx { fail .RegressiveDelivery { link_id: link_id.clone() } }
+        check_identity(target, prior)?
+        observe(mut cursor, source_rev)?
+        return
+    }
     let applied: Option<AppliedDelivery> = .None
     if outcome is .Applied { target_tx } {
         let record = AppliedDelivery {
@@ -139,7 +174,6 @@ pub fn record_delivery(
             fail .InvalidRequest
         }
     }
-    let cursor = cursor_for(registry, link_id)
     check_source(cursor, source_rev)?
     if cursor.last_applied is .Some(last) {
         if source_rev.tx < last.source_rev.tx { fail .RegressiveDelivery { link_id: link_id.clone() } }
@@ -151,7 +185,7 @@ pub fn record_delivery(
             if target_rev.is_some() && target_rev != last.target_rev ||
                 request_id.is_some() && request_id != last.request_id ||
                 mapping_version.is_some() && mapping_version != last.mapping_version { fail .InvalidRequest }
-            return registry.clone()
+            return
         }
     }
     if cursor.observed_through is .Some(observed) && source_rev.tx <= observed.tx {
@@ -166,22 +200,69 @@ pub fn record_delivery(
             terminal = retry.dead_letter
         }
     }
-    match outcome {
-        .Applied { .. } => {
-            cursor.last_applied = applied
-            cursor.observed_through = .None
-            cursor.retry = .None
-        }
-        .Deferred { reason } | .DeadLetter { reason } => {
-            if terminal { return registry.clone() }
-            let attempts = previous_attempts + 1
-            cursor.retry = .Some(RetryState {
-                attempts, dead_letter: attempts >= MAX_RETRIES || outcome is .DeadLetter { .. },
-                reason: reason.clone(), source_rev: source_rev.clone()
-            })
+    if outcome is .Deferred { reason } | .DeadLetter { reason } {
+        if terminal { return }
+        let attempts = previous_attempts + 1
+        cursor.retry = .Some(RetryState {
+            attempts, dead_letter: attempts >= MAX_RETRIES || outcome is .DeadLetter { .. },
+            reason: reason.clone(), source_rev: source_rev.clone()
+        })
+    } else {
+        cursor.last_applied = applied
+        cursor.observed_through = .None
+        cursor.retry = .None
+    }
+}
+
+priv fn remember_pin(mut pins: Map<str, Revision>, doc: str, revision: Revision) fails { LinkRefusal } {
+    let key = "${revision.tx}:$doc"
+    if pins.get_view(key) is .Some(previous) {
+        check_identity(revision, previous)?
+    } else {
+        pins.insert(key, revision.clone())
+    }
+}
+
+pub fn record_deliveries(registry: LinkRegistry, deliveries: Vec<DeliveryRecord>) -> LinkRegistry fails { LinkRefusal } {
+    if deliveries.len() > LINK_LIMIT { fail .LimitExceeded }
+    validate_registry(registry)?
+    let slots: Vec<LinkCursor> = Vec.with_capacity(registry.links.len())
+    let pins: Map<str, Revision> = Map.new()
+    let at: u64 = 0
+    for link in registry.links {
+        if at < registry.cursors.len() && registry.cursors[at].link_id == link.id {
+            let cursor = registry.cursors[at]
+            if cursor.last_applied is .Some(last) {
+                remember_pin(mut pins, link.source.doc, last.source_rev)?
+                if last.target_rev is .Some(target) { remember_pin(mut pins, link.target.doc, target)? }
+            }
+            if cursor.observed_through is .Some(rev) { remember_pin(mut pins, link.source.doc, rev)? }
+            if cursor.retry is .Some(retry) { remember_pin(mut pins, link.source.doc, retry.source_rev)? }
+            slots.push(cursor.clone())
+            at += 1
+        } else {
+            slots.push(LinkCursor { last_applied: .None, link_id: link.id.clone(), retry: .None })
         }
     }
-    with_cursor(registry, move cursor)?
+    let through: Map<str, u64> = Map.new()
+    for entry in deliveries {
+        let i = known_link(registry, entry.link_id)?
+        let link = registry.links[i]
+        if through.lookup(link.source.doc) is .Some(tx) && entry.source_rev.tx < tx {
+            fail .RegressiveDelivery { link_id: entry.link_id.clone() }
+        }
+        apply_record(mut slots[i], link, entry)?
+        through.insert(link.source.doc.clone(), entry.source_rev.tx)
+        remember_pin(mut pins, link.source.doc, entry.source_rev)?
+        if entry.target_rev is .Some(target) { remember_pin(mut pins, link.target.doc, target)? }
+    }
+    let cursors: Vec<LinkCursor> = []
+    for cursor in move slots {
+        if cursor.last_applied.is_some() || cursor.retry.is_some() || cursor.observed_through.is_some() {
+            cursors.push(cursor)
+        }
+    }
+    LinkRegistry { links: registry.links.clone(), cursors, schema: registry.schema }
 }
 
 priv fn head_position(heads: Vec<DocHead>, doc: str) -> u64 {
@@ -242,17 +323,24 @@ priv fn search_order(a: ElementRef, b: ElementRef) -> Ordering {
     a.cmp(b)
 }
 
-pub fn project_search_events(
-    source_doc: str, source_rev: Revision, changes: Vec<ChangedElement>
-) -> Vec<SearchIndexEvent> fails { LinkRefusal } {
+priv fn visit_search_events(
+    source_doc: str, source_rev: Revision, changes: Vec<ChangedElement>,
+    emit: (move SearchIndexEvent) -> () fails E
+) fails { E, LinkRefusal } {
     validate_revision(source_doc, source_rev)?
     let elements = change_elements(changes)?
     elements.sort_by(search_order)
-    let events: Vec<SearchIndexEvent> = []
-    for i in 0..elements.len() {
-        if i > 0 && elements[i] == elements[i - 1] { continue }
-        let endpoint = Endpoint { doc: source_doc.clone(), element: elements[i].clone() }
-        events.push(SearchIndexEvent { endpoint, revision: source_rev.clone() })
+    elements.dedup()
+    for element in move elements {
+        let endpoint = Endpoint { doc: source_doc.clone(), element }
+        emit(SearchIndexEvent { endpoint, revision: source_rev.clone() })?
     }
+}
+
+pub fn project_search_events(
+    source_doc: str, source_rev: Revision, changes: Vec<ChangedElement>
+) -> Vec<SearchIndexEvent> fails { LinkRefusal } {
+    let events: Vec<SearchIndexEvent> = []
+    visit_search_events(source_doc, source_rev, changes) { move event => events.push(event) }?
     events
 }

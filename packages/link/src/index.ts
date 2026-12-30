@@ -31,7 +31,9 @@ export type Delivery = { action: "deliver" | "fullResync"; link: LinkSpec; reque
 export type Plan = Pick<SourceChanges, "sourceDoc" | "sourceRev"> & { deliveries: Delivery[] };
 export type DeliveryOutcome =
   | ({ kind: "applied"; targetTx: Tx } & Provenance)
+  | { kind: "unchanged"; targetTx: Tx; targetRev: Revision }
   | { kind: "deferred" | "deadLetter"; reason: string };
+export type DeliveryRecord = { linkId: string; sourceRev: Revision; outcome: DeliveryOutcome };
 export type AckObservedInput = {
   state: LinkRegistry;
   linkId: string;
@@ -73,7 +75,8 @@ export interface LinkClient {
   selectorOverlaps(subscription: ElementRef, changed: ElementRef): boolean;
   validateScalar<S extends Scalar>(scalar: S): S;
   plan(input: SourceChanges & { state: LinkRegistry; gap?: boolean }): Plan;
-  recordDelivery(input: { state: LinkRegistry; linkId: string; sourceRev: Revision; outcome: DeliveryOutcome }): LinkRegistry;
+  recordDelivery(input: DeliveryRecord & { state: LinkRegistry }): LinkRegistry;
+  recordDeliveries(input: { state: LinkRegistry; deliveries: readonly DeliveryRecord[] }): LinkRegistry;
   ackObserved(input: AckObservedInput): LinkRegistry;
   checkCut(input: { state: LinkRegistry; members: readonly CutMember[] }): CutCheck;
   staleTargets(state: LinkRegistry, sourceHeads: readonly SourceHead[]): StaleTarget[];
@@ -138,6 +141,7 @@ export function createLink(source: WasmSource | { wasm: WasmSource }): LinkClien
       return value;
     },
     recordDelivery: input => result("recordDelivery", input, registry),
+    recordDeliveries: input => result("recordDeliveries", input, registry),
     ackObserved: ({ gap = false, ...input }) => result("ackObserved", { ...input, gap }, registry),
     checkCut: input => result("checkCut", input, cutCheck),
     staleTargets: (state, sourceHeads) =>
