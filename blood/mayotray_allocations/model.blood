@@ -4,11 +4,12 @@ pub const ENGINE: str = "mayotray.allocations/1"
 pub const SCHEMA: u32 = 1
 pub const MAX_SCHEDULES: u64 = 256
 pub const MAX_PERIODS: u64 = 4096
+pub const MAX_SPLIT_LINES: u64 = 8192
 pub const MAX_INSTALLMENTS: u64 = 600
-pub const MAX_REVISIONS: u64 = 64
-pub const MAX_STORED_PERIODS: u64 = 8192
+pub const MAX_REVISIONS: u64 = 256
+pub const MAX_STORED_PERIODS: u64 = 32768
 pub const MAX_EDITS: u64 = 256
-pub const SNAPSHOT_LIMIT: u64 = 2097152
+pub const SNAPSHOT_LIMIT: u64 = 4194304
 
 @derive(Copy, Eq, Show, std.Json)
 pub enum Refusal {
@@ -59,6 +60,10 @@ pub enum Policy { FirstPeriod, LastPeriod, LargestRemainder }
 
 @derive(Copy, Eq, Show, std.Json)
 @std.Json(rename_all: "snake_case")
+pub enum WeightMode { Ms, PeriodWeight }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
 pub enum Formula { StraightLine, DoubleDecliningBalance, SumOfYearsDigits, UnitsOfProduction }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -66,8 +71,10 @@ pub enum Formula { StraightLine, DoubleDecliningBalance, SumOfYearsDigits, Units
 pub struct Depreciation {
     pub cost_minor: Exact
     pub formula: Formula
+    @std.Json(omit_empty) pub periods_per_rate_step: Option<u64> = .None
     pub salvage_minor: Exact
     @std.Json(omit_empty) pub switch_to_straight_line: Option<bool> = .None
+    @std.Json(omit_empty) pub useful_periods: Option<u64> = .None
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -76,14 +83,17 @@ pub struct Rate {
     @std.Json(omit_empty) pub denominator: Option<Exact> = .None
     @std.Json(omit_empty) pub micro_basis_points: Option<Exact> = .None
     @std.Json(omit_empty) pub numerator: Option<Exact> = .None
+    @std.Json(omit_empty) pub parts_per_hundred_million: Option<Exact> = .None
 }
 
 @derive(Eq, Show, std.Json)
 @std.Json(deny_unknown_fields, rename_all: "camelCase")
 pub struct Loan {
+    @std.Json(omit_empty) pub fixed_final_payment: Option<bool> = .None
     @std.Json(omit_empty) pub payment_minor: Option<Exact> = .None
     pub principal_minor: Exact
     pub rate: Rate
+    @std.Json(omit_empty) pub remeasure_principal: Option<bool> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -96,6 +106,7 @@ pub struct Plan {
     @std.Json(omit_empty) pub service_end_ms: Option<Exact> = .None
     @std.Json(omit_empty) pub service_start_ms: Option<Exact> = .None
     @std.Json(omit_empty) pub target_total_minor: Option<Exact> = .None
+    @std.Json(omit_empty) pub weight_mode: Option<WeightMode> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -103,6 +114,8 @@ pub struct Plan {
 pub struct Period {
     pub end_ms: Exact
     pub period_id: str
+    @std.Json(omit_empty) pub period_rate: Option<Rate> = .None
+    @std.Json(omit_empty) pub scheduled_payment_minor: Option<Exact> = .None
     pub start_ms: Exact
     @std.Json(omit_empty) pub weight: Option<Exact> = .None
 }
@@ -118,7 +131,9 @@ pub struct Revision {
 @derive(std.Json)
 @std.Json(deny_unknown_fields, rename_all: "camelCase")
 pub struct Termination {
+    @std.Json(omit_empty) pub accrued_interest_minor: Option<Exact> = .None
     @std.Json(omit_empty) pub catch_up_period: Option<Period> = .None
+    @std.Json(omit_empty) pub forgiven_principal_minor: Option<Exact> = .None
     pub posted: bool
     pub target_total_minor: Exact
 }
@@ -147,8 +162,11 @@ pub struct Snapshot {
 pub enum Edit {
     CreateSchedule { schedule_id: str, currency: str, metadata: Option<Map<str, str>>, periods: Vec<Period>, plan: Plan }
     MarkPosted { schedule_id: str, period_id: str }
-    ModifySchedule { schedule_id: str, periods: Vec<Period>, plan: Plan }
-    TerminateEarly { schedule_id: str, target_total_minor: Exact, catch_up_period: Option<Period> }
+    ModifySchedule { schedule_id: str, periods: Vec<Period>, plan: Plan, effective_ms: Option<Exact> }
+    TerminateEarly {
+        schedule_id: str, target_total_minor: Exact, catch_up_period: Option<Period>,
+        accrued_interest_minor: Option<Exact>, forgiven_principal_minor: Option<Exact>
+    }
 }
 
 @derive(Eq, Show, std.Json)
@@ -157,6 +175,7 @@ pub struct Allocation {
     pub amount_minor: Exact
     pub end_ms: Exact
     @std.Json(omit_empty) pub ending_balance_minor: Option<Exact> = .None
+    @std.Json(omit_empty) pub forgiven_principal_minor: Option<Exact> = .None
     @std.Json(omit_empty) pub interest_minor: Option<Exact> = .None
     pub period_id: str
     pub posted: bool

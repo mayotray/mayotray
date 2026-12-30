@@ -88,7 +88,7 @@ export function createAllocations({ wasm }: { wasm: WasmSource }) {
     markPosted({ state, baseTx, ctx, ...input }: MutationInput & { scheduleId: string; periodId: string }) {
       return apply({ state, baseTx, ctx, edits: [{ ...input, op: "markPosted" }] });
     },
-    modifySchedule({ state, baseTx, ctx, ...input }: MutationInput & { scheduleId: string } & Omit<Revision, "postedCount">) {
+    modifySchedule({ state, baseTx, ctx, ...input }: MutationInput & { scheduleId: string; effectiveMs?: string } & Omit<Revision, "postedCount">) {
       return apply({ state, baseTx, ctx, edits: [{ ...input, op: "modifySchedule" }] });
     },
     terminateEarly({ state, baseTx, ctx, ...input }: MutationInput & { scheduleId: string } & Omit<Termination, "posted">) {
@@ -96,7 +96,7 @@ export function createAllocations({ wasm }: { wasm: WasmSource }) {
     },
     toLedgerPostings(input: StateInput & { scheduleId: string; periodId: string }) {
       const result = call("toLedgerPostings", input);
-      check(Array.isArray(result) && result.length <= 2 && result.every(posting));
+      check(Array.isArray(result) && result.length <= 3 && result.every(posting));
       return result;
     },
   };

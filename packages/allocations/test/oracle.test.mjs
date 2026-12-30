@@ -155,3 +155,13 @@ it("reconciles 12 months through a mid-June upgrade and cancellation, DDB switch
   expect(schedules[0].periods.at(-1).amountMinor).toBe("56598");
   expect(schedules[1].periods[0]).toMatchObject({ principalMinor: "36046", interestMinor: "125000" });
 });
+
+it("allocates all 5000 freight credits against one denominator and one remainder ranking", () => {
+  const plan = { method: "weighted_split", targetTotalMinor: "-98765432", remainderPolicy: "largest_remainder" };
+  const periods = Array.from({ length: 5000 }, (_, i) => ({
+    ...period(`sku-${i}`, 0, 1), weight: String((7919 * i) % 2500000),
+  }));
+  const scheduleId = "freight";
+  const { state } = kit.createSchedule({ ...input(root), periods, plan, scheduleId, currency: "USD" });
+  verify({ plan, periods }, kit.getSchedule({ state, scheduleId }));
+});

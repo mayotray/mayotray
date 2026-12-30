@@ -74,7 +74,28 @@ export function exercise(wasm) {
   check(5000003n - sum(schedules[0].periods) === 105001n, "salvage");
   check(schedules[1].periods.at(-1).endingBalanceMinor === "0" && sum(schedules[1].periods) === 30000000n, "payoff");
   check(sum(schedules[2].periods) === 9007199254740997n, "freight");
-  return { contract, schedules };
+  const years = Array.from({ length: 10 }, (_, i) => period(`y${i + 1}`, Date.UTC(2026 + i, 0), Date.UTC(2027 + i, 0)));
+  const asset = { method: "depreciation", remainderPolicy, depreciation: {
+    formula: "double_declining_balance", costMinor: "10000000", salvageMinor: "0",
+  } };
+  const { state: portfolio } = kit.apply({ ...input(kit.init({ ctx }).state), edits: [
+    { op: "createSchedule", scheduleId: "asset", plan: asset, periods: years, currency: "USD" },
+    { op: "markPosted", scheduleId: "asset", periodId: "y1" },
+    { op: "markPosted", scheduleId: "asset", periodId: "y2" },
+    { op: "createSchedule", scheduleId: "note", currency: "USD",
+      plan: { method: "amortization", loan: { principalMinor: "100000000", rate: { partsPerHundredMillion: "500000" } } },
+      periods: [{ ...months(1)[0], periodRate: { numerator: "186", denominator: "36000" }, scheduledPaymentMinor: "516667" },
+        ...months(3).slice(1)] },
+    { op: "markPosted", scheduleId: "note", periodId: "m1" },
+  ] });
+  const revised = kit.modifySchedule({ ...input(portfolio), scheduleId: "asset", plan: asset, periods: years.slice(2) });
+  const settled = kit.terminateEarly({ ...input(revised.state), scheduleId: "note", targetTotalMinor: "100000000",
+    catchUpPeriod: months(2)[1], accruedInterestMinor: "0" });
+  const ddb = kit.getSchedule({ state: settled.state, scheduleId: "asset" });
+  const note = kit.getSchedule({ state: settled.state, scheduleId: "note" });
+  check(ddb.periods[2].amountMinor === "1280000" && !revised.diff.recomputedDependents.length, "DDB rate");
+  check(note.periods[0].interestMinor === "516667" && note.periods[1].interestMinor === "0", "partial payoff");
+  return { contract, schedules, ddb, note };
 }
 
 export async function publish(wasm) {
