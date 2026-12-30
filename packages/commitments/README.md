@@ -111,6 +111,45 @@ The JSON Schema catalog at `@mayotray/commitments/tools.json` includes the nine 
 
 Limits: 128 edits per batch, 2,048 events, 1,024 lines per agreement and edit, 64 receipt slices per leg, 64-byte IDs, 1,024-byte text fields and 2 MiB snapshots. ABI v1 also limits frames to 8 MiB, depth to 32 and nodes to 500,000. Any invalid edit or overflow refuses the batch. Run `pnpm --filter @mayotray/commitments bench` for the 1,000-line, two-currency exercise.
 
+## UBL 2.1 and Peppol billing
+
+`@mayotray/commitments/ubl` is an opt-in, dependency-free TypeScript codec for a **single-order subset** of [OASIS UBL 2.1](https://docs.oasis-open.org/ubl/os-UBL-2.1/UBL-2.1.html) (ISO/IEC 19845). It runs in browsers and Workers without a DOM. It neither loads Wasm nor applies edits. `importUbl(xml, options)` returns `{ kind, document, edits }`; the four named importers also require the matching root. Export the typed `document`, not the snapshot: the journal alone cannot reconstruct party, document and external line metadata.
+
+```ts
+import { exportUblOrder, importUbl, importUblOrder } from "@mayotray/commitments/ubl";
+
+const scale = { currencyDecimals: 2, quantityScale: 2 };
+const xml = exportUblOrder({
+  id: "PO-1", issueDate: "2026-12-01", currency: "EUR",
+  buyer: { id: "buyer" }, seller: { id: "supplier" },
+  lines: [{ lineId: "steel", itemRef: "A1", unitCode: "KGM",
+    qtyOffered: "1250", unitPriceMinor: "4" }],
+}, scale);
+const po = importUblOrder(xml, scale);
+let { state } = kit.init({ ctx });
+for (const batch of [po, ...[receiptXml, invoiceXml, creditXml].map(source =>
+  importUbl(source, { ...scale, order: po.document }))]) {
+  state = kit.apply({ state, baseTx: state.tx, ctx, edits: batch.edits }).state;
+}
+```
+
+Use the same scales and `direction` for the whole agreement. Both scales count **decimal places** (0–18; defaults: currency 2, quantity 0). The document model uses unsigned canonical i64 strings. The example orders 12.50 kg at EUR 4.00/kg: 1,250 increments × 4 cents = EUR 50.00. Import divides `PriceAmount` in minor units by the scaled `BaseQuantity` (default one whole unit). Export quotes a whole unit. Non-integral results, overflow, inconsistent currency/unit codes and conflicting line or payable totals are refused, never rounded. Currency minor digits are caller policy, not inferred from the currency code.
+
+| XML and functions | Journal mapping |
+| --- | --- |
+| `Order`: `importUblOrder` / `exportUblOrder` | `OrderLine/LineItem` becomes one offered line and an explicit commitment for that quantity. `itemRef` is the seller's item ID, falling back to the item name. `direction` defaults to `inbound` (seller is counterparty); `outbound` selects the buyer. |
+| `ReceiptAdvice`: `importUblReceiptAdvice` / `exportUblReceiptAdvice` | Tender gross `receivedQty`, subtract each `rejectedQty` by negative tender with the opaque `rejectReason`, then fulfill accepted remainders under the receipt ID. A fully rejected delivery has no fulfillment. |
+| `Invoice`: `importUblInvoice` / `exportUblInvoice` | Claim each line's `qty` and net `amountMinor`. Document `AllowanceCharge` entries with `ChargeIndicator=true` are separate zero-quantity legs. `legId` defaults to `charge-1`, `charge-2`, … in charge order. The optional `receiptId` routes each nonzero quantity to that one receipt. |
+| `CreditNote`: `importUblCreditNote` / `exportUblCreditNote` | `BillingReference/InvoiceDocumentReference/ID` supplies `invoiceId`. Positive magnitudes become a negative claim naming the original; the same leg keys and explicit receipt reference free the corresponding amounts and quantities. For an amount-only adjustment use `qty: "0"` and omit the unit price. |
+
+Each document needs an ID, issue date, buyer and seller (party ID or endpoint ID). Downstream documents require an `OrderReference` and a distinct `OrderLineReference/LineID` for each line. `id` identifies the local document or line; `lineId` identifies the order line. Pass the imported `order` to check parties, order ID, currency and units **before** applying downstream edits: the native quantity and claim edits do not repeat these facts. Without it, the caller must check them. The engine checks references and remaining capacity against actual history.
+
+For bilateral UBL, `holds` on invoices and `extinguishHolds` on credits are arrays of `{ legId, tag, amountMinor }`. They use a private `urn:mayotray:commitments:1` extension, not a Peppol field or an interpretation of payment terms. Never authorize hold changes just because an XML document requests them.
+
+The [Peppol BIS Billing 3](https://docs.peppol.eu/poacc/billing/3.0/) examples in `test/ubl.test.ts` use profile and customization IDs, endpoint schemes, registered names, country codes, payment terms or due date, and `notSubjectToVatReason` for an explicit category `O` breakdown. Omit private extensions for Peppol. This is **not** a general profile, tax, signature or transport validator. Unsupported data (including nonzero tax, discounts, nested adjustments, multiple receipt allocations, other extensions and unmodeled fields) fails closed. Canonical re-export preserves the supported facts and edits, not source formatting, prefixes, comments or price denominators.
+
+Malformed or unsupported input throws `UblError` with `code` and `field`. XML uses namespace URIs, an ordered element grammar, ASCII qualified names and XML 1.0 characters. Only predefined and numeric character references are decoded; DTDs, entity declarations and processing instructions other than the XML declaration are refused. Bounds: 2 MiB UTF-8 per document, depth 32, 32,768 elements, 32 attributes per element, 128-character names, 1,024-byte fields and 64-character decimal literals. Journal IDs use 1–64 ASCII letters, digits, `.`, `_` or `-`. Host applications own document deduplication, external identity mapping, profile validation, authorization and retention of the original evidence.
+
 ## Trust Boundary
 
 The primitive checks conservation and references relative to supplied facts, not the authenticity of a receipt or approval. The host owns access control, trusted clocks, inventory, posting rules and durable storage. Pricing and tax calculations belong in rates, clearing and split payments in reconcile, and accounting entries in ledger. Holds are reversible restrictions on a claim, not a record of payments or tax remittances.

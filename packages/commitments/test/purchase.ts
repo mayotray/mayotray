@@ -1,6 +1,8 @@
 import { canonical } from "@mayotray/host";
 import { bill, createCommitments, creditMemo, inspectAccept, inspectReject, placeHold, receive, releaseHold,
   type WasmSource } from "@mayotray/commitments";
+import { exportUblCreditNote, exportUblInvoice, exportUblOrder, exportUblReceiptAdvice, importUbl,
+  type UblImport, type UblOptions } from "@mayotray/commitments/ubl";
 import { createLedger } from "@mayotray/ledger";
 
 export const ctx = { clockMs: "100", seed: "1", timeZone: "UTC", tzVersion: "2026e" };
@@ -52,8 +54,62 @@ export async function purchase(wasm: WasmSource, ledgerWasm: WasmSource) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical(state)));
   return {
     state, diff, digest: Array.from(new Uint8Array(digest)), movements, trial: ledger.trialBalance({ state: journal.state }),
+    ubl: ublPurchase(wasm),
     current: kit.positions({ state, ...key }), partial: kit.positions({ state: partial.state, ...key }),
     exposure: kit.exposure({ state }), prior: kit.standing({ state: invoiced.state, claimId: invoice.id }),
     standing: kit.standing({ state, claimId: invoice.id }),
   };
+}
+
+export const scale = { quantityScale: 2, currencyDecimals: 2 };
+const parties = {
+  buyer: { id: "buyer" }, seller: { id: "supplier", schemeId: "0088", name: "Mill & Co" },
+  issueDate: "2026-12-01",
+};
+const goods = { lineId: "steel", unitCode: "KGM" };
+export const order = { ...parties, currency: "EUR", id: "PO-1", lines: [
+  { ...goods, itemRef: "A<1", qtyOffered: "1250", unitPriceMinor: "4" },
+] };
+const dispute = { legId: "steel", tag: "disputed", amountMinor: "200" };
+const freight = { legId: "freight", tag: "unordered", amountMinor: "225" };
+const billing = { ...parties, currency: order.currency, orderId: order.id, receiptId: "RA-1" };
+export const documents = [
+  exportUblOrder(order, scale),
+  exportUblReceiptAdvice({ ...parties, orderId: order.id, id: billing.receiptId, lines: [
+    { ...goods, id: "R1", receivedQty: "1300", rejectedQty: "50", rejectReason: "Dented <edge> & torn seal" },
+  ] }, scale),
+  exportUblInvoice({ ...billing, id: "INV-1",
+    lines: [{ ...goods, id: "I1", qty: "1300", amountMinor: "5200", unitPriceMinor: "4", itemName: "Steel" }],
+    charges: [{ legId: freight.legId, amountMinor: freight.amountMinor, reason: "Freight" }], holds: [dispute, freight],
+  }, scale),
+  exportUblCreditNote({ ...billing, id: "CN-1", invoiceId: "INV-1",
+    lines: [{ ...goods, id: "C1", qty: "50", amountMinor: "200" }], extinguishHolds: [dispute],
+  }, scale),
+];
+
+function emit(input: UblImport) {
+  switch (input.kind) {
+    case "Order": return exportUblOrder(input.document, scale);
+    case "ReceiptAdvice": return exportUblReceiptAdvice(input.document, scale);
+    case "Invoice": return exportUblInvoice(input.document, scale);
+    case "CreditNote": return exportUblCreditNote(input.document, scale);
+  }
+}
+
+export function ublPurchase(wasm: WasmSource, input = documents) {
+  const kit = createCommitments({ wasm });
+  let { state } = kit.init({ ctx });
+  const xml: string[] = [];
+  const history = [];
+  let options: UblOptions = scale;
+  for (const source of input) {
+    const result = importUbl(source, options);
+    if (result.kind === "Order") options = { ...scale, order: result.document };
+    state = kit.apply({ state, baseTx: state.tx, ctx, edits: result.edits }).state;
+    if (result.kind === "Invoice" || result.kind === "CreditNote") {
+      history.push(kit.standing({ state, claimId: "INV-1" }));
+    }
+    xml.push(emit(result));
+  }
+  return { state, xml, history, positions: kit.positions({ state, agreementId: order.id }), exposure: kit.exposure({ state }) };
 }
