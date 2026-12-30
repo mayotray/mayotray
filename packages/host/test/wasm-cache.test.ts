@@ -1,9 +1,9 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { configureWasmCache, disposeWasm, run } from "../src/index.js";
+import { canonical, configureWasmCache, disposeWasm, loadEngine, run } from "../src/index.js";
 import * as abi from "../src/wasm-abi.js";
 
 const MiB = 1024 * 1024;
-const defaults = { maxIdleInstances: 4, maxIdleBytes: 16 * MiB };
+const defaults = { maxIdleInstances: 16, maxIdleBytes: 16 * MiB };
 const reply = new TextEncoder().encode('{"ok":true,"v":1,"value":null}');
 const module = () => new WebAssembly.Module(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0));
 const call = (wasm: WebAssembly.Module) => run(wasm, Uint8Array.of(1));
@@ -66,14 +66,63 @@ it("keeps two large guests warm and trims the oldest immediately when the byte b
 
 it("enforces the default count, refreshes recency and applies a lower count immediately", () => {
   const load = vi.spyOn(abi, "instantiateABI").mockImplementation(() => guest(2));
-  const modules = Array.from({ length: 8 }, module);
+  configureWasmCache({ maxIdleBytes: 64 * MiB });
+  const modules = Array.from({ length: 20 }, module);
   modules.forEach(call);
   expect(modules.slice(0, 4).map(disposeWasm)).toEqual([false, false, false, false]);
-  modules.slice(4).forEach(call);
+  for (let i = 0; i < 30; i++) modules.slice(4).forEach(call);
   call(modules[4]!);
-  expect(load).toHaveBeenCalledTimes(8);
+  expect(load).toHaveBeenCalledTimes(20);
   configureWasmCache({ maxIdleInstances: 2 });
-  expect(modules.slice(4).map(disposeWasm)).toEqual([true, false, false, true]);
+  expect(modules.slice(4).map(disposeWasm)).toEqual([true, ...Array(14).fill(false), true]);
+});
+
+it("learns large reply capacities per module and op without overriding explicit ABI probes", () => {
+  const encode = (value: unknown) => new TextEncoder().encode(canonical(value));
+  const info = encode({ v: 1, ok: true, value: { abi: 1, kit: "mayotray.test", schema: 1, capabilities: [], hooks: [] } });
+  const value = "x".repeat(150_000);
+  const large = encode({ v: 1, ok: true, value });
+  const capacities: number[] = [];
+  vi.spyOn(abi, "instantiateABI").mockImplementation(() => {
+    const memory = new WebAssembly.Memory({ initial: 16 });
+    let next = 16;
+    return {
+      entrypoint: "mayotray_run", memory,
+      blood_alloc(size) {
+        const ptr = next;
+        next += Math.ceil(size / 16) * 16;
+        return ptr;
+      },
+      blood_free(ptr) { next = ptr; },
+      run(input, length, output, capacity) {
+        const { op } = JSON.parse(new TextDecoder().decode(new Uint8Array(memory.buffer, input, length)));
+        const bytes = op === "info" ? info : large;
+        if (op !== "info") capacities.push(capacity);
+        if (capacity >= bytes.length) new Uint8Array(memory.buffer, output, bytes.length).set(bytes);
+        return bytes.length;
+      },
+    };
+  });
+  const wasm = module();
+  const engine = loadEngine(wasm);
+  const request = { v: 1, op: "quote" };
+  expect(engine.run(request)).toEqual({ v: 1, ok: true, value });
+  expect(capacities.splice(0)).toEqual([65536, large.length]);
+  for (let i = 0; i < 15; i++) expect(engine.run(request)).toEqual({ v: 1, ok: true, value });
+  expect(capacities.splice(0)).toEqual(Array(15).fill(large.length));
+  disposeWasm(wasm);
+  expect(run(wasm, encode(request))).toEqual(large);
+  expect(capacities.splice(0)).toEqual([large.length]);
+  engine.run(request, { initialOutputCapacity: 1 });
+  expect(capacities.splice(0)).toEqual([1, large.length]);
+  engine.run({ ...request, op: "apply" });
+  loadEngine(module()).run(request);
+  expect(capacities.splice(0)).toEqual([65536, large.length, 65536, large.length]);
+  for (let i = 0; i < 31; i++) engine.run({ ...request, op: `other${i}` });
+  capacities.length = 0;
+  engine.run({ ...request, op: "apply" });
+  engine.run(request);
+  expect(capacities).toEqual([large.length, 65536, large.length]);
 });
 
 it("keeps only the newest guest at zero bytes and disables retention at zero instances", () => {

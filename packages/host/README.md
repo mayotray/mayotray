@@ -71,7 +71,10 @@ controller.abort();
 ```
 
 Pass the full last-applied `{ tx, digest, engine }` to replay its successors.
-Without a cursor the stream starts at the first authorized head observation.
+Without a cursor (omitted or `null`) the stream starts at the first authorized
+head observation. If the document doesn't exist yet, the stream starts with
+genesis when it is created. If genesis has already been compacted by then,
+the first event is `resync_required` with `sinceRevision: null`.
 The document must match the host's `doc`. `ready` waits for initial catch-up.
 Hosts sharing the **same storage object** wake subscribers after writes.
 Call `poll()` on your own schedule for other connections or processes. It
@@ -79,6 +82,10 @@ shares the live cursor and the same verified, ordered journal pages as
 `changesSince`; overlapping polls and exact retries don't duplicate events.
 There is no background timer. Use `unsubscribe()` or abort the signal to stop.
 Await `ready` and `poll()` for errors; pass `onError` for live delivery errors.
+The cursor advances only after the listener returns or its promise resolves.
+If it throws or rejects, call `poll()` to retry from the last successful
+delivery, including during initial catch-up. Make side effects idempotent:
+a listener can fail after a partial write. Unsubscribe if abandoning a retry.
 
 `revision` events include `docId`, `baseRevision`, `revision`, `tx`, the
 full kit `diff` even for truncated receipts, and `actor` and `receiptId`
@@ -136,6 +143,14 @@ metadata for engine kits, not a field in an ABI v1 discovery reply.
 The byte-oriented `run(module, bytes, options)` API still defaults to Sheet
 on legacy modules, accepts the explicit Link and Sheet entrypoints, and also
 recognizes `mayotray_run`. Each module must export exactly one engine entrypoint.
+
+The first output buffer defaults to three times the request size, at least
+64 KiB and at most the 8 MiB frame limit. A larger reply requires one retry.
+The host remembers large validated reply sizes for up to 32 operation names
+per compiled module, so repeating the same request normally takes one guest
+call. These hints survive idle instance eviction but don't keep modules alive.
+An explicit `initialOutputCapacity` still overrides the first attempt.
+
 To build the standalone Table, Facts, and Calendar modules from the monorepo:
 
 ```sh
@@ -145,7 +160,7 @@ pnpm --filter @mayotray/host build:wasm /absolute/path/to/output
 ## Idle Wasm cache
 
 Reuse the same compiled `WebAssembly.Module` across calls. By default the
-host keeps up to four idle guests, evicting the least recently used first
+host keeps up to 16 idle guests, evicting the least recently used first
 to fit a 16 MiB linear-memory budget. **The newest guest always stays warm
 when caching is enabled.** If it alone exceeds the budget, it replaces all
 older guests. A 19.25 MiB guest can therefore handle repeated edits without
@@ -237,8 +252,28 @@ checkpoints below it. Supply a verified checkpoint at the floor, including
 `checkpoint.header` to verify the inclusive journal header during recovery.
 The host verifies subsequent pages against the previous verified end. If
 retention advances during a read, `load` and `range` should throw
-`HostError("BelowFloor", {floor})`; the host preserves that refusal. These
-APIs do not prune or change the v1 state digest.
+`HostError("BelowFloor", {floor})`. An unpinned `read()` or `pin()` retries
+once at a newer head if compaction overtakes it. An explicit transaction
+never moves: an expired pin still returns `BelowFloor`. A floor persistently
+above the head is `CorruptHistory`.
+
+`changesSince({ tx })` reads through the head. For a longer backlog, capture
+a fixed end and call `changesRange({ after, through })` for each page. Both
+verify at most 1,000 successors per call, with an 8 MiB response limit. The
+lower bound is exclusive, the upper bound inclusive, and the returned `tx`
+is the page end. Use smaller pages for large diffs.
+
+```ts
+const end = (await host.head()).tx;
+let after = revision.tx;
+while (BigInt(after) < BigInt(end)) {
+  const limit = BigInt(after) + 1000n;
+  const through = limit < BigInt(end) ? String(limit) : end;
+  const page = await host.changesRange({ after, through });
+  await consume(page.changes);
+  after = page.tx;
+}
+```
 
 ## Detached continuation
 
@@ -271,6 +306,20 @@ const replay = await host.reexecute(slice, { start, end });
 Configure `archive` for `seal()` and `compact()`. Pass `resolveKit` to
 re-execute history made by other measured builds. The detached check returns
 verified state, not an external release or a delivery.
+
+`seal()` and `compact()` each handle at most 1,000 successors. To advance
+the floor across a longer history, use the combined helper:
+
+```ts
+const endPin = await host.sealAndCompactThrough("5000", archive);
+```
+
+From floor 0 this seals five contiguous slices. For each slice the host
+re-executes it, writes the archive, verifies readback and only then advances
+the floor. The helper returns the final commit pin and keeps retry receipts.
+It requires `seal`, `compact` and `read` access. Each window commits separately:
+on failure, completed windows stay compacted. Check `storage.floor(doc)` and
+retry toward the same target if it is still ahead of the floor.
 
 ### Receipt retention during compaction
 

@@ -5,6 +5,7 @@ import { EngineError, run } from "./wasm.js";
 import { HostError } from "./integrity.js";
 
 export { HostError };
+export const windowLimit = 1_000;
 
 const maxTx = "18446744073709551615";
 const encoder = new TextEncoder();
@@ -70,7 +71,7 @@ export function createWasmBrainPort(source: WebAssembly.Module | { wasm: WebAsse
     window(input) {
       const value = call("brain.window", input);
       if (!fields(value, "after", "through", "count") || !isTx(value.after) || !isTx(value.through) ||
-          typeof value.count !== "number" || !Number.isInteger(value.count) || value.count < 0 || value.count > 1000 ||
+          typeof value.count !== "number" || !Number.isInteger(value.count) || value.count < 0 || value.count > windowLimit ||
           value.after !== input.after || value.through !== input.through) {
         throw new EngineError("EngineProtocol");
       }

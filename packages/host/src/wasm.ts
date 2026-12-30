@@ -20,7 +20,9 @@ type ReplyFrame = { bytes: Uint8Array; reply: EngineReply; entrypoint: Entrypoin
 type IdleSlot = { instance: WeakMap<WebAssembly.Module, Guest>; bytes: number };
 const idle: IdleSlot[] = [];
 const running = new WeakSet<WebAssembly.Module>();
-let cachePolicy: WasmCachePolicy = Object.freeze({ maxIdleInstances: 4, maxIdleBytes: 16 * 1024 * 1024 });
+const outputHints = new WeakMap<WebAssembly.Module, Map<string, number>>();
+const maxOutputHints = 32;
+let cachePolicy: WasmCachePolicy = Object.freeze({ maxIdleInstances: 16, maxIdleBytes: 16 * 1024 * 1024 });
 
 function trimIdle() {
   const { maxIdleInstances, maxIdleBytes } = cachePolicy;
@@ -143,13 +145,44 @@ function execute(guest: Guest, request: Uint8Array, initialOutputCapacity: numbe
   return { bytes, reply, entrypoint: guest.entrypoint };
 }
 
+function operation(request: unknown): string | undefined {
+  const op = record(request) ? Object.getOwnPropertyDescriptor(request, "op")?.value : undefined;
+  return typeof op === "string" && op.length <= 64 && identifier(op) ? op : undefined;
+}
+
+function rawOperation(bytes: Uint8Array) {
+  try {
+    return operation(JSON.parse(decoder.decode(bytes)));
+  } catch {
+    return undefined;
+  }
+}
+
+function executeWithHint(module: WebAssembly.Module, guest: Guest, request: Uint8Array,
+  initialOutputCapacity: number | undefined, op: string | undefined) {
+  const hints = outputHints.get(module);
+  if (hints) op ??= rawOperation(request);
+  const hint = (op ? hints?.get(op) : undefined) ?? minOutputCapacity;
+  const capacity = initialOutputCapacity ?? Math.min(frameLimit, Math.max(hint, request.byteLength * 3));
+  const result = execute(guest, request, capacity);
+  if (result.bytes.byteLength <= hint) return result;
+  if (!hints) op ??= rawOperation(request);
+  if (!op) return result;
+  const next = hints ?? new Map<string, number>();
+  if (!hints) outputHints.set(module, next);
+  next.set(op, result.bytes.byteLength);
+  if (next.size > maxOutputHints) next.delete(next.keys().next().value!);
+  return result;
+}
+
 function invoke(module: WebAssembly.Module, bytes: Uint8Array, {
-  entrypoint,
-  initialOutputCapacity = Math.min(frameLimit, Math.max(minOutputCapacity, bytes.byteLength * 3)),
-}: RunOptions = {}, discoverLegacy = false): ReplyFrame {
+  entrypoint, initialOutputCapacity,
+}: RunOptions = {}, discoverLegacy = false, op?: string): ReplyFrame {
   observe(module);
   check(entrypoint === undefined || entrypoints.includes(entrypoint));
-  check(Number.isInteger(initialOutputCapacity) && initialOutputCapacity > 0 && initialOutputCapacity <= frameLimit);
+  if (initialOutputCapacity !== undefined) {
+    check(Number.isInteger(initialOutputCapacity) && initialOutputCapacity > 0 && initialOutputCapacity <= frameLimit);
+  }
   check(!running.has(module));
   const slot = idle.find(item => item.instance.has(module));
   const cached = slot?.instance.get(module);
@@ -165,7 +198,7 @@ function invoke(module: WebAssembly.Module, bytes: Uint8Array, {
       const reply = { v: 1, ok: false, code: "LimitExceeded", details: {} } as const;
       result = { bytes: encoder.encode(canonical(reply)), reply, entrypoint: guest.entrypoint };
     } else {
-      result = execute(guest, new Uint8Array(bytes), initialOutputCapacity);
+      result = executeWithHint(module, guest, new Uint8Array(bytes), initialOutputCapacity, op);
     }
     retain(module, guest, slot);
     return result;
@@ -245,7 +278,7 @@ export function loadEngine<E extends string>(source: WasmSource, expected: { eng
 export function loadEngine(source: WasmSource): WasmEngine;
 export function loadEngine(source: WasmSource, expected?: { kit: string } | { engine: string }): WasmEngine {
   const module = resolveBuild(source);
-  const discovered = invoke(module, encoder.encode(canonical({ op: "info", v: 1 })), undefined, true);
+  const discovered = invoke(module, encoder.encode(canonical({ op: "info", v: 1 })), undefined, true, "info");
   check(discovered.reply.ok);
   const info = engineInfo(discovered.reply.value, discovered.entrypoint);
   if (expected && (info.schema !== 1 || ("kit" in expected
@@ -262,7 +295,7 @@ export function loadEngine(source: WasmSource, expected?: { kit: string } | { en
     run(request, options) {
       return invoke(module, encoder.encode(canonical(request)), {
         ...options, entrypoint: discovered.entrypoint,
-      }).reply;
+      }, false, operation(request)).reply;
     },
   } satisfies WasmEngine);
 }

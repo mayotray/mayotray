@@ -1,4 +1,4 @@
-import { HostError, isRevision } from "./brain.js";
+import { HostError, isRevision, windowLimit } from "./brain.js";
 import { archiveBuildBytes, capture } from "./build.js";
 import { canonical, parseCanonical } from "./canonical.js";
 import { pinOf, verifyEntry, verifyHeader } from "./evidence.js";
@@ -53,7 +53,7 @@ async function replay<S, E, D>(source: ExecutableSlice<S>, trusted: CommitPin | 
   resolve?: ResolveKit<S, E, D>, builds?: SealedSlice<S>["builds"]) {
   const bounds = structuredClone(trusted);
   const pin = "end" in bounds ? bounds.end : bounds;
-  if (source?.schema !== "mayotray.slice/1" || !Array.isArray(source.tail) || source.tail.length > 1000) corrupt();
+  if (source?.schema !== "mayotray.slice/1" || !Array.isArray(source.tail) || source.tail.length > windowLimit) corrupt();
   const { anchor, tail, end } = structuredClone(source);
   matches(end, pin);
   let { state, commit } = anchor;
@@ -114,8 +114,8 @@ export async function sealSlice<S, E, D>(archive: SliceArchive<S>, slice: Execut
   await replay(slice, slice.end, resolve(start.buildDigest), resolve, builds);
   const key = sealKey(start, slice.end);
   await archive.put(key, structuredClone({ slice, builds }));
-  await readSeal(archive, start, slice.end, resolve(start.buildDigest));
-  return key;
+  const restored = await readSeal(archive, start, slice.end, resolve(start.buildDigest));
+  return { key, ...restored };
 }
 
 function sealKey(start: CommitPin, end: CommitPin) {
