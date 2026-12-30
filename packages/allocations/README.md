@@ -5,6 +5,14 @@ loans and cost sharing. The zero-import Blood Wasm engine accepts explicit
 periods, not a calendar or a clock. Every successful schedule sums exactly to
 its target in minor units; for loans this is principal, with interest separate.
 
+## Install
+
+```sh
+pnpm add @mayotray/allocations
+# or
+npm install @mayotray/allocations
+```
+
 ## Worked example
 
 ```ts

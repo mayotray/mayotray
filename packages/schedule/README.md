@@ -2,6 +2,14 @@
 
 Experimental **primitive** for dispatching jobs to finite-capacity crews or machines. The pure Blood engine takes integer milliseconds and active intervals. Project business hours, holidays, solar events, machine shifts or a custom calendar to `[startMs, endMs)` first. Nothing in the solver reads the clock or assumes a day length.
 
+## Install
+
+```sh
+pnpm add @mayotray/schedule
+# or
+npm install @mayotray/schedule
+```
+
 ## One shift, two promises
 
 ```ts

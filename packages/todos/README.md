@@ -4,6 +4,14 @@ An experimental, storage-independent **primitive** for lists, kanban sections,
 subtasks, checklists and recurring work. The same pure Blood engine runs in a
 browser, a Worker, Node or Bun. It does not schedule resources or run timers.
 
+## Install
+
+```sh
+pnpm add @mayotray/todos
+# or
+npm install @mayotray/todos
+```
+
 ## End-of-month field report
 
 ```ts

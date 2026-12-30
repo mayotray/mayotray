@@ -1,6 +1,6 @@
 ---
 name: mayotray
-description: Choose and wire mayotray packages for editable business models, exact accounting, scheduling, document projections and replayable revisions. Use when building or debugging @mayotray SDK, Wasm, SQLite, Worker, Brain or Link integrations.
+description: Choose and wire mayotray packages for editable business models, exact accounting, scheduling, document projections, file interchange and replayable revisions. Use when building or debugging @mayotray SDK, Wasm, SQLite, Worker, Brain or Link integrations, or importing and exporting business files such as XLSX, CSV, OFX, UBL or iCalendar.
 ---
 
 # mayotray
@@ -44,7 +44,6 @@ types and `exports` before writing an adapter; never import its internals.
 | Core primitives | `@mayotray/todos` | Ordered lists, subtasks, checklists and recurring work |
 | Core primitives | `@mayotray/markdown` | Parse text, extract tasks and links, edit sections and render HTML |
 | Core primitives | `@mayotray/table` | Validate typed rows and preview changes |
-| Core primitives | `@mayotray/sql` | Read-only queries and materialized views over supplied tables |
 | Core primitives | `@mayotray/facts` | Derive conclusions from assertions and explain the evidence |
 | Core primitives | `@mayotray/graph` | Traverse directed relationships and trace dependency paths |
 | Core primitives | `@mayotray/workflow` | Track entity lifecycles, approval quorums and deadlines |
@@ -55,11 +54,63 @@ types and `exports` before writing an adapter; never import its internals.
 | Core primitives | `@mayotray/search` | Rank a bounded document collection with filters and highlights |
 | Projections | `@mayotray/sheet` | Recalculate spreadsheet formulas and inspect dependencies |
 | Projections | `@mayotray/doc` | Bind structured documents and decks to revisioned values |
+| Projections | `@mayotray/sql` | Read-only queries and materialized views over supplied tables |
 | Projections | `@mayotray/pdf` | Measure report layouts and render PDF bytes |
 | Projections | `@mayotray/slides` | Author spatial slides, themes and ordered elements |
 | Projections | `@mayotray/diagram` | Edit a measured graph scene and route connections |
 | Projections | `@mayotray/video` | Compile edit decisions into a render plan, not encoded media |
 | Tooling | `@mayotray/cli` | Inspect, audit, preview and verify local evidence offline |
+
+If npm cannot find a package or subpath listed here, the installed release
+predates it. Check `npm view @mayotray/<kit> version exports`; do not
+substitute a similarly named package.
+
+## Read and write external files
+
+Use the codec in the package that owns the data instead of writing a parser.
+Import the exact subpath, not the package root:
+
+| Format | Import from | Functions |
+| --- | --- | --- |
+| Excel | `@mayotray/sheet/xlsx` | `createXlsxCodec({ wasm })`: `import`, `export` |
+| CSV, worksheet | `@mayotray/sheet/csv` | `createSheetCsvCodec({ wasm })`: `import`, `export`, `scan` |
+| CSV, typed rows | `@mayotray/table/csv` | `createTableCsvCodec({ wasm })`: `import`, `appendRows`, `export`, `scan` |
+| JSON Lines, NDJSON | `@mayotray/table/jsonl` | `importJsonl`, `exportJsonl` |
+| Word | `@mayotray/doc/docx` | `createDocxCodec({ wasm })`: `import`, `export` |
+| PowerPoint | `@mayotray/slides/pptx` | `createPptxCodec({ wasm })`: `import`, `export` |
+| iCalendar events | `@mayotray/calendar/ics` | `importIcs(kit, …)`, `exportIcs(kit, …)` |
+| iCalendar VTODO | `@mayotray/todos/vtodo` | `importVtodo`, `exportVtodo` |
+| todo.txt | `@mayotray/todos/todotxt` | `importTodoTxt`, `exportTodoTxt` |
+| OFX, QFX, QBO bank statement | `@mayotray/reconcile/ofx` | `importOfx`, `exportOfx` |
+| ISO 20022 camt.053 statement | `@mayotray/reconcile/camt053` | `importCamt053`, `exportCamt053` |
+| Beancount | `@mayotray/ledger/beancount` | `importBeancount`, `exportBeancount` |
+| IIF | `@mayotray/ledger/iif` | `importIif`, `exportIif` |
+| UBL 2.1 order, receipt, invoice, credit | `@mayotray/commitments/ubl` | `importUbl`, `exportUblOrder`, `exportUblReceiptAdvice`, `exportUblInvoice`, `exportUblCreditNote` |
+| Microsoft Project XML | `@mayotray/plan/mspdi` | `importMspdi`, `exportMspdi` |
+| SCXML state machine | `@mayotray/workflow/scxml` | `importScxml`, `exportScxml` |
+| n8n workflow JSON | `@mayotray/pipeline/n8n` | `createN8nCodec()`: `import`, `export` |
+| TOML | `@mayotray/config/toml` | `importToml`, `exportToml` |
+| dotenv | `@mayotray/config/dotenv` | `importDotenv`, `exportDotenv` |
+| Graphviz DOT | `@mayotray/graph/dot` | `importDot`, `exportDot` |
+| JSON Graph Format | `@mayotray/graph/jgf` | `importJgf`, `exportJgf` |
+| Mermaid, SVG, scene JSON | `@mayotray/diagram/codecs` | `fromMermaid`, `toMermaid`, `toSvg`, `toSceneJson` |
+| OpenTimelineIO | `@mayotray/video/otio` | `importOtio`, `exportOtio` |
+| Final Cut Pro XML | `@mayotray/video/fcpxml` | `importFcpxml`, `exportFcpxml` |
+| CMX 3600 EDL | `@mayotray/video/edl` | `importEdl`, `exportEdl` |
+| FFmpeg graph, SRT and WebVTT | `@mayotray/video/ffmpeg` | `lowerFFmpeg`, `exportCaptions` (export only) |
+
+- The five `{ wasm }` codecs load their own module. On Node, append `/node` to
+  the subpath for its loader: `loadXlsxWasm`, `loadSheetCsvWasm`,
+  `loadTableCsvWasm`, `loadDocxWasm` or `loadSlidesPptxWasm`. `ics` takes an
+  existing calendar kit. The rest need no Wasm.
+- An import returns a detached snapshot, records or proposed edits. Review
+  them, then `apply` them to the kit. It never commits or merges history.
+- Codecs refuse unsupported input. XLSX, CSV, JSON Lines, Word, PowerPoint,
+  iCalendar, VTODO, todo.txt, Microsoft Project, SCXML and n8n accept
+  `partial: true` and report `losses`; show those to the user. Mermaid uses
+  `{ mode: "strict" }` or `{ mode: "partial" }`; always pass one.
+  The others are strict only.
+- Files are not backups. Keep native snapshots for history and replay.
 
 ## Get the units and boundaries right
 
@@ -257,20 +308,25 @@ export async function openBoard(
 
 ## 3. Browser or Worker bundle: run without storage
 
-Use browser-clean package roots and the exported `./wasm/*.wasm` assets.
-Configure the bundler to supply a `WebAssembly.Module` or bytes. If it emits
-an asset URL, fetch the trusted asset in the browser and pass its bytes,
-not the URL. Keep filesystem and SQLite imports out of this bundle.
+Use browser-clean package roots. Each engine package exports the URL of its
+packaged Wasm, such as `markdownWasmUrl`, `todosWasmUrl` or `sheetWasmUrl`.
+Vite emits that asset with no configuration. Fetch it and pass the bytes, not
+the URL. Keep `/node`, filesystem and SQLite imports out of this bundle.
 
 ```ts
-import { createMarkdown } from "@mayotray/markdown";
-import wasm from "@mayotray/markdown/wasm/markdown.wasm";
+import { createMarkdown, markdownWasmUrl } from "@mayotray/markdown";
 
-const kit = createMarkdown({ wasm });
+const response = await fetch(markdownWasmUrl!);
+if (!response.ok) throw new Error(`Wasm request failed: ${response.status}`);
+const kit = createMarkdown({ wasm: await response.arrayBuffer() });
 const page = kit.parse("# Close\n\n- [ ] Review\n");
 const { tasks, toc } = kit.extract(page);
 const html = kit.renderHtml(page);
 ```
+
+esbuild keeps the URL but does not copy the file: serve the package's
+`wasm/*.wasm` beside the bundle. In a Worker, import the static module from
+`@mayotray/markdown/wasm/markdown.wasm` as in section 2 instead of fetching.
 
 `taskIndex` and block offsets belong to that revision. Re-extract after
 editing; don't treat a Markdown checkbox index as a stable `todos` ID.

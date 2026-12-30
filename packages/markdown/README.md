@@ -5,6 +5,14 @@ indexed document, safe HTML fragment, canonical Markdown, search text, links, ta
 and section edits. It does not fetch links or images. No DOM, clock, storage, regex
 engine or network service is required.
 
+## Install
+
+```sh
+pnpm add @mayotray/markdown
+# or
+npm install @mayotray/markdown
+```
+
 ## Read and edit a page
 
 ```ts

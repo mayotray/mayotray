@@ -13,9 +13,14 @@ const manifest = `${calc}/package.json`;
 const source = `${calc}/src/index.ts`;
 const descriptor = `${calc}/tools.json`;
 const bloodManifest = `${core}/package.blood`;
+const catalogs = ["README.md", ".agents/skills/mayotray/SKILL.md"];
 const json = value => JSON.stringify(value, null, 2) + "\n";
 const mit = readFileSync(join(workspaceRoot, "LICENSE"), "utf8").split("Third-party notices")[0];
 const readme = `# Package
+
+\`\`\`sh
+npm install @mayotray/calc @mayotray/cli
+\`\`\`
 
 \`\`\`sh
 blood pkg add --path ${core} --name mayotray.calc github:mayotray/mayotray@v0.2.0
@@ -47,6 +52,7 @@ function fixture() {
     write(path, value);
   }
   write("LICENSE", mit);
+  for (const path of catalogs) write(path, "The 2 public packages are `@mayotray/calc` and `@mayotray/cli`.\n");
   for (const path of [calc, cli]) {
     write(`${path}/LICENSE`, mit);
     write(`${path}/README.md`, readme);
@@ -634,6 +640,45 @@ describe("package and interface completeness", () => {
     hasRule(f, "tools-missing", `${calc}/example/tools.json`);
     f.write(`${calc}/example/tools.json`, tools().map(tool => ({ ...tool, name: "mayotray.calc.example.importExample" })));
     f.update(manifest, data => { data.exports["./example/tools.json"] = "./example/tools.json"; });
+    for (const path of catalogs) f.write(path, `${f.read(path)}@mayotray/calc/example\n`);
+    expect(f.check()).toEqual([]);
+  });
+
+  it("keeps both catalogs in sync with public packages, codecs and the stated count", () => {
+    const f = fixture();
+    const messages = path => f.check().filter(hit => hit.rule === "docs-catalog-sync" && hit.path === path).map(hit => hit.message);
+    f.update(manifest, data => { data.exports["./example/tools.json"] = "./example/tools.json";
+      data.exports["./example"] = exportsAt("example"); });
+    for (const path of catalogs) {
+      const listed = f.read(path);
+      const missing = "Public codec @mayotray/calc/example is not listed";
+      expect(messages(path)).toEqual([missing]);
+      f.write(path, `${listed}@mayotray/calc/example/tools.json @mayotray/calc/example-two\n`);
+      expect(messages(path)).toEqual([missing]);
+      f.write(path, `${listed}@mayotray/calc/example\n`);
+      expect(messages(path)).toEqual([]);
+      f.write(path, "\n3 public packages: @mayotray/calculator @mayotray/calc/example @mayotray/cli\n");
+      expect(messages(path)).toEqual(["Public package @mayotray/calc is not listed",
+        "States 3 public packages, but the workspace has 2"]);
+      f.remove(path);
+      expect(messages(path)).toHaveLength(3);
+    }
+  });
+
+  it("lists the renderer subpaths that have no tool catalog", () => {
+    const f = fixture();
+    f.write("packages/video/package.json", { ...JSON.parse(f.read(manifest)), name: "@mayotray/video",
+      exports: { ".": exportsAt("index"), "./ffmpeg": exportsAt("ffmpeg") } });
+    expect(f.check().filter(hit => hit.rule === "docs-catalog-sync").map(hit => hit.message))
+      .toContain("Public codec @mayotray/video/ffmpeg is not listed");
+  });
+
+  it("requires an install command naming the package itself", () => {
+    const f = fixture();
+    const path = `${calc}/README.md`;
+    f.write(path, readme.replace("npm install @mayotray/calc", "npm install"));
+    hasRule(f, "docs-catalog-sync", path);
+    f.write(path, readme.replace("npm install", "pnpm add"));
     expect(f.check()).toEqual([]);
   });
 

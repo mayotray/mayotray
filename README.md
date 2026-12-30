@@ -6,6 +6,45 @@
 > behavior may change as both projects evolve. Pin and review the versions you
 > use before relying on them.
 
+## Quickstart
+
+On Node.js 24 or later, install one kit. No service, account or database is needed:
+
+```sh
+npm install @mayotray/ledger
+```
+
+Save this as `invoice.mjs` and run `node invoice.mjs`:
+
+```js
+import { createLedger } from "@mayotray/ledger";
+import { loadLedgerWasm } from "@mayotray/ledger/node";
+const ledger = createLedger({ wasm: loadLedgerWasm() });
+const ctx = { clockMs: "0", seed: "1", timeZone: "UTC", tzVersion: "2026e" };
+const line = (accountId, side) => ({ accountId, side, amount: "11000", currency: "USD" });
+const { state } = ledger.apply({ ...ledger.init({ ctx }), baseTx: "0", ctx, edits: [
+  { op: "createAccount", id: "receivable", kind: "asset", currency: "USD" },
+  { op: "createAccount", id: "sales", kind: "income", currency: "USD" },
+  { op: "post", id: "invoice-1", date: "2026-01-01", lines: [line("receivable", "debit"), line("sales", "credit")] },
+] });
+console.log(ledger.explainBalance({ state, accountId: "receivable" }).balance); // "11000"
+```
+
+The balance is exact cents as a string, and `explainBalance` also returns the entries behind it. If the two lines differ, the engine refuses the unbalanced entry.
+
+### Give your agent the skill
+
+```sh
+npx skills add mayotray/mayotray --skill mayotray
+```
+
+The [agent skill](.agents/skills/mayotray/SKILL.md) covers choosing a package, units, storage, browser and Worker wiring, and file formats. The [CLI](packages/cli) bundles the same text for offline use:
+
+```sh
+npm install -g @mayotray/cli
+mayotray --skill
+```
+
 ## The Problem
 
 A database can store a payment. An accounting application can run a company's workflow. In between, there is almost nothing that can record a payment, reverse it when the bank rejects it, and explain the resulting balances—without dragging along an entire GUI application.
@@ -53,59 +92,104 @@ Blood engines (`mayotray.*`) live in [`blood/`](blood/); TypeScript packages (`@
 
 ### Package Catalog
 
-The 25 packages in the [`@mayotray` npm scope](https://www.npmjs.com/org/mayotray) share a release version. Install only the packages you need and use the documentation for the matching Git tag, such as [v0.2.0](https://github.com/mayotray/mayotray/tree/v0.2.0).
+The 34 public packages in the [`@mayotray` npm scope](https://www.npmjs.com/org/mayotray) are installed separately; take only what you need. Use the documentation at the [release tag](https://github.com/mayotray/mayotray/tags) matching your installed version. `main` can describe packages and subpaths that are not in a release yet.
 
-#### Core Substrate & Host Infrastructure
+#### Substrate
 
-| Role | Package | Owns |
+| Package | Blood engine | Owns |
 | --- | --- | --- |
-| Core substrate | [`mayotray.abi`](blood/mayotray_abi) | Canonical JSON framing and shared ABI types. |
-| Core substrate | [`@mayotray/brain`](packages/brain) · [`mayotray.brain`](blood/mayotray_brain) | Standalone revision history, commit planning, and retained history verification. |
-| Core substrate | [`mayotray.link`](blood/mayotray_link) · [`@mayotray/link`](packages/link) | Cross-primitive bindings, propagation planning, and Cut settlement. |
-| Host infrastructure | [`@mayotray/host`](packages/host) | Wasm loading, durable commits, and detached replay over caller-supplied storage. |
-| Host infrastructure | [`@mayotray/cloudflare`](packages/cloudflare) | Cloudflare Durable Object storage and routing adapters. |
-| CLI | [`@mayotray/cli`](packages/cli) | Bounded, offline inspection and verification from files or stdin. |
+| [`@mayotray/host`](packages/host) | — | Wasm loading, durable commits and detached replay over caller-supplied storage. Includes `@mayotray/host/sqlite` (local SQLite store), `@mayotray/host/client` (shared subscriptions and drafts) and `@mayotray/host/csv` (shared CSV codec types). |
+| [`@mayotray/brain`](packages/brain) | [`mayotray.brain`](blood/mayotray_brain) | Revision history, commit planning and retained history verification. |
+| [`@mayotray/link`](packages/link) | [`mayotray.link`](blood/mayotray_link) | Cross-primitive bindings, propagation planning and Cut settlement. |
+| [`@mayotray/cloudflare`](packages/cloudflare) | — | Durable Object storage, delivery outbox, search projection and realtime catch-up. |
 
-#### Standalone Domain Primitives (`kind: "primitive"`)
+[`mayotray.abi`](blood/mayotray_abi) defines the canonical JSON framing and shared types beneath every engine.
 
-Each primitive owns one domain and runs without loading another domain engine.
+#### Domain Engines
 
-| Blood engine | TypeScript SDK | Domain calculus |
+Each engine owns one domain and runs without loading another.
+
+| Package | Blood engine | Owns |
 | --- | --- | --- |
-| [`mayotray.sheet`](blood/mayotray_sheet) | [`@mayotray/sheet`](packages/sheet) | Spreadsheet formulas, cell dependencies, and recalculation. |
-| [`mayotray.table`](blood/mayotray_table) | [`@mayotray/table`](packages/table) | Typed records, relational constraints, and saved queries. |
-| [`mayotray.facts`](blood/mayotray_facts) | [`@mayotray/facts`](packages/facts) | Rule evaluation, derived facts, and proofs of conclusions. |
-| [`mayotray.calendar`](blood/mayotray_calendar) | [`@mayotray/calendar`](packages/calendar) | Recurrence, time zones, availability, and booking conflicts. |
-| [`mayotray.ledger`](blood/mayotray_ledger) | [`@mayotray/ledger`](packages/ledger) | Exact double-entry postings, reversals, balances, and period close. |
-| [`mayotray.plan`](blood/mayotray_plan) | [`@mayotray/plan`](packages/plan) | Task dependency scheduling, resource constraints, and critical paths. |
-| [`mayotray.graph`](blood/mayotray_graph) | [`@mayotray/graph`](packages/graph) | Directed property graphs, lineage, and downstream impact. |
-| [`mayotray.diagram`](blood/mayotray_diagram) | [`@mayotray/diagram`](packages/diagram) | Incremental scene editing, integer layout, orthogonal routes, SVG and a Mermaid subset. |
-| [`mayotray.doc`](blood/mayotray_doc) | [`@mayotray/doc`](packages/doc) | Structured documents, bound values, and publication checks. |
-| [`mayotray.slides`](blood/mayotray_slides) | [`@mayotray/slides`](packages/slides) | Spatial presentations, layout geometry, and bound slide elements. |
-| [`mayotray.video`](blood/mayotray_video) | [`@mayotray/video`](packages/video) | Source spans, multi-track timeline edits, animation curves and exact render plans. |
-| [`mayotray.config`](blood/mayotray_config) | [`@mayotray/config`](packages/config) | Layered settings, sealed guardrails, typed vocabularies and feature flags. |
-| [`mayotray.workflow`](blood/mayotray_workflow) | [`@mayotray/workflow`](packages/workflow) | State transitions, approval quorums, and service deadlines. |
-| [`mayotray.pipeline`](blood/mayotray_pipeline) | [`@mayotray/pipeline`](packages/pipeline) | DAG routing, step results, durable timers, retries, and dead letters. |
-| [`mayotray.policy`](blood/mayotray_policy) | [`@mayotray/policy`](packages/policy) | Schema-bound access decisions, approval obligations, and policy change impact. |
-| [`mayotray.emulate`](blood/mayotray_emulate) | [`@mayotray/emulate`](packages/emulate) | Stateful REST simulation, idempotent requests and webhook outboxes. |
-| [`mayotray.inventory`](blood/mayotray_inventory) | [`@mayotray/inventory`](packages/inventory) | Stock reservations, lot costing, and material availability. |
-| [`mayotray.search`](blood/mayotray_search) | [`@mayotray/search`](packages/search) | Deterministic document ranking, typed facets, and highlights. |
-| [`mayotray.sql`](blood/mayotray_sql) | [`@mayotray/sql`](packages/sql) | Relational queries, window functions and materialized views over typed snapshots. |
+| [`@mayotray/allocations`](packages/allocations) | [`mayotray.allocations`](blood/mayotray_allocations) | Cent-conserving splits, proration, depreciation and loan schedules. |
+| [`@mayotray/calendar`](packages/calendar) | [`mayotray.calendar`](blood/mayotray_calendar) | Recurrence, time zones, availability and booking conflicts. |
+| [`@mayotray/commitments`](packages/commitments) | [`mayotray.commitments`](blood/mayotray_commitments) | Offers, orders, fulfillment, claims and reversible holds. |
+| [`@mayotray/config`](packages/config) | [`mayotray.config`](blood/mayotray_config) | Layered settings, sealed guardrails, typed vocabularies and feature flags. |
+| [`@mayotray/emulate`](packages/emulate) | [`mayotray.emulate`](blood/mayotray_emulate) | Stateful REST simulation, idempotent requests and webhook outboxes. |
+| [`@mayotray/facts`](packages/facts) | [`mayotray.facts`](blood/mayotray_facts) | Rule evaluation, derived facts and proofs of conclusions. |
+| [`@mayotray/graph`](packages/graph) | [`mayotray.graph`](blood/mayotray_graph) | Directed property graphs, lineage and downstream impact. |
+| [`@mayotray/inventory`](packages/inventory) | [`mayotray.inventory`](blood/mayotray_inventory) | Stock reservations, lot costing and material availability. |
+| [`@mayotray/ledger`](packages/ledger) | [`mayotray.ledger`](blood/mayotray_ledger) | Exact double-entry postings, reversals, balances and period close. |
+| [`@mayotray/markdown`](packages/markdown) | [`mayotray.markdown`](blood/mayotray_markdown) | Parsing, task and link extraction, section edits and safe HTML. |
+| [`@mayotray/pipeline`](packages/pipeline) | [`mayotray.pipeline`](blood/mayotray_pipeline) | DAG routing, step results, durable timers, retries and dead letters. |
+| [`@mayotray/plan`](packages/plan) | [`mayotray.plan`](blood/mayotray_plan) | Task dependencies, working calendars, resource conflicts and critical paths. |
+| [`@mayotray/policy`](packages/policy) | [`mayotray.policy`](blood/mayotray_policy) | Schema-bound access decisions, approval obligations and policy change impact. |
+| [`@mayotray/queue`](packages/queue) | [`mayotray.queue`](blood/mayotray_queue) | Skill-based dispatch, agent capacity and active-time service clocks. |
+| [`@mayotray/rates`](packages/rates) | [`mayotray.rates`](blood/mayotray_rates) | Effective-dated price lists, tiered pricing and host-supplied tax tables. |
+| [`@mayotray/reconcile`](packages/reconcile) | [`mayotray.reconcile`](blood/mayotray_reconcile) | Two-pool matching, many-to-many clearing and statement close. |
+| [`@mayotray/schedule`](packages/schedule) | [`mayotray.schedule`](blood/mayotray_schedule) | Finite-capacity dispatch, crew skills and disruption analysis. |
+| [`@mayotray/search`](packages/search) | [`mayotray.search`](blood/mayotray_search) | Deterministic document ranking, typed facets and highlights. |
+| [`@mayotray/table`](packages/table) | [`mayotray.table`](blood/mayotray_table) | Typed records, relational constraints and saved queries. |
+| [`@mayotray/timesheets`](packages/timesheets) | [`mayotray.timesheets`](blood/mayotray_timesheets) | Punches, overtime rules, leave accrual, approvals and job costs. |
+| [`@mayotray/todos`](packages/todos) | [`mayotray.todos`](blood/mayotray_todos) | Ordered lists, subtasks, checklists and recurring work. |
+| [`@mayotray/workflow`](packages/workflow) | [`mayotray.workflow`](blood/mayotray_workflow) | State transitions, approval quorums and service deadlines. |
 
-#### Composed Document Tools (`kind: "composed"`)
+#### Projections
 
-[`mayotray.pdf`](blood/mayotray_pdf) · [`@mayotray/pdf`](packages/pdf) is a stateless PDF 1.7 renderer. It composes `mayotray.doc`, `mayotray.slides`, `mayotray.sheet` and `mayotray.ledger` to publish their native snapshots, or renders layout blocks directly.
+Projections turn revisioned state into something a person can read, query or play.
 
-#### Opt-In Boundary Codecs
+| Package | Blood engine | Owns |
+| --- | --- | --- |
+| [`@mayotray/diagram`](packages/diagram) | [`mayotray.diagram`](blood/mayotray_diagram) | Incremental scene editing, integer layout, orthogonal routes, SVG and a Mermaid subset. |
+| [`@mayotray/doc`](packages/doc) | [`mayotray.doc`](blood/mayotray_doc) | Structured documents, bound values and publication checks. |
+| [`@mayotray/pdf`](packages/pdf) | [`mayotray.pdf`](blood/mayotray_pdf) | PDF 1.7 rendering from layout blocks or native doc, slides, sheet and ledger snapshots. |
+| [`@mayotray/sheet`](packages/sheet) | [`mayotray.sheet`](blood/mayotray_sheet) | Spreadsheet formulas, cell dependencies and recalculation. |
+| [`@mayotray/slides`](packages/slides) | [`mayotray.slides`](blood/mayotray_slides) | Spatial presentations, layout geometry and bound slide elements. |
+| [`@mayotray/sql`](packages/sql) | [`mayotray.sql`](blood/mayotray_sql) | Relational queries, window functions and materialized views over typed snapshots. |
+| [`@mayotray/video`](packages/video) | [`mayotray.video`](blood/mayotray_video) | Source spans, multi-track timeline edits, animation curves and exact render plans. |
 
-- [`mayotray.sheet.xlsx`](blood/mayotray_sheet_xlsx) · [`@mayotray/sheet/xlsx`](packages/sheet/README.md#import-and-export-xlsx): Excel workbook import and export.
-- [`mayotray.slides.pptx`](blood/mayotray_slides_pptx) · [`@mayotray/slides/pptx`](packages/slides/README.md#exchange-powerpoint-files): PowerPoint deck import and export.
-- [`mayotray.doc.docx`](blood/mayotray_doc_docx) · [`@mayotray/doc/docx`](packages/doc/README.md#exchange-word-documents): Word document import and export.
-- [`mayotray.csv`](blood/mayotray_csv) · [`@mayotray/table/csv`](packages/table/README.md#csv-import-and-export-opt-in) · [`@mayotray/sheet/csv`](packages/sheet/README.md#import-and-export-csv): delimited records for typed tables and worksheet grids.
-- [`@mayotray/calendar/ics`](packages/calendar/README.md#export-for-rules-or-display): iCalendar event import and export.
-- [`@mayotray/pipeline/n8n`](packages/pipeline/n8n): n8n workflow JSON import and export.
+#### CLI
 
-History and replay use canonical native snapshots, not external file bytes. Codecs fail closed by default. Explicit `partial: true` (`--partial` in the CLI where supported) permits only supported omissions and returns a structured `losses[]` report of what was lost and where. Malformed input and exceeded limits still fail.
+| Package | Owns |
+| --- | --- |
+| [`@mayotray/cli`](packages/cli) | Bounded, offline inspection and verification from files or stdin, plus the bundled agent skill. |
+
+### Interchange Codecs
+
+Codecs are opt-in subpaths of the package that owns the data, so installing the package is enough. Importing a file produces detached records, state or proposed edits, never a commit.
+
+| Format | Import from | Direction |
+| --- | --- | --- |
+| Excel workbook (`.xlsx`) | [`@mayotray/sheet/xlsx`](packages/sheet/README.md#import-and-export-xlsx) | Import and export |
+| CSV worksheet | [`@mayotray/sheet/csv`](packages/sheet/README.md#import-and-export-csv) | Import and export |
+| CSV typed table | [`@mayotray/table/csv`](packages/table/README.md#csv-import-and-export-opt-in) | Import and export |
+| JSON Lines / NDJSON | [`@mayotray/table/jsonl`](packages/table/README.md#json-lines-import-and-export-opt-in) | Import and export |
+| Word document (`.docx`) | [`@mayotray/doc/docx`](packages/doc/README.md#exchange-word-documents) | Import and export |
+| PowerPoint deck (`.pptx`) | [`@mayotray/slides/pptx`](packages/slides/README.md#exchange-powerpoint-files) | Import and export |
+| iCalendar events (`.ics`) | [`@mayotray/calendar/ics`](packages/calendar/README.md#import-an-icalendar-feed) | Import and export |
+| iCalendar tasks (VTODO) | [`@mayotray/todos/vtodo`](packages/todos/README.md#task-interchange) | Import and export |
+| todo.txt | [`@mayotray/todos/todotxt`](packages/todos/README.md#task-interchange) | Import and export |
+| OFX / QFX / QBO bank statement | [`@mayotray/reconcile/ofx`](packages/reconcile/README.md#bank-statements) | Import and export |
+| ISO 20022 camt.053 bank statement | [`@mayotray/reconcile/camt053`](packages/reconcile/README.md#bank-statements) | Import and export |
+| Beancount journal | [`@mayotray/ledger/beancount`](packages/ledger/README.md#beancount) | Import and export |
+| IIF chart and journal | [`@mayotray/ledger/iif`](packages/ledger/README.md#iif) | Import and export |
+| UBL 2.1 order, receipt, invoice and credit note | [`@mayotray/commitments/ubl`](packages/commitments/README.md#ubl-21-and-peppol-billing) | Import and export |
+| Microsoft Project XML (MSPDI) | [`@mayotray/plan/mspdi`](packages/plan/README.md#exchange-a-project-as-mspdi-xml) | Import and export |
+| W3C SCXML state machine | [`@mayotray/workflow/scxml`](packages/workflow/README.md#exchange-a-blueprint-with-scxml) | Import and export |
+| n8n workflow JSON | [`@mayotray/pipeline/n8n`](packages/pipeline/n8n/README.md) | Import and export |
+| TOML | [`@mayotray/config/toml`](packages/config/README.md#import-and-export-layer-files) | Import and export |
+| dotenv | [`@mayotray/config/dotenv`](packages/config/README.md#import-and-export-layer-files) | Import and export |
+| Graphviz DOT | [`@mayotray/graph/dot`](packages/graph/README.md#graph-interchange-dot-and-jgf) | Import and export |
+| JSON Graph Format (JGF) | [`@mayotray/graph/jgf`](packages/graph/README.md#graph-interchange-dot-and-jgf) | Import and export |
+| Mermaid; SVG and scene JSON | [`@mayotray/diagram/codecs`](packages/diagram/CODECS.md) | Mermaid import and export; SVG and JSON export |
+| OpenTimelineIO | [`@mayotray/video/otio`](packages/video/README.md#exchange-cuts-with-an-editor) | Import and export |
+| Final Cut Pro XML (FCPXML) | [`@mayotray/video/fcpxml`](packages/video/README.md#exchange-cuts-with-an-editor) | Import and export |
+| CMX 3600 EDL | [`@mayotray/video/edl`](packages/video/README.md#exchange-cuts-with-an-editor) | Import and export |
+| FFmpeg filter graph; SRT and WebVTT captions | [`@mayotray/video/ffmpeg`](packages/video/README.md#render-plan-and-optional-renderer) | Export |
+
+The office and CSV codecs run on their own Blood engines: [`mayotray.sheet.xlsx`](blood/mayotray_sheet_xlsx), [`mayotray.doc.docx`](blood/mayotray_doc_docx), [`mayotray.slides.pptx`](blood/mayotray_slides_pptx) and [`mayotray.csv`](blood/mayotray_csv).
+
+History and replay use canonical native snapshots, not external file bytes. Codecs refuse unsupported input by default. Where a codec accepts `partial: true` (`--partial` in the CLI where supported), it permits only documented omissions and returns a structured `losses[]` report of what was lost and where. Malformed input and exceeded limits still fail.
 
 ## Four Standard Interfaces
 
@@ -116,7 +200,7 @@ History and replay use canonical native snapshots, not external file bytes. Code
    - Brain/Link (5): `log`, `diff`, `replay`, `verify`, `lineage`.
 
    `diff` compares canonical row keys. `replay` re-executes by default; explicit `--restore` verifies and reconstructs state without re-executing operations.
-4. **Declarative tool catalogs:** Domain SDKs, Host, and Link export plain JSON Schema at `./tools.json`. Boundary codecs publish separate [`/xlsx/tools.json`](packages/sheet/xlsx/tools.json), [`/pptx/tools.json`](packages/slides/pptx/tools.json), [`/docx/tools.json`](packages/doc/docx/tools.json), [`/n8n/tools.json`](packages/pipeline/n8n/tools.json), [`/ics/tools.json`](packages/calendar/ics/tools.json), and CSV catalogs for [Table](packages/table/csv/tools.json) and [Sheet](packages/sheet/csv/tools.json). Descriptors can be read without loading the SDK or Wasm; the embedding host owns authorization, history resolution, artifact storage, and execution.
+4. **Declarative tool catalogs:** Domain SDKs, Host, and Link export plain JSON Schema at `./tools.json`. File codecs publish their own catalog beside the module, such as `@mayotray/reconcile/ofx/tools.json`; the diagram and FFmpeg renderers do not have one. Descriptors can be read without loading the SDK or Wasm; the embedding host owns authorization, history resolution, artifact storage, and execution.
 
 ## Runnable Examples
 
@@ -127,10 +211,6 @@ History and replay use canonical native snapshots, not external file bytes. Code
 - [Offline REST live swap](examples/emulate-live-swap): swap an emulator for a host-injected fetch cassette, then route invoice events into ledger, pipeline and workflow.
 
 ## Quick Verification
-
-Install a [published package](#package-catalog) with `pnpm add @mayotray/brain@0.2.0`
-or `npm install @mayotray/brain@0.2.0`. Install the matching CLI with
-`npm install -g @mayotray/cli@0.2.0`.
 
 To build from source, install Node.js 24, the pnpm version pinned in
 [`package.json`](package.json), Blood 0.0.26,

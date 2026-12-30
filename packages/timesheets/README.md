@@ -5,6 +5,16 @@ immutable policy and one host-selected currency per journal. All calculations
 run in `mayotray.timesheets`, a pure Blood 0.0.26 engine with zero Wasm imports.
 The root accepts bytes or a compiled module; only `/node` reads the file.
 
+## Install
+
+```sh
+pnpm add @mayotray/timesheets
+# or
+npm install @mayotray/timesheets
+```
+
+## Worked example
+
 ```ts
 import { createTimesheets } from "@mayotray/timesheets";
 import { loadTimesheetsWasm } from "@mayotray/timesheets/node";
