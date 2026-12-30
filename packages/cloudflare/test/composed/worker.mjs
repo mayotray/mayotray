@@ -66,7 +66,7 @@ export class Supervisor extends DurableObject {
     });
   }
 
-  async #action(op, { which = source, command, options, delivery, receipt, after, limit, query, id }) {
+  async #action(op, { which = source, command, options, delivery, receipt, after, limit, query, id, link, observation, members }) {
     const board = this.#board(which);
     const src = this.#board(source);
     const dst = this.#board(target);
@@ -87,6 +87,9 @@ export class Supervisor extends DurableObject {
           acknowledge: receipt => src.acknowledge(source, receipt),
         }, delivery => dst.receive(delivery), limit);
       case "ack": return src.acknowledge(source, receipt);
+      case "register": await src.register(link); return true;
+      case "observe": return src.observe(source, observation);
+      case "cut": return src.cut(source, members);
       case "pending": return src.pending(source);
       case "cursor": return src.cursor(source);
       case "lag": return src.lag(source);

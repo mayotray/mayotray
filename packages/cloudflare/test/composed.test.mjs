@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { canonical } from "@mayotray/host";
 import { rolldown } from "rolldown";
 import { expect, it } from "vitest";
-import { context, key, address, set, target } from "./composed/model.mjs";
+import { context, key, address, set, source, spec, target } from "./composed/model.mjs";
 import { workerd } from "./workerd-executable.ts";
 
 const dirOfFixtures = fileURLToPath(new URL("./composed/", import.meta.url));
@@ -159,11 +159,14 @@ it("composes the frozen outbox, FTS5 and hibernating patches in one disk-backed 
     expectReopened(await call("crash-target", { delivery: frozen }), true);
     const targetReceipt = await call("receipt", { which: target, id: frozen.requestId });
     expect(targetReceipt.tx).toBe("2");
+    const { head: deliveredRevision } = await call("state", { which: target });
     expect(await call("pending")).toEqual([frozen]);
     expect(await call("cursor")).toEqual([]);
     await call("target-edit", { command: command("target-advanced", "2", set(4, "'Advance")) });
     const targetActivity = await call("activity", { which: target });
-    expect(await call("deliver", { delivery: frozen })).toEqual({ kind: "applied", receipt: targetReceipt });
+    expect(await call("deliver", { delivery: frozen })).toEqual({
+      kind: "applied", receipt: { ...targetReceipt, targetRev: deliveredRevision },
+    });
     for (const rewritten of [
       { ...frozen, command: canonical(command(frozen.requestId, "1", set(1, "'changed"))) },
       { ...frozen, targetBase: (await call("state", { which: target })).head,
@@ -285,6 +288,73 @@ it("composes the frozen outbox, FTS5 and hibernating patches in one disk-backed 
     expect(await server.call("pending")).toEqual([stale, old]);
   } finally {
     sockets.forEach(socket => socket.close());
+    await server?.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, timeout);
+
+it("settles a Cut after workerd restart with persisted observations and the exact delivered target revision", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mayotray-cut-"));
+  let server;
+  try {
+    await stage(dir);
+    server = await start(dir);
+    const { call } = server;
+    const { head: genesis, rows } = await call("init");
+    expect(rows.some(row => row.relation === "cell")).toBe(false);
+    const unrelated = {
+      ...spec, id: "notes-to-rollup",
+      source: { doc: source, element: { sheetCell: address(3) } },
+      target: { doc: target, element: { sheetCell: address(3) } },
+    };
+    expect(await call("register", { link: unrelated })).toBe(true);
+    const observation = { linkId: unrelated.id, sourceRev: genesis, changes: [] };
+    const observed = await call("observe", { observation });
+    expect(observed).toMatchObject([{ linkId: unrelated.id, observedThrough: genesis, lastApplied: null }]);
+    expect(await call("observe", { observation })).toEqual(observed);
+
+    await call("edit", { command: command("title", "0", set(1, "'Title")), options: { observe: [unrelated.id] } });
+    const { head: sourceOne } = await call("state");
+    const staged = await call("pending");
+    expect(staged.map(delivery => delivery.linkId)).toEqual([spec.id]);
+    const [delivery] = staged;
+    const received = await call("deliver", { delivery });
+    const { head: deliveredRevision } = await call("state", { which: target });
+    expect(received).toMatchObject({ kind: "applied", receipt: { targetRev: deliveredRevision } });
+    await call("target-edit", { command: command("advance-target", deliveredRevision.tx, set(4, "'Later")) });
+    expect((await call("state", { which: target })).head.tx).toBe("2");
+    expect(await call("drain")).toEqual({ acknowledged: 1, blocked: null });
+
+    const beforeRollback = await call("cursor");
+    const second = command("non-overlapping", sourceOne.tx, set(2, "'Independent"));
+    const options = { observe: [spec.id, unrelated.id] };
+    expect(await call("edit", { command: second, options: { ...options, constraint: true } }))
+      .toMatchObject({ code: "CommitUnknown" });
+    expect(await call("cursor")).toEqual(beforeRollback);
+    expect((await call("state")).head).toEqual(sourceOne);
+    await call("edit", { command: second, options });
+    const { head: sourceTwo } = await call("state");
+    expect(sourceTwo.tx).toBe("2");
+    const boot = await call("boot");
+
+    await server.stop();
+    server = undefined;
+    server = await start(dir);
+    expect(await server.call("boot")).not.toBe(boot);
+    expect(await server.call("pending")).toEqual([]);
+    expect(await server.call("cursor")).toMatchObject([
+      { linkId: unrelated.id, observedThrough: sourceTwo, lastApplied: null },
+      { linkId: spec.id, observedThrough: sourceTwo, lastApplied: { sourceRev: sourceOne, targetRev: deliveredRevision } },
+    ]);
+    expect(await server.call("deliver", { delivery })).toEqual(received);
+    expect(await server.call("ack", { receipt: received.receipt })).toBe("duplicate");
+    const pin = (doc, { tx, digest }) => ({ doc, tx, digest });
+    const check = revision => server.call("cut", { members: [pin(source, sourceTwo), pin(target, revision)] });
+    expect(await check(wrongDigest(deliveredRevision))).toEqual({
+      blockers: [{ linkId: spec.id, reason: "digestMismatch" }], consistent: false, settled: false,
+    });
+    expect(await check(deliveredRevision)).toEqual({ blockers: [], consistent: true, settled: true });
+  } finally {
     await server?.stop();
     await rm(dir, { recursive: true, force: true });
   }

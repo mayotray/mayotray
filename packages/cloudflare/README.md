@@ -53,9 +53,17 @@ const storage = new SqliteStorage(ctx.storage, {
 });
 ```
 
-`createWasmLinkPort` delegates to `@mayotray/link`. Use `ackObserved` for
-non-overlapping source changes and `checkCut` to check settlement against
-specified members; `LinkRegistry` exposes the typed `observedThrough` cursor.
+`createWasmLinkPort` delegates to `@mayotray/link`. Use `outbox.ackObserved(doc,
+{ linkId, sourceRev, changes })` to persist a non-overlapping observation for a
+specific link. This is opt-in and can join the source `project` transaction.
+Pass all selector changes for the next verified revision, including recomputed
+dependents. An explicit `[]` means there were no selector changes; do not use it
+for a missing, truncated, or unverified diff. Link refuses gaps and overlapping
+changes, and the outbox refuses an observation for a delivery still staged at
+that revision. Repeating the same observation is safe. Use
+`link.checkCut({ state: outbox.registry(doc), members })` to check settlement
+against verified member pins; observations advance `observedThrough` without
+rewriting `lastApplied`.
 
 Here `projection` maps a sparse row's stable `(relation, key)` to a unique **canonical** Link element (or `null` for rows outside the index), and maps its body to text (or `null` to remove it). `linkChanges` and `freezeCommand` are application functions. Capture `targetBases` from the target Facets before entering the source transaction, and scope them to that mutation. `entry.patch` holds complete row changes even when the receipt's diff is truncated.
 
@@ -63,9 +71,9 @@ Here `projection` maps a sparse row's stable `(relation, key)` to a unique **can
 
 Register outbound links with `outbox.addLink`; give links converging on a target distinct IDs. `stage` freezes and validates every planned delivery before it writes any of them, in one transaction: if one fails, none are stored. Inside a `SqliteStorage` `project` callback it joins the source commit; let its errors propagate so that commit rolls back too. Its `freeze` callback supplies the full target `Revision` and canonical apply-command JSON, including the planned `requestId`, `baseTx` and, when context matters, an explicit `ctx`. The first envelope wins: replanning that request returns the stored command and base without calling `freeze` again. For a known gap, stage with `gap: true` using the current source head and sparse rows in the same transaction (`storage.readHead` / `storage.readRows`).
 
-Expose `pending` and `acknowledge` through source Facet RPCs. `drainOutbox` reads a bounded page in source revision and plan order, sends one envelope at a time, and acknowledges only a successful target Brain receipt. On the target, call `receiveFrozenDelivery` with the target storage and an apply callback that uses the supplied guarded adapter and original command. The target checks the full base for first execution; on replay it goes through Brain's receipt-first path for fingerprint validation, even if the target head has advanced. Keep the delivery actor stable across retries.
+Expose `pending` and `acknowledge` through source Facet RPCs. `drainOutbox` reads a bounded page in source revision and plan order, sends one envelope at a time, and acknowledges only a successful target Brain receipt. On the target, call `receiveFrozenDelivery` with the target storage and an apply callback that uses the supplied guarded adapter and original command. The target checks the full base for first execution; on replay it goes through Brain's receipt-first path for fingerprint validation, even if the target head has advanced. The returned receipt includes `targetRev` from the committed result, never from the current head. Keep the delivery actor stable across retries.
 
-SQL delivery metadata and Link cursors are separate from the domain snapshot, so a domain revert never rewinds them. `staleTargets` reports Link lag against a full source revision. A first-send conflict stops the drain and leaves the original pending bytes untouched. Retry transport failures with the same envelope; choose any stale-delivery supersession or retention policy explicitly at the application layer. `pending` and `stage` throw `HostError("CorruptOutbox")` if a stored envelope or command chunk is missing, truncated or altered. Acknowledged rows keep their frozen request and receipt identity, not a second copy of the target result.
+SQL delivery metadata and Link cursors are separate from the domain snapshot, so a domain revert never rewinds them. `staleTargets` reports Link lag against a full source revision. A first-send conflict stops the drain and leaves the original pending bytes untouched. Retry transport failures with the same envelope; choose any stale-delivery supersession or retention policy explicitly at the application layer. `pending` and `stage` throw `HostError("CorruptOutbox")` if a stored envelope or command chunk is missing, truncated or altered. `acknowledge` accepts an ordinary Brain receipt too: it extracts the committed revision from `result` and stores it with the receipt identity and Link cursor in one transaction, without storing a second copy of the result. Acknowledgments made by older versions still deduplicate, but do not retroactively gain a target digest; verify those target pins independently.
 
 ### Search and rebuild (`/search`)
 
