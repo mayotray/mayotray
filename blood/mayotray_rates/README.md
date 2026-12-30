@@ -1,6 +1,6 @@
 # mayotray.rates
 
-Pure Blood 0.0.26 rate catalogs, quote calculation and host-supplied tax
+Pure Blood 0.0.28 rate catalogs, quote calculation and host-supplied tax
 stacks. `init`, `apply`, `fork` and `validate` manage append-only snapshots.
 `evaluate_quote` and `evaluate_tax` take an explicit `Evaluation` and return
 an exact `Quote` without changing that snapshot. Construct i64 inputs with

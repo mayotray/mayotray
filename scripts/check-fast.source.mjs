@@ -797,7 +797,7 @@ export function checkBlood(ws) {
         duplicate ? "Package declares more than one name" : `${JSON.stringify(name ?? "")} does not match ${dir}`,
         `Declare one exact mayotray.* package name corresponding to blood/${dir}.`);
       const license = /\blicense\s*:/.exec(code);
-      if (license) report(license.index, "blood-license-field", "Blood 0.0.26 does not support license fields",
+      if (license) report(license.index, "blood-license-field", "Blood 0.0.28 does not support license fields",
         "Remove license: and keep the SPDX header.");
       const [capField, extraCaps] = fields.get("caps") ?? [];
       const caps = capField && /^\s*\[([^\]]*)\]/.exec(code.slice(capField.end));

@@ -47,7 +47,7 @@ The credit removes the dispute and reduces the gross claim to 1,200. `claim.unhe
 
 For browser and Worker roots, pass preloaded bytes or a compiled module instead of importing `/node`. The bytes are exported at `@mayotray/commitments/wasm/commitments.wasm`.
 
-From your Blood 0.0.26 project, run:
+From your Blood 0.0.28 project, run:
 
 ```sh
 blood pkg add --path blood/mayotray_commitments --name mayotray.commitments github:mayotray/mayotray@v0.3.0

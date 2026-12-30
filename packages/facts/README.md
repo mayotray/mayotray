@@ -91,7 +91,7 @@ For strict history, pass `compileBuild(loadFactsWasm())` from `@mayotray/host` a
 
 ## Install the Blood library
 
-From your Blood 0.0.26 project, run:
+From your Blood 0.0.28 project, run:
 
 ```sh
 blood pkg add --path blood/mayotray_facts --name mayotray.facts github:mayotray/mayotray@v0.3.0
@@ -108,7 +108,7 @@ A witness explains a conclusion under the supplied rules and assertions; it is n
 | --- | --- | --- |
 | Rule and witness fixtures | Recursive joins, stratified negation, a shorter competing witness, distinct projections in typed order, exact int64 bounds, and atomic refusals. | The business meaning of your rules, completeness of assertions, or all possible programs. `explain` returns one witness of minimum positive derivation depth, not all justifications; `notDerived` means absence in that snapshot, not falsity in the world. |
 | Durable SDK tests | The real Brain port and `MemoryStorage` preserve receipt bytes, reopen and read history, and support fork and revert. | Durability or authorization of your own adapter or application. |
-| Packaged Wasm inspection | Blood `0.0.26`, `wasm32-unknown-unknown`, `cdylib`, `--release --opt z`, zero imports, and only the expected exports. The guest needs no imported filesystem, network, clock, or randomness functions. | A security review of the host, storage adapter, or caller-supplied module. Pin and review the actual artifact you deploy. |
+| Packaged Wasm inspection | Blood `0.0.28`, `wasm32-unknown-unknown`, `cdylib`, `--release --opt z`, zero imports, and only the expected exports. The guest needs no imported filesystem, network, clock, or randomness functions. | A security review of the host, storage adapter, or caller-supplied module. Pin and review the actual artifact you deploy. |
 | Engine bounds | Snapshots are capped at 2 MiB, batches at 4,096 edits, and queries at 10,000 returned rows. Evaluation and explanation also have work, output, and depth limits. | A small `limit` doesn't bypass evaluation budgets. `LimitExceeded` is a refusal, not an empty result. |
 
 In the monorepo, build the workspace and run `pnpm --filter @mayotray/facts test`. The durable suite loads the standalone Brain Wasm as its Brain fixture; for a focused run, `FACTS_TEST_BRAIN_WASM` can point to an equivalent locally built artifact. Sheet is only a test dependency.

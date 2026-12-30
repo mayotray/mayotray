@@ -134,15 +134,13 @@ function guestRun(module, entry) {
     expect(output).toBeGreaterThan(0);
     const memory = new Uint8Array(guest.memory.buffer);
     memory.set(bytes, input);
-    try {
-      const size = guest[entry](input, bytes.length, output, capacity) >>> 0;
-      expect(size).toBeGreaterThan(0);
-      expect(size).toBeLessThanOrEqual(capacity);
-      return decoder.decode(new Uint8Array(guest.memory.buffer, output, size));
-    } finally {
-      guest.blood_free(output, capacity);
-      guest.blood_free(input, bytes.length);
-    }
+    const size = guest[entry](input, bytes.length, output, capacity) >>> 0;
+    expect(size).toBeGreaterThan(0);
+    expect(size).toBeLessThanOrEqual(capacity);
+    const reply = decoder.decode(new Uint8Array(guest.memory.buffer, output, size));
+    guest.blood_free(output, capacity);
+    guest.blood_free(input, bytes.length);
+    return reply;
   };
 }
 

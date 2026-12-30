@@ -314,7 +314,7 @@ and `snapshotRef`) and pages the loss report with `limit` and `skip`.
 
 ## Install the Blood library
 
-From your Blood 0.0.26 project, run:
+From your Blood 0.0.28 project, run:
 
 ```sh
 blood pkg add --path blood/mayotray_doc --name mayotray.doc github:mayotray/mayotray@v0.3.0

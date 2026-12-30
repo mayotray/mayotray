@@ -318,7 +318,7 @@ For strict history, pass `compileBuild(calendarBytes)` from `@mayotray/host` as 
 
 ## Install the Blood library
 
-From your Blood 0.0.26 project, run:
+From your Blood 0.0.28 project, run:
 
 ```sh
 blood pkg add --path blood/mayotray_calendar --name mayotray.calendar github:mayotray/mayotray@v0.3.0
@@ -333,7 +333,7 @@ The engine checks schedules, conflicts and projections against supplied time, zo
 
 | Checked | Not claimed |
 | --- | --- |
-| The Blood `0.0.26` release build has zero Wasm imports and the expected `mayotray_run` ABI. The SDK runs that artifact; it does not implement recurrence in JavaScript. | A signature, attestation, or sandbox audit of arbitrary caller-provided Wasm. Audit and pin the exact bytes you deploy. The host, adapter, and your loader have their own access. |
+| The Blood `0.0.28` release build has zero Wasm imports and the expected `mayotray_run` ABI. The SDK runs that artifact; it does not implement recurrence in JavaScript. | A signature, attestation, or sandbox audit of arbitrary caller-provided Wasm. Audit and pin the exact bytes you deploy. The host, adapter, and your loader have their own access. |
 | SDK tests execute month-end recurrence, moved and excluded occurrences, date math, half-open conflicts, and Chicago/London offsets and fold/gap examples with fixed TZif bytes. | Full iCalendar interoperability, all possible RRULEs, a live tzdb, or automatic DST/holiday updates. `UTC` and explicit `±HH:MM` are built in; other rules require a registered zone. `ctx.tzVersion` is a caller label, not a check of the provenance or freshness of TZif bytes. |
 | The guest bounds work and rejects malformed data and stale revisions. It returns `CalendarError` refusals, including the failing edit index when the engine can identify one. | A recommendation about whether an event should recur, whether to pick the first or second fold, whether someone is available in real life, or whether a booking should be made. The engine neither reserves resources nor sends invitations. |
 | With a real Brain guest the test checks exact retry receipts, a fresh host reopening the same store, historical reads, fork, and forward undo. | Persistence from `MemoryStorage`, a certification of arbitrary adapters, or authorization beyond the policy supplied by the caller. |
@@ -344,4 +344,4 @@ The engine checks schedules, conflicts and projections against supplied time, zo
 
 The supported RRULE subset is `DAILY`, `WEEKLY`, `MONTHLY`, or `YEARLY` with `INTERVAL`, `COUNT` or UTC `UNTIL`, `BYDAY`, `BYMONTHDAY`, `BYMONTH`, `BYSETPOS`, and `WKST` subject to the engine's combination rules. Queries are bounded (at most 3,660 days and 10,000 occurrences); reduce the search window on `LimitExceeded`. Register TZif v2/v3 bytes for named time zones and keep them with the data/revision you expect to replay.
 
-Within the monorepo, `pnpm --filter @mayotray/calendar... build` builds the package and its workspace dependencies. Then `pnpm --filter @mayotray/calendar test` runs the SDK checks. The separate parity command needs Blood 0.0.26, Node 24, Bun 1.4 and `uv` for the Python oracle; none are guest dependencies. The DST test fixtures use public-domain IANA tzdata 2026f compiled with `zic -b slim -r @1706745600/@1735689600` or `-r @1798761600/@1830297600`; they cover the worked dates, not the full history of either zone.
+Within the monorepo, `pnpm --filter @mayotray/calendar... build` builds the package and its workspace dependencies. Then `pnpm --filter @mayotray/calendar test` runs the SDK checks. The separate parity command needs Blood 0.0.28, Node 24, Bun 1.4 and `uv` for the Python oracle; none are guest dependencies. The DST test fixtures use public-domain IANA tzdata 2026f compiled with `zic -b slim -r @1706745600/@1735689600` or `-r @1798761600/@1830297600`; they cover the worked dates, not the full history of either zone.

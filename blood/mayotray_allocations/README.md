@@ -1,6 +1,6 @@
 # mayotray.allocations
 
-Pure Blood 0.0.26 multi-period allocation engine. Supply explicit, ordered
+Pure Blood 0.0.28 multi-period allocation engine. Supply explicit, ordered
 half-open millisecond periods, currency and a plan. `init`, `apply`, `validate`,
 `fork`, `get_schedule` and `to_ledger_postings` operate without ambient clocks,
 accounts or storage. Use `exact(i64)` for amounts, timestamps and weights.

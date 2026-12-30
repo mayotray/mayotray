@@ -141,7 +141,7 @@ Reuse the same request ID and input for a retry. `snapshot`, `query` and `explai
 
 ## Install the Blood library
 
-From your Blood 0.0.26 project, run:
+From your Blood 0.0.28 project, run:
 
 ```sh
 blood pkg add --path blood/mayotray_sql --name mayotray.sql github:mayotray/mayotray@v0.3.0

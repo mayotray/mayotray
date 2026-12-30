@@ -4,7 +4,7 @@ This example runs the real `@earendil-works/pi-durable@1.12.0` Harness. It shows
 
 ## Run it
 
-From the repository root, using Node 24 and the repo's Blood 0.0.26 toolchain:
+From the repository root, using Node 24 and the repo's Blood 0.0.28 toolchain:
 
 ```sh
 pnpm install --frozen-lockfile

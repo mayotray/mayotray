@@ -60,7 +60,7 @@ The browser/Worker root takes Wasm bytes or a compiled `WebAssembly.Module`. Bun
 
 Use safe integer JSON numbers; no fractional units. Limits per snapshot: 2,048 jobs, 256 resources, 1,000 units per resource/job, 32 skills per list, 16,384 edges, 16,384 windows, 32,768 output segments, 2 MiB encoded state, 4,096 edits per batch. Time fields are bounded by ±4,000,000,000,000,000 ms. Labels are at most 512 UTF-8 bytes and skills 96. Domain bounds return `ScheduleError("LimitExceeded", { reason, observed, limit })`; the shared ABI refuses frames over 8 MiB before dispatch. An unrepresentable total lateness or exhausted transaction returns `Overflow`.
 
-From your Blood 0.0.26 project, run:
+From your Blood 0.0.28 project, run:
 
 ```sh
 blood pkg add --path blood/mayotray_schedule --name mayotray.schedule github:mayotray/mayotray@v0.3.0
