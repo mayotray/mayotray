@@ -1,8 +1,8 @@
 import { canonical, EngineError, HostError, loadEngine, type Ctx, type Tx } from "@mayotray/host";
-import { check, diff, fields, kitId, result, snapshot, tx } from "./protocol.js";
+import { check, diff, fields, i64, kitId, result, snapshot, tx } from "./protocol.js";
 import { fromRows, toRows } from "./rows.js";
 import type {
-  Edit, Mutation, MutationInput, Quote, RateTable, StateInput, Tax, WasmSource,
+  Edit, Mutation, MutationInput, Quote, RateTable, Snapshot, StateInput, Tax, WasmSource,
 } from "./types.js";
 
 export const ratesWasmUrl = (() => {
@@ -16,7 +16,10 @@ const errors = [
   "NoRate", "AmbiguousRate", "MissingDependency", "TaxCycle", "Overflow", "AppendOnly",
 ] as const;
 export type RatesErrorCode = typeof errors[number];
-export type RatesErrorDetails = { headTx?: Tx; reason?: string; limit?: number; observed?: number };
+export type RatesErrorDetails = {
+  headTx?: Tx; reason?: string; limit?: number; observed?: number;
+  tableId?: string; lineId?: string; ruleId?: string; dependencyId?: string; asOfMs?: string;
+};
 export class RatesError extends HostError {
   constructor(override readonly code: RatesErrorCode, override readonly details: RatesErrorDetails = {}, options?: ErrorOptions) {
     super(code, details, options);
@@ -24,28 +27,74 @@ export class RatesError extends HostError {
   }
 }
 
+function freezeSnapshot(value: object) {
+  for (const child of Object.values(value)) {
+    if (child !== null && typeof child === "object") freezeSnapshot(child);
+  }
+  Object.freeze(value);
+}
+
+const frameLimit = 8 * 1024 * 1024;
+type Projection = { state: Snapshot; tiers: number; taxes: number };
+
+function traceCapacity(table: Projection, count: number, pricing: boolean) {
+  const perLine = 1024 + (pricing ? 160 * table.tiers : 0) + 2304 * table.taxes;
+  return Math.min(frameLimit, Math.max(65536, 4096 + 640 * table.taxes + count * perLine));
+}
+
 export function createRates({ wasm }: { wasm: WasmSource }) {
   const engine = loadEngine(wasm, { kit: kitId });
   check(capabilities.every(op => engine.info.capabilities.includes(op)));
+  const projections = new WeakMap<Snapshot, Map<string, Projection>>();
+
+  function remember(state: Snapshot) {
+    freezeSnapshot(state);
+    const tables = new Map<string, Projection>();
+    for (const table of state.tables) {
+      const tiers = table.rules.reduce((max, { price }) =>
+        "tiers" in price ? Math.max(max, price.tiers.length) : max, 1);
+      tables.set(table.id, { state: { ...state, tables: [table] }, tiers, taxes: table.taxRules.length });
+    }
+    projections.set(state, tables);
+    return state;
+  }
 
   function call(op: typeof capabilities[number] | "transition", input: object): unknown {
     if (!input || typeof input !== "object" || Array.isArray(input) ||
         Object.hasOwn(input, "v") || Object.hasOwn(input, "op")) throw new RatesError("InvalidRequest");
     let reply;
     try {
-      reply = engine.run(Object.defineProperties({ v: 1, op }, Object.getOwnPropertyDescriptors(input)));
+      const descriptors: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(input);
+      let options;
+      if (op === "evaluateQuote" || op === "evaluateTax") {
+        const table = projections.get(descriptors.state?.value)?.get(descriptors.tableId?.value);
+        const lines = descriptors.lines?.value;
+        if (table && descriptors.state) descriptors.state.value = table.state;
+        options = { initialOutputCapacity: table && Array.isArray(lines)
+          ? traceCapacity(table, lines.length, op === "evaluateQuote") : frameLimit };
+      }
+      reply = engine.run(Object.defineProperties({ v: 1, op }, descriptors), options);
+      if (!reply.ok && reply.code === "LimitExceeded" && fields(reply.details, [])) {
+        const observed = new TextEncoder().encode(canonical(Object.defineProperties({ v: 1, op }, descriptors))).length;
+        if (observed > frameLimit) throw new RatesError("LimitExceeded", { reason: "frameBytes", observed, limit: frameLimit });
+      }
     } catch (cause) {
-      if (cause instanceof EngineError) throw cause;
+      if (cause instanceof EngineError || cause instanceof RatesError) throw cause;
       throw new RatesError("InvalidRequest", {}, { cause });
     }
     if (!reply.ok) {
       const { code, details } = reply;
       check(errors.some(name => name === code));
+      const locators = ["tableId", "lineId", "ruleId", "dependencyId", "asOfMs"];
       if (code === "Conflict") check(fields(details, ["headTx"]) && tx(details.headTx));
-      else if (code === "LimitExceeded" && Object.keys(details).length) {
-        check(fields(details, ["reason", "observed", "limit"]) && typeof details.reason === "string" &&
-          typeof details.limit === "number" && typeof details.observed === "number" && details.observed > details.limit);
-      } else check(fields(details, []));
+      else {
+        if (code === "LimitExceeded" && Object.keys(details).length) {
+          check(fields(details, ["reason", "observed", "limit"], locators) && typeof details.reason === "string" &&
+            typeof details.limit === "number" && typeof details.observed === "number" && details.observed > details.limit);
+        } else check(fields(details, [], locators));
+        check(locators.every(k => details[k] === undefined || typeof details[k] === "string") &&
+          (details.asOfMs === undefined || i64(details.asOfMs)));
+      }
       throw new RatesError(code as RatesErrorCode, details);
     }
     return reply.value;
@@ -56,7 +105,7 @@ export function createRates({ wasm }: { wasm: WasmSource }) {
     check(fields(result, ["state"]) && snapshot(result.state) && result.state.tx === "0");
     if ("state" in input) check(canonical(result.state) === canonical({ ...input.state, tx: "0" }));
     else check(result.state.tables.length === 0);
-    return { state: result.state };
+    return { state: remember(result.state) };
   }
 
   function apply(input: MutationInput & { edits: readonly Edit[] }): Mutation {
@@ -64,7 +113,7 @@ export function createRates({ wasm }: { wasm: WasmSource }) {
     check(fields(result, ["state", "diff"]) && snapshot(result.state) && diff(result.diff) &&
       input.baseTx === input.state.tx && result.diff.baseTx === input.baseTx &&
       result.diff.tx === result.state.tx && BigInt(result.state.tx) === BigInt(input.baseTx) + 1n);
-    return { state: result.state, diff: result.diff };
+    return { state: remember(result.state), diff: result.diff };
   }
 
   function evaluate(op: "evaluateQuote" | "evaluateTax", input: StateInput & (Quote | Tax)) {

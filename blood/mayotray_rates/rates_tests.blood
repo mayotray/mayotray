@@ -6,7 +6,7 @@ priv fn sample(price: Price) -> RateRule {
 
 priv fn levy(id: str, rate: i64) -> TaxRule {
     TaxRule { id: id.clone(), jurisdiction: id.clone(), dimensions: [], effective_from_ms: exact(0),
-        rate_micro_bps: exact(rate) }
+        rate_ppm: exact(rate) }
 }
 
 priv fn card(move rules: Vec<RateRule>, move tax_rules: Vec<TaxRule> = []) -> Edit {
@@ -92,13 +92,68 @@ test "an effective dependency cycle cannot be committed" {
 test "a bound reports the complete observed lines count" {
     let state = apply(init(), 0, [card([], [levy("vat", 200000)])])?.state
     let input = request(1, 1)
-    input.lines = Vec.filled<Line>(1025, Line { id: "x", dimensions: [] })
+    input.lines = Vec.filled<Line>(4097, Line { id: "x", dimensions: [] })
     let refused = try {
         let _ = evaluate_tax(state, input)?
         false
     } catch {
-        Bound { reason: "lines", observed: 1025, limit: 1024 } => true
+        Bound { reason: "lines", observed: 4097, limit: 4096 } => true
         _ => ?
     }
     assert refused
+}
+
+test "inclusive VAT conserves the shelf price and reverses credits" {
+    let rule = sample(Price { mode: .FlatUnit, unit_rate_minor: .Some(exact(999)) })
+    let state = apply(init(), 0, [card([rule], [levy("vat", 200000)])])?.state
+    let input = request(1, 1)
+    input.tax_inclusive = true
+    for mode in [Rounding.HalfEven, .HalfUp, .Ceil, .Floor] {
+        input.rounding = mode
+        let tax: i64 = if mode is .HalfEven | .Floor { 166 } else { 167 }
+        let signs: Vec<i64> = [1, -1]
+        for sign in signs {
+            input.lines[0].qty = .Some(exact(sign))
+            let result = evaluate_quote(state, input)?
+            assert result.total_minor.value == sign * 999
+            assert result.subtotal_minor.value == sign * (999 - tax)
+            assert result.tax_minor.value == sign * tax
+            assert result.lines[0].trace.taxes[0].taxable_base_minor.value == result.subtotal_minor.value
+        }
+    }
+}
+
+test "scaled negative units and a floor tax only the signed band" {
+    let rule = levy("county", 15000)
+    rule.taxable_base_cap_scope = .Some(.Unit)
+    rule.taxable_base_cap_minor = .Some(exact(500000))
+    rule.taxable_base_floor_minor = .Some(exact(100000))
+    let state = apply(init(), 0, [card([], [rule])])?.state
+    let input = request(-30, 10)
+    input.lines[0].base_minor = .Some(exact(-2400000))
+    assert evaluate_tax(state, input)?.tax_minor.value == -18000
+    input.lines[0].qty = .Some(exact(std.i64.MIN))
+    let refused = try {
+        let _ = evaluate_tax(state, input)?
+        false
+    } catch {
+        Refusal.Overflow => true
+        _ => ?
+    }
+    assert refused
+}
+
+test "mixed aggregate rounds the signed sum and assigns cents symmetrically" {
+    let state = apply(init(), 0, [card([], [levy("vat", 50000)])])?.state
+    let input = request(1, 1)
+    input.tax_rounding = .DocumentAggregate
+    let signs: Vec<i64> = [1, -1]
+    for sign in signs {
+        input.lines = [Line { id: "a", dimensions: [], base_minor: .Some(exact(333 * sign)) },
+            Line { id: "b", dimensions: [], base_minor: .Some(exact(-21 * sign)) }]
+        let result = evaluate_tax(state, input)?
+        assert result.tax_minor.value == 16 * sign
+        assert result.lines[0].tax_minor.value == 17 * sign
+        assert result.lines[1].tax_minor.value == -sign
+    }
 }

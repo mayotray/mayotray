@@ -78,12 +78,13 @@ function totals(base: bigint, discount: bigint, tax: bigint) {
 const unit = 1_000_000n;
 const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 
-function taxes({ lines, ...request }: Tax, rules: TaxRule[]): Result {
+function taxes({ lines, taxInclusive, ...request }: Tax, rules: TaxRule[]): Result {
+  if (taxInclusive) throw new Error("Expected tax-exclusive bases");
   const receipts = lines.map((): TaxTrace[] => []);
   const summaries: Result["trace"]["taxes"][number][] = [];
   const jurisdictions = new Map<string, bigint>();
   for (const rule of rules) {
-    const { jurisdiction, rateMicroBps, taxableBaseCapMinor, compoundOn, exemptCategories } = rule;
+    const { jurisdiction, ratePpm, taxableBaseCapMinor, compoundOn, exemptCategories } = rule;
     const entries = lines.flatMap((line, i) => {
       if (Object.entries(rule.dimensions).some(([k, v]) => line.dimensions[k] !== v)) return [];
       const cert = line.exemptionCertRef ?? line.exemptionRef;
@@ -91,9 +92,9 @@ function taxes({ lines, ...request }: Tax, rules: TaxRule[]): Result {
       const prior = sum(receipts[i]!.filter(t => compoundOn?.includes(t.id)).map(t => BigInt(t.taxMinor)));
       const net = BigInt(line.baseMinor) - BigInt(line.discountMinor ?? 0) + prior;
       const base = cert || category ? 0n : min(net, BigInt(taxableBaseCapMinor ?? net));
-      const n = base * BigInt(rateMicroBps);
+      const n = base * BigInt(ratePpm);
       return [{ id: line.id, i, n, trace: {
-        ...version(rule), jurisdiction, rateMicroBps, compoundedMinor: String(prior),
+        ...version(rule), jurisdiction, ratePpm, compoundedMinor: String(prior),
         taxableBaseMinor: String(base), remainder: String(n % unit),
         ...(cert ? { exemptionCertRef: cert } : {}), ...(category ? { exemptCategory: category } : {}),
       } }];
@@ -134,7 +135,7 @@ function ordered(result: Result) {
 }
 
 const city: TaxRule = {
-  id: "city", effectiveFromMs: "0", dimensions: { state: "NY" }, jurisdiction: "NYC", rateMicroBps: "88750",
+  id: "city", effectiveFromMs: "0", dimensions: { state: "NY" }, jurisdiction: "NYC", ratePpm: "88750",
 };
 const modes: Rounding[] = ["half_even", "half_up", "floor", "ceil"];
 
@@ -169,11 +170,11 @@ it.each(modes)("matches 52 seeded bracket, cliff, retroactive and compound tax d
     const runnerUp = { ...cliff, id: "club", dimensions: { plan: "club" }, priority: -6 - draw(10) };
     const tied = { ...cliff, id: "promo", dimensions: { plan: "promo" } };
     const county: TaxRule = { ...city, id: "county", jurisdiction: "county", exemptCategories: ["food"],
-      rateMicroBps: String(1000 + draw(50000)), taxableBaseCapMinor: String(200 + draw(5000)) };
+      ratePpm: String(1000 + draw(50000)), taxableBaseCapMinor: String(200 + draw(5000)) };
     const surtax: TaxRule = { ...city, id: "surtax", jurisdiction: "county", compoundOn: ["city", "county"],
-      rateMicroBps: String(1000 + draw(90000)), taxableBaseCapMinor: String(500 + draw(8000)) };
-    const revised = { ...surtax, ...retro, rateMicroBps: String(1 + draw(80000)) };
-    const next = { ...surtax, effectiveFromMs: String(future), rateMicroBps: String(1 + draw(50000)) };
+      ratePpm: String(1000 + draw(90000)), taxableBaseCapMinor: String(500 + draw(8000)) };
+    const revised = { ...surtax, ...retro, ratePpm: String(1 + draw(80000)) };
+    const next = { ...surtax, effectiveFromMs: String(future), ratePpm: String(1 + draw(50000)) };
     const before = append([cliff, graduated, renewal, fallback, runnerUp, tied], [city, county, surtax, next]);
     const state = append([correction], [revised], before);
     const scale = [1, 2, 3, 10, 100, 1000][draw(6)]!;
@@ -213,7 +214,7 @@ it.each(modes)("matches 52 seeded bracket, cliff, retroactive and compound tax d
 });
 
 it("assigns a tied NYC cent by ASCII id before compounding, not by request order", () => {
-  const county = { ...city, id: "county", jurisdiction: "county", rateMicroBps: "100000", compoundOn: ["city"] };
+  const county = { ...city, id: "county", jurisdiction: "county", ratePpm: "100000", compoundOn: ["city"] };
   const state = append([], [county, city]);
   const lines = ["a", "Z"].map(id => ({ id, baseMinor: "5", dimensions: { state: "NY" } }));
   for (const order of [lines, lines.toReversed()]) {

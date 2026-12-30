@@ -53,9 +53,10 @@ priv enum Request {
     Apply { v: u32, state: Snapshot, base_tx: str, ctx: Context, edits: Vec<Edit> }
     Transition { v: u32, state: Snapshot, base_tx: str, ctx: Context, target: Snapshot }
     EvaluateQuote { v: u32, state: Snapshot, table_id: str, as_of_ms: Exact, currency: str,
-        rounding: Rounding, tax_rounding: TaxRounding, lines: Vec<Line> }
+        rounding: Rounding, tax_rounding: TaxRounding, lines: Vec<Line>, tax_inclusive: bool = false,
+        selection_precedence: Option<SelectionPrecedence> = .None }
     EvaluateTax { v: u32, state: Snapshot, table_id: str, as_of_ms: Exact, currency: str,
-        rounding: Rounding, tax_rounding: TaxRounding, lines: Vec<Line> }
+        rounding: Rounding, tax_rounding: TaxRounding, lines: Vec<Line>, tax_inclusive: bool = false }
 }
 
 @derive(std.Json)
@@ -70,10 +71,15 @@ priv struct Success<T> { ok: bool, v: u32, value: T }
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 priv struct Details {
+    @std.Json(omit_empty) as_of_ms: Option<Exact> = .None
+    @std.Json(omit_empty) dependency_id: Option<str> = .None
     @std.Json(omit_empty) head_tx: Option<str> = .None
     @std.Json(omit_empty) limit: Option<u64> = .None
+    @std.Json(omit_empty) line_id: Option<str> = .None
     @std.Json(omit_empty) observed: Option<u64> = .None
     @std.Json(omit_empty) reason: Option<str> = .None
+    @std.Json(omit_empty) rule_id: Option<str> = .None
+    @std.Json(omit_empty) table_id: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -92,7 +98,7 @@ priv fn reply<T: std.Json>(move value: T) -> str {
     frame
 }
 
-priv fn route(move request: Request) -> str fails { Refusal, Bound } {
+priv fn route(move request: Request, mut at: Details, frame_size: u64) -> str fails { Refusal, Bound } {
     match move request {
         .Info { .. } => reply(describe())
         .Init { ctx, .. } => {
@@ -100,23 +106,25 @@ priv fn route(move request: Request) -> str fails { Refusal, Bound } {
             reply(Genesis { state: init() })
         }
         .Validate { state, .. } => {
-            validate(state)?
+            validate_catalog(state, mut at)?
             reply(Valid { tx: state.tx })
         }
-        .Fork { state, .. } => reply(Genesis { state: fork(state)? })
+        .Fork { state, .. } => reply(Genesis { state: branch(state, mut at)? })
         .Apply { state, base_tx, ctx, edits, .. } => {
             check_context(ctx)?
-            let result = apply(state, unsigned(base_tx)?, edits) catch {
+            let result = commit(state, unsigned(base_tx)?, edits, mut at) catch {
                 Refusal.Conflict => return refusal(.Conflict, Details { head_tx: .Some(state.tx) })
                 _ => ?
             }
             reply(move result)
         }
         .Transition { .. } => fail .AppendOnly
-        .EvaluateQuote { state, table_id, as_of_ms, currency, rounding, tax_rounding, lines, .. } =>
-            reply(evaluate_quote(state, Evaluation { table_id, as_of_ms, currency, rounding, tax_rounding, lines })?)
-        .EvaluateTax { state, table_id, as_of_ms, currency, rounding, tax_rounding, lines, .. } =>
-            reply(evaluate_tax(state, Evaluation { table_id, as_of_ms, currency, rounding, tax_rounding, lines })?)
+        .EvaluateQuote { state, table_id, as_of_ms, currency, rounding, tax_rounding, lines, tax_inclusive, selection_precedence, .. } =>
+            reply(lookup(state, Evaluation { table_id, as_of_ms, currency, rounding, tax_rounding, lines,
+                tax_inclusive, selection_precedence }, true, mut at, frame_size)?)
+        .EvaluateTax { state, table_id, as_of_ms, currency, rounding, tax_rounding, lines, tax_inclusive, .. } =>
+            reply(lookup(state, Evaluation { table_id, as_of_ms, currency, rounding, tax_rounding, lines,
+                tax_inclusive }, false, mut at, frame_size)?)
     }
 }
 
@@ -128,8 +136,8 @@ priv fn array_limit(key: str, _depth: u64) -> u64 {
     }
 }
 
-priv fn frame_kind(_key: str, _depth: u64, kind: std.json.Kind) -> Option<mayotray.abi.FrameError> {
-    if kind is .Null | .Bool { return .Some(.InvalidRequest) }
+priv fn frame_kind(key: str, depth: u64, kind: std.json.Kind) -> Option<mayotray.abi.FrameError> {
+    if kind is .Null || kind is .Bool && (depth != 1 || key != "taxInclusive") { return .Some(.InvalidRequest) }
     .None
 }
 
@@ -152,10 +160,14 @@ pub fn dispatch(input: [u8]) -> str {
         std.json.Bad { .. } => return refusal(.InvalidRequest)
         code => return refusal(code)
     }
-    route(move request) catch {
-        Bound { reason, observed, limit } => refusal(.LimitExceeded, Details {
-            reason: .Some(reason.clone()), observed: .Some(observed), limit: .Some(limit)
-        })
-        code => refusal(code)
+    let at = Details {}
+    route(move request, mut at, input.len()) catch {
+        Bound { reason, observed, limit } => {
+            at.reason = .Some(reason.clone())
+            at.observed = .Some(observed)
+            at.limit = .Some(limit)
+            refusal(.LimitExceeded, move at)
+        }
+        code => refusal(code, move at)
     }
 }

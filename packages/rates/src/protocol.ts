@@ -1,5 +1,5 @@
 import { EngineError } from "@mayotray/host";
-import type { MutationDiff, Quote, RateRule, Result, Snapshot, Tax, TaxRule } from "./types.js";
+import type { MutationDiff, Quote, RateRule, Result, SelectionPrecedence, Snapshot, Tax, TaxRule } from "./types.js";
 
 export const engineId = "mayotray.rates/1";
 export const kitId = "mayotray.rates";
@@ -11,15 +11,19 @@ export function check(condition: unknown): asserts condition {
 type Obj = Record<string, unknown>;
 const object = (v: unknown): v is Obj => v !== null && typeof v === "object" && !Array.isArray(v);
 export function fields(v: unknown, required: string[], optional: string[] = []): v is Obj {
-  return object(v) && required.every(k => Object.hasOwn(v, k)) &&
-    Object.keys(v).every(k => required.includes(k) || optional.includes(k));
+  if (!object(v)) return false;
+  let count = required.length;
+  for (const key of required) if (!Object.hasOwn(v, key)) return false;
+  for (const key of optional) if (Object.hasOwn(v, key)) count++;
+  return Object.keys(v).length === count;
 }
 
 export const tx = (v: unknown): v is string => typeof v === "string" && /^(0|[1-9]\d{0,19})$/.test(v) && BigInt(v) < 1n << 64n;
 export const id = (v: unknown): v is string => typeof v === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(v);
 export const currency = (v: unknown): v is string => typeof v === "string" && /^[A-Z]{3}$/.test(v);
-const i64 = (v: unknown): v is string => typeof v === "string" && /^(0|-?[1-9]\d{0,18})$/.test(v) &&
-  BigInt.asIntN(64, BigInt(v)) === BigInt(v);
+export const i64 = (v: unknown): v is string => typeof v === "string" && /^(0|-?[1-9]\d{0,18})$/.test(v) &&
+  (v.length < 19 || (v[0] === "-" ? v.length === 19 || v <= "-9223372036854775808" : v <= "9223372036854775807"));
+export const precedence = (v: unknown): v is SelectionPrecedence => v === "specificity_first" || v === "priority_first";
 const amount = (v: unknown): v is string => i64(v) && !v.startsWith("-");
 const priority = (v: unknown) => typeof v === "number" && Number.isInteger(v) && v >= -2147483648 && v <= 2147483647;
 const list = (v: unknown, max: number, item: (x: unknown, i: number) => boolean) =>
@@ -49,8 +53,11 @@ export function rateRule(v: unknown): v is RateRule {
     priority(v.priority) && price(v.price) && [v.minMinor, v.maxMinor].every(x => x === undefined || amount(x));
 }
 export function taxRule(v: unknown): v is TaxRule {
-  return fields(v, [...common, "jurisdiction", "rateMicroBps"], [...optional, "compoundOn", "exemptCategories", "taxableBaseCapMinor"]) &&
-    rule(v) && id(v.jurisdiction) && amount(v.rateMicroBps) && (v.taxableBaseCapMinor === undefined || amount(v.taxableBaseCapMinor)) &&
+  return fields(v, [...common, "jurisdiction", "ratePpm"], [...optional, "compoundOn", "exemptCategories",
+    "taxableBaseCapMinor", "taxableBaseCapScope", "taxableBaseFloorMinor"]) &&
+    rule(v) && id(v.jurisdiction) && amount(v.ratePpm) &&
+    [v.taxableBaseCapMinor, v.taxableBaseFloorMinor].every(x => x === undefined || amount(x)) &&
+    (v.taxableBaseCapScope === undefined || v.taxableBaseCapScope === "line" || v.taxableBaseCapScope === "unit") &&
     (v.compoundOn === undefined || list(v.compoundOn, 64, id)) &&
     (v.exemptCategories === undefined || list(v.exemptCategories, 64, x => typeof x === "string"));
 }
@@ -61,8 +68,9 @@ export function metadata(v: unknown): v is Omit<Snapshot, "tables"> {
 export function snapshot(v: unknown): v is Snapshot {
   if (!fields(v, ["engine", "schema", "tx", "tables"])) return false;
   const { tables, ...meta } = v;
-  return metadata(meta) && list(tables, 64, t => fields(t, ["currency", "id", "rules", "taxRules"]) &&
-    currency(t.currency) && id(t.id) && list(t.rules, 1024, rateRule) && list(t.taxRules, 64, taxRule));
+  return metadata(meta) && list(tables, 64, t => fields(t, ["currency", "id", "rules", "taxRules"], ["selectionPrecedence"]) &&
+    (t.selectionPrecedence === undefined || precedence(t.selectionPrecedence)) &&
+    currency(t.currency) && id(t.id) && list(t.rules, 4096, rateRule) && list(t.taxRules, 512, taxRule));
 }
 
 function changes(v: unknown, pattern: RegExp): v is unknown[] {
@@ -79,35 +87,46 @@ export function diff(v: unknown): v is MutationDiff {
 }
 
 const totals = ["subtotalMinor", "discountMinor", "taxMinor", "totalMinor"];
-function balanced(v: Obj) {
-  return amount(v.subtotalMinor) && amount(v.discountMinor) && amount(v.taxMinor) && amount(v.totalMinor) &&
-    BigInt(v.subtotalMinor) - BigInt(v.discountMinor) + BigInt(v.taxMinor) === BigInt(v.totalMinor);
+function balanced(v: Obj, inclusive: boolean) {
+  if (!i64(v.subtotalMinor) || !i64(v.discountMinor) || !i64(v.taxMinor) || !i64(v.totalMinor)) return false;
+  const net = BigInt(v.subtotalMinor) - BigInt(v.discountMinor);
+  return (!inclusive || String(net) === v.netMinor) && net + BigInt(v.taxMinor) === BigInt(v.totalMinor);
 }
+const priceModes = new Set<string>([...Object.keys(rates), "graduated_tiers", "cliff_tiers", "min_max_clamp"]);
 function priceTrace(v: unknown) {
   return fields(v, ["id", "effectiveFromMs", "mode", "priority", "specificity", "denominator", "remainder",
     "roundedMinor", "slices"], ["effectiveToMs"]) && version(v) && priority(v.priority) && priority(v.specificity) &&
-    [...Object.keys(rates), "graduated_tiers", "cliff_tiers", "min_max_clamp"].some(mode => mode === v.mode) &&
-    amount(v.denominator) && v.denominator !== "0" && amount(v.remainder) && amount(v.roundedMinor) &&
-    list(v.slices, 32, s => fields(s, ["qty", "remainder", "tier", "unitRateMinor"]) && amount(s.qty) &&
-      amount(s.remainder) && priority(s.tier) && amount(s.unitRateMinor));
+    typeof v.mode === "string" && priceModes.has(v.mode) &&
+    amount(v.denominator) && v.denominator !== "0" && i64(v.remainder) && i64(v.roundedMinor) &&
+    list(v.slices, 32, s => fields(s, ["qty", "remainder", "tier", "unitRateMinor"]) && i64(s.qty) &&
+      i64(s.remainder) && priority(s.tier) && amount(s.unitRateMinor));
 }
-function taxTrace(v: unknown, detail: boolean) {
-  const required = ["id", "effectiveFromMs", "jurisdiction", "remainder", "taxMinor"];
-  const extra = ["rateMicroBps", "taxableBaseMinor", "compoundedMinor"];
-  return fields(v, detail ? [...required, ...extra] : required,
-    detail ? ["effectiveToMs", "exemptionCertRef", "exemptCategory"] : ["effectiveToMs"]) &&
-    version(v) && id(v.jurisdiction) && amount(v.remainder) && amount(v.taxMinor) &&
-    (!detail || extra.every(k => amount(v[k])) && [v.exemptionCertRef, v.exemptCategory].every(x => x === undefined || typeof x === "string"));
+const taxSummary = ["id", "effectiveFromMs", "jurisdiction", "remainder", "taxMinor"];
+const taxDetail = [...taxSummary, "ratePpm", "taxableBaseMinor", "compoundedMinor"];
+const taxOptions = ["effectiveToMs", "exemptionCertRef", "exemptCategory"];
+function taxTrace(v: unknown, detail: boolean, inclusive: boolean) {
+  const required = detail ? taxDetail : taxSummary;
+  return fields(v, inclusive ? [...required, "denominator"] : required, detail ? taxOptions : ["effectiveToMs"]) &&
+    version(v) && id(v.jurisdiction) && i64(v.remainder) && i64(v.taxMinor) &&
+    (!inclusive || amount(v.denominator) && v.denominator !== "0") &&
+    (!detail || amount(v.ratePpm) && i64(v.taxableBaseMinor) && i64(v.compoundedMinor) &&
+      [v.exemptionCertRef, v.exemptCategory].every(x => x === undefined || typeof x === "string"));
 }
-export function result(v: unknown, input: Quote | Tax, pricing: boolean): v is Result {
-  if (!fields(v, [...totals, "lines", "jurisdictions", "trace"]) || !balanced(v)) return false;
+export function result(v: unknown, input: (Quote | Tax) & { state: Snapshot }, pricing: boolean): v is Result {
+  const inclusive = input.taxInclusive === true;
+  const amounts = inclusive ? [...totals, "netMinor"] : totals;
+  const lineFields = [...amounts, "id", "trace"];
+  const policy = pricing ? (input as Quote).selectionPrecedence ??
+    input.state.tables.find(t => t.id === input.tableId)?.selectionPrecedence : undefined;
+  if (!fields(v, [...amounts, "lines", "jurisdictions", "trace"]) || !balanced(v, inclusive)) return false;
   const { trace, lines } = v;
-  return fields(trace, ["tableId", "asOfMs", "currency", "rounding", "taxRounding", "taxes"]) &&
+  return fields(trace, ["tableId", "asOfMs", "currency", "rounding", "taxRounding", "taxes"], ["taxInclusive", "selectionPrecedence"]) &&
+    trace.taxInclusive === (inclusive || undefined) && trace.selectionPrecedence === policy &&
     trace.tableId === input.tableId && trace.asOfMs === input.asOfMs && trace.currency === input.currency &&
     trace.rounding === input.rounding && trace.taxRounding === input.taxRounding &&
-    list(trace.taxes, 64, x => taxTrace(x, false)) && Array.isArray(lines) && lines.length === input.lines.length &&
-    list(lines, 1024, (x, i) => fields(x, [...totals, "id", "trace"]) && x.id === input.lines[i]?.id && balanced(x) &&
+    list(trace.taxes, 512, x => taxTrace(x, false, inclusive)) && Array.isArray(lines) && lines.length === input.lines.length &&
+    list(lines, 4096, (x, i) => fields(x, lineFields) && x.id === input.lines[i]?.id && balanced(x, inclusive) &&
       fields(x.trace, pricing ? ["price", "taxes"] : ["taxes"]) && (!pricing || priceTrace(x.trace.price)) &&
-      list(x.trace.taxes, 64, t => taxTrace(t, true))) &&
-    list(v.jurisdictions, 64, j => fields(j, ["jurisdiction", "taxMinor"]) && id(j.jurisdiction) && amount(j.taxMinor));
+      list(x.trace.taxes, 512, t => taxTrace(t, true, inclusive))) &&
+    list(v.jurisdictions, 512, j => fields(j, ["jurisdiction", "taxMinor"]) && id(j.jurisdiction) && i64(j.taxMinor));
 }

@@ -119,8 +119,8 @@ export const durableFixtures = {
       rules: [{ id: "parts", dimensions: { sku: "bolt" }, priority: 1, effectiveFromMs: "0",
         price: { mode: "graduated_tiers", tiers: [{ upToQty: "5", unitRateMinor: "120" }, { unitRateMinor: "100" }] } }],
       taxRules: [
-        { id: "base", jurisdiction: "region", dimensions: {}, effectiveFromMs: "0", rateMicroBps: "50000" },
-        { id: "local", jurisdiction: "city", dimensions: {}, effectiveFromMs: "0", rateMicroBps: "10000",
+        { id: "base", jurisdiction: "region", dimensions: {}, effectiveFromMs: "0", ratePpm: "50000" },
+        { id: "local", jurisdiction: "city", dimensions: {}, effectiveFromMs: "0", ratePpm: "10000",
           compoundOn: ["base"], exemptCategories: ["food"] },
       ],
     } }],

@@ -3,6 +3,15 @@ namespace mayotray.rates
 @derive(Copy)
 priv struct Fraction { whole: i64 = 0, remainder: i64 = 0 }
 
+priv fn magnitude(n: i64) -> i64 fails { Refusal } {
+    if n == std.i64.MIN { fail .Overflow }
+    if n < 0 { -n } else { n }
+}
+
+priv fn signed(n: i64, negative: bool) -> i64 {
+    if negative { -n } else { n }
+}
+
 priv fn product(a: i64, b: i64, denominator: i64) -> Fraction fails { Refusal } {
     let wide = a.to_u64().mul_wide(b.to_u64())
     let (q, r) = std.u64.div_rem_wide(wide, denominator.to_u64()) catch { _ => fail .Overflow }
@@ -54,24 +63,111 @@ priv fn active_rates(rules: Vec<RateRule>, as_of: i64) -> Vec<u64> {
     active
 }
 
-priv fn select_rule(rules: Vec<RateRule>, active: Vec<u64>, line: Line) -> u64 fails { Refusal } {
-    let best = rules.len()
-    let tied = false
-    for i in active {
-        let rule = rules[i]
-        if !matches(rule.dimensions, line) { continue }
-        let n = rule.dimensions.len()
-        if best == rules.len() || n > rules[best].dimensions.len() ||
-            n == rules[best].dimensions.len() && rule.priority > rules[best].priority {
-            best = i
-            tied = false
-        } else if n == rules[best].dimensions.len() && rule.priority == rules[best].priority {
-            tied = true
+priv fn rank(a: RateRule, b: RateRule, policy: SelectionPrecedence) -> Ordering {
+    if a.priority != b.priority && (policy == .PriorityFirst || a.dimensions.len() == b.dimensions.len()) {
+        return Ord.cmp(a.priority, b.priority)
+    }
+    Ord.cmp(a.dimensions.len(), b.dimensions.len())
+}
+
+priv struct Buckets {
+    anchors: Map<str, u64> = []
+    buckets: Vec<Vec<u64>> = [[]]
+}
+
+priv fn add_to_bucket(mut index: Buckets, move anchor: str, position: u64) {
+    let bucket = index.anchors.lookup(anchor) ?? index.buckets.len()
+    if bucket == index.buckets.len() {
+        index.anchors.insert(move anchor, bucket)
+        index.buckets.push([])
+    }
+    index.buckets[bucket].push(position)
+}
+
+priv struct PriceIndex {
+    policy: SelectionPrecedence
+    sorted: bool = true
+    groups: Buckets = Buckets {}
+}
+
+priv fn pair(dimensions: Map<str, str>, key: str) -> str {
+    if dimensions.get_view(key) is .Some(value) { return "$key:$value" }
+    ""
+}
+
+priv fn index_prices(rules: Vec<RateRule>, as_of: i64, policy: SelectionPrecedence, lines: u64) -> PriceIndex {
+    let index = PriceIndex { policy }
+    let active = active_rates(rules, as_of)
+    if lines == 1 {
+        index.sorted = false
+        index.groups.buckets[0] = move active
+        return index
+    }
+    let counts: Map<str, u64> = []
+    if active.len() > 16 {
+        for i in active {
+            for key in rules[i].dimensions.keys_view() {
+                let tag = pair(rules[i].dimensions, key)
+                let n = counts.lookup(tag) ?? 0
+                counts.insert(move tag, n + 1)
+            }
         }
     }
-    if best == rules.len() { fail .NoRate }
-    if tied { fail .AmbiguousRate }
-    best
+    for i in active {
+        if !counts.is_empty() && !rules[i].dimensions.is_empty() {
+            let rarest = std.u64.MAX
+            let anchor = ""
+            for key in rules[i].dimensions.keys_view() {
+                let tag = pair(rules[i].dimensions, key)
+                let n = counts.lookup(tag) ?? 0
+                if n < rarest {
+                    rarest = n
+                    anchor = move tag
+                }
+            }
+            add_to_bucket(mut index.groups, move anchor, i)
+        } else {
+            index.groups.buckets[0].push(i)
+        }
+    }
+    for bucket in mut index.groups.buckets {
+        bucket.sort_by { a, b => rank(rules[b], rules[a], policy) }
+    }
+    index
+}
+
+@derive(Copy)
+priv struct Choice { best: u64, tied: bool = false }
+
+priv fn consider(rules: Vec<RateRule>, index: PriceIndex, bucket: u64, line: Line, mut choice: Choice) {
+    for i in index.groups.buckets[bucket] {
+        let order = if choice.best == rules.len() { Ordering.Greater }
+            else { rank(rules[i], rules[choice.best], index.policy) }
+        if order == .Less {
+            if index.sorted { break }
+            continue
+        }
+        if !matches(rules[i].dimensions, line) { continue }
+        choice.tied = order == .Equal
+        if !choice.tied || i < choice.best { choice.best = i }
+        if index.sorted && choice.tied { break }
+    }
+}
+
+priv fn select_rule(rules: Vec<RateRule>, index: PriceIndex, line: Line, mut at: Details) -> u64 fails { Refusal } {
+    let choice = Choice { best: rules.len() }
+    consider(rules, index, 0, line, mut choice)
+    if !index.groups.anchors.is_empty() {
+        for key in line.dimensions.keys_view() {
+            if index.groups.anchors.lookup(pair(line.dimensions, key)) is .Some(bucket) {
+                consider(rules, index, bucket, line, mut choice)
+            }
+        }
+    }
+    if choice.best == rules.len() { fail .NoRate }
+    at.rule_id = .Some(rules[choice.best].id.clone())
+    if choice.tied { fail .AmbiguousRate }
+    choice.best
 }
 
 priv fn slice(mut trace: PriceTrace, index: u64, qty: i64, rate: Exact) -> Fraction fails { Refusal } {
@@ -99,10 +195,12 @@ priv fn brackets(mut trace: PriceTrace, tiers: Vec<Tier>, qty: i64) -> Fraction 
 }
 
 priv fn calculate(rule: RateRule, line: Line, mode: Rounding) -> (i64, PriceTrace) fails { Refusal } {
-    let qty = amount(line.qty, -1)
+    let input = line.qty ?? fail .InvalidLine
+    let qty = magnitude(input.value)?
     let scale = amount(line.qty_scale)
-    if qty < 0 || scale <= 0 { fail .InvalidLine }
+    if scale <= 0 { fail .InvalidLine }
     let price = rule.price
+    let credit = input.value < 0 || (price.mode is .PercentBps | .MinMaxClamp && amount(line.base_minor) < 0)
     let trace = PriceTrace {
         denominator: exact(scale), effective_from_ms: rule.effective_from_ms, effective_to_ms: rule.effective_to_ms,
         id: rule.id.clone(), mode: price.mode, priority: rule.priority, remainder: exact(0),
@@ -117,7 +215,7 @@ priv fn calculate(rule: RateRule, line: Line, mode: Rounding) -> (i64, PriceTrac
         .PercentBps => {
             let base = line.base_minor ?? fail .InvalidLine
             trace.denominator = exact(10000)
-            product(base.value, amount(price.rate_bps), 10000)?
+            product(magnitude(base.value)?, amount(price.rate_bps), 10000)?
         }
         .FixedFee => {
             trace.denominator = exact(1)
@@ -126,11 +224,17 @@ priv fn calculate(rule: RateRule, line: Line, mode: Rounding) -> (i64, PriceTrac
         .MinMaxClamp => {
             let base = line.base_minor ?? fail .InvalidLine
             trace.denominator = exact(1)
-            Fraction { whole: base.value }
+            Fraction { whole: magnitude(base.value)? }
         }
     }
-    trace.remainder = exact(value.remainder)
+    if credit {
+        for part in mut trace.slices {
+            part.qty = exact(-part.qty.value)
+            part.remainder = exact(-part.remainder.value)
+        }
+    }
+    trace.remainder = exact(signed(value.remainder, credit))
     let rounded = round(value, trace.denominator.value, mode)?
-    trace.rounded_minor = exact(rounded)
-    (std.num.clamp(rounded, amount(rule.min_minor), amount(rule.max_minor, std.i64.MAX)), trace)
+    trace.rounded_minor = exact(signed(rounded, credit))
+    (signed(std.num.clamp(rounded, amount(rule.min_minor), amount(rule.max_minor, std.i64.MAX)), credit), trace)
 }
