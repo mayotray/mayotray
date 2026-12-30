@@ -1,0 +1,227 @@
+namespace mayotray.timesheets
+
+pub const ENGINE: str = "mayotray.timesheets/1"
+pub const SCHEMA: u32 = 1
+pub const MAX_EVENTS: u64 = 4096
+pub const MAX_EDITS: u64 = 1024
+pub const MAX_DAY: i64 = 100000000
+priv const SAFE: i64 = 9007199254740991
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Refusal {
+    InvalidRequest
+    UnsupportedVersion
+    InvalidSnapshot
+    EngineMismatch
+    InvalidContext
+    InvalidPolicy
+    InvalidEntry
+    InvalidPeriod
+    InvalidAudit
+    DuplicateId
+    UnknownEntry
+    AlreadyApproved
+    ApprovalRequired
+    PeriodLocked
+    Overlap
+    InvalidGrant
+    InvalidRollover
+    InsufficientPto
+    LimitExceeded
+    Conflict
+    Overflow
+    AppendOnly
+}
+
+@derive(Eq, Show)
+pub struct Bound { pub reason: str, pub observed: u64, pub limit: u64 }
+
+@derive(Eq, Show)
+pub struct Collision { pub entry_id: str, pub other_id: str, pub worker_id: str }
+
+priv fn bound(reason: str, observed: u64, limit: u64) fails { Bound } {
+    if observed > limit { fail Bound { reason: reason.clone(), observed, limit } }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum RoundMode { Nearest, Floor, Ceil }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct Rounding { pub increment_minutes: i64, pub mode: RoundMode }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum MealMode { Flag, Deduct }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct MealBreak { pub after_minutes: i64, pub mode: MealMode, pub required_minutes: i64 }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct Premium { pub multiplier_bps: i64, pub threshold_minutes: i64 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct Differential {
+    @std.Json(omit_empty) pub add_bps: Option<i64> = .None
+    @std.Json(omit_empty) pub hourly_add_minor: Option<i64> = .None
+    pub shift_tag: str
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct PtoPolicy {
+    @std.Json(omit_empty) pub accrual_minutes_per_worked_hour: Option<i64> = .None
+    pub allow_negative_minutes: i64
+    pub carryover_cap_minutes: i64
+    @std.Json(omit_empty) pub grant_minutes_per_period: Option<i64> = .None
+    pub max_balance_minutes: i64
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct LaborPolicy {
+    @std.Json(omit_empty) pub daily_double_time: Option<Premium> = .None
+    @std.Json(omit_empty) pub daily_ot: Option<Premium> = .None
+    @std.Json(omit_empty) pub default_burden_bps: Option<i64> = .None
+    @std.Json(omit_empty) pub default_hourly_rate_minor: Option<i64> = .None
+    @std.Json(omit_empty) pub holiday_multiplier_bps: Option<i64> = .None
+    @std.Json(omit_empty) pub meal_break: Option<MealBreak> = .None
+    @std.Json(omit_empty) pub pto: Option<PtoPolicy> = .None
+    @std.Json(omit_empty) pub require_approval: Option<bool> = .None
+    @std.Json(omit_empty) pub rounding: Option<Rounding> = .None
+    @std.Json(omit_empty) pub seventh_day: Option<bool> = .None
+    @std.Json(omit_empty) pub shift_differentials: Option<Vec<Differential>> = .None
+    pub week_start_day: i64
+    @std.Json(omit_empty) pub weekly_ot: Option<Premium> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Kind { Work, Pto, Holiday, Unpaid }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct Entry {
+    @std.Json(omit_empty) pub burden_bps: Option<i64> = .None
+    pub cost_code: str
+    pub end_ms: i64
+    @std.Json(omit_empty) pub hourly_rate_minor: Option<i64> = .None
+    pub id: str
+    pub kind: Kind
+    @std.Json(omit_empty) pub metadata: Option<Map<str, str>> = .None
+    @std.Json(omit_empty) pub shift_tag: Option<str> = .None
+    pub start_ms: i64
+    @std.Json(omit_empty) pub unpaid_break_minutes: Option<i64> = .None
+    pub work_day: i64
+    pub worker_id: str
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct Period { pub end_day: i64, pub start_day: i64 }
+
+pub fn all_days() -> Period { Period { start_day: -MAX_DAY, end_day: MAX_DAY } }
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
+pub enum Edit {
+    RecordEntry { entry: Entry }
+    AmendEntry { actor: str, entry: Entry, reason: str }
+    VoidEntry { actor: str, entry_id: str, reason: str }
+    ApproveEntry { actor: str, entry_id: str }
+    LockPeriod { actor: str, through_day: i64 }
+    GrantPeriod { period: Period, worker_id: str }
+    Rollover { through_day: i64, worker_id: str }
+}
+
+@derive(std.Json)
+@std.Json(tag: "action", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
+pub enum Event {
+    RecordEntry { entry: Entry }
+    AmendEntry { actor: str, entry: Entry, reason: str }
+    VoidEntry { actor: str, entry_id: str, reason: str }
+    ApproveEntry { actor: str, entry_id: str }
+    LockPeriod { actor: str, through_day: i64 }
+    GrantPeriod { period: Period, worker_id: str }
+    Rollover { through_day: i64, worker_id: str }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Snapshot {
+    pub engine: str
+    pub events: Vec<Event>
+    pub policy: LaborPolicy
+    pub schema: u32
+    pub tx: str
+}
+
+@derive(std.Json)
+pub struct Named { pub key: str, pub r#namespace: str }
+
+@derive(std.Json)
+pub struct Element { pub named: Named }
+
+@derive(std.Json)
+pub struct Change { pub element: Element }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MutationDiff {
+    pub base_tx: str
+    pub changed_inputs: Vec<Change>
+    pub recomputed_dependents: Vec<Change>
+    pub tx: str
+    pub v: u32
+}
+
+@derive(std.Json)
+pub struct Mutation { pub diff: MutationDiff, pub state: Snapshot }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Totals {
+    pub burdened_cost_minor: i64 = 0
+    @std.Json(omit_empty) pub cost_code: Option<str> = .None
+    pub daily_ot_min: i64 = 0
+    pub double_time_min: i64 = 0
+    pub gross_pay_minor: i64 = 0
+    pub holiday_min: i64 = 0
+    pub pto_min: i64 = 0
+    pub regular_min: i64 = 0
+    pub weekly_ot_min: i64 = 0
+    @std.Json(omit_empty) pub worker_id: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Balance {
+    pub accrued_min: i64 = 0
+    pub balance_min: i64 = 0
+    pub forfeited_min: i64 = 0
+    pub granted_min: i64 = 0
+    pub opening_min: i64 = 0
+    pub opening_remainder: i64 = 0
+    pub remainder: i64 = 0
+    pub used_min: i64 = 0
+    pub worker_id: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Flag { pub code: str, pub entry_id: str, pub minutes: i64, pub worker_id: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Summary { pub flags: Vec<Flag> = [], pub pto_balances: Vec<Balance> = [], pub workers: Vec<Totals> = [] }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Movement { pub amount: str, pub cost_code: str, pub kind: str }
+
+@derive(std.Json)
+pub struct Costs { pub jobs: Vec<Totals> = [], pub movements: Vec<Movement> = [] }

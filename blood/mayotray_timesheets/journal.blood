@@ -1,0 +1,254 @@
+namespace mayotray.timesheets
+
+priv fn unsigned(text: str) -> u64 fails { Refusal } {
+    let n = std.num.parse_u64(text) ?? fail .InvalidRequest
+    if "$n" != text { fail .InvalidRequest }
+    n
+}
+
+pub fn init(move policy: LaborPolicy) -> Snapshot fails { Refusal, Bound } {
+    check_policy(policy)?
+    Snapshot { engine: ENGINE, events: [], policy, schema: SCHEMA, tx: "0" }
+}
+
+priv struct Punch {
+    entry: Entry
+    span: Span
+    approved: bool = false
+    paid: i64
+    shortfall: i64 = 0
+}
+
+@derive(Copy)
+priv enum Action { Grant, Shift { index: u64 }, Rollover }
+
+priv struct Point { worker: str, day: i64, time: i64, action: Action }
+
+priv struct Book {
+    punches: Vec<Punch> = []
+    order: Vec<u64> = []
+    active: Map<str, u64> = []
+    seen: Set<str> = []
+    locked: i64 = -100000001
+    grants: Map<str, i64> = []
+    rollovers: Map<str, i64> = []
+    points: Vec<Point> = []
+    inputs: Set<str> = []
+    outputs: Set<str> = []
+}
+
+priv fn open_day(book: Book, day: i64) fails { Refusal } {
+    if !between(day, -MAX_DAY, MAX_DAY) { fail .InvalidPeriod }
+    if day <= book.locked { fail .PeriodLocked }
+}
+
+priv fn audit(actor: str, reason: str = "approved") fails { Refusal, Bound } {
+    bound("reasonBytes", reason.len(), 512)?
+    if !valid_id(actor) || reason.trim().is_empty() { fail .InvalidAudit }
+}
+
+priv fn position(book: Book, entry: Entry) -> u64 {
+    let lo: u64 = 0
+    let hi = book.order.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let other = book.punches[book.order[mid]].entry
+        if other.worker_id < entry.worker_id ||
+            other.worker_id == entry.worker_id && other.start_ms < entry.start_ms {
+            lo = mid + 1
+        } else { hi = mid }
+    }
+    lo
+}
+
+priv fn invalidate(mut book: Book, id: str, worker: str) {
+    let _ = book.inputs.insert("entry/$id")
+    let _ = book.outputs.insert("worker/$worker")
+    let _ = book.outputs.insert("jobCostSummary")
+}
+
+priv fn add(mut book: Book, policy: LaborPolicy, entry: Entry) fails { Refusal, Bound, Collision } {
+    let span = check_entry(entry, policy)?
+    open_day(book, entry.work_day)?
+    let i = position(book, entry)
+    let first = if i > 0 { i - 1 } else { i }
+    for j in first..std.num.min(i + 1, book.order.len()) {
+        let other = book.punches[book.order[j]].entry
+        if other.worker_id == entry.worker_id && other.start_ms < entry.end_ms && other.end_ms > entry.start_ms {
+            fail Collision { entry_id: entry.id.clone(), other_id: other.id.clone(), worker_id: entry.worker_id.clone() }
+        }
+    }
+    let index = book.punches.len()
+    book.active.insert(entry.id.clone(), index)
+    book.order.insert(i, index) catch { _ => fail .InvalidSnapshot }
+    book.punches.push(Punch { entry: entry.clone(), span,
+        paid: span.end - span.start - (entry.unpaid_break_minutes ?? 0) })
+    invalidate(mut book, entry.id, entry.worker_id)
+}
+
+priv fn remove_entry(mut book: Book, id: str) fails { Refusal } {
+    let index = book.active.remove(id) ?? fail .UnknownEntry
+    let entry = book.punches[index].entry
+    open_day(book, entry.work_day)?
+    let i = position(book, entry)
+    let _ = book.order.remove(i) catch { _ => fail .InvalidSnapshot }
+    invalidate(mut book, id, entry.worker_id)
+}
+
+priv fn record(mut book: Book, policy: LaborPolicy, event: Event) fails { Refusal, Bound, Collision } {
+    match event {
+        .RecordEntry { entry } => {
+            if !book.seen.insert(entry.id.clone()) { fail .DuplicateId }
+            add(mut book, policy, entry)?
+        }
+        .AmendEntry { actor, entry, reason } => {
+            audit(actor, reason)?
+            remove_entry(mut book, entry.id)?
+            add(mut book, policy, entry)?
+        }
+        .VoidEntry { actor, entry_id, reason } => {
+            audit(actor, reason)?
+            remove_entry(mut book, entry_id)?
+        }
+        .ApproveEntry { actor, entry_id } => {
+            audit(actor)?
+            let i = book.active.get(entry_id) ?? fail .UnknownEntry
+            open_day(book, book.punches[i].entry.work_day)?
+            if book.punches[i].approved { fail .AlreadyApproved }
+            book.punches[i].approved = true
+            let worker = book.punches[i].entry.worker_id.clone()
+            invalidate(mut book, entry_id, worker)
+        }
+        .LockPeriod { actor, through_day } => {
+            audit(actor)?
+            open_day(book, through_day)?
+            if policy.require_approval ?? false {
+                for i in book.order {
+                    if book.punches[i].entry.work_day <= through_day && !book.punches[i].approved { fail .ApprovalRequired }
+                }
+            }
+            book.locked = through_day
+            let _ = book.inputs.insert("lockedThrough")
+        }
+        .GrantPeriod { period, worker_id } => {
+            check_period(period)?
+            open_day(book, period.start_day)?
+            let .Some(pto) = policy.pto else { fail .InvalidGrant }
+            if !valid_id(worker_id) || pto.grant_minutes_per_period.is_none() ||
+                book.grants.lookup(worker_id) is .Some(last) && last >= period.start_day { fail .InvalidGrant }
+            book.grants.insert(worker_id.clone(), period.end_day)
+            book.points.push(Point { worker: worker_id.clone(), day: period.start_day, time: -SAFE - 1, action: .Grant })
+            let _ = book.inputs.insert("grant/$worker_id")
+            let _ = book.outputs.insert("worker/$worker_id")
+        }
+        .Rollover { through_day, worker_id } => {
+            open_day(book, through_day)?
+            if !valid_id(worker_id) || policy.pto.is_none() ||
+                book.rollovers.lookup(worker_id) is .Some(last) && last >= through_day { fail .InvalidRollover }
+            book.rollovers.insert(worker_id.clone(), through_day)
+            book.points.push(Point { worker: worker_id.clone(), day: through_day, time: SAFE + 1, action: .Rollover })
+            let _ = book.inputs.insert("rollover/$worker_id")
+            let _ = book.outputs.insert("worker/$worker_id")
+        }
+    }
+}
+
+priv fn replay(state: Snapshot) -> Book fails { Refusal, Bound, Collision } {
+    if state.engine != ENGINE { fail .EngineMismatch }
+    if state.schema != SCHEMA { fail .UnsupportedVersion }
+    let _ = unsigned(state.tx)?
+    check_policy(state.policy)?
+    bound("events", state.events.len(), MAX_EVENTS)?
+    let empty: [u8; 0] = []
+    let size: u64 = 0
+    std.Json.to_json(state, mut empty, mut size)
+    bound("snapshotBytes", size, 2097152)?
+    let book = Book {}
+    for event in state.events { record(mut book, state.policy, event)? }
+    book
+}
+
+priv fn ordered(entry: Entry) -> Entry fails { Refusal } {
+    let result = entry.clone()
+    if entry.metadata is .Some(meta) {
+        let keys = meta.keys()
+        keys.sort()
+        let map: Map<str, str> = []
+        for key in keys {
+            let value = meta.get(key) ?? fail .InvalidSnapshot
+            map.insert(key.clone(), move value)
+        }
+        result.metadata = .Some(move map)
+    }
+    result
+}
+
+priv fn normalize(event: Event) -> Option<Event> fails { Refusal } {
+    match event {
+        .RecordEntry { entry } if entry.metadata.is_some() => .Some(.RecordEntry { entry: ordered(entry)? })
+        .AmendEntry { actor, entry, reason } if entry.metadata.is_some() =>
+            .Some(.AmendEntry { actor: actor.clone(), entry: ordered(entry)?, reason: reason.clone() })
+        _ => .None
+    }
+}
+
+priv fn canonicalize(mut state: Snapshot) fails { Refusal } {
+    for i in 0..state.events.len() {
+        if normalize(state.events[i])? is .Some(update) { state.events[i] = move update }
+    }
+}
+
+pub fn fork(state: Snapshot) -> Snapshot fails { Refusal, Bound, Collision } {
+    validate(state)?
+    let next = state.clone()
+    canonicalize(mut next)?
+    next.tx = "0"
+    next
+}
+
+priv fn to_event(edit: Edit) -> Event {
+    match edit {
+        .RecordEntry { entry } => .RecordEntry { entry: entry.clone() }
+        .AmendEntry { actor, entry, reason } => .AmendEntry { actor: actor.clone(), entry: entry.clone(), reason: reason.clone() }
+        .VoidEntry { actor, entry_id, reason } => .VoidEntry { actor: actor.clone(), entry_id: entry_id.clone(), reason: reason.clone() }
+        .ApproveEntry { actor, entry_id } => .ApproveEntry { actor: actor.clone(), entry_id: entry_id.clone() }
+        .LockPeriod { actor, through_day } => .LockPeriod { actor: actor.clone(), through_day }
+        .GrantPeriod { period, worker_id } => .GrantPeriod { period, worker_id: worker_id.clone() }
+        .Rollover { through_day, worker_id } => .Rollover { through_day, worker_id: worker_id.clone() }
+    }
+}
+
+priv fn changes(keys: Set<str>) -> Vec<Change> {
+    let ordered_keys = keys.items()
+    ordered_keys.sort()
+    let list: Vec<Change> = []
+    for key in move ordered_keys {
+        list.push(Change { element: Element { named: Named { key, r#namespace: "mayotray.timesheets" } } })
+    }
+    list
+}
+
+pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Mutation fails { Refusal, Bound, Collision } {
+    bound("edits", edits.len(), MAX_EDITS)?
+    if edits.is_empty() { fail .InvalidRequest }
+    let book = replay(state)?
+    if state.tx != "$base_tx" { fail .Conflict }
+    if base_tx == std.u64.MAX { fail .Overflow }
+    bound("events", state.events.len() + edits.len(), MAX_EVENTS)?
+    let _ = compute(state.policy, book.clone(), all_days())?
+    book.inputs = []
+    book.outputs = []
+    let next = state.clone()
+    for edit in edits {
+        let event = to_event(edit)
+        record(mut book, state.policy, event)?
+        next.events.push(move event)
+    }
+    next.tx = "${base_tx + 1}"
+    let diff = MutationDiff { v: 1, base_tx: state.tx.clone(), tx: next.tx.clone(),
+        changed_inputs: changes(book.inputs), recomputed_dependents: changes(book.outputs) }
+    let _ = compute(state.policy, move book, all_days())?
+    canonicalize(mut next)?
+    bound("snapshotBytes", std.json.encode(next).len(), 2097152)?
+    Mutation { state: next, diff }
+}

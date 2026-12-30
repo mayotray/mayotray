@@ -5,6 +5,8 @@ import { createPlan } from "@mayotray/plan";
 import { loadPlanWasm } from "@mayotray/plan/node";
 import { createSchedule } from "@mayotray/schedule";
 import { loadScheduleWasm } from "@mayotray/schedule/node";
+import { createTimesheets } from "@mayotray/timesheets";
+import { loadTimesheetsWasm } from "@mayotray/timesheets/node";
 import { createInventory } from "@mayotray/inventory";
 import { loadInventoryWasm } from "@mayotray/inventory/node";
 
@@ -59,6 +61,17 @@ export async function planning(run, save) {
     assert.equal(run(["trace", "-", "--target", "check"], state).items[1].setupStartMs, 25);
     assert.equal(run(["impact", "-", "--target", "fit"], state).items[0].jobId, "check");
     assert.equal(preview(kit, state, { op: "deleteResource", id: "crew" }, 2).counts.unscheduled, 2);
+  }
+  {
+    const kit = createTimesheets({ wasm: loadTimesheetsWasm() });
+    const { state } = apply(kit, kit.init({ ctx, policy: { weekStartDay: 0, requireApproval: true } }).state,
+      { op: "recordEntry", entry: { id: "shift", workerId: "alex", startMs: 0, endMs: 3600000,
+        workDay: 1, hourlyRateMinor: 2100, kind: "work", costCode: "build" } });
+    assert.equal(run(["inspect", "-"], state).items[0].grossPayMinor, 2100);
+    assert.equal(run(["audit", "-"], state, 2).items[0].code, "Unapproved");
+    assert.deepEqual(run(["trace", "-", "--target", "alex"], state).items, state.events);
+    assert.deepEqual(run(["impact", "-", "--target", "alex"], state).items, kit.jobCostSummary({ state }).jobs);
+    assert.equal(preview(kit, state, { op: "approveEntry", actor: "manager", entryId: "shift" }, 0).counts.flags, 0);
   }
   {
     const kit = createInventory({ wasm: loadInventoryWasm() });

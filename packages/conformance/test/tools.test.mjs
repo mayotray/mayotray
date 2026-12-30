@@ -23,6 +23,7 @@ const domains = {
   slides: { renderSlideSvg: "export", renderDeckSvg: "export" },
   sql: { query: "read", explain: "inspect" },
   table: { query: "read", queryView: "read" },
+  timesheets: { summarizePeriod: "read", jobCostSummary: "read" },
   video: { compile: "read" },
   workflow: { checkSlas: "read" },
 };

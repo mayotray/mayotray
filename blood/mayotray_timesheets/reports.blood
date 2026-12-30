@@ -1,0 +1,130 @@
+namespace mayotray.timesheets
+
+priv fn leave(mut balance: Balance, policy: PtoPolicy, action: Action, rows: Vec<Punch>) fails { Refusal } {
+    let cap = policy.max_balance_minutes
+    match action {
+        .Grant => {
+            let n = policy.grant_minutes_per_period ?? fail .InvalidGrant
+            balance.granted_min += n
+            balance.balance_min += n
+        }
+        .Rollover => cap = policy.carryover_cap_minutes
+        .Shift { index } => {
+            let row = rows[index]
+            if row.entry.kind == .Work {
+                let credit = balance.remainder + row.paid * (policy.accrual_minutes_per_worked_hour ?? 0)
+                balance.remainder = credit % 60
+                balance.accrued_min += credit / 60
+                balance.balance_min += credit / 60
+            } else if row.entry.kind == .Pto {
+                balance.used_min += row.paid
+                balance.balance_min -= row.paid
+                if balance.balance_min < -policy.allow_negative_minutes { fail .InsufficientPto }
+            }
+        }
+    }
+    if balance.balance_min > cap {
+        balance.forfeited_min += balance.balance_min - cap
+        balance.balance_min = cap
+    }
+    if balance.opening_min + balance.accrued_min + balance.granted_min -
+        balance.used_min - balance.forfeited_min != balance.balance_min { fail .InvalidSnapshot }
+}
+
+priv struct Reports {
+    summary: Summary = Summary {}
+    jobs: Map<str, Totals> = []
+}
+
+priv fn worker(mut result: Reports, policy: LaborPolicy, book: Book, from: u64, until: u64,
+    period: Period) fails { Refusal } {
+    let id = book.points[from].worker
+    let totals = Totals { worker_id: .Some(id.clone()) }
+    let week = Workweek {}
+    let residual = Residual {}
+    let balance = Balance { worker_id: id.clone() }
+    let closing = Balance { worker_id: id.clone() }
+    let has_entry = false
+    for i in from..until {
+        let point = book.points[i]
+        let included = between(point.day, period.start_day, period.end_day)
+        if policy.pto is .Some(pto) {
+            leave(mut balance, pto, point.action, book.punches)?
+            if point.day < period.start_day {
+                balance = Balance { worker_id: id.clone(), opening_min: balance.balance_min, balance_min: balance.balance_min,
+                    opening_remainder: balance.remainder, remainder: balance.remainder }
+            }
+            if point.day <= period.end_day { closing = balance.clone() }
+        }
+        let .Shift { index } = point.action else { continue }
+        let row = book.punches[index]
+        let part = classify(mut week, policy, row)
+        if !included { continue }
+        has_entry = true
+        if row.shortfall > 0 && policy.meal_break is .Some(rule) {
+            let code = if rule.mode == .Flag { "MealMissing" } else { "MealDeducted" }
+            result.summary.flags.push(Flag { code, entry_id: row.entry.id.clone(), minutes: row.shortfall, worker_id: id.clone() })
+        }
+        if (policy.require_approval ?? false) && !row.approved {
+            result.summary.flags.push(Flag { code: "Unapproved", entry_id: row.entry.id.clone(), minutes: row.paid, worker_id: id.clone() })
+        }
+        if row.entry.kind == .Unpaid { continue }
+        value(mut part, mut residual, policy, row.entry)?
+        accumulate(mut totals, part)?
+        let code = row.entry.cost_code
+        let job = result.jobs.remove(code) ?? Totals { cost_code: .Some(code.clone()) }
+        accumulate(mut job, part)?
+        result.jobs.insert(code.clone(), move job)
+    }
+    if has_entry { result.summary.workers.push(move totals) }
+    if policy.pto.is_some() && book.points[from].day <= period.end_day { result.summary.pto_balances.push(move closing) }
+}
+
+priv fn compute(policy: LaborPolicy, move book: Book, period: Period) -> Reports fails { Refusal } {
+    check_period(period)?
+    if policy.meal_break is .Some(rule) { meals(mut book, rule) }
+    for index in book.order {
+        let entry = book.punches[index].entry
+        book.points.push(Point { worker: entry.worker_id.clone(), day: entry.work_day, time: entry.start_ms,
+            action: .Shift { index } })
+    }
+    book.points.sort_by { a, b =>
+        if a.worker != b.worker { std.text.cmp(a.worker, b.worker) }
+        else if a.day != b.day { Ord.cmp(a.day, b.day) }
+        else { Ord.cmp(a.time, b.time) }
+    }
+    let reports = Reports {}
+    let i: u64 = 0
+    while i < book.points.len() {
+        let j = i + 1
+        while j < book.points.len() && book.points[i].worker == book.points[j].worker { j += 1 }
+        worker(mut reports, policy, book, i, j, period)?
+        i = j
+    }
+    reports
+}
+
+pub fn validate(state: Snapshot) fails { Refusal, Bound, Collision } {
+    let _ = compute(state.policy, replay(state)?, all_days())?
+}
+
+pub fn summarize_period(state: Snapshot, period: Period) -> Summary fails { Refusal, Bound, Collision } {
+    compute(state.policy, replay(state)?, period)?.summary
+}
+
+pub fn job_cost_summary(state: Snapshot, period: Period) -> Costs fails { Refusal, Bound, Collision } {
+    let report = compute(state.policy, replay(state)?, period)?
+    let codes = report.jobs.keys()
+    codes.sort()
+    let costs = Costs {}
+    for code in codes {
+        let job = report.jobs.remove(code) ?? fail .InvalidSnapshot
+        let burden = job.burdened_cost_minor - job.gross_pay_minor
+        if job.gross_pay_minor > 0 {
+            costs.movements.push(Movement { amount: "${job.gross_pay_minor}", kind: "wages", cost_code: code.clone() })
+        }
+        if burden > 0 { costs.movements.push(Movement { amount: "$burden", kind: "burden", cost_code: code.clone() }) }
+        costs.jobs.push(move job)
+    }
+    costs
+}
