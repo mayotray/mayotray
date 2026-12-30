@@ -138,10 +138,13 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
         brain: createBrain({ wasm: load(brainWasmUrl) }), doc: "report", actor: "cli", storage: new MemoryStorage(),
         requireBuild: true, sampleContext: () => ctx, authorize: () => true,
       } });
-      const source = "# Plan\n\n## Review\n\n- [ ] Check totals\n\n# Published\n\n- [x] File report\n";
+      const source = "\uFEFF--- \ntítulo: Report\ndraft:\nweight: 1.25000000000001\n---\t\n" +
+        "# Plan\n\n## Review\n\n- [ ] Check [totals](./totals.md)\n\n# Published\n\n- [x] File report\n";
       await host.create({ requestId: "new" });
       await host.apply({ requestId: "write", baseTx: "0", edits: [{ op: "setMarkdown", source }] });
       const { state } = await host.snapshot();
+      assert.deepEqual(state.frontmatter, { "": [["título", "Report"]], draft: null, weight: "1.25000000000001" });
+      assert.equal(state.links[0].kind, "internal");
       const file = save("report.json", state);
       const pins = save("report.pins", { start: await host.pin("0"), end: await host.pin() });
       const slice = await host.slice("0");
@@ -160,6 +163,9 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
       const result = compare("preview", "--set", canonical(edit));
       assert.deepEqual(result.diff, next.diff);
       assert.deepEqual(result.audit, run(["audit", "-"], next.state));
+      const metadata = { op: "setFrontmatterKey", key: "título", value: [{ "": [["名", "Ada"]], draft: null }] };
+      const updated = host.kit.apply({ state, ctx, baseTx: state.tx, edits: [metadata] });
+      assert.deepEqual(compare("preview", "--set", canonical(metadata)).audit, run(["audit", "-"], updated.state));
       run(["audit", "-"], { ...state, tasks: [] }, 2);
       run(["trace", "-", "--target", "missing"], state, 2);
     }

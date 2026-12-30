@@ -1,5 +1,27 @@
 namespace mayotray.markdown
 
+priv fn internal_target(target: str) -> bool {
+    if target.starts_with("//") || target.starts_with("\\") || target.starts_with("/\\") { return false }
+    for i in 0..target.len() {
+        let b = target.byte(i)
+        if b is '/' | '?' | '#' { return true }
+        if b == ':' { return false }
+    }
+    true
+}
+
+priv fn same_links(current: Vec<Link>, stored: Vec<Link>) -> bool {
+    if current.len() != stored.len() { return false }
+    for i in 0..current.len() {
+        let link = current[i]
+        let previous = stored[i]
+        if link == previous { continue }
+        if link.kind != "internal" || previous.kind != "external" || link.target != previous.target ||
+            link.label != previous.label || link.heading != previous.heading { return false }
+    }
+    true
+}
+
 priv fn collect_refs(mut out: Extract, mut seen: Set<str>, tokens: Vec<Inline>) {
     for token in tokens {
         if token.kind == "tag" {
@@ -12,6 +34,7 @@ priv fn collect_refs(mut out: Extract, mut seen: Set<str>, tokens: Vec<Inline>) 
             let kind = match token.kind {
                 "wikilink" => "wikilink"
                 "image" => "image"
+                "link" if internal_target(target) => "internal"
                 _ => "external"
             }
             out.links.push(Link { kind, target: target.clone(), label: token.text.clone() ?? "", heading: token.heading.clone() })

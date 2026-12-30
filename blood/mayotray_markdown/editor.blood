@@ -8,7 +8,7 @@ priv fn normalized(text: str) -> str {
 
 priv fn format(frontmatter: Frontmatter, body: str) -> str fails { Refusal, Bound } {
     let out = header_text(frontmatter)?
-    if out.is_empty() && body.starts_with("---\n") && body.contains("\n---\n") { out.push("\n") }
+    if out.is_empty() && opening_header(body, 0) is .Some(start) && closing_header(body, start).is_some() { out.push("\n") }
     out.push(body)
     bound("sourceBytes", out.len(), MAX_SOURCE)?
     out
@@ -39,7 +39,7 @@ priv fn snapshot_size(state: Snapshot) fails { Bound } {
     let empty: [u8; 0] = []
     let bytes: u64 = 0
     std.Json.to_json(state, mut empty, mut bytes)
-    bound("snapshotBytes", bytes, 2097152)?
+    bound("snapshotBytes", bytes, MAX_SNAPSHOT)?
 }
 
 priv fn restore(state: Snapshot) -> Ast fails { Refusal, Bound } {
@@ -53,7 +53,9 @@ priv fn restore(state: Snapshot) -> Ast fails { Refusal, Bound } {
     let source = format(frontmatter, state.markdown)?
     let tree = Ast { frontmatter, blocks: body_blocks(source, source.len() - state.markdown.len())?, source }
     let view = project(tree)?
-    if view.links != state.links || view.toc != state.sections || view.tasks != state.tasks { fail .InvalidSnapshot }
+    if !same_links(view.links, state.links) || view.toc != state.sections || view.tasks != state.tasks {
+        fail .InvalidSnapshot
+    }
     tree
 }
 
@@ -112,16 +114,61 @@ priv fn line_start(body: str, at: u64) -> u64 {
     start
 }
 
+priv fn fence_start(body: str, start: u64, end: u64) -> u64 {
+    let at = start
+    while at < end && at - start < 3 && body.byte(at) == ' ' { at += 1 }
+    at
+}
+
+priv fn closer(body: str, node: Block) -> str {
+    let start = fence_start(body, line_start(body, node.start_byte), node.end_byte)
+    if start >= node.end_byte { return "" }
+    if node.kind == "html" && body[start..node.end_byte].starts_with("<!--") &&
+        !body[start + 4..node.end_byte].contains("-->") { return "-->" }
+    if node.kind != "code" { return "" }
+    let marker = body.byte(start)
+    if !(marker is '`' | '~') { return "" }
+    let after = start
+    while after < node.end_byte && body.byte(after) == marker { after += 1 }
+    let size = after - start
+    if size < 3 { return "" }
+    let last = node.end_byte
+    if last > after && body.byte(last - 1) == '\n' { last -= 1 }
+    let closing = fence_start(body, line_start(body, last), last)
+    if closing > start && last - closing >= size {
+        let at = closing
+        while at < last && body.byte(at) == marker { at += 1 }
+        if at - closing >= size {
+            while at < last && body.byte(at) is ' ' | '\t' { at += 1 }
+            if at == last { return "" }
+        }
+    }
+    body[start..after].clone()
+}
+
 priv fn section_edit(body: str, blocks: Vec<Block>, id: str, markdown: str, append: bool) -> str fails { Refusal, Bound } {
     for heading in blocks {
         let .Some(name) = heading.slug else { continue }
         if name != id { continue }
         if heading.parent.is_some() { fail .InvalidEdit }
         let end = body.len()
+        let tail = heading.block_index
         for i in heading.block_index + 1..blocks.len() {
-            if blocks[i].parent.is_none() && (blocks[i].depth ?? 7) <= (heading.depth ?? 1) {
+            if blocks[i].parent.is_some() { continue }
+            if (blocks[i].depth ?? 7) <= (heading.depth ?? 1) {
                 end = line_start(body, blocks[i].start_byte)
                 break
+            }
+            tail = i
+        }
+        if append && end == body.len() && !markdown.is_empty() {
+            let close = closer(body, blocks[tail])
+            if !close.is_empty() {
+                let closed = body.clone()
+                if !closed.ends_with("\n") { closed.push("\n") }
+                closed.push(close)
+                closed.push("\n")
+                return splice(closed, closed.len(), closed.len(), markdown)?
             }
         }
         let start = if append { end } else { line_start(body, heading.start_byte) }
@@ -197,7 +244,7 @@ pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Mutation fails 
             .DeleteFrontmatterKey { key } => edit_key(mut frontmatter, key, .None)?
             _ => {
                 work += body.len()
-                bound("editBytes", work, 2097152)?
+                bound("editBytes", work, MAX_EDIT_BYTES)?
                 let blocks = body_blocks(body)?
                 body = edit_body(body, blocks, edit)?
             }

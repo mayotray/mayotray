@@ -86,3 +86,24 @@ it("retains historical frontmatter across sparse edits, forks and forward revert
   await report.revertTo({ requestId: "revert", baseTx: "2", tx: "1" });
   expect((await report.snapshot()).state).toEqual({ ...state, tx: "3" });
 });
+
+it("re-executes Unicode keys and nullable nested metadata from canonical history", async () => {
+  const storage = new MemoryStorage();
+  const report = open(storage);
+  await report.create({ requestId: "new" });
+  await report.apply({ requestId: "source", baseTx: "0", edits: [
+    { op: "setMarkdown", source: "\uFEFF--- \ntítulo: Outline\nweight: 1.0000000000000000001\n---\n# Page\n" },
+  ] });
+  const start = await report.pin();
+  const edit = { op: "setFrontmatterKey", key: "título", value: [{ "": [["名", "Ada"]], draft: null }] } as const;
+  await report.apply({ requestId: "review", baseTx: start.tx, edits: [edit] });
+  const snapshot = await report.snapshot();
+  expect(snapshot.state.frontmatter).toEqual({ "": [["título", edit.value]], weight: "1.0000000000000000001" });
+  const slice = await report.slice(start.tx);
+  expect(slice.tail[0]!.patch.map(row => row.relation).sort()).toEqual(["frontmatter", "meta"]);
+  const cold = open(MemoryStorage.importBytes(storage.exportBytes()));
+  expect(await cold.renderMarkdown()).toContain("名: Ada");
+  expect(await open(new MemoryStorage()).reexecute(slice, { start, end: await report.pin() })).toEqual({
+    grade: "re-execute", ...snapshot,
+  });
+});

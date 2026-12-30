@@ -20,9 +20,15 @@ const natural = (v: unknown): v is number => typeof v === "number" && Number.isS
 const text = (v: unknown) => typeof v === "string";
 const bool = (v: unknown) => typeof v === "boolean";
 const list = (v: unknown, test: (item: unknown) => boolean) => Array.isArray(v) && v.every(test);
-const scalar = (v: unknown) => text(v) || bool(v) || Number.isSafeInteger(v);
-function frontmatter(v: unknown): boolean {
-  return object(v) && Object.values(v).every(value => scalar(value) || list(value, scalar) || frontmatter(value));
+const scalar = (v: unknown) => v === null || text(v) || bool(v) || Number.isSafeInteger(v);
+function metaValue(v: unknown, depth: number): boolean {
+  return scalar(v) || (depth <= 8 && (Array.isArray(v) ? v.every(item => metaValue(item, depth + 1)) : frontmatter(v, depth)));
+}
+function frontmatter(v: unknown, depth = 1): boolean {
+  if (!object(v)) return false;
+  return Object.entries(v).every(([key, value]) => key !== "" ? metaValue(value, depth + 1) :
+    Array.isArray(value) && value.length > 0 && list(value, entry => Array.isArray(entry) && entry.length === 2 &&
+      typeof entry[0] === "string" && /[^\x00-\x7f]/.test(entry[0]) && metaValue(entry[1], depth + 1)));
 }
 
 const section = (v: unknown) => fields(v, ["depth", "text", "slug", "blockIndex"]) &&
@@ -30,7 +36,7 @@ const section = (v: unknown) => fields(v, ["depth", "text", "slug", "blockIndex"
 const task = (v: unknown) => fields(v, ["taskIndex", "checked", "text"], ["sectionSlug"]) &&
   natural(v.taskIndex) && bool(v.checked) && text(v.text) && (!Object.hasOwn(v, "sectionSlug") || text(v.sectionSlug));
 const link = (v: unknown) => fields(v, ["kind", "target", "label"], ["heading"]) &&
-  (v.kind === "external" || v.kind === "image" || v.kind === "wikilink") &&
+  (v.kind === "external" || v.kind === "internal" || v.kind === "image" || v.kind === "wikilink") &&
   text(v.target) && text(v.label) && (!Object.hasOwn(v, "heading") || text(v.heading));
 
 export function metadata(v: unknown): v is Pick<Snapshot, "engine" | "schema" | "tx"> {

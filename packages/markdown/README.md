@@ -60,13 +60,26 @@ instructions. Each ABI projection accepts exactly one of `source` and `state`.
   each pipe table is its header; cells contain their own text and inline events.
 - `extract` returns `{ frontmatter, toc, links, tags, tasks, codeBlocks, plainText }`
   in one call. `[[page#section|alias]]` keeps target and heading separate. Tags
-  are unique in first-seen order, case-sensitive, without `#`; code, headings, URL
-  fragments and link labels are not scanned for tags. Plain text includes code.
+  are unique in first-seen order, case-sensitive, without `#`. They must start at
+  a prose boundary and start with a letter or underscore; `#ops/deploy` is one tag.
+  Escapes and entities do not introduce tag or wikilink markers. Code, headings,
+  URL fragments and link labels are not scanned for tags. Relative and fragment
+  Markdown links have `kind: "internal"`; scheme and network-path links are
+  `external`, images and wikilinks have their own kinds. Plain text includes code.
   Task indices follow document order, with the preceding heading slug when present.
-- A leading `---` pair delimits a YAML mapping. Values are strings, booleans, exact
-  safe integers, flat scalar lists or nested maps. Quote strings such as `"true"`
-  and `"007"`. Keys must be nonblank printable ASCII. Duplicate keys, floats,
-  nulls, tags and aliases are refused. Unclosed fences are ordinary Markdown.
+- A leading `---` pair delimits a YAML mapping. One leading UTF-8 BOM is ignored;
+  trailing spaces or tabs on either delimiter are allowed. Values are strings,
+  booleans, null (including an empty value), exact safe integers, bounded
+  recursive lists and maps. Finite decimal/exponent lexemes and base-ten integers
+  outside the safe integer range are preserved as exact strings (e.g. `1.10`
+  becomes `"1.10"`); rendering emits them as strings, without rounding. Duplicate
+  keys, nonfinite scalars, explicit YAML tags and aliases are refused.
+- Keys may be nonblank UTF-8 text. ASCII keys are exposed directly. To preserve
+  ABI v1's ASCII JSON field names, non-ASCII keys appear under the reserved empty
+  property as sorted `[key, value]` pairs at each map level. For example,
+  `title: Draft` and `título: Borrador` produce
+  `{"":[["título","Borrador"]],"title":"Draft"}`. Use the real UTF-8 key for a
+  top-level metadata edit; use the same pair representation in nested edit values.
 - Formatting is deliberately conservative: recursively sort metadata, consistently
   emit YAML, normalize body line endings to LF, replace NUL and terminate a nonempty
   body with a newline. Preserve authored punctuation, whitespace, references, fence
@@ -85,7 +98,7 @@ commits once. An error leaves the caller's state unchanged. Use `MarkdownError`
 | `setFrontmatterKey { key, value }`, `deleteFrontmatterKey { key }` | Update one top-level key. Missing-key deletion is a no-op. |
 | `toggleTask { taskIndex, checked? }` | Change one checkbox byte, including nested tasks, or preserve it when already in the requested state. |
 | `replaceSection { slug, markdown }` | Replace a top-level heading **and** its content and deeper subheadings, stopping before the next peer or ancestor. Include the new heading in the replacement. |
-| `appendToSection { slug, markdown }` | Insert after that entire subtree. |
+| `appendToSection { slug, markdown }` | Insert after that entire subtree; close an unfinished trailing code fence or HTML comment first. |
 | `insertBlock`, `replaceBlock`, `deleteBlock` | Address a top-level `blockIndex`; insert before the index (`blocks.length` appends). Insert/replace take `markdown`. Replace a container as a unit, not a nested child. |
 
 Snapshots store the canonical body in `markdown`, separate `frontmatter` and verified
@@ -128,16 +141,17 @@ mayotray preview page.json --kind markdown --set '{"op":"toggleTask","taskIndex"
 
 ## Limits and verification
 
-Source: 262,144 UTF-8 bytes. Up to 32 block containers or 32 inline levels, 12,000
-blocks, 48,000 inline events, 16,384 padded table cells, 1,024 bytes per slug and
-1 MiB each for expanded link data and repeated section references. Metadata: 64 KiB,
-8 map levels, 128 keys/map, 128 bytes/key, 256 items/list and 4,096 nodes. A batch
-has up to 64 edits and 2 MiB of structural reparse input; snapshots are at most
-2 MiB. ABI v1 has an 8 MiB frame cap. Budget refusals include `reason`, `observed`
+Source: 524,288 UTF-8 bytes. Up to 32 block containers or 32 inline levels, 24,000
+blocks, 96,000 inline events, 32,768 padded table cells, 1,024 bytes per slug and
+2 MiB each for expanded link data and repeated section references. Metadata: 64 KiB,
+8 map/list levels, 128 keys/map, 128 bytes/key, 256 items/list and 4,096 nodes. A batch
+has up to 64 edits and 4 MiB of structural reparse input (at most eight full-size
+page scans); snapshots are at most 4 MiB. ABI v1 retains its 8 MiB frame cap,
+which can further bound dense AST replies. Budget refusals include `reason`, `observed`
 and `limit`. Invalid wire shapes and noncanonical numbers are invalid requests.
 
-From this checkout, measure warm raw Wasm over 100 KiB of technical documentation,
-including the complete three-call sequence and byte checks between samples. The
+From this checkout, measure warm raw Wasm over 500 KiB of technical documentation,
+including the three-call sequence, edits, linear memory, and byte checks between samples. The
 script also accepts your own Markdown files; with no files it repeats this guide.
 The optional oracle takes two hash-pinned files, not a runtime network dependency:
 

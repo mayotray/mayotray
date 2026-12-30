@@ -2,15 +2,16 @@ import type { Ctx, Tx } from "@mayotray/host";
 
 export type WasmSource = WebAssembly.Module | BufferSource;
 export type MarkdownOptions = { wasm: WasmSource };
-type Scalar = string | number | boolean;
-export type MetaValue = Scalar | readonly Scalar[] | Frontmatter;
+type Scalar = string | number | boolean | null;
+export type MetaValue = Scalar | readonly MetaValue[] | Frontmatter;
 export interface Frontmatter {
   readonly [key: string]: MetaValue;
+  readonly ""?: readonly (readonly [string, MetaValue])[];
 }
 
 export type Section = { depth: number; text: string; slug: string; blockIndex: number };
 export type Task = { taskIndex: number; checked: boolean; text: string; sectionSlug?: string };
-export type Link = { kind: "external" | "image" | "wikilink"; target: string; heading?: string; label: string };
+export type Link = { kind: "external" | "internal" | "image" | "wikilink"; target: string; heading?: string; label: string };
 export type CodeBlock = { language: string; content: string };
 export type Extract = {
   frontmatter: Frontmatter;
