@@ -58,7 +58,7 @@ They do not post, deduplicate or reverse entries in an external ledger.
   nonempty reference after trimming and ASCII case folding, currency and amount.
   `tolerance_1_to_1` requires `maxDateWindowMs`. `subset_sum_1_to_n` and
   `n_to_1` search sets of 2–8 items, optionally within a date window.
-  All automatic passes require equal currency and sign. For non-reference passes
+  All automatic passes require equal currency and, by default, sign. For non-reference passes
   `matchCounterparty` requires a nonempty normalized match, `maxVarianceMinor`
   defaults to zero and `varianceKind` defaults to `other`.
 - In rule order, lower absolute variance then lower maximum date distance wins;
@@ -77,6 +77,48 @@ They do not post, deduplicate or reverse entries in an external ledger.
   already assigned to a later statement. They may clear in later periods;
   closed statement allocations cannot be reversed or backdated.
 
+### Credits and returned payments
+
+For a `15000` wire against invoices `10000`, `8000` and credit `-3000`, try a
+signed exact subset **before** allowing a fee. With all four items open and
+the same counterparty, only the first rule fires, leaving no variance:
+
+```ts
+const netRules = [
+  { id: "net", kind: "subset_sum_1_to_n", allowMixedSign: true, matchCounterparty: true },
+  { id: "fee", kind: "subset_sum_1_to_n", maxVarianceMinor: "3000", varianceKind: "fee" },
+] as const;
+const result = kit.autoMatch({ state, ctx, baseTx: state.tx, rules: netRules });
+```
+
+`allowMixedSign` applies only to `subset_sum_1_to_n` and `n_to_1`. It includes
+credits and oversized invoices, pruning only when the remaining positive and
+negative sums cannot reach the target window. Normalized counterparties must
+agree even without `matchCounterparty`; missing and blank parties form one
+unlabelled pool. Use `matchCounterparty: true` to exclude that pool, or supply
+an independently verified remittance pool. A tolerance is not evidence of a
+fee. Subsets use whole open balances; partial applications remain manual.
+
+For a dishonored deposit **before close**, unmatch its prior clearing, add
+the actual returned bank line, then clear just the two statement legs:
+
+```ts
+const returned = kit.clear({ state, ctx, baseTx: state.tx, group: {
+  id: "return", sameSideCancellation: true,
+  leftAllocations: [
+    { itemId: "deposit", amountMinor: "10000" },
+    { itemId: "nsf", amountMinor: "-10000" },
+  ],
+  rightAllocations: [], variances: [],
+} });
+```
+
+This leaves the underlying invoice open. The explicit flag requires at least
+two allocations on exactly one side, one currency, zero signed total and no
+variances. Either side can cancel; its own dates govern the cutoff and lock.
+`unmatch` restores the legs before close. After close, supply actual return
+and reinstatement lines in an open period instead of altering settled history.
+
 ## Integration and bounds
 
 Browsers and Workers pass bytes or a compiled module to the root factory.
@@ -91,14 +133,25 @@ in namespace `mayotray.reconcile`, including `item/<id>`, `clearing/<id>`,
 The offline CLI accepts item IDs for trace and impact. `./tools.json` contains
 data-only schemas; resolve history proofs before invoking the SDK.
 
-Limits: 2 MiB snapshots, 4,096 items and events each, 64 closes, 256 edits,
-64 allocations per side, 16 variances per group, 4,096 posting templates,
+Limits: 16,384 items and events each, 64 closes, 256 edits, 256 allocations
+per side, 16 variances per group, 16,384 posting templates,
 64-byte ASCII IDs (`A-Z a-z 0-9 _ . -`), 16 metadata entries and 512-byte
-strings. A batch permits one automatic search, up to 16 passes, 4,194,304
-pair checks, 8,192 choices per pass and 100,000 subset steps in total.
+strings. The independent snapshot limits (6 MiB and 499,984 JSON nodes)
+reserve room for replay within ABI v1 (8 MiB frames, 500,000 input nodes).
+Large metadata or diffs can hit a byte or node limit before the item ceiling.
+A batch permits one automatic search, up to 16 passes, 4,194,304 pair checks,
+8,192 choices per pass and 100,000 subset steps in total. Exact lookups use
+currency, normalized reference and signed open amount. Tolerance passes
+partition by currency and sign and intersect inclusive date and amount windows
+before charging pairs. Dense ties still count in full.
 `maxCandidates` (24), `maxGroupSize` (8) and `maxSteps` (100,000) may
 lower the subset bounds. Domain budget errors carry `reason`, `observed` and
 `limit`. Narrow the pass instead of relying on a partial search result.
+
+After building, run `node packages/reconcile/scripts/benchmark-scale.mjs`
+from the workspace root for warm guest medians, p95 and memory pages. Pass
+the previous 4,096-item release Wasm path as the sole argument to measure its
+refusals on the same inputs; those timings are not successful matches.
 
 Blood 0.0.26, source workspace `blood/mayotray_reconcile`. Installation command
 for a distribution containing this package (not present in the original tag):

@@ -8,6 +8,8 @@ import { addRule, assertFact, createFacts, entity, fact, negative, pattern, posi
 import { loadFactsWasm } from "@mayotray/facts/node";
 import { createSearch } from "@mayotray/search";
 import { loadSearchWasm } from "@mayotray/search/node";
+import { createReconcile } from "@mayotray/reconcile";
+import { loadReconcileWasm } from "@mayotray/reconcile/node";
 
 const ctx = { clockMs: "0", seed: "0", timeZone: "UTC", tzVersion: "2026e" };
 const hash = state => createHash("sha256").update(canonical(state)).digest("hex");
@@ -23,6 +25,26 @@ export async function records(run, save) {
     assert.deepEqual(result.diff, expected.diff);
     assert.equal(result.audit.digest, hash(expected.state));
     return result.audit;
+  }
+
+  {
+    const kit = createReconcile({ wasm: loadReconcileWasm() });
+    const item = (side, id, amountMinor) => ({ side, id, amountMinor, currency: "USD", dateMs: "1" });
+    const state = seed(kit, [{ op: "addItems", items: [
+      item("left", "wire", "15000"), item("right", "A", "10000"), item("right", "B", "8000"), item("right", "CM", "-3000"),
+    ] }]);
+    const edit = { op: "autoMatch", rules: [{ id: "credit", kind: "subset_sum_1_to_n", allowMixedSign: true }] };
+    assert.equal(preview(kit, state, edit).counts.open, 0);
+    const bank = seed(kit, [{ op: "addItems", items: [
+      item("left", "deposit", "10000"), item("left", "nsf", "-10000"),
+    ] }]);
+    const group = { id: "return", sameSideCancellation: true, rightAllocations: [], variances: [],
+      leftAllocations: bank.items.map(({ item }) => ({ itemId: item.id, amountMinor: item.amountMinor })) };
+    const clear = { op: "clear", group };
+    assert.equal(preview(kit, bank, clear).counts.open, 0);
+    const cleared = kit.clear({ state: bank, ctx, baseTx: bank.tx, group }).state;
+    assert.deepEqual(run(["trace", "-", "--target", "nsf"], cleared).items, cleared.events);
+    assert.deepEqual(run(["impact", "-", "--target", "deposit"], cleared).items, cleared.items);
   }
 
   {

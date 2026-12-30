@@ -2,10 +2,12 @@ namespace mayotray.reconcile
 
 pub const ENGINE: str = "mayotray.reconcile/1"
 pub const SCHEMA: u32 = 1
-pub const MAX_ITEMS: u64 = 4096
-pub const MAX_EVENTS: u64 = 4096
+pub const MAX_ITEMS: u64 = 16384
+pub const MAX_EVENTS: u64 = 16384
+pub const MAX_ALLOCATIONS: u64 = 256
+pub const MAX_POSTINGS: u64 = 16384
 pub const MAX_EDITS: u64 = 256
-pub const SNAPSHOT_LIMIT: u64 = 2097152
+pub const SNAPSHOT_LIMIT: u64 = 6291456
 
 @derive(Copy, Eq, Show, std.Json)
 pub enum Refusal {
@@ -88,12 +90,14 @@ pub struct ClearingGroup {
     pub left_allocations: Vec<Allocation>
     pub right_allocations: Vec<Allocation>
     @std.Json(omit_empty) pub rule_id: Option<str> = .None
+    @std.Json(omit_empty) pub same_side_cancellation: Option<bool> = .None
     pub variances: Vec<Variance>
 }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields, rename_all: "camelCase")
 pub struct Rule {
+    @std.Json(omit_empty) pub allow_mixed_sign: Option<bool> = .None
     pub id: str
     pub kind: str
     pub match_counterparty: Option<bool> = .None

@@ -43,8 +43,8 @@
             "balanced": {"type":"boolean"},
             "clearedLeftMinor": {"$ref":"#/$defs/Exact"},
             "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
-            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
-            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":16384,"minItems":0},
+            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":16384,"minItems":0},
             "varianceTotals": {
               "type": "object",
               "additionalProperties": false,
@@ -66,12 +66,22 @@
           "additionalProperties": false,
           "properties": {
             "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
-            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
-            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "sameSideCancellation": {"type":"boolean"},
+            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":256,"minItems":0},
+            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":256,"minItems":0},
             "variances": {"type":"array","items":{"$ref":"#/$defs/Variance"},"maxItems":16,"minItems":0},
             "ruleId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}
           },
-          "required": ["id","leftAllocations","rightAllocations","variances"]
+          "required": ["id","leftAllocations","rightAllocations","variances"],
+          "if": {"properties":{"sameSideCancellation":{"const":true}},"required":["sameSideCancellation"]},
+          "then": {
+            "properties": {"variances":{"maxItems":0}},
+            "oneOf": [
+              {"properties":{"leftAllocations":{"minItems":2},"rightAllocations":{"maxItems":0}}},
+              {"properties":{"rightAllocations":{"minItems":2},"leftAllocations":{"maxItems":0}}}
+            ]
+          },
+          "else": {"properties":{"leftAllocations":{"minItems":1},"rightAllocations":{"minItems":1}}}
         },
         "Event": {
           "oneOf": [
@@ -136,8 +146,8 @@
             "engine": {"const":"mayotray.reconcile/1"},
             "schema": {"const":1},
             "tx": {"$ref":"#/$defs/Tx"},
-            "items": {"type":"array","items":{"$ref":"#/$defs/Balance"},"maxItems":4096,"minItems":0},
-            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":4096,"minItems":0}
+            "items": {"type":"array","items":{"$ref":"#/$defs/Balance"},"maxItems":16384,"minItems":0},
+            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":16384,"minItems":0}
           },
           "required": ["engine","schema","tx","items","events"]
         },
@@ -272,8 +282,8 @@
             "balanced": {"type":"boolean"},
             "clearedLeftMinor": {"$ref":"#/$defs/Exact"},
             "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
-            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
-            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":16384,"minItems":0},
+            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":16384,"minItems":0},
             "varianceTotals": {
               "type": "object",
               "additionalProperties": false,
@@ -295,12 +305,22 @@
           "additionalProperties": false,
           "properties": {
             "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
-            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
-            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "sameSideCancellation": {"type":"boolean"},
+            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":256,"minItems":0},
+            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":256,"minItems":0},
             "variances": {"type":"array","items":{"$ref":"#/$defs/Variance"},"maxItems":16,"minItems":0},
             "ruleId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}
           },
-          "required": ["id","leftAllocations","rightAllocations","variances"]
+          "required": ["id","leftAllocations","rightAllocations","variances"],
+          "if": {"properties":{"sameSideCancellation":{"const":true}},"required":["sameSideCancellation"]},
+          "then": {
+            "properties": {"variances":{"maxItems":0}},
+            "oneOf": [
+              {"properties":{"leftAllocations":{"minItems":2},"rightAllocations":{"maxItems":0}}},
+              {"properties":{"rightAllocations":{"minItems":2},"leftAllocations":{"maxItems":0}}}
+            ]
+          },
+          "else": {"properties":{"leftAllocations":{"minItems":1},"rightAllocations":{"minItems":1}}}
         },
         "Event": {
           "oneOf": [
@@ -365,8 +385,8 @@
             "engine": {"const":"mayotray.reconcile/1"},
             "schema": {"const":1},
             "tx": {"$ref":"#/$defs/Tx"},
-            "items": {"type":"array","items":{"$ref":"#/$defs/Balance"},"maxItems":4096,"minItems":0},
-            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":4096,"minItems":0}
+            "items": {"type":"array","items":{"$ref":"#/$defs/Balance"},"maxItems":16384,"minItems":0},
+            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":16384,"minItems":0}
           },
           "required": ["engine","schema","tx","items","events"]
         },
@@ -503,8 +523,8 @@
             "balanced": {"type":"boolean"},
             "clearedLeftMinor": {"$ref":"#/$defs/Exact"},
             "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
-            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
-            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":16384,"minItems":0},
+            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":16384,"minItems":0},
             "varianceTotals": {
               "type": "object",
               "additionalProperties": false,
@@ -526,12 +546,22 @@
           "additionalProperties": false,
           "properties": {
             "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
-            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
-            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "sameSideCancellation": {"type":"boolean"},
+            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":256,"minItems":0},
+            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":256,"minItems":0},
             "variances": {"type":"array","items":{"$ref":"#/$defs/Variance"},"maxItems":16,"minItems":0},
             "ruleId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}
           },
-          "required": ["id","leftAllocations","rightAllocations","variances"]
+          "required": ["id","leftAllocations","rightAllocations","variances"],
+          "if": {"properties":{"sameSideCancellation":{"const":true}},"required":["sameSideCancellation"]},
+          "then": {
+            "properties": {"variances":{"maxItems":0}},
+            "oneOf": [
+              {"properties":{"leftAllocations":{"minItems":2},"rightAllocations":{"maxItems":0}}},
+              {"properties":{"rightAllocations":{"minItems":2},"leftAllocations":{"maxItems":0}}}
+            ]
+          },
+          "else": {"properties":{"leftAllocations":{"minItems":1},"rightAllocations":{"minItems":1}}}
         },
         "Event": {
           "oneOf": [
@@ -596,8 +626,8 @@
             "engine": {"const":"mayotray.reconcile/1"},
             "schema": {"const":1},
             "tx": {"$ref":"#/$defs/Tx"},
-            "items": {"type":"array","items":{"$ref":"#/$defs/Balance"},"maxItems":4096,"minItems":0},
-            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":4096,"minItems":0}
+            "items": {"type":"array","items":{"$ref":"#/$defs/Balance"},"maxItems":16384,"minItems":0},
+            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":16384,"minItems":0}
           },
           "required": ["engine","schema","tx","items","events"]
         },
@@ -676,8 +706,8 @@
             "balanced": {"type":"boolean"},
             "clearedLeftMinor": {"$ref":"#/$defs/Exact"},
             "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
-            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
-            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":16384,"minItems":0},
+            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":16384,"minItems":0},
             "varianceTotals": {
               "type": "object",
               "additionalProperties": false,
@@ -699,12 +729,22 @@
           "additionalProperties": false,
           "properties": {
             "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
-            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
-            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "sameSideCancellation": {"type":"boolean"},
+            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":256,"minItems":0},
+            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":256,"minItems":0},
             "variances": {"type":"array","items":{"$ref":"#/$defs/Variance"},"maxItems":16,"minItems":0},
             "ruleId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}
           },
-          "required": ["id","leftAllocations","rightAllocations","variances"]
+          "required": ["id","leftAllocations","rightAllocations","variances"],
+          "if": {"properties":{"sameSideCancellation":{"const":true}},"required":["sameSideCancellation"]},
+          "then": {
+            "properties": {"variances":{"maxItems":0}},
+            "oneOf": [
+              {"properties":{"leftAllocations":{"minItems":2},"rightAllocations":{"maxItems":0}}},
+              {"properties":{"rightAllocations":{"minItems":2},"leftAllocations":{"maxItems":0}}}
+            ]
+          },
+          "else": {"properties":{"leftAllocations":{"minItems":1},"rightAllocations":{"minItems":1}}}
         },
         "Event": {
           "oneOf": [
@@ -801,8 +841,8 @@
             "balanced": {"type":"boolean"},
             "clearedLeftMinor": {"$ref":"#/$defs/Exact"},
             "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
-            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
-            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":16384,"minItems":0},
+            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":16384,"minItems":0},
             "varianceTotals": {
               "type": "object",
               "additionalProperties": false,
@@ -824,12 +864,22 @@
           "additionalProperties": false,
           "properties": {
             "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
-            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
-            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "sameSideCancellation": {"type":"boolean"},
+            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":256,"minItems":0},
+            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":256,"minItems":0},
             "variances": {"type":"array","items":{"$ref":"#/$defs/Variance"},"maxItems":16,"minItems":0},
             "ruleId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}
           },
-          "required": ["id","leftAllocations","rightAllocations","variances"]
+          "required": ["id","leftAllocations","rightAllocations","variances"],
+          "if": {"properties":{"sameSideCancellation":{"const":true}},"required":["sameSideCancellation"]},
+          "then": {
+            "properties": {"variances":{"maxItems":0}},
+            "oneOf": [
+              {"properties":{"leftAllocations":{"minItems":2},"rightAllocations":{"maxItems":0}}},
+              {"properties":{"rightAllocations":{"minItems":2},"leftAllocations":{"maxItems":0}}}
+            ]
+          },
+          "else": {"properties":{"leftAllocations":{"minItems":1},"rightAllocations":{"minItems":1}}}
         },
         "Event": {
           "oneOf": [
@@ -894,8 +944,8 @@
             "engine": {"const":"mayotray.reconcile/1"},
             "schema": {"const":1},
             "tx": {"$ref":"#/$defs/Tx"},
-            "items": {"type":"array","items":{"$ref":"#/$defs/Balance"},"maxItems":4096,"minItems":0},
-            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":4096,"minItems":0}
+            "items": {"type":"array","items":{"$ref":"#/$defs/Balance"},"maxItems":16384,"minItems":0},
+            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":16384,"minItems":0}
           },
           "required": ["engine","schema","tx","items","events"]
         },
@@ -1032,8 +1082,8 @@
             "balanced": {"type":"boolean"},
             "clearedLeftMinor": {"$ref":"#/$defs/Exact"},
             "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
-            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
-            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":16384,"minItems":0},
+            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":16384,"minItems":0},
             "varianceTotals": {
               "type": "object",
               "additionalProperties": false,
@@ -1055,12 +1105,22 @@
           "additionalProperties": false,
           "properties": {
             "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
-            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
-            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "sameSideCancellation": {"type":"boolean"},
+            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":256,"minItems":0},
+            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":256,"minItems":0},
             "variances": {"type":"array","items":{"$ref":"#/$defs/Variance"},"maxItems":16,"minItems":0},
             "ruleId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}
           },
-          "required": ["id","leftAllocations","rightAllocations","variances"]
+          "required": ["id","leftAllocations","rightAllocations","variances"],
+          "if": {"properties":{"sameSideCancellation":{"const":true}},"required":["sameSideCancellation"]},
+          "then": {
+            "properties": {"variances":{"maxItems":0}},
+            "oneOf": [
+              {"properties":{"leftAllocations":{"minItems":2},"rightAllocations":{"maxItems":0}}},
+              {"properties":{"rightAllocations":{"minItems":2},"leftAllocations":{"maxItems":0}}}
+            ]
+          },
+          "else": {"properties":{"leftAllocations":{"minItems":1},"rightAllocations":{"minItems":1}}}
         },
         "Context": {
           "type": "object",
@@ -1078,7 +1138,7 @@
             {
               "type": "object",
               "additionalProperties": false,
-              "properties": {"op":{"const":"addItems"},"items":{"type":"array","items":{"$ref":"#/$defs/Item"},"maxItems":4096,"minItems":1}},
+              "properties": {"op":{"const":"addItems"},"items":{"type":"array","items":{"$ref":"#/$defs/Item"},"maxItems":16384,"minItems":1}},
               "required": ["op","items"]
             },
             {
@@ -1204,6 +1264,7 @@
                 "matchCounterparty": {"type":"boolean"},
                 "maxVarianceMinor": {"$ref":"#/$defs/Exact","not":{"pattern":"^-"}},
                 "varianceKind": {"type":"string","enum":["fee","fx","rounding","write_off","tax","other"]},
+                "allowMixedSign": {"type":"boolean"},
                 "maxCandidates": {"type":"integer","minimum":2,"maximum":24},
                 "maxGroupSize": {"type":"integer","minimum":2,"maximum":8},
                 "maxSteps": {"type":"integer","minimum":1,"maximum":100000},
@@ -1220,8 +1281,8 @@
             "engine": {"const":"mayotray.reconcile/1"},
             "schema": {"const":1},
             "tx": {"$ref":"#/$defs/Tx"},
-            "items": {"type":"array","items":{"$ref":"#/$defs/Balance"},"maxItems":4096,"minItems":0},
-            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":4096,"minItems":0}
+            "items": {"type":"array","items":{"$ref":"#/$defs/Balance"},"maxItems":16384,"minItems":0},
+            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":16384,"minItems":0}
           },
           "required": ["engine","schema","tx","items","events"]
         },
@@ -1277,7 +1338,7 @@
           "properties": {
             "code": {"const":"AmbiguousCandidate"},
             "ruleId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
-            "competingIds": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},"maxItems":4096,"minItems":3}
+            "competingIds": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},"maxItems":16384,"minItems":3}
           },
           "required": ["code","ruleId","competingIds"]
         },
@@ -1351,9 +1412,9 @@
             "v": {"const":1},
             "tx": {"$ref":"#/$defs/Tx"},
             "baseTx": {"$ref":"#/$defs/Tx"},
-            "changedInputs": {"type":"array","items":{"$ref":"#/$defs/Change"},"maxItems":12288,"minItems":0},
-            "recomputedDependents": {"type":"array","items":{"$ref":"#/$defs/Change"},"maxItems":12288,"minItems":0},
-            "exceptions": {"type":"array","items":{"$ref":"#/$defs/AmbiguousCandidate"},"maxItems":4096,"minItems":0}
+            "changedInputs": {"type":"array","items":{"$ref":"#/$defs/Change"},"maxItems":49152,"minItems":0},
+            "recomputedDependents": {"type":"array","items":{"$ref":"#/$defs/Change"},"maxItems":49152,"minItems":0},
+            "exceptions": {"type":"array","items":{"$ref":"#/$defs/AmbiguousCandidate"},"maxItems":16384,"minItems":0}
           },
           "required": ["v","tx","baseTx","changedInputs","recomputedDependents","exceptions"]
         },
@@ -1407,8 +1468,8 @@
             "balanced": {"type":"boolean"},
             "clearedLeftMinor": {"$ref":"#/$defs/Exact"},
             "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
-            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
-            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":16384,"minItems":0},
+            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":16384,"minItems":0},
             "varianceTotals": {
               "type": "object",
               "additionalProperties": false,
@@ -1430,12 +1491,22 @@
           "additionalProperties": false,
           "properties": {
             "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
-            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
-            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "sameSideCancellation": {"type":"boolean"},
+            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":256,"minItems":0},
+            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":256,"minItems":0},
             "variances": {"type":"array","items":{"$ref":"#/$defs/Variance"},"maxItems":16,"minItems":0},
             "ruleId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}
           },
-          "required": ["id","leftAllocations","rightAllocations","variances"]
+          "required": ["id","leftAllocations","rightAllocations","variances"],
+          "if": {"properties":{"sameSideCancellation":{"const":true}},"required":["sameSideCancellation"]},
+          "then": {
+            "properties": {"variances":{"maxItems":0}},
+            "oneOf": [
+              {"properties":{"leftAllocations":{"minItems":2},"rightAllocations":{"maxItems":0}}},
+              {"properties":{"rightAllocations":{"minItems":2},"leftAllocations":{"maxItems":0}}}
+            ]
+          },
+          "else": {"properties":{"leftAllocations":{"minItems":1},"rightAllocations":{"minItems":1}}}
         },
         "Event": {
           "oneOf": [
@@ -1523,6 +1594,7 @@
                 "matchCounterparty": {"type":"boolean"},
                 "maxVarianceMinor": {"$ref":"#/$defs/Exact","not":{"pattern":"^-"}},
                 "varianceKind": {"type":"string","enum":["fee","fx","rounding","write_off","tax","other"]},
+                "allowMixedSign": {"type":"boolean"},
                 "maxCandidates": {"type":"integer","minimum":2,"maximum":24},
                 "maxGroupSize": {"type":"integer","minimum":2,"maximum":8},
                 "maxSteps": {"type":"integer","minimum":1,"maximum":100000},
@@ -1539,8 +1611,8 @@
             "engine": {"const":"mayotray.reconcile/1"},
             "schema": {"const":1},
             "tx": {"$ref":"#/$defs/Tx"},
-            "items": {"type":"array","items":{"$ref":"#/$defs/Balance"},"maxItems":4096,"minItems":0},
-            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":4096,"minItems":0}
+            "items": {"type":"array","items":{"$ref":"#/$defs/Balance"},"maxItems":16384,"minItems":0},
+            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":16384,"minItems":0}
           },
           "required": ["engine","schema","tx","items","events"]
         },
@@ -1612,7 +1684,7 @@
           "properties": {
             "code": {"const":"AmbiguousCandidate"},
             "ruleId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
-            "competingIds": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},"maxItems":4096,"minItems":3}
+            "competingIds": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},"maxItems":16384,"minItems":3}
           },
           "required": ["code","ruleId","competingIds"]
         },
@@ -1621,12 +1693,22 @@
           "additionalProperties": false,
           "properties": {
             "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
-            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
-            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "sameSideCancellation": {"type":"boolean"},
+            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":256,"minItems":0},
+            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":256,"minItems":0},
             "variances": {"type":"array","items":{"$ref":"#/$defs/Variance"},"maxItems":16,"minItems":0},
             "ruleId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}
           },
-          "required": ["id","leftAllocations","rightAllocations","variances"]
+          "required": ["id","leftAllocations","rightAllocations","variances"],
+          "if": {"properties":{"sameSideCancellation":{"const":true}},"required":["sameSideCancellation"]},
+          "then": {
+            "properties": {"variances":{"maxItems":0}},
+            "oneOf": [
+              {"properties":{"leftAllocations":{"minItems":2},"rightAllocations":{"maxItems":0}}},
+              {"properties":{"rightAllocations":{"minItems":2},"leftAllocations":{"maxItems":0}}}
+            ]
+          },
+          "else": {"properties":{"leftAllocations":{"minItems":1},"rightAllocations":{"minItems":1}}}
         },
         "Exact": {
           "type": "string",
@@ -1692,8 +1774,8 @@
             "balanced": {"type":"boolean"},
             "clearedLeftMinor": {"$ref":"#/$defs/Exact"},
             "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
-            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
-            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":16384,"minItems":0},
+            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":16384,"minItems":0},
             "varianceTotals": {
               "type": "object",
               "additionalProperties": false,
@@ -1715,12 +1797,22 @@
           "additionalProperties": false,
           "properties": {
             "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
-            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
-            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "sameSideCancellation": {"type":"boolean"},
+            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":256,"minItems":0},
+            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":256,"minItems":0},
             "variances": {"type":"array","items":{"$ref":"#/$defs/Variance"},"maxItems":16,"minItems":0},
             "ruleId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}
           },
-          "required": ["id","leftAllocations","rightAllocations","variances"]
+          "required": ["id","leftAllocations","rightAllocations","variances"],
+          "if": {"properties":{"sameSideCancellation":{"const":true}},"required":["sameSideCancellation"]},
+          "then": {
+            "properties": {"variances":{"maxItems":0}},
+            "oneOf": [
+              {"properties":{"leftAllocations":{"minItems":2},"rightAllocations":{"maxItems":0}}},
+              {"properties":{"rightAllocations":{"minItems":2},"leftAllocations":{"maxItems":0}}}
+            ]
+          },
+          "else": {"properties":{"leftAllocations":{"minItems":1},"rightAllocations":{"minItems":1}}}
         },
         "Event": {
           "oneOf": [
@@ -1796,8 +1888,8 @@
             "engine": {"const":"mayotray.reconcile/1"},
             "schema": {"const":1},
             "tx": {"$ref":"#/$defs/Tx"},
-            "items": {"type":"array","items":{"$ref":"#/$defs/Balance"},"maxItems":4096,"minItems":0},
-            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":4096,"minItems":0}
+            "items": {"type":"array","items":{"$ref":"#/$defs/Balance"},"maxItems":16384,"minItems":0},
+            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":16384,"minItems":0}
           },
           "required": ["engine","schema","tx","items","events"]
         },
@@ -1870,8 +1962,8 @@
             "balanced": {"type":"boolean"},
             "clearedLeftMinor": {"$ref":"#/$defs/Exact"},
             "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
-            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
-            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":16384,"minItems":0},
+            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":16384,"minItems":0},
             "varianceTotals": {
               "type": "object",
               "additionalProperties": false,
@@ -1950,8 +2042,8 @@
             "balanced": {"type":"boolean"},
             "clearedLeftMinor": {"$ref":"#/$defs/Exact"},
             "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
-            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
-            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":16384,"minItems":0},
+            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":16384,"minItems":0},
             "varianceTotals": {
               "type": "object",
               "additionalProperties": false,
@@ -1973,12 +2065,22 @@
           "additionalProperties": false,
           "properties": {
             "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
-            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
-            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "sameSideCancellation": {"type":"boolean"},
+            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":256,"minItems":0},
+            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":256,"minItems":0},
             "variances": {"type":"array","items":{"$ref":"#/$defs/Variance"},"maxItems":16,"minItems":0},
             "ruleId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}
           },
-          "required": ["id","leftAllocations","rightAllocations","variances"]
+          "required": ["id","leftAllocations","rightAllocations","variances"],
+          "if": {"properties":{"sameSideCancellation":{"const":true}},"required":["sameSideCancellation"]},
+          "then": {
+            "properties": {"variances":{"maxItems":0}},
+            "oneOf": [
+              {"properties":{"leftAllocations":{"minItems":2},"rightAllocations":{"maxItems":0}}},
+              {"properties":{"rightAllocations":{"minItems":2},"leftAllocations":{"maxItems":0}}}
+            ]
+          },
+          "else": {"properties":{"leftAllocations":{"minItems":1},"rightAllocations":{"minItems":1}}}
         },
         "Event": {
           "oneOf": [
@@ -2043,8 +2145,8 @@
             "engine": {"const":"mayotray.reconcile/1"},
             "schema": {"const":1},
             "tx": {"$ref":"#/$defs/Tx"},
-            "items": {"type":"array","items":{"$ref":"#/$defs/Balance"},"maxItems":4096,"minItems":0},
-            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":4096,"minItems":0}
+            "items": {"type":"array","items":{"$ref":"#/$defs/Balance"},"maxItems":16384,"minItems":0},
+            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":16384,"minItems":0}
           },
           "required": ["engine","schema","tx","items","events"]
         },

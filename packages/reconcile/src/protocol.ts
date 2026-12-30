@@ -24,7 +24,7 @@ const exact = (v: unknown): v is string => typeof v === "string" && /^(0|-?[1-9]
   BigInt.asIntN(64, BigInt(v)) === BigInt(v);
 const kinds: VarianceKind[] = ["fee", "fx", "rounding", "write_off", "tax", "other"];
 const kind = (v: unknown) => kinds.some(key => v === key);
-const list = (v: unknown, predicate: (item: unknown) => boolean, max = 4096) =>
+const list = (v: unknown, predicate: (item: unknown) => boolean, max = 16384) =>
   Array.isArray(v) && v.length <= max && v.every(predicate);
 
 export function balance(v: unknown): v is Balance {
@@ -40,11 +40,18 @@ export function balance(v: unknown): v is Balance {
 
 const allocation = (v: unknown) => fields(v, ["itemId", "amountMinor"]) && id(v.itemId) && exact(v.amountMinor) && v.amountMinor !== "0";
 function group(v: unknown): v is ClearingGroup {
-  return fields(v, ["id", "leftAllocations", "rightAllocations", "variances"], ["ruleId"]) &&
-    id(v.id) && (!Object.hasOwn(v, "ruleId") || id(v.ruleId)) &&
-    [v.leftAllocations, v.rightAllocations].every(a => Array.isArray(a) && a.length && list(a, allocation, 64)) &&
-    list(v.variances, x => fields(x, ["amountMinor", "reason", "kind"]) && exact(x.amountMinor) &&
-      x.amountMinor !== "0" && typeof x.reason === "string" && kind(x.kind), 16);
+  if (!fields(v, ["id", "leftAllocations", "rightAllocations", "variances"], ["ruleId", "sameSideCancellation"]) ||
+      !id(v.id) || Object.hasOwn(v, "ruleId") && !id(v.ruleId) ||
+      Object.hasOwn(v, "sameSideCancellation") && typeof v.sameSideCancellation !== "boolean") return false;
+  const { leftAllocations: left, rightAllocations: right, variances } = v;
+  if (!Array.isArray(left) || !Array.isArray(right) || !list(left, allocation, 256) || !list(right, allocation, 256)) return false;
+  if (v.sameSideCancellation) {
+    return Array.isArray(variances) && !variances.length &&
+      (left.length >= 2 && !right.length || right.length >= 2 && !left.length);
+  }
+  return left.length > 0 && right.length > 0 && list(variances,
+    x => fields(x, ["amountMinor", "reason", "kind"]) && exact(x.amountMinor) &&
+    x.amountMinor !== "0" && typeof x.reason === "string" && kind(x.kind), 16);
 }
 
 const outstanding = (v: unknown) => fields(v, ["itemId", "openAmountMinor"]) && id(v.itemId) && exact(v.openAmountMinor);
@@ -91,7 +98,7 @@ export function posting(v: unknown): v is Posting {
 function changes(v: unknown, key: RegExp) {
   return list(v, x => fields(x, ["element"]) && fields(x.element, ["named"]) &&
     fields(x.element.named, ["namespace", "key"]) && x.element.named.namespace === kitId &&
-    typeof x.element.named.key === "string" && key.test(x.element.named.key), 12288);
+    typeof x.element.named.key === "string" && key.test(x.element.named.key), 49152);
 }
 
 export function diff(v: unknown): v is MutationDiff {

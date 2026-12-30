@@ -103,3 +103,50 @@ test "over-budget searches refuse instead of reporting a false unique solution" 
     }
     assert stopped
 }
+
+test "signed netting takes the credit before any fee allowance" {
+    let state = apply(init(), 0, [.AddItems { items: [
+        line("wire", .Left, 15000), line("A", .Right, 10000), line("B", .Right, 8000), line("CM", .Right, -3000)
+    ] }])?.state
+    let subset = Rule { id: "set", kind: "subset_sum_1_to_n" }
+    assert propose_matches(state, [subset.clone()])?.proposals.is_empty()
+    let signed = subset.clone()
+    signed.allow_mixed_sign = .Some(true)
+    let fee = Rule { id: "fee", kind: "subset_sum_1_to_n", variance_kind: .Some(.Fee),
+        max_variance_minor: .Some(exact(3000)) }
+    let matched = apply(state, 1, [.AutoMatch { rules: [signed, fee] }])?.state
+    for row in matched.items { assert row.open_amount_minor == exact(0) }
+    assert to_ledger_postings(matched)?.is_empty()
+    let period = Period { cutoff_ms: exact(10), statement_start_minor: exact(0), statement_end_minor: exact(15000) }
+    let result = certificate(matched, period)?
+    assert result.balanced && result.variance_totals.fee == exact(0) && result.in_transit.is_empty()
+}
+
+test "signed suffixes prune impossible branches without excluding oversized invoices" {
+    let items: Vec<Item> = [line("pay", .Right, -10), line("a", .Left, -17), line("b", .Left, 7)]
+    for i in 0..22 { items.push(line("z$i", .Left, 1000)) }
+    let state = apply(init(), 0, [.AddItems { items }])?.state
+    let rules: Vec<Rule> = [Rule { kind: "n_to_1", id: "credit", allow_mixed_sign: .Some(true), max_steps: .Some(50) }]
+    let matches = propose_matches(state, rules)?
+    assert matches.proposals.len() == 1 && matches.exceptions.is_empty()
+    assert matches.proposals[0].left_allocations == [allocated("a", -17), allocated("b", 7)]
+}
+
+test "a dishonored deposit cancels without a book entry and only before close" {
+    let group = ClearingGroup { id: "return", left_allocations: [allocated("a", 10000), allocated("nsf", -10000)],
+        right_allocations: [], same_side_cancellation: .Some(true), variances: [] }
+    let state = apply(init(), 0, [
+        .AddItems { items: [line("a", .Left, 10000), line("b", .Right, 10000)] },
+        pair("paid", 10000), .Unmatch { clearing_id: "paid" },
+        .AddItems { items: [line("nsf", .Left, -10000, 3)] }, .Clear { group }
+    ])?.state
+    let period = Period { cutoff_ms: exact(10), statement_start_minor: exact(0), statement_end_minor: exact(0) }
+    let result = certificate(state, period)?
+    assert result.balanced && result.cleared_left_minor == exact(0)
+    assert result.in_transit == [Outstanding { item_id: "b", open_amount_minor: exact(10000) }]
+    let restored = apply(state, 1, [.Unmatch { clearing_id: "return" }])?.state
+    for row in restored.items { assert row.open_amount_minor == row.item.amount_minor }
+    let closed = apply(state, 1, [.ClosePeriod { period }])?.state
+    validate(closed)?
+    assert refused(closed, 2, .Unmatch { clearing_id: "return" }) == .PeriodClosed
+}
