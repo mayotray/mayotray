@@ -1,0 +1,187 @@
+namespace mayotray.allocations
+
+priv fn valid_id(text: str) -> bool {
+    if text.is_empty() || text.len() > 64 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(std.text.is_ascii_upper(c) || std.text.is_ascii_lower(c) ||
+            c >= '0' && c <= '9' || c is '-' | '_' | '.') { return false }
+    }
+    true
+}
+
+priv fn check_header(record: ScheduleRecord) fails { Refusal, Bound } {
+    if !valid_id(record.schedule_id) { fail .InvalidId }
+    if record.currency.len() != 3 { fail .InvalidCurrency }
+    for i in 0..3 {
+        if !std.text.is_ascii_upper(record.currency.byte(i)) { fail .InvalidCurrency }
+    }
+    if record.metadata is .Some(meta) {
+        bound("metadata", meta.len(), 16)?
+        for key in meta.keys_view() {
+            if !valid_id(key) { fail .InvalidId }
+            if meta.get_view(key) is .Some(value) { bound("metadataValueBytes", value.len(), 512)? }
+        }
+    }
+    bound("revisions", record.revisions.len(), MAX_REVISIONS)?
+    if record.revisions.is_empty() { fail .InvalidSnapshot }
+}
+
+priv fn target(plan: Plan, original: Plan) -> i64 fails { Refusal } {
+    let prorate = plan.method == .ExactDayProration
+    let asset = plan.method == .Depreciation
+    let loan = plan.method == .Amortization
+    if asset != (original.method == .Depreciation) || loan != (original.method == .Amortization) ||
+        plan.depreciation.is_some() != asset || plan.loan.is_some() != loan ||
+        plan.target_total_minor.is_some() == (asset || loan) || plan.remainder_policy.is_some() == loan ||
+        plan.service_start_ms.is_some() != prorate || plan.service_end_ms.is_some() != prorate { fail .InvalidPlan }
+    if prorate {
+        let start = plan.service_start_ms ?? fail .InvalidPlan
+        let end = plan.service_end_ms ?? fail .InvalidPlan
+        if start.value >= end.value { fail .InvalidPeriod }
+    }
+    if plan.depreciation is .Some(d) {
+        if d.cost_minor.value < d.salvage_minor.value || d.salvage_minor.value < 0 ||
+            d.switch_to_straight_line.is_some() && d.formula != .DoubleDecliningBalance { fail .InvalidPlan }
+        return d.cost_minor.value - d.salvage_minor.value
+    }
+    if plan.loan is .Some(l) {
+        let first = original.loan ?? fail .InvalidPlan
+        if l.principal_minor.value <= 0 || first.principal_minor != l.principal_minor { fail .InvalidPlan }
+        return l.principal_minor.value
+    }
+    let amount = plan.target_total_minor ?? fail .InvalidPlan
+    amount.value
+}
+
+priv struct Prefix {
+    ids: Set<str> = []
+    rows: Vec<Allocation> = []
+    posted: i64 = 0
+}
+
+priv fn check_period(period: Period, start: i64, end: i64, shared: bool) fails { Refusal } {
+    if !valid_id(period.period_id) { fail .InvalidId }
+    if period.start_ms.value >= period.end_ms.value ||
+        period.start_ms.value < end && !(shared && period.start_ms.value == start && period.end_ms.value == end) {
+        fail .InvalidPeriod
+    }
+    if period.weight is .Some(weight) && weight.value < 0 { fail .InvalidWeight }
+}
+
+priv fn check_periods(prefix: Prefix, revision: Revision) fails { Refusal, Bound } {
+    let count = revision.periods.len()
+    bound("periods", count, MAX_PERIODS)?
+    if count == 0 { fail .InvalidPeriod }
+    if revision.posted_count > count { fail .InvalidSnapshot }
+    let start = std.i64.MIN
+    let end = if prefix.rows.is_empty() { std.i64.MIN } else { prefix.rows[prefix.rows.len() - 1].end_ms.value }
+    let seen: Set<str> = []
+    for i in 0..count {
+        let p = revision.periods[i]
+        if prefix.ids.contains(p.period_id) { fail .PostedPeriod }
+        if !seen.insert(p.period_id.clone()) { fail .DuplicateId }
+        check_period(p, start, end, i > 0 && revision.plan.method == .WeightedSplit)?
+        start = p.start_ms.value
+        end = p.end_ms.value
+    }
+}
+
+priv fn generate(revision: Revision, original: Plan, mut prefix: Prefix, current: bool)
+    -> i64 fails { Refusal, Bound } {
+    check_periods(prefix, revision)?
+    let total = target(revision.plan, original)?
+    let remaining = total.checked_sub(prefix.posted) ?? fail .Overflow
+    let items = if revision.plan.loan is .Some(loan) {
+        installments(loan, remaining, revision.periods, revision.posted_count)?
+    } else {
+        let values = amounts(revision, remaining)?
+        let rows: Vec<Allocation> = []
+        for i in 0..revision.periods.len() {
+            rows.push(row(revision.periods[i], values[i], i < revision.posted_count))
+        }
+        rows
+    }
+    let sum = prefix.posted
+    for item in move items {
+        sum = sum.checked_add(item.amount_minor.value) ?? fail .Overflow
+        if item.posted {
+            prefix.posted = sum
+            let _ = prefix.ids.insert(item.period_id.clone())
+        }
+        if current || item.posted { prefix.rows.push(move item) }
+    }
+    if sum != total { fail .InvalidPlan }
+    total
+}
+
+priv fn terminate(mut prefix: Prefix, plan: Plan, termination: Termination) fails { Refusal, Bound } {
+    let total = termination.target_total_minor.value
+    if plan.loan is .Some(loan) && total != loan.principal_minor.value { fail .InvalidPlan }
+    let delta = total.checked_sub(prefix.posted) ?? fail .Overflow
+    let .Some(period) = termination.catch_up_period else {
+        if delta != 0 { fail .CatchUpRequired }
+        if termination.posted { fail .InvalidSnapshot }
+        return
+    }
+    if prefix.ids.contains(period.period_id) { fail .PostedPeriod }
+    let end = if prefix.rows.is_empty() { std.i64.MIN } else { prefix.rows[prefix.rows.len() - 1].end_ms.value }
+    check_period(period, end, end, false)?
+    if plan.loan is .Some(loan) {
+        let rows = installments(loan, delta, [period.clone()], if termination.posted { 1 } else { 0 })?
+        for item in move rows { prefix.rows.push(move item) }
+    } else {
+        prefix.rows.push(row(period, delta, termination.posted))
+    }
+}
+
+priv fn project(record: ScheduleRecord) -> Schedule fails { Refusal, Bound } {
+    check_header(record)?
+    let prefix = Prefix {}
+    let total: i64 = 0
+    let last = record.revisions.len() - 1
+    for i in 0..record.revisions.len() {
+        let current = i == last && record.termination.is_none()
+        if i != last && record.revisions[i].posted_count == 0 { fail .InvalidSnapshot }
+        total = generate(record.revisions[i], record.revisions[0].plan, mut prefix, current)?
+    }
+    if record.termination is .Some(stop) {
+        terminate(mut prefix, record.revisions[last].plan, stop)?
+        total = stop.target_total_minor.value
+    }
+    let sum: i64 = 0
+    for item in prefix.rows { sum = sum.checked_add(item.amount_minor.value) ?? fail .Overflow }
+    if sum != total { fail .InvalidPlan }
+    Schedule {
+        currency: record.currency.clone(), periods: prefix.rows, schedule_id: record.schedule_id.clone(),
+        target_total_minor: exact(total), terminated: record.termination.is_some()
+    }
+}
+
+priv fn posting(mut result: Vec<Posting>, currency: str, component: str, n: i64) fails { Refusal } {
+    if n == 0 { return }
+    if n == std.i64.MIN { fail .Overflow }
+    let amount = exact(if n < 0 { -n } else { n })
+    result.push(Posting {
+        component: component.clone(), reversed: n < 0, lines: [
+            Line { amount, currency: currency.clone(), side: "debit" },
+            Line { amount, currency: currency.clone(), side: "credit" }
+        ]
+    })
+}
+
+pub fn to_ledger_postings(state: Snapshot, schedule_id: str, period_id: str) -> Vec<Posting> fails { Refusal, Bound } {
+    let schedule = get_schedule(state, schedule_id)?
+    let result: Vec<Posting> = []
+    for item in schedule.periods {
+        if item.period_id != period_id { continue }
+        if item.interest_minor is .Some(interest) {
+            posting(mut result, schedule.currency, "principal", item.amount_minor.value)?
+            posting(mut result, schedule.currency, "interest", interest.value)?
+        } else {
+            posting(mut result, schedule.currency, "allocation", item.amount_minor.value)?
+        }
+        return result
+    }
+    fail .UnknownPeriod
+}

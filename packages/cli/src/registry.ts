@@ -2,6 +2,7 @@ import { MemoryStorage, restoreSlice,
   type ExecutableSlice, type Revision, type Row as JournalRow, type SliceBounds } from "@mayotray/host";
 import { createBrain } from "@mayotray/brain";
 import type { Snapshot as Sheet } from "@mayotray/sheet";
+import { allocationsWasmUrl, createDurableAllocations } from "@mayotray/allocations";
 import { calendarWasmUrl, createDurableCalendar } from "@mayotray/calendar";
 import { configWasmUrl, createDurableConfig } from "@mayotray/config";
 import { createDurableDiagram, diagramWasmUrl } from "@mayotray/diagram";
@@ -22,6 +23,7 @@ import { createDurableSql, sqlWasmUrl } from "@mayotray/sql";
 import { createDurableTable, tableWasmUrl } from "@mayotray/table";
 import { createDurableVideo, videoWasmUrl } from "@mayotray/video";
 import { createDurableWorkflow, workflowWasmUrl } from "@mayotray/workflow";
+import { allocations } from "./allocations.js";
 import { calendar } from "./calendar.js";
 import { config } from "./config.js";
 import { context, requireDomain, requireInput, wasm, type Options, type Report, type Row } from "./contract.js";
@@ -77,6 +79,7 @@ function adapter<S extends { engine: string }>(diagnose: (state: S, args: Option
 const engines = {
   sheet: adapter<Sheet>(async (state, args) => (await import("./sheet.js")).sheet(state, args),
     async () => (await import("./sheet.js")).workbook()),
+  allocations: adapter(allocations, store => createDurableAllocations({ store, wasm: wasm(allocationsWasmUrl) })),
   calendar: adapter(calendar, store => createDurableCalendar({ store, wasm: wasm(calendarWasmUrl) })),
   config: adapter(config, store => createDurableConfig({ store, wasm: wasm(configWasmUrl) })),
   diagram: adapter(diagram, store => createDurableDiagram({ store, wasm: wasm(diagramWasmUrl) })),

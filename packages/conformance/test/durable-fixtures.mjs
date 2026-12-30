@@ -2,6 +2,18 @@ const positional = factory => (sdk, wasm, store) => sdk[factory](wasm, store);
 const options = (factory, extra) => (sdk, wasm, store) => sdk[factory]({ wasm, store, ...extra });
 
 export const durableFixtures = {
+  allocations: {
+    open: options("createDurableAllocations"),
+    edits: () => [{
+      op: "createSchedule", scheduleId: "service", currency: "USD", metadata: { contract: "annual" },
+      plan: { method: "even_periods", targetTotalMinor: "100", remainderPolicy: "last_period" },
+      periods: [
+        { periodId: "p1", startMs: "0", endMs: "86400000" },
+        { periodId: "p2", startMs: "86400000", endMs: "172800000" },
+        { periodId: "p3", startMs: "172800000", endMs: "259200000" },
+      ],
+    }],
+  },
   calendar: {
     open: positional("createDurableCalendar"),
     edits: () => [{ op: "createCalendar", calendar: { id: "team", name: "Team" } }],

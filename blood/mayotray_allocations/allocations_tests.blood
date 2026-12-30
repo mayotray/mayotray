@@ -1,0 +1,105 @@
+namespace mayotray.allocations
+
+priv fn window(id: str, start: i64, end: i64) -> Period {
+    Period { period_id: id.clone(), start_ms: exact(start), end_ms: exact(end) }
+}
+
+priv fn even(amount: i64) -> Plan {
+    Plan { method: .EvenPeriods, target_total_minor: .Some(exact(amount)), remainder_policy: .Some(.LargestRemainder) }
+}
+
+priv fn create(move plan: Plan) -> Edit {
+    .CreateSchedule {
+        schedule_id: "a", currency: "USD", metadata: .None, plan,
+        periods: [window("one", 0, 10), window("two", 10, 20), window("three", 20, 30)]
+    }
+}
+
+priv fn refused(state: Snapshot, tx: u64, move edit: Edit) -> Refusal {
+    let _ = apply(state, tx, [edit]) catch {
+        Bound { .. } => return .LimitExceeded
+        code => return code
+    }
+    assert false
+    .InvalidRequest
+}
+
+test "signed apportionment uses eligible endpoints or stable fractional ranks" {
+    assert split(5, [0, 1, 1, 1, 0], .LastPeriod)? == [0, 1, 1, 3, 0]
+    assert split(-5, [1, 1, 1], .FirstPeriod)? == [-3, -1, -1]
+    assert split(-5, [1, 1, 1], .LargestRemainder)? == [-2, -2, -1]
+    assert split(5, [1, 1, 2], .LargestRemainder)? == [1, 1, 3]
+    assert split(std.i64.MIN, [2, 2], .LargestRemainder)? == [std.i64.MIN / 2, std.i64.MIN / 2]
+    assert split(std.i64.MAX, [std.i64.MAX - 1, 1], .LargestRemainder)? == [std.i64.MAX - 1, 1]
+}
+
+test "half-open windows prorate only covered milliseconds" {
+    let plan = Plan {
+        method: .ExactDayProration, service_start_ms: .Some(exact(5)), service_end_ms: .Some(exact(20)),
+        target_total_minor: .Some(exact(100)), remainder_policy: .Some(.LastPeriod)
+    }
+    let state = apply(init(), 0, [create(plan)])?.state
+    let schedule = get_schedule(state, "a")?
+    assert schedule.periods[0].amount_minor == exact(33)
+    assert schedule.periods[1].amount_minor == exact(67)
+    assert schedule.periods[2].amount_minor == exact(0)
+    assert to_ledger_postings(state, "a", "three")?.is_empty()
+}
+
+test "posted rows survive repricing and an explicit cancellation credit" {
+    let start = apply(init(), 0, [create(even(100)), .MarkPosted { schedule_id: "a", period_id: "one" }])?.state
+    let repriced = apply(start, 1, [.ModifySchedule {
+        schedule_id: "a", plan: even(115), periods: [window("two", 10, 25), window("three", 25, 30)]
+    }])?.state
+    let schedule = get_schedule(repriced, "a")?
+    assert schedule.periods[0].posted && schedule.periods[0].amount_minor == exact(34)
+    assert schedule.periods[1].amount_minor == exact(41) && schedule.periods[2].amount_minor == exact(40)
+    assert refused(repriced, 2, .MarkPosted { schedule_id: "a", period_id: "one" }) == .PostedPeriod
+    assert refused(repriced, 2, .MarkPosted { schedule_id: "a", period_id: "three" }) == .PostingOrder
+    assert refused(repriced, 2, .TerminateEarly {
+        schedule_id: "a", target_total_minor: exact(30), catch_up_period: .None
+    }) == .CatchUpRequired
+    let canceled = apply(repriced, 2, [.TerminateEarly {
+        schedule_id: "a", target_total_minor: exact(30), catch_up_period: .Some(window("credit", 10, 11))
+    }, .MarkPosted { schedule_id: "a", period_id: "credit" }])?.state
+    let result = get_schedule(canceled, "a")?
+    assert result.periods[0] == schedule.periods[0] && result.periods[1].amount_minor == exact(-4)
+    assert result.terminated && result.periods[1].posted
+    let entries = to_ledger_postings(canceled, "a", "credit")?
+    assert entries[0].reversed && entries[0].lines[0].amount == exact(4)
+}
+
+test "depreciation caps declining book at salvage and supports accelerated digits" {
+    let asset = Depreciation { cost_minor: exact(120), salvage_minor: exact(30), formula: .DoubleDecliningBalance }
+    assert declining(90, asset, 3, .LargestRemainder)? == [80, 10, 0]
+    asset.formula = .SumOfYearsDigits
+    let plan = Plan { method: .Depreciation, depreciation: .Some(asset), remainder_policy: .Some(.FirstPeriod) }
+    let schedule = get_schedule(apply(init(), 0, [create(plan)])?.state, "a")?
+    assert schedule.periods[0].amount_minor == exact(45)
+    assert schedule.periods[2].amount_minor == exact(15)
+}
+
+test "rational annuity rounds once and the last period sweeps principal" {
+    assert payment(30000000, 1, 240, 360)? == 161046
+    let loan = Loan { principal_minor: exact(101), rate: Rate { micro_basis_points: .Some(exact(1000000)) } }
+    let plan = Plan { method: .Amortization, loan: .Some(loan) }
+    let state = apply(init(), 0, [create(plan)])?.state
+    let result = get_schedule(state, "a")?
+    assert result.periods[0].interest_minor == .Some(exact(1))
+    assert result.periods[2].ending_balance_minor == .Some(exact(0))
+    assert to_ledger_postings(state, "a", "one")?.len() == 2
+}
+
+test "invalid snapshots and overflow refuse without mutating history" {
+    let state = apply(init(), 0, [create(even(std.i64.MAX)), .MarkPosted { schedule_id: "a", period_id: "one" }])?.state
+    assert refused(state, 1, .ModifySchedule {
+        schedule_id: "a", plan: even(std.i64.MIN), periods: [window("next", 10, 11)]
+    }) == .Overflow
+    assert refused(state, 1, .ModifySchedule {
+        schedule_id: "a", plan: even(42), periods: [window("one", 10, 11)]
+    }) == .PostedPeriod
+    let forged = state.clone()
+    forged.schedules[0].revisions[0].posted_count = 4
+    assert refused(forged, 1, create(even(3))) == .InvalidSnapshot
+    validate(state)?
+}

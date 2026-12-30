@@ -3,6 +3,7 @@ import Ajv2020 from "ajv/dist/2020.js";
 import { describe, expect, it } from "vitest";
 
 const domains = {
+  allocations: { getSchedule: "read", toLedgerPostings: "export" },
   calendar: { expand: "read", proposeSlots: "read" },
   config: { resolveEnumMember: "read" },
   diagram: {},
