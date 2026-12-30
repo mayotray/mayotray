@@ -1,5 +1,6 @@
 import { canonical, compileBuild } from "@mayotray/host";
 import { createReconcile } from "@mayotray/reconcile";
+import { interchange } from "./interchange.mjs";
 
 export const ctx = { clockMs: "1798761599999", seed: "1", timeZone: "UTC", tzVersion: "2026e" };
 const day = 86400000;
@@ -95,7 +96,7 @@ export async function publish(wasm) {
     { op: "autoMatch", rules: [{ id: "net", kind: "subset_sum_1_to_n", allowMixedSign: true }] },
   ] });
   check(net.state.items.every(x => x.openAmountMinor === "0") && !kit.toLedgerPostings({ state: net.state }).length, "signed clearing");
-  const bytes = new TextEncoder().encode(canonical({ ...exercise(wasm), net }));
+  const bytes = new TextEncoder().encode(canonical({ ...exercise(wasm), net, statements: interchange(kit, ctx) }));
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   return new Uint8Array([...new Uint8Array(digest), ...bytes]);
 }

@@ -19,7 +19,7 @@ try {
   assert.equal(packages.length, 2);
   execFileSync("npm", ["install", "--offline", "--cache", join(cwd, "empty-cache"), "--ignore-scripts",
     "--no-fund", "--no-audit", "--no-update-notifier", ...packages.map(file => `./${file}`)], { cwd, stdio: "inherit" });
-  for (const file of ["statement.mjs", "run-packed.mjs"]) {
+  for (const file of ["statement.mjs", "run-packed.mjs", "interchange.mjs"]) {
     copyFileSync(new URL(`../test/${file}`, import.meta.url), join(cwd, file));
   }
   const node = execFileSync(process.execPath, ["run-packed.mjs"], { cwd });
@@ -30,7 +30,9 @@ try {
   execFileSync(bun, ["build", "statement.mjs", "--target=browser", "--format=esm", "--outfile=browser.mjs"],
     { cwd, stdio: "inherit" });
   const url = pathToFileURL(join(cwd, "browser.mjs"));
-  const bundle = new SourceTextModule(readFileSync(url, "utf8"), {
+  const code = readFileSync(url, "utf8");
+  assert.doesNotMatch(code, /["']node:/);
+  const bundle = new SourceTextModule(code, {
     context: createContext({ TextEncoder, TextDecoder, URL, atob, btoa, crypto }),
     initializeImportMeta(meta) { meta.url = url.href; },
   });

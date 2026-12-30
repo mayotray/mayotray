@@ -43,6 +43,87 @@ variances swap the debit and credit. Posting templates cover all six variance
 kinds on active groups; supply your own ledger entry ID, date and account mapping.
 They do not post, deduplicate or reverse entries in an external ledger.
 
+## Bank statements
+
+The optional `/ofx` and `/camt053` modules are synchronous TypeScript with
+no runtime imports outside the package. They work in browsers and Workers.
+Decode the file to a string using its declared character set first. Each
+import returns **one account, one currency, one statement**. Keep the
+original file for evidence: these are reconciliation projections, not
+lossless editors for institution headers, addresses or extension data.
+
+```ts
+import { createReconcile, type Item } from "@mayotray/reconcile";
+import { importOfx, exportOfx } from "@mayotray/reconcile/ofx";
+import { importCamt053, exportCamt053 } from "@mayotray/reconcile/camt053";
+
+function settle(wasm: WebAssembly.Module, source: string, format: "ofx" | "camt053",
+                books: readonly Item[], verifiedOpeningMinor: string) {
+  const statement = format === "ofx" ? importOfx(source) : importCamt053(source);
+  if (statement.period.statementStartMinor !== verifiedOpeningMinor) throw Error("Review opening balance");
+  const kit = createReconcile({ wasm });
+  const ctx = { clockMs: statement.endMs, seed: "1", timeZone: "UTC", tzVersion: "2026e" };
+  const added = kit.addItems({ ...kit.init({ ctx }), baseTx: "0", ctx,
+    items: [...statement.items, ...books] }); // independently sourced right-side items
+  const matched = kit.autoMatch({ state: added.state, baseTx: added.state.tx, ctx,
+    rules: [{ id: "bank", kind: "exact_ref_amount" }] });
+  if (matched.exceptions.length) throw Error("Ambiguous references");
+  return kit.closePeriod({ state: matched.state, baseTx: matched.state.tx, ctx, ...statement.period });
+}
+
+// Normalized statements, not arbitrary snapshots, are the export inputs.
+const bankXml = exportOfx(importOfx(ofxText));
+const statementXml = exportCamt053(importCamt053(camtText));
+```
+
+Both importers produce `items` for the **left** pool and a `period` for
+`closePeriod`. `startMs`, `endMs`, `item.dateMs` and balance `dateMs` are
+UTC epoch millisecond strings. Dates without a time mean midnight; a
+date-only period end includes that entire day. Missing offsets mean UTC.
+Money is signed i64 `amountMinor`, never rounded. The ISO 4217 exponent
+defaults to 2 for USD/EUR/GBP, 0 for JPY, 3 for KWD, etc. Pass
+`{ exponent: 3 }` as the second import argument to override (0–9), including
+on re-import: neither format carries this override. Unknown codes require
+an explicit scale. Neither codec performs currency conversion.
+
+- **OFX / QFX / QBO**: OFX 1.x `OFXHEADER:100` SGML permits unclosed
+  leaves, while 2.x XML requires closing tags. Supply a bank `STMTRS` or
+  card `CCSTMTRS` with account details, `CURDEF`, `BANKTRANLIST` including
+  `DTSTART`/`DTEND`, and `LEDGERBAL`. `ledgerBalance` and optional
+  `availableBalance` contain `{ amountMinor, dateMs }` from `BALAMT` and
+  `DTASOF`. Only ledger funds determine the close. **OFX does not provide
+  the opening balance**: the importer infers it as ledger minus the net
+  posted movement. Verify the prior close, statement completeness and
+  as-of date independently. `DTPOSTED` supports milliseconds and signed
+  hour offsets such as `[-5:EST]` and `[5.5:IST]`. `ref` is the trimmed,
+  ASCII-lowercased FITID; `metadata.fitId` retains case. The item ID is
+  stable per account and normalized FITID. Duplicate IDs fail rather than
+  being silently dropped. `NAME` maps to `counterparty`, `MEMO` to `memo`,
+  and `metadata` includes `trnType` and optional `checkNum`. Export emits
+  OFX 2.2 XML and refuses fields or currencies outside that schema's limits.
+- **ISO 20022**: reads `camt.053.001.02` through `.08`, including prefixed
+  XML, and writes `.08`. Supply `Stmt/Id`, `Acct/Id` (IBAN or other),
+  dated `OPBD` and `CLBD` balances and `BOOK` entries. `openingBalance`
+  and `closingBalance` use the bank's own figures, never a recomputed
+  close. `FrToDt` overrides the balance dates for period boundaries.
+  `CRDT` is positive, `DBIT` negative. `BookgDt` wins over `ValDt`;
+  `metadata` preserves both when present. The reference preference is
+  entry then transaction `AcctSvcrRef`, `EndToEndId`, then `NtryRef`,
+  ignoring `NOTPROVIDED`. Repeated `Ustrd` lines join with LF. The
+  counterparty is the debtor on a credit and creditor on a debit. IDs
+  use account, statement ID and entry position, not a possibly repeated
+  payment reference. Check overlapping deliveries at the host.
+
+Both subpaths export `StatementError` with `code` and `field`. These
+bounded readers validate the supported profile, not every XSD rule.
+They refuse malformed XML, DTDs, declared entities, mixed currencies,
+zero items, out-of-period postings, unsupported corrections or pending
+lists, and multi-statement, paged, batched or structured-remittance input.
+Limits include 8 MiB UTF-8 per document, 131,072 elements, 32 nesting
+levels, 16 attributes per element, 16,384 items and 512 bytes per mapped
+text field. The guest's independent snapshot and matching budgets still
+apply. Review account ownership and source authenticity before closing.
+
 ## Journal and matching
 
 - `apply({state, baseTx, ctx, edits})` atomically applies `addItems`, `clear`,
