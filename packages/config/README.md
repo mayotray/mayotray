@@ -143,7 +143,8 @@ exportDotenv(state.assignments.filter(row => row.layer === overrides.layer), ove
   use strings. `apply` validates key bounds, enum membership and layer
   precedence. A file does not declare schemas or layers or carry seals.
   Arrays, empty tables and secret references have no native layer-file
-  projection; assignments with seals or from other layers are not exported.
+  projection; assignments with seal metadata (even `sealed: false`) or from
+  other layers are not exported.
 - **Refusals:** Both exports and imports fail closed with
   `ConfigInterchangeError` (`format`, `code`, and, for syntax errors,
   a zero-based UTF-16 `offset` after normalizing CRLF and stripping an optional

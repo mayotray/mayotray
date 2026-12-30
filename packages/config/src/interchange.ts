@@ -222,7 +222,7 @@ export function exportLayer<T extends string | boolean | bigint>(
   for (const row of rows) {
     if (!row || row.layer !== layer.name || !validName(row.key, identifier) || !row.value || typeof row.value !== "object" ||
       row.sealed !== undefined && row.sealed !== false && row.sealed !== true) fail("InvalidValue", "Invalid config assignment");
-    if (row.sealed) fail("Unsupported", "A layer file cannot preserve seals");
+    if (row.sealed !== undefined) fail("Unsupported", "A layer file cannot preserve seal metadata");
     const { value, key } = row;
     if (value.kind === "secret_ref") fail("UnsafeSecret", "Secret references cannot be interchanged");
     const schema = layer.schema(key);

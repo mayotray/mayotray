@@ -184,6 +184,7 @@ describe("config layer projection", () => {
   it("refuses lossy assignment exports instead of dropping layer metadata", () => {
     const row: Assignment = { key: "a.units", layer: "app", value: { kind: "i64", value: "17" } };
     refuses(() => exportToml([{ ...row, sealed: true }], options), "Unsupported");
+    refuses(() => exportToml([{ ...row, sealed: false }], options), "Unsupported");
     refuses(() => exportToml([{ ...row, layer: "org" }], options), "InvalidValue");
     refuses(() => exportToml([row, row], options), "DuplicateKey");
     refuses(() => exportToml([{ ...row, value: { kind: "text", value: "17" } }], options), "InvalidValue");
