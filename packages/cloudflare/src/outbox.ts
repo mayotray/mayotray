@@ -19,7 +19,10 @@ export type PlannedDelivery = Readonly<{
 }>;
 
 type FrozenCommand = Pick<PlannedDelivery, "command" | "targetBase">;
-type OutboxLink = Pick<LinkPort, "init" | "add" | "plan" | "recordDelivery" | "staleTargets">;
+type OutboxLink = Pick<LinkPort, "init" | "add" | "plan" | "ackObserved" | "recordDelivery" | "staleTargets">;
+type Observation = Omit<Parameters<LinkPort["ackObserved"]>[0], "state">;
+type ReceiptEvidence = Receipt & { targetRev?: Revision };
+export type DeliveryReceipt = Receipt & { targetRev: Revision };
 type Envelope = Omit<PlannedDelivery, "command">;
 type OutboxRow = { id: number; envelope: string };
 
@@ -31,11 +34,26 @@ function checkCommand(delivery: PlannedDelivery): void {
   }
 }
 
-function checkReceipt(delivery: Pick<PlannedDelivery, "requestId" | "targetBase">, receipt: Receipt): void {
-  if (receipt.requestId !== delivery.requestId || !validDigest(receipt.fingerprint) ||
-      !validTx(receipt.tx) || BigInt(receipt.tx) !== BigInt(delivery.targetBase.tx) + 1n) {
-    throw new HostError("InvalidDeliveryReceipt", { requestId: delivery.requestId });
+function receiptRevision(
+  { requestId, targetBase }: Pick<PlannedDelivery, "requestId" | "targetBase">,
+  receipt: ReceiptEvidence,
+): Revision {
+  const invalid = () => new HostError("InvalidDeliveryReceipt", { requestId });
+  if (receipt?.requestId !== requestId || !validDigest(receipt.fingerprint) ||
+      !validTx(receipt.tx) || BigInt(receipt.tx) !== BigInt(targetBase.tx) + 1n) throw invalid();
+  let result: { ok?: unknown; value?: unknown } | null;
+  try {
+    result = parseCanonical(receipt.result) as typeof result;
+  } catch {
+    throw invalid();
   }
+  const value = result?.value;
+  if (result?.ok !== true || !validRevision(value) || value.tx !== receipt.tx || value.engine !== targetBase.engine ||
+      (receipt.targetRev !== undefined && (!validRevision(receipt.targetRev) || !sameRevision(receipt.targetRev, value)))) {
+    throw invalid();
+  }
+  const { tx, digest, engine } = value;
+  return { tx, digest, engine };
 }
 
 function checkLimit(limit: number): void {
@@ -85,6 +103,20 @@ export class SqliteLinkOutbox {
   addLink(spec: LinkSpec): void {
     const doc = spec.source.doc;
     transaction(this.storage, () => this.#saveRegistry(doc, this.link.add({ state: this.registry(doc), link: spec })));
+  }
+
+  ackObserved(doc: Doc, { linkId, sourceRev, changes, gap = false }: Observation): void {
+    if (typeof linkId !== "string" || !Array.isArray(changes) || gap !== false || !validRevision(sourceRev)) {
+      throw new HostError("InvalidRequest");
+    }
+    transaction(this.storage, () => {
+      const [pending] = this.storage.sql.exec(`SELECT 1 FROM mayotray_link_outbox
+        WHERE doc = ? AND source_tx = ? AND receipt IS NULL AND json_extract(envelope, '$.linkId') = ? LIMIT 1`,
+      doc, sourceRev.tx.padStart(20, "0"), linkId);
+      if (pending) throw new HostError("InvalidRequest", { linkId });
+      const state = this.registry(doc);
+      this.#saveRegistry(doc, this.link.ackObserved({ state, linkId, sourceRev, changes }));
+    });
   }
 
   stage(doc: Doc, revision: Revision, input: {
@@ -149,7 +181,7 @@ export class SqliteLinkOutbox {
     ), row => this.#read(row));
   }
 
-  acknowledge(doc: Doc, receipt: Receipt): "acknowledged" | "duplicate" {
+  acknowledge(doc: Doc, receipt: ReceiptEvidence): "acknowledged" | "duplicate" {
     const { sql } = this.storage;
     return transaction(this.storage, () => {
       const [row] = sql.exec<{ envelope: string; receipt: string | null }>(
@@ -157,15 +189,18 @@ export class SqliteLinkOutbox {
       );
       if (!row) throw new HostError("UnknownDelivery", { requestId: receipt.requestId });
       const delivery = parseCanonical(row.envelope) as Envelope;
-      checkReceipt(delivery, receipt);
-      const bytes = canonical({ tx: receipt.tx, fingerprint: receipt.fingerprint });
+      const targetRev = receiptRevision(delivery, receipt);
+      const identity = { tx: receipt.tx, fingerprint: receipt.fingerprint };
+      const bytes = canonical({ ...identity, targetRev });
       if (row.receipt !== null) {
-        if (row.receipt !== bytes) throw new HostError("DeliveryReceiptMismatch", { requestId: receipt.requestId });
+        if (row.receipt !== bytes && row.receipt !== canonical(identity)) {
+          throw new HostError("DeliveryReceiptMismatch", { requestId: receipt.requestId });
+        }
         return "duplicate";
       }
       this.#saveRegistry(doc, this.link.recordDelivery({
         state: this.registry(doc), linkId: delivery.linkId, sourceRev: delivery.sourceRev,
-        outcome: { kind: "applied", targetTx: receipt.tx },
+        outcome: { kind: "applied", targetTx: receipt.tx, targetRev },
       }));
       sql.exec("UPDATE mayotray_link_outbox SET receipt = ? WHERE doc = ? AND request_id = ?", bytes, doc, receipt.requestId);
       return "acknowledged";
@@ -177,13 +212,14 @@ export class SqliteLinkOutbox {
   }
 }
 
-export type DeliveryResult = { kind: "applied"; receipt: Receipt } | { kind: "conflict"; head: Revision | null };
+export type DeliveryResult<R extends ReceiptEvidence = ReceiptEvidence> =
+  { kind: "applied"; receipt: R } | { kind: "conflict"; head: Revision | null };
 type Awaitable<T> = T | Promise<T>;
 
 export async function drainOutbox(
   source: {
     pending(limit: number): Awaitable<PlannedDelivery[]>;
-    acknowledge(receipt: Receipt): Awaitable<unknown>;
+    acknowledge(receipt: DeliveryReceipt): Awaitable<unknown>;
   },
   send: (delivery: PlannedDelivery) => Awaitable<DeliveryResult>,
   limit = 64,
@@ -193,8 +229,8 @@ export async function drainOutbox(
   for (const delivery of await source.pending(limit)) {
     const result = await send(delivery);
     if (result.kind === "conflict") return { acknowledged, blocked: { delivery, head: result.head } };
-    checkReceipt(delivery, result.receipt);
-    await source.acknowledge(result.receipt);
+    const targetRev = receiptRevision(delivery, result.receipt);
+    await source.acknowledge({ ...result.receipt, targetRev });
     acknowledged++;
   }
   return { acknowledged, blocked: null };
@@ -204,7 +240,7 @@ export async function receiveFrozenDelivery(
   delivery: PlannedDelivery,
   storage: StorageAdapter,
   apply: (command: JsonText, storage: StorageAdapter) => Promise<JsonText>,
-): Promise<DeliveryResult> {
+): Promise<DeliveryResult<DeliveryReceipt>> {
   const { targetDoc, targetBase, requestId } = delivery;
   const command = delivery.command;
   checkCommand(delivery);
@@ -235,8 +271,7 @@ export async function receiveFrozenDelivery(
     });
     const receipt = await storage.receipt(targetDoc, requestId);
     if (!receipt || receipt.result !== result) throw new HostError("InvalidDeliveryReceipt", { requestId });
-    checkReceipt(delivery, receipt);
-    return { kind: "applied", receipt };
+    return { kind: "applied", receipt: { ...receipt, targetRev: receiptRevision(delivery, receipt) } };
   } catch (error) {
     if (error instanceof HostError && error.code === "Conflict") return { kind: "conflict", head: await storage.head(targetDoc) };
     throw error;

@@ -13,7 +13,11 @@ const delivery: PlannedDelivery = {
   sourceDoc: "board", sourceRev: base, targetDoc: "rollup", targetBase: base, requestId: "link_title_1",
   action: "deliver", linkId: "title", command: canonical({ requestId: "link_title_1", baseTx: base.tx, edits: [] }),
 };
-const receipt = { requestId: delivery.requestId, fingerprint: "b".repeat(64), tx: "2", result: "{}" };
+const targetRev = { ...base, tx: "2", digest: "b".repeat(64) };
+const resultAt = (revision: Revision) => canonical({ ok: true, value: {
+  ...revision, changes: null, counts: { changedInputs: 1, recomputedDependents: 0 }, truncated: true,
+} });
+const receipt = { requestId: delivery.requestId, fingerprint: "c".repeat(64), tx: targetRev.tx, result: resultAt(targetRev) };
 
 it("guards the full base at commit even if the target changes after the preflight", async () => {
   let head: Revision = base;
@@ -60,7 +64,7 @@ it("does not acknowledge a receipt for another delivery or send later work past 
   const other = { ...delivery, requestId: "link_title_2" };
   const source = { pending: async () => [delivery, other], acknowledge: vi.fn() };
   await expect(drainOutbox(source, async () => ({
-    kind: "applied", receipt: { ...receipt, requestId: other.requestId },
+    kind: "applied", receipt: { ...receipt, targetRev, requestId: other.requestId },
   }))).rejects.toMatchObject({ code: "InvalidDeliveryReceipt" });
   expect(source.acknowledge).not.toHaveBeenCalled();
   const send = vi.fn(() => ({ kind: "conflict" as const, head: base }));
@@ -98,6 +102,60 @@ function failSecond() {
 
 const stored = "SELECT (SELECT count(*) FROM mayotray_link_outbox) AS envelopes, (SELECT count(*) FROM mayotray_link_command) AS chunks";
 const nothing = { envelopes: 0, chunks: 0 };
+
+it("refuses unknown, missing, gapped and overlapping observations without advancing a Link", () => {
+  const { db, backend } = nodeSqlite();
+  const outbox = openOutbox(backend);
+  const start = { linkId: "first", sourceRev: { ...base, tx: "0" }, changes: [] };
+
+  expect(() => outbox.ackObserved("other", start)).toThrow(expect.objectContaining({ code: "UnknownLink" }));
+  outbox.ackObserved("board", start);
+  const original = outbox.registry("board");
+  const next = { ...start, sourceRev: base };
+  for (const input of [
+    { ...next, changes: undefined }, { ...next, changes: null }, { ...next, gap: true },
+    { ...next, changes: [{ element }] }, { ...next, sourceRev: { ...base, tx: "2" } },
+  ]) {
+    expect(() => outbox.ackObserved("board", input as typeof next)).toThrow(expect.objectContaining({ code: "InvalidRequest" }));
+    expect(outbox.registry("board")).toEqual(original);
+  }
+
+  outbox.stage("board", base, { gap: true, freeze });
+  expect(() => outbox.ackObserved("board", next)).toThrow(expect.objectContaining({ code: "InvalidRequest" }));
+  expect(outbox.registry("board")).toEqual(original);
+  expect(outbox.pending("board").map(delivery => delivery.linkId)).toEqual(["first", "second"]);
+  db.close();
+});
+
+it("requires a target revision for new acknowledgments and rejects disagreeing duplicate receipts", () => {
+  const { db, backend } = nodeSqlite();
+  const outbox = openOutbox(backend);
+  const [first, second] = outbox.stage("board", base, { changes: [{ element }], freeze });
+  const reply = { ...receipt, requestId: first!.requestId };
+  const otherRevision = { ...targetRev, digest: "d".repeat(64) };
+
+  for (const invalid of [
+    { ...reply, result: "{}" },
+    { ...reply, result: resultAt({ ...targetRev, tx: "3" }) },
+    { ...reply, result: resultAt({ ...targetRev, engine: "other/1" }) },
+    { ...reply, targetRev: otherRevision },
+  ]) {
+    expect(() => outbox.acknowledge("board", invalid)).toThrow(expect.objectContaining({ code: "InvalidDeliveryReceipt" }));
+    expect(outbox.pending("board")).toEqual([first, second]);
+  }
+
+  expect(outbox.acknowledge("board", reply)).toBe("acknowledged");
+  expect(outbox.acknowledge("board", { ...reply, targetRev })).toBe("duplicate");
+  expect(() => outbox.acknowledge("board", { ...reply, result: resultAt(otherRevision) }))
+    .toThrow(expect.objectContaining({ code: "DeliveryReceiptMismatch" }));
+  expect(outbox.registry("board").cursors).toMatchObject([{ lastApplied: { targetTx: targetRev.tx, targetRev } }]);
+
+  const legacy = { ...receipt, requestId: second!.requestId };
+  db.prepare("UPDATE mayotray_link_outbox SET receipt = ? WHERE request_id = ?")
+    .run(canonical({ tx: legacy.tx, fingerprint: legacy.fingerprint }), legacy.requestId);
+  expect(outbox.acknowledge("board", legacy)).toBe("duplicate");
+  db.close();
+});
 
 it("joins registration, acknowledgment and search rebuilds to the projecting commit", async () => {
   const { db, backend } = nodeSqlite();

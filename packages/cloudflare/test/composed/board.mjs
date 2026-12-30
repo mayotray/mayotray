@@ -35,6 +35,8 @@ export class Board extends DurableObject {
   receipt(doc, id) { return this.sql.receipt(doc, id); }
   pending(doc, limit) { return this.outbox.pending(doc, limit); }
   acknowledge(doc, receipt) { return this.outbox.acknowledge(doc, receipt); }
+  observe(doc, input) { this.outbox.ackObserved(doc, input); return this.cursor(doc); }
+  cut(doc, members) { return this.link.checkCut({ state: this.outbox.registry(doc), members }); }
   register(spec) { this.outbox.addLink(spec); }
   cursor(doc) { return this.outbox.registry(doc).cursors; }
   lag(doc) { return this.outbox.staleTargets(doc, this.head(doc)); }
@@ -75,6 +77,12 @@ export class Board extends DurableObject {
             return ref ? [{ element: ref }] : [];
           });
           this.outbox.stage(doc, entry.revision, { changes, freeze: delivery => this.#freeze(doc, options.targetBase, delivery) });
+        }
+        if (options.observe?.length) {
+          const diff = parseCanonical(entry.diff);
+          const changes = [...diff.changedInputs, ...diff.recomputedDependents]
+            .map(({ sheetId, row, col }) => ({ element: { sheetCell: { sheetId, row, col } } }));
+          for (const linkId of options.observe) this.outbox.ackObserved(doc, { linkId, sourceRev: entry.revision, changes });
         }
         if (options.constraint) {
           this.ctx.storage.sql.exec("INSERT INTO meta (key, value) VALUES ('schema_version', 1)");
@@ -136,6 +144,6 @@ export class Board extends DurableObject {
 }
 
 assertRpcSurface(Board, [
-  "identity", "activity", "head", "state", "receipt", "pending", "acknowledge", "register", "cursor", "lag",
+  "identity", "activity", "head", "state", "receipt", "pending", "acknowledge", "observe", "cut", "register", "cursor", "lag",
   "search", "image", "rebuild", "damageSearch", "gap", "mutate", "receive", "catchUp",
 ]);
