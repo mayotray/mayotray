@@ -143,6 +143,75 @@ The offline CLI supports `inspect`, `audit`, `trace` and `impact` (target a
 todo ID), and `preview` (supply a JSON edit). `@mayotray/todos/tools.json`
 includes these five verbs and the three views as data-only schemas.
 
+## Task interchange
+
+Use the optional, browser- and Worker-safe `@mayotray/todos/vtodo` and
+`@mayotray/todos/todotxt` subpaths to exchange tasks without loading Wasm or a
+file API in the codec. Both exporters accept a validated snapshot and return
+`{ text, losses }`; both importers take a string and return `{ state, losses }`.
+The imported snapshot starts at transaction `"0"` with ranks assigned from the
+input order. Validate it with the engine before using it as a new board.
+
+```ts
+import { exportVtodo, importVtodo } from "@mayotray/todos/vtodo";
+import { exportTodoTxt, importTodoTxt } from "@mayotray/todos/todotxt";
+
+const calendar = exportVtodo(state, { stampMs: "1798588800000" });
+const imported = importVtodo(calendar.text);
+kit.validate({ state: imported.state });
+
+const taskFile = exportTodoTxt(state, { partial: true });
+const restored = importTodoTxt(taskFile.text);
+kit.validate({ state: restored.state });
+```
+
+Conversions are strict by default. Set `{ partial: true }` to accept the
+listed omissions or substitutions in `losses` (`{ location, detail }` per
+item). Malformed input, over-limit input, and unresolvable parent links
+still throw `TodoInterchangeError` with `code`, `location` and `detail`.
+The codecs exchange a task projection, not revision history or backups:
+empty lists/sections, display names distinct from IDs, archived flags,
+checklists, recurrence provenance, external references and arbitrary
+metadata require partial export. IDs and lane order survive; exact rank
+strings and the source transaction do not. Input is bounded to 8 MiB of
+UTF-8 and 8,192 tasks, with separate line, field and snapshot limits.
+
+**VTODO** uses RFC 5545 `VCALENDAR`/`VTODO`, CRLF and 75-octet folding.
+`SUMMARY`, `DESCRIPTION`, `STATUS`, `DUE`, `DTSTART`, `COMPLETED`,
+`CATEGORIES` and `RELATED-TO;RELTYPE=PARENT` carry core task fields.
+Priority `0` is unspecified; RFC priorities `1–2`, `3–4`, `5–6` and `7–9`
+map to todos priorities `4`, `3`, `2` and `1`. UIDs that are not native IDs
+receive stable aliases within the file, keeping the original UID for
+re-export. `DTSTAMP` uses the supplied whole-second `stampMs`, or the Unix
+epoch for deterministic export. `DATE` imports at midnight UTC; floating
+times require partial mode and are interpreted as UTC. Named zones are
+refused rather than guessed. `X-MAYOTRAY-*` properties carry list, section,
+assignee and subsecond precision. `CREATED` and non-native UIDs use reserved
+task metadata keys.
+
+`RRULE` supports due-based `DAILY`, `WEEKLY`, `MONTHLY` and `YEARLY`, with
+`INTERVAL`, `COUNT` or `UNTIL`, and supported `BYMONTHDAY`/`BYMONTH`
+anchors. `COUNT` includes the current instance; the native count is future
+instances only. A positive month day is imported as a clamping anchor
+(e.g. January 31, February 28, March 31), rather than skipping short months;
+the exporter expresses that clamp with `BYMONTHDAY` and `BYSETPOS=-1`.
+The codec does not invent `DTSTART` for tasks with only a due date. Recurrence
+exceptions, rich scheduling rules and other components are not applied.
+Give each CalDAV resource the tasks and any parent UIDs that are meant to
+round-trip together; the codec does not make CalDAV requests.
+
+**todo.txt** uses `(A)` through `(D)`, `x`, UTC completion and creation
+dates, and `+list +section` (the section is optional). `@context` supplies
+labels; `assignee:` distinguishes an assignee from a label. `due:`, `rec:`,
+`id:`, and `parent:` are supported, and omitted IDs are assigned
+deterministically without colliding with explicit IDs. In `rec:+1m`, `+`
+means from the previous due date; `rec:1m` means from completion. Additional
+`key:value` fields preserve in-progress/cancelled status, exact milliseconds,
+recurrence anchors and bounds, and titles or labels that would otherwise
+look like syntax. Clients that ignore extensions still see the standard
+task, priority, projects, labels and date prefixes. Notes are only supported
+by VTODO.
+
 ## Limits and installation
 
 IDs, assignees and metadata keys match `[A-Za-z0-9_.-]{1,64}`. IDs are
