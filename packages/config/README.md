@@ -83,6 +83,81 @@ Tag. For example, `mayotray trace config.json --target finance.min_margin_bps`.
   the effective value is unchanged, such as member deprecation. Malformed
   requests, raw credentials and resource overflows are refusals, not drafts.
 
+## Import and export layer files
+
+`@mayotray/config/toml` and `@mayotray/config/dotenv` are optional, dependency-free
+codecs. They work in browsers and Workers without the Wasm module. Pass a
+layer name and its declared keys to import files as `set` edits for `apply`.
+In this example, `config` and `ctx` are from the first example:
+
+```js
+import { importToml, exportToml } from "@mayotray/config/toml";
+import { importDotenv, exportDotenv } from "@mayotray/config/dotenv";
+
+const keys = [{ key: "finance.min_margin_bps", type: "decimal_bps", min: "0", max: "10000" }];
+const base = { layer: "global", keys };
+const overrides = { layer: "app", keys, prefix: "APP_", delimiter: "__" };
+const { state } = config.apply({
+  ...config.init({ ctx }), ctx, baseTx: "0",
+  edits: [
+    { op: "setKey", schema: keys[0] },
+    ...importToml("[finance]\nmin_margin_bps = 1.25e3\n", base),
+    ...importDotenv("APP_finance__min_margin_bps=1500\n", overrides),
+  ],
+});
+config.trace({ state, key: keys[0].key }).effective;
+// { value: { kind: "decimal_bps", value: "1500" }, winningLayer: "app",
+//   overriddenLayers: ["global"], sealedBy: null }
+exportToml(state.assignments.filter(row => row.layer === base.layer), base);
+exportDotenv(state.assignments.filter(row => row.layer === overrides.layer), overrides);
+```
+
+- **TOML:** `importToml(text)` returns a table with bare or quoted keys, nested
+  tables, arrays, booleans, strings, signed 64-bit `bigint` integers, and
+  `TomlFloat` objects. `new TomlFloat("1.25e3")` represents a decimal exactly;
+  its `.text` is a canonical TOML literal, not a JavaScript `number`. The
+  subset supports TOML 1.0 basic, literal, and multiline strings, dotted keys,
+  regular headers, inline tables, and `#` comments. It refuses date/time
+  values and `[[array-of-tables]]` headers; arrays of inline tables work.
+  `exportToml(table)` sorts keys, uses inline tables for nested objects,
+  and emits LF-terminated assignments without source comments or formatting.
+- **dotenv:** `importDotenv(text, { prefix, delimiter })` returns a table
+  of strings, including empty values and strings that look numeric or
+  boolean. Both options are optional; names are flat by default. A supplied
+  prefix must match every variable and is stripped; a supplied delimiter
+  splits the remaining name into nonempty, case-sensitive segments. Names
+  match `[A-Za-z_][A-Za-z0-9_]*`; the delimiter is 1–16 characters from
+  `[A-Za-z0-9_]`. The parser accepts optional `export`, comments outside
+  quotes, unquoted values with surrounding spaces and tabs trimmed, and
+  multiline quoted values. Quotes must delimit the entire value; single
+  quotes preserve backslashes. Double
+  quotes recognize `\n`, `\r`, `\t`, `\"` and `\\`. There is no expansion,
+  substitution, or shell evaluation. `exportDotenv(table, options)` sorts
+  environment names and double-quotes every value, rejecting key mappings
+  that cannot be reversed. Treat its output as dotenv data, not shell code.
+- **Native assignments:** The declaration selects the value type. `i64`
+  requires a TOML integer or a canonical signed decimal dotenv string.
+  `decimal_bps` uses whole basis points, not percentages: TOML also accepts
+  a finite decimal that is exactly integral, without rounding. `bool`
+  requires a TOML boolean or dotenv `true`/`false`; `text` and `enum_ref`
+  use strings. `apply` validates key bounds, enum membership and layer
+  precedence. A file does not declare schemas or layers or carry seals.
+  Arrays, empty tables and secret references have no native layer-file
+  projection; assignments with seals or from other layers are not exported.
+- **Refusals:** Both exports and imports fail closed with
+  `ConfigInterchangeError` (`format`, `code`, and, for syntax errors,
+  a zero-based UTF-16 `offset` after normalizing CRLF and stripping an optional
+  initial dotenv BOM). Duplicate keys and table/value conflicts are errors.
+  Limits are 1 Mi UTF-16 code units per document, 32 levels, 16,384 nodes and
+  256 code units per key segment (per full name for dotenv). TOML numeric
+  literals are limited to 256 characters; a native layer supports up to
+  512 assignments, with native `text` limited to 4,096 UTF-8 bytes.
+
+Classify and redact any source file **before** reading or emitting it with
+these codecs. They do not access ambient environment variables, fetch files,
+or turn plaintext into secret handles. The raw format APIs are for public
+data and are not secret detectors.
+
 ## Brain and Link
 
 Use `createDurableConfig({ wasm: compileBuild(bytes), store })` with an

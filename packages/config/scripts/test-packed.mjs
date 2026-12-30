@@ -23,7 +23,7 @@ try {
   execFileSync("npm", ["install", "--offline", "--cache", join(dir, "empty-cache"), "--ignore-scripts", "--no-fund",
     "--no-audit", "--no-update-notifier", ...tarballs.map(path => `./${path}`)], { cwd: dir, stdio: "inherit" });
   const installed = name => join(dir, "node_modules", "@mayotray", name);
-  for (const file of ["README.md", "LICENSE", "tools.json", "dist/index.d.ts", "dist/node.d.ts"]) {
+  for (const file of ["README.md", "LICENSE", "tools.json", "dist/index.d.ts", "dist/node.d.ts", "dist/toml.d.ts", "dist/dotenv.d.ts"]) {
     assert.ok(existsSync(join(installed("config"), file)), `Config tarball omitted ${file}`);
   }
   for (const fixture of ["publication.ts", "run-packed.mjs"]) {
@@ -47,7 +47,7 @@ try {
     config: load("config", "mayotray_config.wasm"),
     sheet: load("sheet", "tier0_calc.wasm"), link: load("link", "link.wasm"),
   };
-  const nodeGlobals = ["Buffer", "global", "process", "require", "module", "setImmediate", "clearImmediate"];
+  const nodeGlobals = ["Buffer", "global", "process", "require", "module", "__dirname", "__filename", "setImmediate", "clearImmediate"];
   const saved = nodeGlobals.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
   let browserResult;
   try {
@@ -58,7 +58,7 @@ try {
     for (const [key, descriptor] of saved) if (descriptor) Object.defineProperty(globalThis, key, descriptor);
   }
   assert.deepEqual(Buffer.from(browserResult), nodeResult, "Browser publication differs from Node");
-  console.log(`Offline install: ${nodeResult.length} identical bytes of config, Link delivery, Brain storage and replay on Node 24, Bun 1.4 and browser bundle.`);
+  console.log(`Offline install: ${nodeResult.length} identical bytes of config interchange, Link delivery, Brain storage and replay on Node 24, Bun 1.4 and browser bundle.`);
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }
