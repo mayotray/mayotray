@@ -68,6 +68,44 @@ console.log(selectWorkflow(paid.state, workflowRef("approval", id))); // { kind:
 
 In a browser, import `workflowWasmUrl` from the root and pass `await (await fetch(workflowWasmUrl)).arrayBuffer()` or a compiled module. Bundlers can also resolve `@mayotray/workflow/wasm/workflow.wasm` directly. Only `/node` uses the filesystem.
 
+## Exchange a blueprint with SCXML
+
+`@mayotray/workflow/scxml` converts a flat [W3C SCXML 1.0](https://www.w3.org/TR/scxml/) chart to and from a `Blueprint`. The codec is synchronous, browser-safe and adds no dependencies. It does not execute scripts or import instance logs. Use the native workflow engine to run the chart:
+
+```js
+import { createWorkflow } from "@mayotray/workflow";
+import { loadWorkflowWasm } from "@mayotray/workflow/node";
+import { importScxml, exportScxml } from "@mayotray/workflow/scxml";
+
+const { blueprint } = importScxml(`
+  <scxml xmlns="http://www.w3.org/2005/07/scxml" version="1.0"
+         name="orders" initial="open" datamodel="ecmascript">
+    <state id="open">
+      <transition event="ship" cond="_event.data.units &gt;= 1" target="shipped"/>
+    </state>
+    <final id="shipped"/>
+  </scxml>`);
+const kit = createWorkflow({ wasm: loadWorkflowWasm() });
+const ctx = { clockMs: "0", seed: "1", timeZone: "UTC", tzVersion: "2026e" };
+const initial = kit.init({ ctx, blueprint });
+const { state } = kit.apply({ ...initial, baseTx: "0", ctx, edits: [
+  { op: "start", id: "order-1", requester: "buyer", atUtc: 0 },
+  { op: "advance", id: "order-1", event: {
+    key: "dispatch-1", transition: "ship", actor: "warehouse", cause: "Packed", atUtc: 1,
+    fields: [{ name: "units", value: { kind: "integer", value: 3 } }],
+  } },
+] });
+console.log(state.instances[0].state); // shipped
+const { text, losses } = exportScxml(state.blueprint);
+console.log(text, losses); // SCXML and []
+```
+
+- `name` maps to the blueprint ID (default `workflow`); `initial` defaults to the first state. Each `state` or `final` needs a workflow ID starting with a letter or `_`. Export groups transitions by source state, preserving order within each state. A `final` becomes `terminal`.
+- Use a closed set of event names: send exactly the declared `event` strings. Each becomes a globally unique transition ID. Overlapping token prefixes (e.g. `pay` and `pay.now`), wildcards, multiple targets, eventless transitions, nested states and parallel execution are refused.
+- `cond` supports `&&` over `_event.data.field` or `_event.data["field"]` comparisons: `===` with a string, boolean or safe integer, and `<`, `<=`, `>`, `>=` with safe integers. `!== undefined` maps to `required`. Without a declared data model the codec also accepts bare field names and `==` as typed equality. Export uses the ECMAScript model, quotes field keys and checks numeric types. Supply event data as an own-field record of unboxed scalars without inherited fields. No expression evaluator is used.
+- Both directions throw `WorkflowInterchangeError` (a `HostError` with `code` and `details`) rather than silently discard policy. With `{ partial: true }`, import can omit `datamodel`, `onentry`, `onexit` and final `donedata` content. Export can omit SLAs and quorums and map cancellation to a plain final. **Review every `{ code, location, detail }` in `losses` before using a projection:** it may no longer require approval. Malformed inputs, unsupported conditions and invalid graphs still fail.
+- XML is capped at 8 MiB of UTF-8, 32 levels, 16,384 elements and 32 attributes per element. DTDs, custom entities and foreign namespaces are refused. `@mayotray/workflow/scxml/tools.json` describes the host-facing text and blueprint handles with paged loss reports.
+
 ## Policy and evidence
 
 - Exactly one `initial` state; all states must be reachable and have a path to `terminal` or `cancelled`. Those two kinds have no outgoing transitions or clocks. `intermediate` states and loops with exits are allowed. Reachability is structural, not a satisfiability proof for guard predicates.

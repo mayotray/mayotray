@@ -33,21 +33,24 @@ function value(v: unknown) {
     v.kind === "string" ? typeof v.value === "string" : v.kind === "boolean" && typeof v.value === "boolean");
 }
 
-function quorum(v: unknown) {
+function quorum(v: unknown, defaults: boolean) {
+  if (defaults && fields(v, ["k"], ["actors", "roles", "distinctFromRequester"])) {
+    v = { actors: [], roles: [], distinctFromRequester: false, ...v };
+  }
   return fields(v, ["actors", "roles", "k", "distinctFromRequester"]) &&
     list(v.actors, id) && list(v.roles, id) && integer(v.k) && v.k > 0 && typeof v.distinctFromRequester === "boolean";
 }
 
-function edge(v: unknown) {
+function edge(v: unknown, defaults: boolean) {
   return fields(v, ["from", "id", "to"], ["required", "guards", "quorum"]) && id(v.from) && id(v.id) && id(v.to) &&
-    (v.required === undefined || list(v.required, id)) && (v.quorum === undefined || quorum(v.quorum)) &&
+    (v.required === undefined || list(v.required, id)) && (v.quorum === undefined || quorum(v.quorum, defaults)) &&
     (v.guards === undefined || list(v.guards, g => fields(g, ["field", "op", "value"]) && id(g.field) &&
       value(g.value) && (g.op === "eq" || (oneOf(g.op, "lt", "lte", "gt", "gte") &&
         fields(g.value, ["kind", "value"]) && g.value.kind === "integer"))));
 }
 
-export function blueprint(v: unknown): v is Blueprint {
-  return fields(v, ["id", "states", "transitions"]) && id(v.id) && list(v.transitions, edge) &&
+export function blueprint(v: unknown, defaults = false): v is Blueprint {
+  return fields(v, ["id", "states", "transitions"]) && id(v.id) && list(v.transitions, t => edge(t, defaults)) &&
     list(v.states, s => fields(s, ["id", "kind"], ["sla"]) && id(s.id) &&
       (oneOf(s.kind, "initial", "intermediate") ? s.sla === undefined || sla(s.sla) :
         oneOf(s.kind, "terminal", "cancelled") && s.sla === undefined));
