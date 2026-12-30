@@ -175,6 +175,16 @@ export const durableFixtures = {
     edits: () => [{ op: "recordEntry", entry: { id: "shift", workerId: "alex", costCode: "build",
       kind: "work", workDay: 1, startMs: 0, endMs: 3600000, hourlyRateMinor: 2400 } }],
   },
+  todos: {
+    open: options("createDurableTodos"),
+    edits: () => [
+      { op: "upsertList", list: { id: "inbox", name: "Inbox" } },
+      { op: "createTodo", todo: { id: "report", listId: "inbox", title: "Prepare report", dueAtMs: "10",
+        recurrence: { kind: "weekly", interval: "1", mode: "from_due" },
+        checklist: [{ id: "totals", text: "Verify totals", done: false }] } },
+      { op: "createTodo", todo: { id: "draft", listId: "inbox", title: "Write draft", parentId: "report" } },
+    ],
+  },
   video: {
     open: options("createDurableVideo"),
     edits: () => {

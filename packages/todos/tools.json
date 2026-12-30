@@ -1,0 +1,1918 @@
+[
+  {
+    "name": "mayotray.todos.inspect",
+    "description": "Validate the snapshot and page todo IDs, lists, titles and statuses in snapshot order. Omitted counts rows not returned. Resolve and verify history sources in the host first.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "$defs": {
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "Id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+        "I64": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical signed 64-bit decimal string."
+        },
+        "Metadata": {
+          "type": "object",
+          "propertyNames": {"$ref":"#/$defs/Id"},
+          "maxProperties": 16,
+          "additionalProperties": {"type":"string","maxLength":512,"description":"The engine enforces a 512-byte UTF-8 limit."}
+        },
+        "Status": {"type":"string","enum":["open","in_progress","done","cancelled"]},
+        "Rank": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[0-9A-Za-z]+$"},
+        "ChecklistItem": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"id":{"$ref":"#/$defs/Id"},"text":{"type":"string","minLength":1,"maxLength":512},"done":{"type":"boolean"}},
+          "required": ["id","text","done"]
+        },
+        "ExternalRef": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"kind":{"$ref":"#/$defs/Id"},"id":{"type":"string","minLength":1,"maxLength":256}},
+          "required": ["kind","id"]
+        },
+        "Recurrence": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"type":"string","enum":["daily","weekly","monthly","interval_ms"]},
+            "interval": {"$ref":"#/$defs/I64","pattern":"^[1-9]"},
+            "mode": {"type":"string","enum":["from_due","from_completion"]},
+            "untilMs": {"$ref":"#/$defs/I64"},
+            "remainingCount": {"type":"integer","minimum":0,"maximum":1000000000}
+          },
+          "required": ["kind","interval","mode"]
+        },
+        "Todo": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "listId": {"$ref":"#/$defs/Id"},
+            "title": {"type":"string","minLength":1,"maxLength":512},
+            "status": {"$ref":"#/$defs/Status"},
+            "rank": {"$ref":"#/$defs/Rank"},
+            "priority": {"type":"integer","minimum":0,"maximum":4},
+            "labels": {"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"minItems":0,"maxItems":32},
+            "checklist": {"type":"array","items":{"$ref":"#/$defs/ChecklistItem"},"minItems":0,"maxItems":128},
+            "sectionId": {"$ref":"#/$defs/Id"},
+            "parentId": {"$ref":"#/$defs/Id"},
+            "assignee": {"$ref":"#/$defs/Id"},
+            "notes": {"type":"string","maxLength":8192},
+            "dueAtMs": {"$ref":"#/$defs/I64"},
+            "scheduledAtMs": {"$ref":"#/$defs/I64"},
+            "completedAtMs": {"$ref":"#/$defs/I64"},
+            "recurrence": {"$ref":"#/$defs/Recurrence"},
+            "recurringFromId": {"$ref":"#/$defs/Id"},
+            "externalRefs": {"type":"array","items":{"$ref":"#/$defs/ExternalRef"},"minItems":0,"maxItems":32},
+            "metadata": {"$ref":"#/$defs/Metadata"}
+          },
+          "required": ["id","listId","title","status","rank","priority","labels","checklist"],
+          "if": {"properties":{"status":{"const":"done"}}},
+          "then": {"properties":{"completedAtMs":{"$ref":"#/$defs/I64"}},"required":["completedAtMs"]},
+          "else": {"properties":{"completedAtMs":false}}
+        },
+        "List": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "name": {"type":"string","minLength":1,"maxLength":512},
+            "archived": {"type":"boolean"},
+            "metadata": {"$ref":"#/$defs/Metadata"}
+          },
+          "required": ["id","name","archived"]
+        },
+        "Section": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "listId": {"$ref":"#/$defs/Id"},
+            "name": {"type":"string","minLength":1,"maxLength":512},
+            "rank": {"$ref":"#/$defs/Rank"}
+          },
+          "required": ["id","listId","name","rank"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.todos/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "lists": {"type":"array","items":{"$ref":"#/$defs/List"},"minItems":0,"maxItems":256},
+            "sections": {"type":"array","items":{"$ref":"#/$defs/Section"},"minItems":0,"maxItems":1024},
+            "todos": {"type":"array","items":{"$ref":"#/$defs/Todo"},"minItems":0,"maxItems":4096}
+          },
+          "required": ["engine","schema","tx","lists","sections","todos"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":1024},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"type":"string","enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":256}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": {"$ref":"#/$defs/Id"},
+              "listId": {"$ref":"#/$defs/Id"},
+              "title": {"type":"string","minLength":1,"maxLength":512},
+              "status": {"$ref":"#/$defs/Status"}
+            },
+            "required": ["id","listId","title","status"]
+          },
+          "minItems": 0,
+          "maxItems": 256
+        },
+        "total": {"type":"integer","minimum":0,"maximum":4096},
+        "omitted": {"type":"integer","minimum":0,"maximum":4096}
+      },
+      "required": ["tx","rows","total","omitted"],
+      "$defs": {
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "Id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+        "Status": {"type":"string","enum":["open","in_progress","done","cancelled"]}
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.todos.audit",
+    "description": "Validate list membership, hierarchy, ranks, checklists and recurrence across the entire snapshot. Invalid snapshots are refused regardless of paging. Resolve and verify history sources in the host first.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "$defs": {
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "Id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+        "I64": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical signed 64-bit decimal string."
+        },
+        "Metadata": {
+          "type": "object",
+          "propertyNames": {"$ref":"#/$defs/Id"},
+          "maxProperties": 16,
+          "additionalProperties": {"type":"string","maxLength":512,"description":"The engine enforces a 512-byte UTF-8 limit."}
+        },
+        "Status": {"type":"string","enum":["open","in_progress","done","cancelled"]},
+        "Rank": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[0-9A-Za-z]+$"},
+        "ChecklistItem": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"id":{"$ref":"#/$defs/Id"},"text":{"type":"string","minLength":1,"maxLength":512},"done":{"type":"boolean"}},
+          "required": ["id","text","done"]
+        },
+        "ExternalRef": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"kind":{"$ref":"#/$defs/Id"},"id":{"type":"string","minLength":1,"maxLength":256}},
+          "required": ["kind","id"]
+        },
+        "Recurrence": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"type":"string","enum":["daily","weekly","monthly","interval_ms"]},
+            "interval": {"$ref":"#/$defs/I64","pattern":"^[1-9]"},
+            "mode": {"type":"string","enum":["from_due","from_completion"]},
+            "untilMs": {"$ref":"#/$defs/I64"},
+            "remainingCount": {"type":"integer","minimum":0,"maximum":1000000000}
+          },
+          "required": ["kind","interval","mode"]
+        },
+        "Todo": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "listId": {"$ref":"#/$defs/Id"},
+            "title": {"type":"string","minLength":1,"maxLength":512},
+            "status": {"$ref":"#/$defs/Status"},
+            "rank": {"$ref":"#/$defs/Rank"},
+            "priority": {"type":"integer","minimum":0,"maximum":4},
+            "labels": {"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"minItems":0,"maxItems":32},
+            "checklist": {"type":"array","items":{"$ref":"#/$defs/ChecklistItem"},"minItems":0,"maxItems":128},
+            "sectionId": {"$ref":"#/$defs/Id"},
+            "parentId": {"$ref":"#/$defs/Id"},
+            "assignee": {"$ref":"#/$defs/Id"},
+            "notes": {"type":"string","maxLength":8192},
+            "dueAtMs": {"$ref":"#/$defs/I64"},
+            "scheduledAtMs": {"$ref":"#/$defs/I64"},
+            "completedAtMs": {"$ref":"#/$defs/I64"},
+            "recurrence": {"$ref":"#/$defs/Recurrence"},
+            "recurringFromId": {"$ref":"#/$defs/Id"},
+            "externalRefs": {"type":"array","items":{"$ref":"#/$defs/ExternalRef"},"minItems":0,"maxItems":32},
+            "metadata": {"$ref":"#/$defs/Metadata"}
+          },
+          "required": ["id","listId","title","status","rank","priority","labels","checklist"],
+          "if": {"properties":{"status":{"const":"done"}}},
+          "then": {"properties":{"completedAtMs":{"$ref":"#/$defs/I64"}},"required":["completedAtMs"]},
+          "else": {"properties":{"completedAtMs":false}}
+        },
+        "List": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "name": {"type":"string","minLength":1,"maxLength":512},
+            "archived": {"type":"boolean"},
+            "metadata": {"$ref":"#/$defs/Metadata"}
+          },
+          "required": ["id","name","archived"]
+        },
+        "Section": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "listId": {"$ref":"#/$defs/Id"},
+            "name": {"type":"string","minLength":1,"maxLength":512},
+            "rank": {"$ref":"#/$defs/Rank"}
+          },
+          "required": ["id","listId","name","rank"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.todos/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "lists": {"type":"array","items":{"$ref":"#/$defs/List"},"minItems":0,"maxItems":256},
+            "sections": {"type":"array","items":{"$ref":"#/$defs/Section"},"minItems":0,"maxItems":1024},
+            "todos": {"type":"array","items":{"$ref":"#/$defs/Todo"},"minItems":0,"maxItems":4096}
+          },
+          "required": ["engine","schema","tx","lists","sections","todos"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":1024},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"type":"string","enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":256}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"tx":{"$ref":"#/$defs/Tx"},"clean":{"const":true}},
+      "required": ["tx","clean"],
+      "$defs": {
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.todos.trace",
+    "description": "Page the path from the root todo to the target, including the target and the tree rollups at each level. Resolve and verify history sources in the host first.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "todoId": {"$ref":"#/$defs/Id"}
+      },
+      "required": ["source","limit","skip","todoId"],
+      "$defs": {
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "Id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+        "I64": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical signed 64-bit decimal string."
+        },
+        "Metadata": {
+          "type": "object",
+          "propertyNames": {"$ref":"#/$defs/Id"},
+          "maxProperties": 16,
+          "additionalProperties": {"type":"string","maxLength":512,"description":"The engine enforces a 512-byte UTF-8 limit."}
+        },
+        "Status": {"type":"string","enum":["open","in_progress","done","cancelled"]},
+        "Rank": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[0-9A-Za-z]+$"},
+        "ChecklistItem": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"id":{"$ref":"#/$defs/Id"},"text":{"type":"string","minLength":1,"maxLength":512},"done":{"type":"boolean"}},
+          "required": ["id","text","done"]
+        },
+        "ExternalRef": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"kind":{"$ref":"#/$defs/Id"},"id":{"type":"string","minLength":1,"maxLength":256}},
+          "required": ["kind","id"]
+        },
+        "Recurrence": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"type":"string","enum":["daily","weekly","monthly","interval_ms"]},
+            "interval": {"$ref":"#/$defs/I64","pattern":"^[1-9]"},
+            "mode": {"type":"string","enum":["from_due","from_completion"]},
+            "untilMs": {"$ref":"#/$defs/I64"},
+            "remainingCount": {"type":"integer","minimum":0,"maximum":1000000000}
+          },
+          "required": ["kind","interval","mode"]
+        },
+        "Todo": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "listId": {"$ref":"#/$defs/Id"},
+            "title": {"type":"string","minLength":1,"maxLength":512},
+            "status": {"$ref":"#/$defs/Status"},
+            "rank": {"$ref":"#/$defs/Rank"},
+            "priority": {"type":"integer","minimum":0,"maximum":4},
+            "labels": {"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"minItems":0,"maxItems":32},
+            "checklist": {"type":"array","items":{"$ref":"#/$defs/ChecklistItem"},"minItems":0,"maxItems":128},
+            "sectionId": {"$ref":"#/$defs/Id"},
+            "parentId": {"$ref":"#/$defs/Id"},
+            "assignee": {"$ref":"#/$defs/Id"},
+            "notes": {"type":"string","maxLength":8192},
+            "dueAtMs": {"$ref":"#/$defs/I64"},
+            "scheduledAtMs": {"$ref":"#/$defs/I64"},
+            "completedAtMs": {"$ref":"#/$defs/I64"},
+            "recurrence": {"$ref":"#/$defs/Recurrence"},
+            "recurringFromId": {"$ref":"#/$defs/Id"},
+            "externalRefs": {"type":"array","items":{"$ref":"#/$defs/ExternalRef"},"minItems":0,"maxItems":32},
+            "metadata": {"$ref":"#/$defs/Metadata"}
+          },
+          "required": ["id","listId","title","status","rank","priority","labels","checklist"],
+          "if": {"properties":{"status":{"const":"done"}}},
+          "then": {"properties":{"completedAtMs":{"$ref":"#/$defs/I64"}},"required":["completedAtMs"]},
+          "else": {"properties":{"completedAtMs":false}}
+        },
+        "List": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "name": {"type":"string","minLength":1,"maxLength":512},
+            "archived": {"type":"boolean"},
+            "metadata": {"$ref":"#/$defs/Metadata"}
+          },
+          "required": ["id","name","archived"]
+        },
+        "Section": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "listId": {"$ref":"#/$defs/Id"},
+            "name": {"type":"string","minLength":1,"maxLength":512},
+            "rank": {"$ref":"#/$defs/Rank"}
+          },
+          "required": ["id","listId","name","rank"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.todos/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "lists": {"type":"array","items":{"$ref":"#/$defs/List"},"minItems":0,"maxItems":256},
+            "sections": {"type":"array","items":{"$ref":"#/$defs/Section"},"minItems":0,"maxItems":1024},
+            "todos": {"type":"array","items":{"$ref":"#/$defs/Todo"},"minItems":0,"maxItems":4096}
+          },
+          "required": ["engine","schema","tx","lists","sections","todos"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":1024},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"type":"string","enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":256}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "rows": {"type":"array","items":{"$ref":"#/$defs/Node"},"minItems":0,"maxItems":256},
+        "total": {"type":"integer","minimum":0,"maximum":4096},
+        "omitted": {"type":"integer","minimum":0,"maximum":4096}
+      },
+      "required": ["tx","rows","total","omitted"],
+      "$defs": {
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "Id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+        "I64": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical signed 64-bit decimal string."
+        },
+        "Metadata": {
+          "type": "object",
+          "propertyNames": {"$ref":"#/$defs/Id"},
+          "maxProperties": 16,
+          "additionalProperties": {"type":"string","maxLength":512,"description":"The engine enforces a 512-byte UTF-8 limit."}
+        },
+        "Status": {"type":"string","enum":["open","in_progress","done","cancelled"]},
+        "Rank": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[0-9A-Za-z]+$"},
+        "ChecklistItem": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"id":{"$ref":"#/$defs/Id"},"text":{"type":"string","minLength":1,"maxLength":512},"done":{"type":"boolean"}},
+          "required": ["id","text","done"]
+        },
+        "ExternalRef": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"kind":{"$ref":"#/$defs/Id"},"id":{"type":"string","minLength":1,"maxLength":256}},
+          "required": ["kind","id"]
+        },
+        "Recurrence": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"type":"string","enum":["daily","weekly","monthly","interval_ms"]},
+            "interval": {"$ref":"#/$defs/I64","pattern":"^[1-9]"},
+            "mode": {"type":"string","enum":["from_due","from_completion"]},
+            "untilMs": {"$ref":"#/$defs/I64"},
+            "remainingCount": {"type":"integer","minimum":0,"maximum":1000000000}
+          },
+          "required": ["kind","interval","mode"]
+        },
+        "Todo": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "listId": {"$ref":"#/$defs/Id"},
+            "title": {"type":"string","minLength":1,"maxLength":512},
+            "status": {"$ref":"#/$defs/Status"},
+            "rank": {"$ref":"#/$defs/Rank"},
+            "priority": {"type":"integer","minimum":0,"maximum":4},
+            "labels": {"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"minItems":0,"maxItems":32},
+            "checklist": {"type":"array","items":{"$ref":"#/$defs/ChecklistItem"},"minItems":0,"maxItems":128},
+            "sectionId": {"$ref":"#/$defs/Id"},
+            "parentId": {"$ref":"#/$defs/Id"},
+            "assignee": {"$ref":"#/$defs/Id"},
+            "notes": {"type":"string","maxLength":8192},
+            "dueAtMs": {"$ref":"#/$defs/I64"},
+            "scheduledAtMs": {"$ref":"#/$defs/I64"},
+            "completedAtMs": {"$ref":"#/$defs/I64"},
+            "recurrence": {"$ref":"#/$defs/Recurrence"},
+            "recurringFromId": {"$ref":"#/$defs/Id"},
+            "externalRefs": {"type":"array","items":{"$ref":"#/$defs/ExternalRef"},"minItems":0,"maxItems":32},
+            "metadata": {"$ref":"#/$defs/Metadata"}
+          },
+          "required": ["id","listId","title","status","rank","priority","labels","checklist"],
+          "if": {"properties":{"status":{"const":"done"}}},
+          "then": {"properties":{"completedAtMs":{"$ref":"#/$defs/I64"}},"required":["completedAtMs"]},
+          "else": {"properties":{"completedAtMs":false}}
+        },
+        "Node": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "todo": {"$ref":"#/$defs/Todo"},
+            "depth": {"type":"integer","minimum":0,"maximum":32},
+            "subtaskDone": {"type":"integer","minimum":0,"maximum":4096},
+            "subtaskTotal": {"type":"integer","minimum":0,"maximum":4096},
+            "checklistDone": {"type":"integer","minimum":0,"maximum":128},
+            "checklistTotal": {"type":"integer","minimum":0,"maximum":128}
+          },
+          "required": ["todo","depth","subtaskDone","subtaskTotal","checklistDone","checklistTotal"]
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.todos.impact",
+    "description": "Page all descendants in tree order, excluding the target itself and unrelated branches. Resolve and verify history sources in the host first.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "todoId": {"$ref":"#/$defs/Id"}
+      },
+      "required": ["source","limit","skip","todoId"],
+      "$defs": {
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "Id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+        "I64": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical signed 64-bit decimal string."
+        },
+        "Metadata": {
+          "type": "object",
+          "propertyNames": {"$ref":"#/$defs/Id"},
+          "maxProperties": 16,
+          "additionalProperties": {"type":"string","maxLength":512,"description":"The engine enforces a 512-byte UTF-8 limit."}
+        },
+        "Status": {"type":"string","enum":["open","in_progress","done","cancelled"]},
+        "Rank": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[0-9A-Za-z]+$"},
+        "ChecklistItem": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"id":{"$ref":"#/$defs/Id"},"text":{"type":"string","minLength":1,"maxLength":512},"done":{"type":"boolean"}},
+          "required": ["id","text","done"]
+        },
+        "ExternalRef": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"kind":{"$ref":"#/$defs/Id"},"id":{"type":"string","minLength":1,"maxLength":256}},
+          "required": ["kind","id"]
+        },
+        "Recurrence": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"type":"string","enum":["daily","weekly","monthly","interval_ms"]},
+            "interval": {"$ref":"#/$defs/I64","pattern":"^[1-9]"},
+            "mode": {"type":"string","enum":["from_due","from_completion"]},
+            "untilMs": {"$ref":"#/$defs/I64"},
+            "remainingCount": {"type":"integer","minimum":0,"maximum":1000000000}
+          },
+          "required": ["kind","interval","mode"]
+        },
+        "Todo": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "listId": {"$ref":"#/$defs/Id"},
+            "title": {"type":"string","minLength":1,"maxLength":512},
+            "status": {"$ref":"#/$defs/Status"},
+            "rank": {"$ref":"#/$defs/Rank"},
+            "priority": {"type":"integer","minimum":0,"maximum":4},
+            "labels": {"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"minItems":0,"maxItems":32},
+            "checklist": {"type":"array","items":{"$ref":"#/$defs/ChecklistItem"},"minItems":0,"maxItems":128},
+            "sectionId": {"$ref":"#/$defs/Id"},
+            "parentId": {"$ref":"#/$defs/Id"},
+            "assignee": {"$ref":"#/$defs/Id"},
+            "notes": {"type":"string","maxLength":8192},
+            "dueAtMs": {"$ref":"#/$defs/I64"},
+            "scheduledAtMs": {"$ref":"#/$defs/I64"},
+            "completedAtMs": {"$ref":"#/$defs/I64"},
+            "recurrence": {"$ref":"#/$defs/Recurrence"},
+            "recurringFromId": {"$ref":"#/$defs/Id"},
+            "externalRefs": {"type":"array","items":{"$ref":"#/$defs/ExternalRef"},"minItems":0,"maxItems":32},
+            "metadata": {"$ref":"#/$defs/Metadata"}
+          },
+          "required": ["id","listId","title","status","rank","priority","labels","checklist"],
+          "if": {"properties":{"status":{"const":"done"}}},
+          "then": {"properties":{"completedAtMs":{"$ref":"#/$defs/I64"}},"required":["completedAtMs"]},
+          "else": {"properties":{"completedAtMs":false}}
+        },
+        "List": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "name": {"type":"string","minLength":1,"maxLength":512},
+            "archived": {"type":"boolean"},
+            "metadata": {"$ref":"#/$defs/Metadata"}
+          },
+          "required": ["id","name","archived"]
+        },
+        "Section": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "listId": {"$ref":"#/$defs/Id"},
+            "name": {"type":"string","minLength":1,"maxLength":512},
+            "rank": {"$ref":"#/$defs/Rank"}
+          },
+          "required": ["id","listId","name","rank"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.todos/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "lists": {"type":"array","items":{"$ref":"#/$defs/List"},"minItems":0,"maxItems":256},
+            "sections": {"type":"array","items":{"$ref":"#/$defs/Section"},"minItems":0,"maxItems":1024},
+            "todos": {"type":"array","items":{"$ref":"#/$defs/Todo"},"minItems":0,"maxItems":4096}
+          },
+          "required": ["engine","schema","tx","lists","sections","todos"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":1024},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"type":"string","enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":256}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "rows": {"type":"array","items":{"$ref":"#/$defs/Node"},"minItems":0,"maxItems":256},
+        "total": {"type":"integer","minimum":0,"maximum":4096},
+        "omitted": {"type":"integer","minimum":0,"maximum":4096}
+      },
+      "required": ["tx","rows","total","omitted"],
+      "$defs": {
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "Id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+        "I64": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical signed 64-bit decimal string."
+        },
+        "Metadata": {
+          "type": "object",
+          "propertyNames": {"$ref":"#/$defs/Id"},
+          "maxProperties": 16,
+          "additionalProperties": {"type":"string","maxLength":512,"description":"The engine enforces a 512-byte UTF-8 limit."}
+        },
+        "Status": {"type":"string","enum":["open","in_progress","done","cancelled"]},
+        "Rank": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[0-9A-Za-z]+$"},
+        "ChecklistItem": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"id":{"$ref":"#/$defs/Id"},"text":{"type":"string","minLength":1,"maxLength":512},"done":{"type":"boolean"}},
+          "required": ["id","text","done"]
+        },
+        "ExternalRef": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"kind":{"$ref":"#/$defs/Id"},"id":{"type":"string","minLength":1,"maxLength":256}},
+          "required": ["kind","id"]
+        },
+        "Recurrence": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"type":"string","enum":["daily","weekly","monthly","interval_ms"]},
+            "interval": {"$ref":"#/$defs/I64","pattern":"^[1-9]"},
+            "mode": {"type":"string","enum":["from_due","from_completion"]},
+            "untilMs": {"$ref":"#/$defs/I64"},
+            "remainingCount": {"type":"integer","minimum":0,"maximum":1000000000}
+          },
+          "required": ["kind","interval","mode"]
+        },
+        "Todo": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "listId": {"$ref":"#/$defs/Id"},
+            "title": {"type":"string","minLength":1,"maxLength":512},
+            "status": {"$ref":"#/$defs/Status"},
+            "rank": {"$ref":"#/$defs/Rank"},
+            "priority": {"type":"integer","minimum":0,"maximum":4},
+            "labels": {"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"minItems":0,"maxItems":32},
+            "checklist": {"type":"array","items":{"$ref":"#/$defs/ChecklistItem"},"minItems":0,"maxItems":128},
+            "sectionId": {"$ref":"#/$defs/Id"},
+            "parentId": {"$ref":"#/$defs/Id"},
+            "assignee": {"$ref":"#/$defs/Id"},
+            "notes": {"type":"string","maxLength":8192},
+            "dueAtMs": {"$ref":"#/$defs/I64"},
+            "scheduledAtMs": {"$ref":"#/$defs/I64"},
+            "completedAtMs": {"$ref":"#/$defs/I64"},
+            "recurrence": {"$ref":"#/$defs/Recurrence"},
+            "recurringFromId": {"$ref":"#/$defs/Id"},
+            "externalRefs": {"type":"array","items":{"$ref":"#/$defs/ExternalRef"},"minItems":0,"maxItems":32},
+            "metadata": {"$ref":"#/$defs/Metadata"}
+          },
+          "required": ["id","listId","title","status","rank","priority","labels","checklist"],
+          "if": {"properties":{"status":{"const":"done"}}},
+          "then": {"properties":{"completedAtMs":{"$ref":"#/$defs/I64"}},"required":["completedAtMs"]},
+          "else": {"properties":{"completedAtMs":false}}
+        },
+        "Node": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "todo": {"$ref":"#/$defs/Todo"},
+            "depth": {"type":"integer","minimum":0,"maximum":32},
+            "subtaskDone": {"type":"integer","minimum":0,"maximum":4096},
+            "subtaskTotal": {"type":"integer","minimum":0,"maximum":4096},
+            "checklistDone": {"type":"integer","minimum":0,"maximum":128},
+            "checklistTotal": {"type":"integer","minimum":0,"maximum":128}
+          },
+          "required": ["todo","depth","subtaskDone","subtaskTotal","checklistDone","checklistTotal"]
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.todos.preview",
+    "description": "Apply an atomic edit batch at the source transaction without committing. Return the full diff and post-change audit regardless of paging. Resolve and verify history sources in the host first.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "ctx": {"$ref":"#/$defs/Context"},
+        "edits": {"type":"array","items":{"$ref":"#/$defs/Edit"},"minItems":1,"maxItems":256}
+      },
+      "required": ["source","limit","skip","ctx","edits"],
+      "$defs": {
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "Id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+        "I64": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical signed 64-bit decimal string."
+        },
+        "Metadata": {
+          "type": "object",
+          "propertyNames": {"$ref":"#/$defs/Id"},
+          "maxProperties": 16,
+          "additionalProperties": {"type":"string","maxLength":512,"description":"The engine enforces a 512-byte UTF-8 limit."}
+        },
+        "Status": {"type":"string","enum":["open","in_progress","done","cancelled"]},
+        "Rank": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[0-9A-Za-z]+$"},
+        "ChecklistItem": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"id":{"$ref":"#/$defs/Id"},"text":{"type":"string","minLength":1,"maxLength":512},"done":{"type":"boolean"}},
+          "required": ["id","text","done"]
+        },
+        "ExternalRef": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"kind":{"$ref":"#/$defs/Id"},"id":{"type":"string","minLength":1,"maxLength":256}},
+          "required": ["kind","id"]
+        },
+        "Recurrence": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"type":"string","enum":["daily","weekly","monthly","interval_ms"]},
+            "interval": {"$ref":"#/$defs/I64","pattern":"^[1-9]"},
+            "mode": {"type":"string","enum":["from_due","from_completion"]},
+            "untilMs": {"$ref":"#/$defs/I64"},
+            "remainingCount": {"type":"integer","minimum":0,"maximum":1000000000}
+          },
+          "required": ["kind","interval","mode"]
+        },
+        "Todo": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "listId": {"$ref":"#/$defs/Id"},
+            "title": {"type":"string","minLength":1,"maxLength":512},
+            "status": {"$ref":"#/$defs/Status"},
+            "rank": {"$ref":"#/$defs/Rank"},
+            "priority": {"type":"integer","minimum":0,"maximum":4},
+            "labels": {"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"minItems":0,"maxItems":32},
+            "checklist": {"type":"array","items":{"$ref":"#/$defs/ChecklistItem"},"minItems":0,"maxItems":128},
+            "sectionId": {"$ref":"#/$defs/Id"},
+            "parentId": {"$ref":"#/$defs/Id"},
+            "assignee": {"$ref":"#/$defs/Id"},
+            "notes": {"type":"string","maxLength":8192},
+            "dueAtMs": {"$ref":"#/$defs/I64"},
+            "scheduledAtMs": {"$ref":"#/$defs/I64"},
+            "completedAtMs": {"$ref":"#/$defs/I64"},
+            "recurrence": {"$ref":"#/$defs/Recurrence"},
+            "recurringFromId": {"$ref":"#/$defs/Id"},
+            "externalRefs": {"type":"array","items":{"$ref":"#/$defs/ExternalRef"},"minItems":0,"maxItems":32},
+            "metadata": {"$ref":"#/$defs/Metadata"}
+          },
+          "required": ["id","listId","title","status","rank","priority","labels","checklist"],
+          "if": {"properties":{"status":{"const":"done"}}},
+          "then": {"properties":{"completedAtMs":{"$ref":"#/$defs/I64"}},"required":["completedAtMs"]},
+          "else": {"properties":{"completedAtMs":false}}
+        },
+        "List": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "name": {"type":"string","minLength":1,"maxLength":512},
+            "archived": {"type":"boolean"},
+            "metadata": {"$ref":"#/$defs/Metadata"}
+          },
+          "required": ["id","name","archived"]
+        },
+        "Section": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "listId": {"$ref":"#/$defs/Id"},
+            "name": {"type":"string","minLength":1,"maxLength":512},
+            "rank": {"$ref":"#/$defs/Rank"}
+          },
+          "required": ["id","listId","name","rank"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.todos/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "lists": {"type":"array","items":{"$ref":"#/$defs/List"},"minItems":0,"maxItems":256},
+            "sections": {"type":"array","items":{"$ref":"#/$defs/Section"},"minItems":0,"maxItems":1024},
+            "todos": {"type":"array","items":{"$ref":"#/$defs/Todo"},"minItems":0,"maxItems":4096}
+          },
+          "required": ["engine","schema","tx","lists","sections","todos"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":1024},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"type":"string","enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":256}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Context": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "clockMs": {"$ref":"#/$defs/I64"},
+            "seed": {"$ref":"#/$defs/I64","pattern":"^[0-9]"},
+            "timeZone": {"const":"UTC"},
+            "tzVersion": {"const":"2026e"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"]
+        },
+        "Edit": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "op": {"const":"upsertList"},
+                "list": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {"$ref":"#/$defs/Id"},
+                    "name": {"type":"string","minLength":1,"maxLength":512},
+                    "archived": {"type":"boolean"},
+                    "metadata": {"$ref":"#/$defs/Metadata"}
+                  },
+                  "required": ["id","name"]
+                }
+              },
+              "required": ["op","list"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"archiveList"},"listId":{"$ref":"#/$defs/Id"},"archived":{"type":"boolean"}},
+              "required": ["op","listId"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"upsertSection"},"section":{"$ref":"#/$defs/Section"}},
+              "required": ["op","section"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"deleteSection"},"sectionId":{"$ref":"#/$defs/Id"},"policy":{"type":"string","enum":["move","reject"]}},
+              "required": ["op","sectionId","policy"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "op": {"const":"createTodo"},
+                "todo": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {"$ref":"#/$defs/Id"},
+                    "listId": {"$ref":"#/$defs/Id"},
+                    "title": {"type":"string","minLength":1,"maxLength":512},
+                    "rank": {"$ref":"#/$defs/Rank"},
+                    "priority": {"type":"integer","minimum":0,"maximum":4},
+                    "labels": {"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"minItems":0,"maxItems":32},
+                    "checklist": {"type":"array","items":{"$ref":"#/$defs/ChecklistItem"},"minItems":0,"maxItems":128},
+                    "sectionId": {"$ref":"#/$defs/Id"},
+                    "parentId": {"$ref":"#/$defs/Id"},
+                    "assignee": {"$ref":"#/$defs/Id"},
+                    "notes": {"type":"string","maxLength":8192},
+                    "dueAtMs": {"$ref":"#/$defs/I64"},
+                    "scheduledAtMs": {"$ref":"#/$defs/I64"},
+                    "recurrence": {"$ref":"#/$defs/Recurrence"},
+                    "externalRefs": {"type":"array","items":{"$ref":"#/$defs/ExternalRef"},"minItems":0,"maxItems":32},
+                    "metadata": {"$ref":"#/$defs/Metadata"}
+                  },
+                  "required": ["id","listId","title"]
+                }
+              },
+              "required": ["op","todo"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "op": {"const":"updateTodo"},
+                "todoId": {"$ref":"#/$defs/Id"},
+                "patch": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "title": {"type":"string","minLength":1,"maxLength":512},
+                    "priority": {"type":"integer","minimum":0,"maximum":4},
+                    "labels": {"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"minItems":0,"maxItems":32},
+                    "assignee": {"$ref":"#/$defs/Id"},
+                    "notes": {"type":"string","maxLength":8192},
+                    "dueAtMs": {"$ref":"#/$defs/I64"},
+                    "scheduledAtMs": {"$ref":"#/$defs/I64"},
+                    "recurrence": {"$ref":"#/$defs/Recurrence"},
+                    "externalRefs": {"type":"array","items":{"$ref":"#/$defs/ExternalRef"},"minItems":0,"maxItems":32},
+                    "metadata": {"$ref":"#/$defs/Metadata"},
+                    "clear": {
+                      "type": "array",
+                      "maxItems": 7,
+                      "items": {"type":"string","enum":["assignee","dueAtMs","externalRefs","metadata","notes","recurrence","scheduledAtMs"]}
+                    }
+                  }
+                }
+              },
+              "required": ["op","todoId","patch"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"deleteTodo"},"todoId":{"$ref":"#/$defs/Id"},"policy":{"type":"string","enum":["cascade","orphan"]}},
+              "required": ["op","todoId","policy"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "op": {"const":"reorderTodo"},
+                "todoId": {"$ref":"#/$defs/Id"},
+                "beforeId": {"$ref":"#/$defs/Id"},
+                "afterId": {"$ref":"#/$defs/Id"},
+                "sectionId": {"anyOf":[{"$ref":"#/$defs/Id"},{"const":""}]},
+                "parentId": {"anyOf":[{"$ref":"#/$defs/Id"},{"const":""}]}
+              },
+              "required": ["op","todoId"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"setStatus"},"todoId":{"$ref":"#/$defs/Id"},"status":{"$ref":"#/$defs/Status"}},
+              "required": ["op","todoId","status"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"addChecklistItem"},"todoId":{"$ref":"#/$defs/Id"},"item":{"$ref":"#/$defs/ChecklistItem"}},
+              "required": ["op","todoId","item"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"toggleChecklistItem"},"todoId":{"$ref":"#/$defs/Id"},"itemId":{"$ref":"#/$defs/Id"}},
+              "required": ["op","todoId","itemId"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "op": {"const":"updateChecklistItem"},
+                "todoId": {"$ref":"#/$defs/Id"},
+                "itemId": {"$ref":"#/$defs/Id"},
+                "text": {"type":"string","minLength":1,"maxLength":512}
+              },
+              "required": ["op","todoId","itemId","text"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"removeChecklistItem"},"todoId":{"$ref":"#/$defs/Id"},"itemId":{"$ref":"#/$defs/Id"}},
+              "required": ["op","todoId","itemId"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "op": {"const":"reorderChecklistItem"},
+                "todoId": {"$ref":"#/$defs/Id"},
+                "itemId": {"$ref":"#/$defs/Id"},
+                "index": {"type":"integer","minimum":0,"maximum":127}
+              },
+              "required": ["op","todoId","itemId","index"]
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"diff":{"$ref":"#/$defs/MutationDiff"},"audit":{"$ref":"#/$defs/Audit"}},
+      "required": ["diff","audit"],
+      "$defs": {
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "Change": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "element": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "named": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"key":{"type":"string","minLength":1,"maxLength":512},"namespace":{"const":"mayotray.todos"}},
+                  "required": ["key","namespace"]
+                }
+              },
+              "required": ["named"]
+            }
+          },
+          "required": ["element"]
+        },
+        "MutationDiff": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "v": {"const":1},
+            "baseTx": {"$ref":"#/$defs/Tx"},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "changedInputs": {"type":"array","items":{"$ref":"#/$defs/Change"},"minItems":0},
+            "recomputedDependents": {"type":"array","items":{"$ref":"#/$defs/Change"},"minItems":0}
+          },
+          "required": ["v","baseTx","tx","changedInputs","recomputedDependents"]
+        },
+        "Audit": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"tx":{"$ref":"#/$defs/Tx"},"clean":{"const":true}},
+          "required": ["tx","clean"]
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.todos.query",
+    "description": "Filter todos in deterministic section, rank and ID order. Advance past skip matching todos from the supplied cursor or start, then read up to limit items. Use the returned cursor to continue. Resolve and verify history sources in the host first.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "listId": {"$ref":"#/$defs/Id"},
+        "sectionId": {"anyOf":[{"$ref":"#/$defs/Id"},{"const":""}]},
+        "parentId": {"anyOf":[{"$ref":"#/$defs/Id"},{"const":""}]},
+        "assignee": {"anyOf":[{"$ref":"#/$defs/Id"},{"const":""}]},
+        "label": {"type":"string","minLength":1,"maxLength":128},
+        "status": {"$ref":"#/$defs/Status"},
+        "dueBeforeMs": {"$ref":"#/$defs/I64"},
+        "dueAfterMs": {"$ref":"#/$defs/I64"},
+        "overdueAsOfMs": {"$ref":"#/$defs/I64"},
+        "externalRef": {"$ref":"#/$defs/ExternalRef"},
+        "includeArchived": {"type":"boolean"},
+        "cursor": {"$ref":"#/$defs/Id"}
+      },
+      "required": ["source","limit","skip"],
+      "$defs": {
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "Id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+        "I64": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical signed 64-bit decimal string."
+        },
+        "Metadata": {
+          "type": "object",
+          "propertyNames": {"$ref":"#/$defs/Id"},
+          "maxProperties": 16,
+          "additionalProperties": {"type":"string","maxLength":512,"description":"The engine enforces a 512-byte UTF-8 limit."}
+        },
+        "Status": {"type":"string","enum":["open","in_progress","done","cancelled"]},
+        "Rank": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[0-9A-Za-z]+$"},
+        "ChecklistItem": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"id":{"$ref":"#/$defs/Id"},"text":{"type":"string","minLength":1,"maxLength":512},"done":{"type":"boolean"}},
+          "required": ["id","text","done"]
+        },
+        "ExternalRef": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"kind":{"$ref":"#/$defs/Id"},"id":{"type":"string","minLength":1,"maxLength":256}},
+          "required": ["kind","id"]
+        },
+        "Recurrence": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"type":"string","enum":["daily","weekly","monthly","interval_ms"]},
+            "interval": {"$ref":"#/$defs/I64","pattern":"^[1-9]"},
+            "mode": {"type":"string","enum":["from_due","from_completion"]},
+            "untilMs": {"$ref":"#/$defs/I64"},
+            "remainingCount": {"type":"integer","minimum":0,"maximum":1000000000}
+          },
+          "required": ["kind","interval","mode"]
+        },
+        "Todo": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "listId": {"$ref":"#/$defs/Id"},
+            "title": {"type":"string","minLength":1,"maxLength":512},
+            "status": {"$ref":"#/$defs/Status"},
+            "rank": {"$ref":"#/$defs/Rank"},
+            "priority": {"type":"integer","minimum":0,"maximum":4},
+            "labels": {"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"minItems":0,"maxItems":32},
+            "checklist": {"type":"array","items":{"$ref":"#/$defs/ChecklistItem"},"minItems":0,"maxItems":128},
+            "sectionId": {"$ref":"#/$defs/Id"},
+            "parentId": {"$ref":"#/$defs/Id"},
+            "assignee": {"$ref":"#/$defs/Id"},
+            "notes": {"type":"string","maxLength":8192},
+            "dueAtMs": {"$ref":"#/$defs/I64"},
+            "scheduledAtMs": {"$ref":"#/$defs/I64"},
+            "completedAtMs": {"$ref":"#/$defs/I64"},
+            "recurrence": {"$ref":"#/$defs/Recurrence"},
+            "recurringFromId": {"$ref":"#/$defs/Id"},
+            "externalRefs": {"type":"array","items":{"$ref":"#/$defs/ExternalRef"},"minItems":0,"maxItems":32},
+            "metadata": {"$ref":"#/$defs/Metadata"}
+          },
+          "required": ["id","listId","title","status","rank","priority","labels","checklist"],
+          "if": {"properties":{"status":{"const":"done"}}},
+          "then": {"properties":{"completedAtMs":{"$ref":"#/$defs/I64"}},"required":["completedAtMs"]},
+          "else": {"properties":{"completedAtMs":false}}
+        },
+        "List": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "name": {"type":"string","minLength":1,"maxLength":512},
+            "archived": {"type":"boolean"},
+            "metadata": {"$ref":"#/$defs/Metadata"}
+          },
+          "required": ["id","name","archived"]
+        },
+        "Section": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "listId": {"$ref":"#/$defs/Id"},
+            "name": {"type":"string","minLength":1,"maxLength":512},
+            "rank": {"$ref":"#/$defs/Rank"}
+          },
+          "required": ["id","listId","name","rank"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.todos/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "lists": {"type":"array","items":{"$ref":"#/$defs/List"},"minItems":0,"maxItems":256},
+            "sections": {"type":"array","items":{"$ref":"#/$defs/Section"},"minItems":0,"maxItems":1024},
+            "todos": {"type":"array","items":{"$ref":"#/$defs/Todo"},"minItems":0,"maxItems":4096}
+          },
+          "required": ["engine","schema","tx","lists","sections","todos"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":1024},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"type":"string","enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":256}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"items":{"type":"array","items":{"$ref":"#/$defs/Todo"},"minItems":0,"maxItems":256},"nextCursor":{"$ref":"#/$defs/Id"}},
+      "required": ["items"],
+      "$defs": {
+        "Id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+        "I64": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical signed 64-bit decimal string."
+        },
+        "Metadata": {
+          "type": "object",
+          "propertyNames": {"$ref":"#/$defs/Id"},
+          "maxProperties": 16,
+          "additionalProperties": {"type":"string","maxLength":512,"description":"The engine enforces a 512-byte UTF-8 limit."}
+        },
+        "Status": {"type":"string","enum":["open","in_progress","done","cancelled"]},
+        "Rank": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[0-9A-Za-z]+$"},
+        "ChecklistItem": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"id":{"$ref":"#/$defs/Id"},"text":{"type":"string","minLength":1,"maxLength":512},"done":{"type":"boolean"}},
+          "required": ["id","text","done"]
+        },
+        "ExternalRef": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"kind":{"$ref":"#/$defs/Id"},"id":{"type":"string","minLength":1,"maxLength":256}},
+          "required": ["kind","id"]
+        },
+        "Recurrence": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"type":"string","enum":["daily","weekly","monthly","interval_ms"]},
+            "interval": {"$ref":"#/$defs/I64","pattern":"^[1-9]"},
+            "mode": {"type":"string","enum":["from_due","from_completion"]},
+            "untilMs": {"$ref":"#/$defs/I64"},
+            "remainingCount": {"type":"integer","minimum":0,"maximum":1000000000}
+          },
+          "required": ["kind","interval","mode"]
+        },
+        "Todo": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "listId": {"$ref":"#/$defs/Id"},
+            "title": {"type":"string","minLength":1,"maxLength":512},
+            "status": {"$ref":"#/$defs/Status"},
+            "rank": {"$ref":"#/$defs/Rank"},
+            "priority": {"type":"integer","minimum":0,"maximum":4},
+            "labels": {"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"minItems":0,"maxItems":32},
+            "checklist": {"type":"array","items":{"$ref":"#/$defs/ChecklistItem"},"minItems":0,"maxItems":128},
+            "sectionId": {"$ref":"#/$defs/Id"},
+            "parentId": {"$ref":"#/$defs/Id"},
+            "assignee": {"$ref":"#/$defs/Id"},
+            "notes": {"type":"string","maxLength":8192},
+            "dueAtMs": {"$ref":"#/$defs/I64"},
+            "scheduledAtMs": {"$ref":"#/$defs/I64"},
+            "completedAtMs": {"$ref":"#/$defs/I64"},
+            "recurrence": {"$ref":"#/$defs/Recurrence"},
+            "recurringFromId": {"$ref":"#/$defs/Id"},
+            "externalRefs": {"type":"array","items":{"$ref":"#/$defs/ExternalRef"},"minItems":0,"maxItems":32},
+            "metadata": {"$ref":"#/$defs/Metadata"}
+          },
+          "required": ["id","listId","title","status","rank","priority","labels","checklist"],
+          "if": {"properties":{"status":{"const":"done"}}},
+          "then": {"properties":{"completedAtMs":{"$ref":"#/$defs/I64"}},"required":["completedAtMs"]},
+          "else": {"properties":{"completedAtMs":false}}
+        }
+      }
+    },
+    "mode": "read"
+  },
+  {
+    "name": "mayotray.todos.tree",
+    "description": "Page a list's flat pre-order traversal, retaining depth and full subtask and checklist rollups for each node. Resolve and verify history sources in the host first.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "listId": {"$ref":"#/$defs/Id"}
+      },
+      "required": ["source","limit","skip","listId"],
+      "$defs": {
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "Id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+        "I64": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical signed 64-bit decimal string."
+        },
+        "Metadata": {
+          "type": "object",
+          "propertyNames": {"$ref":"#/$defs/Id"},
+          "maxProperties": 16,
+          "additionalProperties": {"type":"string","maxLength":512,"description":"The engine enforces a 512-byte UTF-8 limit."}
+        },
+        "Status": {"type":"string","enum":["open","in_progress","done","cancelled"]},
+        "Rank": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[0-9A-Za-z]+$"},
+        "ChecklistItem": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"id":{"$ref":"#/$defs/Id"},"text":{"type":"string","minLength":1,"maxLength":512},"done":{"type":"boolean"}},
+          "required": ["id","text","done"]
+        },
+        "ExternalRef": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"kind":{"$ref":"#/$defs/Id"},"id":{"type":"string","minLength":1,"maxLength":256}},
+          "required": ["kind","id"]
+        },
+        "Recurrence": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"type":"string","enum":["daily","weekly","monthly","interval_ms"]},
+            "interval": {"$ref":"#/$defs/I64","pattern":"^[1-9]"},
+            "mode": {"type":"string","enum":["from_due","from_completion"]},
+            "untilMs": {"$ref":"#/$defs/I64"},
+            "remainingCount": {"type":"integer","minimum":0,"maximum":1000000000}
+          },
+          "required": ["kind","interval","mode"]
+        },
+        "Todo": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "listId": {"$ref":"#/$defs/Id"},
+            "title": {"type":"string","minLength":1,"maxLength":512},
+            "status": {"$ref":"#/$defs/Status"},
+            "rank": {"$ref":"#/$defs/Rank"},
+            "priority": {"type":"integer","minimum":0,"maximum":4},
+            "labels": {"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"minItems":0,"maxItems":32},
+            "checklist": {"type":"array","items":{"$ref":"#/$defs/ChecklistItem"},"minItems":0,"maxItems":128},
+            "sectionId": {"$ref":"#/$defs/Id"},
+            "parentId": {"$ref":"#/$defs/Id"},
+            "assignee": {"$ref":"#/$defs/Id"},
+            "notes": {"type":"string","maxLength":8192},
+            "dueAtMs": {"$ref":"#/$defs/I64"},
+            "scheduledAtMs": {"$ref":"#/$defs/I64"},
+            "completedAtMs": {"$ref":"#/$defs/I64"},
+            "recurrence": {"$ref":"#/$defs/Recurrence"},
+            "recurringFromId": {"$ref":"#/$defs/Id"},
+            "externalRefs": {"type":"array","items":{"$ref":"#/$defs/ExternalRef"},"minItems":0,"maxItems":32},
+            "metadata": {"$ref":"#/$defs/Metadata"}
+          },
+          "required": ["id","listId","title","status","rank","priority","labels","checklist"],
+          "if": {"properties":{"status":{"const":"done"}}},
+          "then": {"properties":{"completedAtMs":{"$ref":"#/$defs/I64"}},"required":["completedAtMs"]},
+          "else": {"properties":{"completedAtMs":false}}
+        },
+        "List": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "name": {"type":"string","minLength":1,"maxLength":512},
+            "archived": {"type":"boolean"},
+            "metadata": {"$ref":"#/$defs/Metadata"}
+          },
+          "required": ["id","name","archived"]
+        },
+        "Section": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "listId": {"$ref":"#/$defs/Id"},
+            "name": {"type":"string","minLength":1,"maxLength":512},
+            "rank": {"$ref":"#/$defs/Rank"}
+          },
+          "required": ["id","listId","name","rank"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.todos/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "lists": {"type":"array","items":{"$ref":"#/$defs/List"},"minItems":0,"maxItems":256},
+            "sections": {"type":"array","items":{"$ref":"#/$defs/Section"},"minItems":0,"maxItems":1024},
+            "todos": {"type":"array","items":{"$ref":"#/$defs/Todo"},"minItems":0,"maxItems":4096}
+          },
+          "required": ["engine","schema","tx","lists","sections","todos"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":1024},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"type":"string","enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":256}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"nodes":{"type":"array","items":{"$ref":"#/$defs/Node"},"minItems":0,"maxItems":256}},
+      "required": ["nodes"],
+      "$defs": {
+        "Id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+        "I64": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical signed 64-bit decimal string."
+        },
+        "Metadata": {
+          "type": "object",
+          "propertyNames": {"$ref":"#/$defs/Id"},
+          "maxProperties": 16,
+          "additionalProperties": {"type":"string","maxLength":512,"description":"The engine enforces a 512-byte UTF-8 limit."}
+        },
+        "Status": {"type":"string","enum":["open","in_progress","done","cancelled"]},
+        "Rank": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[0-9A-Za-z]+$"},
+        "ChecklistItem": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"id":{"$ref":"#/$defs/Id"},"text":{"type":"string","minLength":1,"maxLength":512},"done":{"type":"boolean"}},
+          "required": ["id","text","done"]
+        },
+        "ExternalRef": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"kind":{"$ref":"#/$defs/Id"},"id":{"type":"string","minLength":1,"maxLength":256}},
+          "required": ["kind","id"]
+        },
+        "Recurrence": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"type":"string","enum":["daily","weekly","monthly","interval_ms"]},
+            "interval": {"$ref":"#/$defs/I64","pattern":"^[1-9]"},
+            "mode": {"type":"string","enum":["from_due","from_completion"]},
+            "untilMs": {"$ref":"#/$defs/I64"},
+            "remainingCount": {"type":"integer","minimum":0,"maximum":1000000000}
+          },
+          "required": ["kind","interval","mode"]
+        },
+        "Todo": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "listId": {"$ref":"#/$defs/Id"},
+            "title": {"type":"string","minLength":1,"maxLength":512},
+            "status": {"$ref":"#/$defs/Status"},
+            "rank": {"$ref":"#/$defs/Rank"},
+            "priority": {"type":"integer","minimum":0,"maximum":4},
+            "labels": {"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"minItems":0,"maxItems":32},
+            "checklist": {"type":"array","items":{"$ref":"#/$defs/ChecklistItem"},"minItems":0,"maxItems":128},
+            "sectionId": {"$ref":"#/$defs/Id"},
+            "parentId": {"$ref":"#/$defs/Id"},
+            "assignee": {"$ref":"#/$defs/Id"},
+            "notes": {"type":"string","maxLength":8192},
+            "dueAtMs": {"$ref":"#/$defs/I64"},
+            "scheduledAtMs": {"$ref":"#/$defs/I64"},
+            "completedAtMs": {"$ref":"#/$defs/I64"},
+            "recurrence": {"$ref":"#/$defs/Recurrence"},
+            "recurringFromId": {"$ref":"#/$defs/Id"},
+            "externalRefs": {"type":"array","items":{"$ref":"#/$defs/ExternalRef"},"minItems":0,"maxItems":32},
+            "metadata": {"$ref":"#/$defs/Metadata"}
+          },
+          "required": ["id","listId","title","status","rank","priority","labels","checklist"],
+          "if": {"properties":{"status":{"const":"done"}}},
+          "then": {"properties":{"completedAtMs":{"$ref":"#/$defs/I64"}},"required":["completedAtMs"]},
+          "else": {"properties":{"completedAtMs":false}}
+        },
+        "Node": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "todo": {"$ref":"#/$defs/Todo"},
+            "depth": {"type":"integer","minimum":0,"maximum":32},
+            "subtaskDone": {"type":"integer","minimum":0,"maximum":4096},
+            "subtaskTotal": {"type":"integer","minimum":0,"maximum":4096},
+            "checklistDone": {"type":"integer","minimum":0,"maximum":128},
+            "checklistTotal": {"type":"integer","minimum":0,"maximum":128}
+          },
+          "required": ["todo","depth","subtaskDone","subtaskTotal","checklistDone","checklistTotal"]
+        }
+      }
+    },
+    "mode": "read"
+  },
+  {
+    "name": "mayotray.todos.summary",
+    "description": "Count todos, overdue work and totals by status, list, priority and assignee at the explicit UTC millisecond instant. Paging does not affect aggregates. Resolve and verify history sources in the host first.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "asOfMs": {"$ref":"#/$defs/I64"}
+      },
+      "required": ["source","limit","skip","asOfMs"],
+      "$defs": {
+        "Tx": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical unsigned 64-bit decimal string."
+        },
+        "Id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+        "I64": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])",
+          "maxLength": 20,
+          "description": "Canonical signed 64-bit decimal string."
+        },
+        "Metadata": {
+          "type": "object",
+          "propertyNames": {"$ref":"#/$defs/Id"},
+          "maxProperties": 16,
+          "additionalProperties": {"type":"string","maxLength":512,"description":"The engine enforces a 512-byte UTF-8 limit."}
+        },
+        "Status": {"type":"string","enum":["open","in_progress","done","cancelled"]},
+        "Rank": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[0-9A-Za-z]+$"},
+        "ChecklistItem": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"id":{"$ref":"#/$defs/Id"},"text":{"type":"string","minLength":1,"maxLength":512},"done":{"type":"boolean"}},
+          "required": ["id","text","done"]
+        },
+        "ExternalRef": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"kind":{"$ref":"#/$defs/Id"},"id":{"type":"string","minLength":1,"maxLength":256}},
+          "required": ["kind","id"]
+        },
+        "Recurrence": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"type":"string","enum":["daily","weekly","monthly","interval_ms"]},
+            "interval": {"$ref":"#/$defs/I64","pattern":"^[1-9]"},
+            "mode": {"type":"string","enum":["from_due","from_completion"]},
+            "untilMs": {"$ref":"#/$defs/I64"},
+            "remainingCount": {"type":"integer","minimum":0,"maximum":1000000000}
+          },
+          "required": ["kind","interval","mode"]
+        },
+        "Todo": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "listId": {"$ref":"#/$defs/Id"},
+            "title": {"type":"string","minLength":1,"maxLength":512},
+            "status": {"$ref":"#/$defs/Status"},
+            "rank": {"$ref":"#/$defs/Rank"},
+            "priority": {"type":"integer","minimum":0,"maximum":4},
+            "labels": {"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"minItems":0,"maxItems":32},
+            "checklist": {"type":"array","items":{"$ref":"#/$defs/ChecklistItem"},"minItems":0,"maxItems":128},
+            "sectionId": {"$ref":"#/$defs/Id"},
+            "parentId": {"$ref":"#/$defs/Id"},
+            "assignee": {"$ref":"#/$defs/Id"},
+            "notes": {"type":"string","maxLength":8192},
+            "dueAtMs": {"$ref":"#/$defs/I64"},
+            "scheduledAtMs": {"$ref":"#/$defs/I64"},
+            "completedAtMs": {"$ref":"#/$defs/I64"},
+            "recurrence": {"$ref":"#/$defs/Recurrence"},
+            "recurringFromId": {"$ref":"#/$defs/Id"},
+            "externalRefs": {"type":"array","items":{"$ref":"#/$defs/ExternalRef"},"minItems":0,"maxItems":32},
+            "metadata": {"$ref":"#/$defs/Metadata"}
+          },
+          "required": ["id","listId","title","status","rank","priority","labels","checklist"],
+          "if": {"properties":{"status":{"const":"done"}}},
+          "then": {"properties":{"completedAtMs":{"$ref":"#/$defs/I64"}},"required":["completedAtMs"]},
+          "else": {"properties":{"completedAtMs":false}}
+        },
+        "List": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "name": {"type":"string","minLength":1,"maxLength":512},
+            "archived": {"type":"boolean"},
+            "metadata": {"$ref":"#/$defs/Metadata"}
+          },
+          "required": ["id","name","archived"]
+        },
+        "Section": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref":"#/$defs/Id"},
+            "listId": {"$ref":"#/$defs/Id"},
+            "name": {"type":"string","minLength":1,"maxLength":512},
+            "rank": {"$ref":"#/$defs/Rank"}
+          },
+          "required": ["id","listId","name","rank"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.todos/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "lists": {"type":"array","items":{"$ref":"#/$defs/List"},"minItems":0,"maxItems":256},
+            "sections": {"type":"array","items":{"$ref":"#/$defs/Section"},"minItems":0,"maxItems":1024},
+            "todos": {"type":"array","items":{"$ref":"#/$defs/Todo"},"minItems":0,"maxItems":4096}
+          },
+          "required": ["engine","schema","tx","lists","sections","todos"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":1024},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"type":"string","enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":256}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "total": {"type":"integer","minimum":0,"maximum":4096},
+        "overdue": {"type":"integer","minimum":0,"maximum":4096},
+        "byStatus": {
+          "type": "object",
+          "propertyNames": {"$ref":"#/$defs/Status"},
+          "additionalProperties": {"type":"integer","minimum":0,"maximum":4096}
+        },
+        "byList": {"type":"object","propertyNames":{"$ref":"#/$defs/Id"},"additionalProperties":{"type":"integer","minimum":0,"maximum":4096}},
+        "byPriority": {"type":"object","propertyNames":{"pattern":"^[0-4]$"},"additionalProperties":{"type":"integer","minimum":0,"maximum":4096}},
+        "byAssignee": {"type":"object","additionalProperties":{"type":"integer","minimum":0,"maximum":4096}}
+      },
+      "required": ["total","overdue","byStatus","byList","byPriority","byAssignee"],
+      "$defs": {
+        "Status": {"type":"string","enum":["open","in_progress","done","cancelled"]},
+        "Id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]{1,64}$"}
+      }
+    },
+    "mode": "read"
+  }
+]

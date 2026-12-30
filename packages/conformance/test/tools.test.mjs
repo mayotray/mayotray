@@ -26,6 +26,7 @@ const domains = {
   sql: { query: "read", explain: "inspect" },
   table: { query: "read", queryView: "read" },
   timesheets: { summarizePeriod: "read", jobCostSummary: "read" },
+  todos: { query: "read", tree: "read", summary: "read" },
   video: { compile: "read" },
   workflow: { checkSlas: "read" },
 };

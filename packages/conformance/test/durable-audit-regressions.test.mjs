@@ -38,6 +38,7 @@ const loadSdk = {
   sql: () => Promise.all([import("@mayotray/sql"), import("@mayotray/sql/node")]),
   table: () => Promise.all([import("@mayotray/table"), import("@mayotray/table/node")]),
   timesheets: () => Promise.all([import("@mayotray/timesheets"), import("@mayotray/timesheets/node")]),
+  todos: () => Promise.all([import("@mayotray/todos"), import("@mayotray/todos/node")]),
   video: () => Promise.all([import("@mayotray/video"), import("@mayotray/video/node")]),
   workflow: () => Promise.all([import("@mayotray/workflow"), import("@mayotray/workflow/node")]),
 };

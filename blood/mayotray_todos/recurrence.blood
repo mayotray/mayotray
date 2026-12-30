@@ -1,0 +1,73 @@
+namespace mayotray.todos
+
+priv const DAY: i64 = 86400000
+
+priv fn add_months(base: i64, interval: i64) -> i64 fails { Refusal } {
+    let days = base / DAY
+    let time = base % DAY
+    if time < 0 {
+        time += DAY
+        days -= 1
+    }
+    let date = std.time.civil_from_days(days)
+    let month: u8 = date.month
+    let day: u8 = date.day
+    let offset = (month.to_i64() - 1).checked_add(interval) ?? fail .Overflow
+    let year = date.year.to_i64() + offset / 12
+    if year > std.i32.MAX.to_i64() { fail .Overflow }
+    let target = std.time.Month((offset % 12 + 1).to_u8())
+    let last = std.time.days_in_month(year.to_i32(), target)
+    let next = std.time.days_from_civil(std.time.Date {
+        year: year.to_i32(), month: target, day: std.time.Day(std.num.min(day, last))
+    })
+    let start = next.checked_mul(DAY) ?? fail .Overflow
+    start.checked_add(time) ?? fail .Overflow
+}
+
+priv fn next_due(base: i64, rule: Recurrence) -> i64 fails { Refusal } {
+    let unit: i64 = match rule.kind {
+        .Daily => DAY
+        .Weekly => 7 * DAY
+        .IntervalMs => 1
+        .Monthly => return add_months(base, rule.interval.value)?
+    }
+    let delta = rule.interval.value.checked_mul(unit) ?? fail .Overflow
+    base.checked_add(delta) ?? fail .Overflow
+}
+
+priv fn spawn(mut stage: Stage, i: u64) fails { Refusal, Bound, Cycle } {
+    let .Some(rule) = stage.state.todos[i].recurrence else { return }
+    if rule.remaining_count == .Some(0) || stage.index.predecessors.contains(stage.state.todos[i].id) { return }
+    let prior = stage.state.todos[i].due_at_ms
+    let base = if rule.mode is .FromDue { (prior ?? fail .InvalidRecurrence).value } else { stage.clock }
+    if rule.until_ms is .Some(end) && end.value <= base { return }
+    let due = next_due(base, rule)?
+    if rule.until_ms is .Some(end) && end.value < due { return }
+    let next = stage.state.todos[i].clone()
+    next.recurring_from_id = .Some(next.id.clone())
+    loop {
+        stage.next_id += 1
+        next.id = "occurrence-${stage.state.tx}-${stage.next_id}"
+        if !stage.index.todos.contains(next.id) && !stage.index.predecessors.contains(next.id) &&
+            !stage.inputs.contains("todo/${next.id}") { break }
+    }
+    next.status = .Open
+    next.completed_at_ms = .None
+    next.due_at_ms = .Some(exact(due))
+    if next.scheduled_at_ms is .Some(start) {
+        let reference = prior ?? exact(base)
+        let delta = due.checked_sub(reference.value) ?? fail .Overflow
+        next.scheduled_at_ms = .Some(exact(start.value.checked_add(delta) ?? fail .Overflow))
+    }
+    if rule.remaining_count is .Some(count) {
+        let updated = rule
+        updated.remaining_count = .Some(count - 1)
+        next.recurrence = .Some(updated)
+    }
+    for item in mut next.checklist { item.done = false }
+    next.rank = place(mut stage, next, .None, .None)?
+    let empty: [u8; 0] = []
+    std.Json.to_json(next, mut empty, mut stage.spawned_bytes)
+    bound("spawnedBytes", stage.spawned_bytes, MAX_SNAPSHOT)?
+    append(mut stage, move next)?
+}

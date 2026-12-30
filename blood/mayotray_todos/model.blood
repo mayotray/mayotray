@@ -1,0 +1,206 @@
+namespace mayotray.todos
+
+pub const ENGINE: str = "mayotray.todos/1"
+pub const SCHEMA: u32 = 1
+pub const MAX_TODOS: u64 = 4096
+pub const MAX_DEPTH: u64 = 32
+pub const MAX_RANK: u64 = 64
+pub const MAX_EDITS: u64 = 256
+pub const MAX_CHECKLIST: u64 = 128
+pub const MAX_SNAPSHOT: u64 = 2097152
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Refusal {
+    InvalidRequest
+    UnsupportedVersion
+    EngineMismatch
+    InvalidContext
+    InvalidSnapshot
+    Conflict
+    LimitExceeded
+    InvalidId
+    DuplicateId
+    UnknownList
+    UnknownSection
+    UnknownTodo
+    UnknownItem
+    NonEmptySection
+    InvalidParent
+    CycleDetected
+    InvalidRank
+    InvalidPosition
+    InvalidRecurrence
+    Overflow
+    AppendOnly
+}
+
+@derive(Eq, Show)
+pub struct Bound { pub reason: str, pub observed: u64, pub limit: u64 }
+
+priv fn bound(reason: str, observed: u64, limit: u64) fails { Bound } {
+    if observed > limit { fail Bound { reason: reason.clone(), observed, limit } }
+}
+
+@derive(Eq, Show)
+pub struct Cycle { pub path: Vec<str> }
+
+@derive(Copy, Eq, Show)
+pub struct Exact { pub value: i64 }
+
+pub fn exact(value: i64) -> Exact { Exact { value } }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Status { Open, InProgress, Done, Cancelled }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Frequency { Daily, Weekly, Monthly, IntervalMs }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Mode { FromDue, FromCompletion }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Recurrence {
+    pub interval: Exact
+    pub kind: Frequency
+    pub mode: Mode
+    @std.Json(omit_empty) pub remaining_count: Option<i64> = .None
+    @std.Json(omit_empty) pub until_ms: Option<Exact> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct List {
+    pub archived: bool
+    pub id: str
+    @std.Json(omit_empty) pub metadata: Option<Map<str, str>> = .None
+    pub name: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ListInput {
+    pub archived: bool = false
+    pub id: str
+    @std.Json(omit_empty) pub metadata: Option<Map<str, str>> = .None
+    pub name: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Section {
+    pub id: str
+    pub list_id: str
+    pub name: str
+    pub rank: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ExternalRef { pub id: str, pub kind: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Item { pub done: bool, pub id: str, pub text: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Todo {
+    @std.Json(omit_empty) pub assignee: Option<str> = .None
+    pub checklist: Vec<Item>
+    @std.Json(omit_empty) pub completed_at_ms: Option<Exact> = .None
+    @std.Json(omit_empty) pub due_at_ms: Option<Exact> = .None
+    @std.Json(omit_empty) pub external_refs: Option<Vec<ExternalRef>> = .None
+    pub id: str
+    pub labels: Vec<str>
+    pub list_id: str
+    @std.Json(omit_empty) pub metadata: Option<Map<str, str>> = .None
+    @std.Json(omit_empty) pub notes: Option<str> = .None
+    @std.Json(omit_empty) pub parent_id: Option<str> = .None
+    pub priority: i64
+    pub rank: str
+    @std.Json(omit_empty) pub recurrence: Option<Recurrence> = .None
+    @std.Json(omit_empty) pub recurring_from_id: Option<str> = .None
+    @std.Json(omit_empty) pub scheduled_at_ms: Option<Exact> = .None
+    @std.Json(omit_empty) pub section_id: Option<str> = .None
+    pub status: Status
+    pub title: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Draft {
+    pub assignee: Option<str> = .None
+    pub checklist: Vec<Item> = []
+    pub due_at_ms: Option<Exact> = .None
+    pub external_refs: Option<Vec<ExternalRef>> = .None
+    pub id: str
+    pub labels: Vec<str> = []
+    pub list_id: str
+    pub metadata: Option<Map<str, str>> = .None
+    pub notes: Option<str> = .None
+    pub parent_id: Option<str> = .None
+    pub priority: i64 = 0
+    pub rank: Option<str> = .None
+    pub recurrence: Option<Recurrence> = .None
+    pub scheduled_at_ms: Option<Exact> = .None
+    pub section_id: Option<str> = .None
+    pub title: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Update {
+    pub assignee: Option<str> = .None
+    pub clear: Vec<str> = []
+    pub due_at_ms: Option<Exact> = .None
+    pub external_refs: Option<Vec<ExternalRef>> = .None
+    pub labels: Option<Vec<str>> = .None
+    pub metadata: Option<Map<str, str>> = .None
+    pub notes: Option<str> = .None
+    pub priority: Option<i64> = .None
+    pub recurrence: Option<Recurrence> = .None
+    pub scheduled_at_ms: Option<Exact> = .None
+    pub title: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Snapshot {
+    pub engine: str
+    pub lists: Vec<List>
+    pub schema: u32
+    pub sections: Vec<Section>
+    pub todos: Vec<Todo>
+    pub tx: str
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SectionPolicy { Move, Reject }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SubtaskPolicy { Cascade, Orphan }
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
+pub enum Edit {
+    UpsertList { list: ListInput }
+    ArchiveList { list_id: str, archived: bool = true }
+    UpsertSection { section: Section }
+    DeleteSection { section_id: str, policy: SectionPolicy }
+    CreateTodo { todo: Draft }
+    UpdateTodo { todo_id: str, patch: Update }
+    DeleteTodo { todo_id: str, policy: SubtaskPolicy }
+    ReorderTodo { todo_id: str, before_id: Option<str>, after_id: Option<str>, section_id: Option<str>, parent_id: Option<str> }
+    SetStatus { todo_id: str, status: Status }
+    AddChecklistItem { todo_id: str, item: Item }
+    ToggleChecklistItem { todo_id: str, item_id: str }
+    UpdateChecklistItem { todo_id: str, item_id: str, text: str }
+    RemoveChecklistItem { todo_id: str, item_id: str }
+    ReorderChecklistItem { todo_id: str, item_id: str, index: u64 }
+}

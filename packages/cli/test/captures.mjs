@@ -19,6 +19,7 @@ import { createGraph, graphWasmUrl } from "@mayotray/graph";
 import { createDurableLedger, createLedger, ledgerWasmUrl } from "@mayotray/ledger";
 import { createLink, linkWasmUrl } from "@mayotray/link";
 import { createPdf, pdfWasmUrl } from "@mayotray/pdf";
+import { createDurableTodos, createTodos, todosWasmUrl } from "@mayotray/todos";
 import { createWorkflow, workflowWasmUrl } from "@mayotray/workflow";
 import { history } from "./history.mjs";
 import { records } from "./records.mjs";
@@ -171,6 +172,49 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
       assert.deepEqual(result.diff, next.diff);
       assert.deepEqual(result.audit, run(["audit", "-"], next.state));
       run(["audit", "-"], { ...state, schedules: [{}] }, 2);
+      run(["trace", "-", "--target", "missing"], state, 2);
+    }
+    if (group === "todos") {
+      const wasm = load(todosWasmUrl);
+      const kit = createTodos({ wasm });
+      const host = createDurableTodos({ wasm, store: {
+        brain: createBrain({ wasm: load(brainWasmUrl) }), doc: "tasks", actor: "cli", storage: new MemoryStorage(),
+        requireBuild: true, sampleContext: () => ctx, authorize: () => true,
+      } });
+      const listId = "inbox";
+      const create = (id, fields = {}) => ({ op: "createTodo", todo: { id, listId, title: id, ...fields } });
+      await host.create({ requestId: "new" });
+      await host.apply({ requestId: "tasks", baseTx: "0", edits: [
+        { op: "upsertList", list: { id: listId, name: "Inbox" } },
+        create("report"), create("draft", { parentId: "report" }),
+        create("outline", { parentId: "draft", dueAtMs: "9007199254740993" }), create("other"),
+      ] });
+      const { state } = await host.snapshot();
+      const file = save("todos.json", state);
+      const pins = save("todos.pins", { start: await host.pin("0"), end: await host.pin() });
+      const slice = await host.slice("0");
+      function compare(verb, ...flags) {
+        const report = run([verb, file, "--kind", "todos", ...flags], "");
+        assert.equal(report.digest, hash(state));
+        assert.deepEqual(run([verb, "-", "--at", state.tx, "--pins", pins, ...flags], slice), report);
+        return report;
+      }
+      const inspected = compare("inspect", "--skip", "1", "--limit", "1");
+      const { id, title, status } = state.todos[1];
+      assert.deepEqual(inspected.items, [{ id, listId, title, status }]);
+      assert.equal(inspected.omitted, 3);
+      assert.equal(compare("audit").counts.todos, 4);
+      const path = compare("trace", "--target", "outline").items;
+      assert.deepEqual(path.map(node => node.todo.id), ["report", "draft", "outline"]);
+      assert.equal(path[2].todo.dueAtMs, "9007199254740993");
+      assert.deepEqual(compare("impact", "--target", "report").items, path.slice(1));
+      const edit = { op: "setStatus", todoId: "outline", status: "done" };
+      const next = kit.apply({ state, baseTx: state.tx, ctx, edits: [edit] });
+      const result = compare("preview", "--set", canonical(edit));
+      assert.deepEqual(result.diff, next.diff);
+      assert.deepEqual(result.audit, run(["audit", "-"], next.state));
+      assert.equal(result.audit.counts.done, 1);
+      run(["audit", "-"], { ...state, todos: [{}] }, 2);
       run(["trace", "-", "--target", "missing"], state, 2);
     }
     if (group === "inputs") {
@@ -556,4 +600,5 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
 
 export const groups = ["inputs", "sheet", "walk", "ledger", "calendar", "workflow", "doc", "diagram", "graph", "proof",
   "rates",
+  "todos",
   "allocations", "records", "planning", "inventory", "history", "measured", "emulate", "pipeline", "policy", "slides", "sql", "video", "config", "csv", "pdf"];

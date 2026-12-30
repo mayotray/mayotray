@@ -1,0 +1,241 @@
+namespace mayotray.todos
+
+priv fn append(mut stage: Stage, move row: Todo) fails { Refusal, Bound, Cycle } {
+    let i = stage.state.todos.len()
+    bound("todos", i + 1, MAX_TODOS)?
+    if !stage.index.lists.contains(row.list_id) { fail .UnknownList }
+    check_section_ref(stage.state, stage.index, row.list_id, row.section_id)?
+    check_todo(row)?
+    if row.recurring_from_id is .Some(source) { let _ = stage.index.predecessors.insert(source.clone()) }
+    stage.index.todos.insert(row.id.clone(), i)
+    stage.state.todos.push(move row)
+    let _ = ancestors(stage.state, stage.index, i)?
+    touch(mut stage, i)
+}
+
+priv fn create(mut stage: Stage, draft: Draft) fails { Refusal, Bound, Cycle } {
+    if stage.index.todos.contains(draft.id) || stage.index.predecessors.contains(draft.id) { fail .DuplicateId }
+    let row = Todo {
+        id: draft.id.clone(), title: draft.title.clone(), list_id: draft.list_id.clone(),
+        priority: draft.priority, status: .Open, rank: "", labels: draft.labels.clone(),
+        checklist: draft.checklist.clone(), assignee: draft.assignee.clone(), notes: draft.notes.clone(),
+        parent_id: draft.parent_id.clone(), section_id: draft.section_id.clone(), metadata: draft.metadata.clone(),
+        due_at_ms: draft.due_at_ms, scheduled_at_ms: draft.scheduled_at_ms,
+        recurrence: draft.recurrence, external_refs: draft.external_refs.clone()
+    }
+    if draft.rank is .Some(rank) {
+        for other in stage.state.todos {
+            if other.list_id == row.list_id && other.section_id == row.section_id && other.rank == rank { fail .InvalidRank }
+        }
+        row.rank = rank.clone()
+    } else {
+        row.rank = place(mut stage, row, .None, .None)?
+    }
+    append(mut stage, move row)?
+}
+
+priv fn update(mut row: Todo, patch: Update) fails { Refusal, Bound } {
+    for key in patch.clear {
+        match key {
+            "assignee" if patch.assignee.is_none() => row.assignee = .None
+            "notes" if patch.notes.is_none() => row.notes = .None
+            "externalRefs" if patch.external_refs.is_none() => row.external_refs = .None
+            "dueAtMs" if patch.due_at_ms.is_none() => row.due_at_ms = .None
+            "scheduledAtMs" if patch.scheduled_at_ms.is_none() => row.scheduled_at_ms = .None
+            "recurrence" if patch.recurrence.is_none() => row.recurrence = .None
+            "metadata" if patch.metadata.is_none() => row.metadata = .None
+            _ => fail .InvalidRequest
+        }
+    }
+    if patch.title is .Some(value) { row.title = value.clone() }
+    if patch.labels is .Some(value) { row.labels = value.clone() }
+    if patch.priority is .Some(value) { row.priority = value }
+    if patch.assignee.is_some() { row.assignee = patch.assignee.clone() }
+    if patch.notes.is_some() { row.notes = patch.notes.clone() }
+    if patch.due_at_ms.is_some() { row.due_at_ms = patch.due_at_ms }
+    if patch.scheduled_at_ms.is_some() { row.scheduled_at_ms = patch.scheduled_at_ms }
+    if patch.recurrence.is_some() { row.recurrence = patch.recurrence }
+    if patch.external_refs.is_some() { row.external_refs = patch.external_refs.clone() }
+    if patch.metadata.is_some() { row.metadata = patch.metadata.clone() }
+    check_todo(row)?
+}
+
+priv fn remove_todo(mut stage: Stage, id: str, policy: SubtaskPolicy) fails { Refusal, Bound, Cycle } {
+    let root = stage.index.todos.get(id) ?? fail .UnknownTodo
+    let removed: Set<u64> = []
+    let _ = removed.insert(root)
+    for i in 0..stage.state.todos.len() {
+        let .Some(parent) = stage.state.todos[i].parent_id else { continue }
+        if policy is .Cascade {
+            if ancestors(stage.state, stage.index, i)?.contains(root) { let _ = removed.insert(i) }
+        } else if parent == id {
+            stage.state.todos[i].parent_id = .None
+            touch(mut stage, i)
+        }
+    }
+    let kept: Vec<Todo> = []
+    for i in 0..stage.state.todos.len() {
+        if removed.contains(i) {
+            touch(mut stage, i)
+            if stage.state.todos[i].recurring_from_id is .Some(source) { let _ = stage.index.predecessors.remove(source) }
+            let _ = stage.index.todos.remove(stage.state.todos[i].id)
+        } else {
+            stage.index.todos.insert(stage.state.todos[i].id.clone(), kept.len())
+            kept.push(stage.state.todos[i].clone())
+        }
+    }
+    stage.state.todos = move kept
+}
+
+priv fn remove_section(mut stage: Stage, id: str, policy: SectionPolicy) fails { Refusal, Bound } {
+    let pos = stage.index.sections.remove(id) ?? fail .UnknownSection
+    let section = stage.state.sections.remove(pos) ?? fail .UnknownSection
+    mark(mut stage, "section/$id", section.list_id)
+    for i in pos..stage.state.sections.len() { stage.index.sections.insert(stage.state.sections[i].id.clone(), i) }
+    let moved: Vec<u64> = []
+    let existing: Vec<u64> = []
+    for i in 0..stage.state.todos.len() {
+        if stage.state.todos[i].list_id != section.list_id { continue }
+        if stage.state.todos[i].section_id is .Some(key) {
+            if key == id {
+                if policy is .Reject { fail .NonEmptySection }
+                moved.push(i)
+            }
+        } else { existing.push(i) }
+    }
+    if moved.is_empty() { return }
+    let rows = stage.state.todos
+    moved.sort_by { a, b => Ord.cmp(rows[a].rank, rows[b].rank) }
+    existing.sort_by { a, b => Ord.cmp(rows[a].rank, rows[b].rank) }
+    let last = if existing.is_empty() { "" } else { rows[existing[existing.len() - 1]].rank.clone() }
+    for i in moved {
+        stage.state.todos[i].section_id = .None
+        if midpoint(last, "") is .Some(next) {
+            last = next
+        } else {
+            stage.rebalanced += existing.len()
+            bound("rebalanced", stage.rebalanced, 16384)?
+            for j in 0..existing.len() {
+                stage.state.todos[existing[j]].rank = spaced(j + 1)
+                touch(mut stage, existing[j])
+            }
+            last = spaced(existing.len() + 1)
+        }
+        stage.state.todos[i].rank = last.clone()
+        existing.push(i)
+        touch(mut stage, i)
+    }
+}
+
+priv fn destination(current: Option<str>, input: Option<str>) -> Option<str> {
+    let .Some(key) = input else { return current.clone() }
+    if key.is_empty() { .None } else { .Some(key.clone()) }
+}
+
+priv fn item_index(row: Todo, id: str) -> u64 fails { Refusal } {
+    for i in 0..row.checklist.len() {
+        if row.checklist[i].id == id { return i }
+    }
+    fail .UnknownItem
+}
+
+priv fn edit_item(mut row: Todo, edit: Edit) fails { Refusal, Bound } {
+    match edit {
+        .AddChecklistItem { item, .. } => {
+            bound("checklist", row.checklist.len() + 1, MAX_CHECKLIST)?
+            for entry in row.checklist { if entry.id == item.id { fail .DuplicateId } }
+            check_id(item.id)?
+            check_text(item.text)?
+            row.checklist.push(item.clone())
+        }
+        .ToggleChecklistItem { item_id, .. } => {
+            let i = item_index(row, item_id)?
+            row.checklist[i].done = !row.checklist[i].done
+        }
+        .UpdateChecklistItem { item_id, text, .. } => {
+            let i = item_index(row, item_id)?
+            check_text(text)?
+            row.checklist[i].text = text.clone()
+        }
+        .RemoveChecklistItem { item_id, .. } => {
+            let i = item_index(row, item_id)?
+            let _ = row.checklist.remove(i) ?? fail .UnknownItem
+        }
+        .ReorderChecklistItem { item_id, index, .. } => {
+            let i = item_index(row, item_id)?
+            if index >= row.checklist.len() { fail .InvalidPosition }
+            let item = row.checklist.remove(i) ?? fail .UnknownItem
+            row.checklist.insert(index, move item) catch { _ => fail .InvalidPosition }
+        }
+        _ => fail .InvalidRequest
+    }
+}
+
+priv fn stage_edit(mut stage: Stage, edit: Edit) fails { Refusal, Bound, Cycle } {
+    match edit {
+        .UpsertList { list } => {
+            let row = List { id: list.id.clone(), archived: list.archived, name: list.name.clone(), metadata: list.metadata.clone() }
+            check_list(row)?
+            if stage.index.lists.lookup(row.id) is .Some(i) {
+                stage.state.lists[i] = move row
+            } else {
+                bound("lists", stage.state.lists.len() + 1, 256)?
+                stage.index.lists.insert(row.id.clone(), stage.state.lists.len())
+                stage.state.lists.push(move row)
+            }
+            mark(mut stage, "list/${list.id}", list.id)
+        }
+        .ArchiveList { list_id, archived } => {
+            let i = stage.index.lists.get(list_id) ?? fail .UnknownList
+            stage.state.lists[i].archived = archived
+            mark(mut stage, "list/$list_id", list_id)
+        }
+        .UpsertSection { section } => {
+            check_section(section)?
+            if !stage.index.lists.contains(section.list_id) { fail .UnknownList }
+            if stage.index.sections.lookup(section.id) is .Some(i) {
+                if stage.state.sections[i].list_id != section.list_id { fail .InvalidPosition }
+                stage.state.sections[i] = section.clone()
+            } else {
+                bound("sections", stage.state.sections.len() + 1, 1024)?
+                stage.index.sections.insert(section.id.clone(), stage.state.sections.len())
+                stage.state.sections.push(section.clone())
+            }
+            mark(mut stage, "section/${section.id}", section.list_id)
+        }
+        .DeleteSection { section_id, policy } => remove_section(mut stage, section_id, policy)?
+        .CreateTodo { todo } => create(mut stage, todo)?
+        .UpdateTodo { todo_id, patch } => {
+            let i = stage.index.todos.get(todo_id) ?? fail .UnknownTodo
+            update(mut stage.state.todos[i], patch)?
+            touch(mut stage, i)
+        }
+        .DeleteTodo { todo_id, policy } => remove_todo(mut stage, todo_id, policy)?
+        .ReorderTodo { todo_id, before_id, after_id, section_id, parent_id } => {
+            let i = stage.index.todos.get(todo_id) ?? fail .UnknownTodo
+            let row = stage.state.todos[i].clone()
+            row.parent_id = destination(row.parent_id, parent_id)
+            row.section_id = destination(row.section_id, section_id)
+            check_section_ref(stage.state, stage.index, row.list_id, row.section_id)?
+            row.rank = place(mut stage, row, before_id, after_id)?
+            stage.state.todos[i] = move row
+            let _ = ancestors(stage.state, stage.index, i)?
+            touch(mut stage, i)
+        }
+        .SetStatus { todo_id, status } => {
+            let i = stage.index.todos.get(todo_id) ?? fail .UnknownTodo
+            if stage.state.todos[i].status == status { return }
+            stage.state.todos[i].status = status
+            stage.state.todos[i].completed_at_ms = if status is .Done { .Some(exact(stage.clock)) } else { .None }
+            touch(mut stage, i)
+            if status is .Done { spawn(mut stage, i)? }
+        }
+        .AddChecklistItem { todo_id, .. } | .ToggleChecklistItem { todo_id, .. } |
+        .UpdateChecklistItem { todo_id, .. } | .RemoveChecklistItem { todo_id, .. } |
+        .ReorderChecklistItem { todo_id, .. } => {
+            let i = stage.index.todos.get(todo_id) ?? fail .UnknownTodo
+            edit_item(mut stage.state.todos[i], edit)?
+            touch(mut stage, i)
+        }
+    }
+}

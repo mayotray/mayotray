@@ -1,0 +1,201 @@
+namespace mayotray.todos
+
+impl std.Json for Exact {
+    fn to_json(amount: Exact, mut out: [u8], mut at: u64) {
+        std.Json.to_json("${amount.value}", mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Exact fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Exact fails { std.json.Bad } {
+        let text: str = std.Json.from_json_at(bytes, mut at, depth)?
+        let bad = std.json.Bad { at, expected: "decimal i64", found: .Str }
+        let value = std.num.parse_i64(text) catch { _ => fail bad }
+        if "$value" != text { fail bad }
+        exact(value)
+    }
+
+    fn absent() -> Exact fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "decimal i64", found: .Missing }
+    }
+}
+
+pub fn describe() -> mayotray.abi.Info {
+    mayotray.abi.Info {
+        kit: "mayotray.todos", schema: SCHEMA,
+        capabilities: [
+            "apply", "fork", "init", "query", "summary", "tree", "validate"
+        ]
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+priv struct Context { clock_ms: str, seed: str, time_zone: str, tz_version: str }
+
+priv fn check_context(ctx: Context) -> i64 fails { Refusal } {
+    let clock = std.num.parse_i64(ctx.clock_ms) catch { _ => fail .InvalidContext }
+    let seed = unsigned(ctx.seed) catch { _ => fail .InvalidContext }
+    if "$clock" != ctx.clock_ms || seed > std.i64.MAX.to_u64() || ctx.time_zone != "UTC" || ctx.tz_version != "2026e" {
+        fail .InvalidContext
+    }
+    clock
+}
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
+priv enum Request {
+    Info { v: u32 }
+    Init { v: u32, ctx: Context }
+    Validate { v: u32, state: Snapshot }
+    Fork { v: u32, state: Snapshot }
+    Apply { v: u32, state: Snapshot, base_tx: str, ctx: Context, edits: Vec<Edit> }
+    Transition { v: u32, state: Snapshot, base_tx: str, ctx: Context, target: Snapshot }
+    Query {
+        v: u32, state: Snapshot, list_id: Option<str>, section_id: Option<str>, parent_id: Option<str>,
+        status: Option<Status>, assignee: Option<str>, label: Option<str>, due_before_ms: Option<Exact>,
+        due_after_ms: Option<Exact>, overdue_as_of_ms: Option<Exact>, external_ref: Option<ExternalRef>,
+        include_archived: bool = false, limit: u64 = 100, cursor: Option<str>
+    }
+    Tree { v: u32, state: Snapshot, list_id: str }
+    Summary { v: u32, state: Snapshot, as_of_ms: Exact }
+}
+
+@derive(std.Json)
+priv struct Genesis { state: Snapshot }
+
+@derive(std.Json)
+priv struct Valid { tx: str }
+
+@derive(Copy, std.Json)
+priv struct Success<T> { ok: bool, v: u32, value: T }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Details {
+    @std.Json(omit_empty) head_tx: Option<str> = .None
+    @std.Json(omit_empty) limit: Option<u64> = .None
+    @std.Json(omit_empty) observed: Option<u64> = .None
+    @std.Json(omit_empty) path: Option<Vec<str>> = .None
+    @std.Json(omit_empty) reason: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct Failure { code: Refusal, details: Details, ok: bool, v: u32 }
+
+priv fn refusal(code: Refusal, move details: Details = Details {}) -> str {
+    std.json.encode(Failure { code, details, ok: false, v: mayotray.abi.VERSION })
+}
+
+priv fn reply<T: std.Json>(move value: T) -> str {
+    std.json.encode(Success { ok: true, v: mayotray.abi.VERSION, value })
+}
+
+priv fn route(move request: Request) -> str fails { Refusal, Bound, Cycle } {
+    match move request {
+        .Info { .. } => reply(describe())
+        .Init { ctx, .. } => {
+            let _ = check_context(ctx)?
+            reply(Genesis { state: init() })
+        }
+        .Validate { state, .. } => {
+            validate(state)?
+            reply(Valid { tx: state.tx })
+        }
+        .Fork { state, .. } => reply(Genesis { state: fork(state)? })
+        .Apply { state, base_tx, ctx, edits, .. } => {
+            let clock = check_context(ctx)?
+            let result = apply(state, unsigned(base_tx)?, clock, edits) catch {
+                Refusal.Conflict => return refusal(.Conflict, Details { head_tx: .Some(state.tx) })
+                _ => ?
+            }
+            reply(move result)
+        }
+        .Transition { .. } => fail .AppendOnly
+        .Query { state, list_id, section_id, parent_id, status, assignee, label, due_before_ms, due_after_ms,
+            overdue_as_of_ms, external_ref, include_archived, limit, cursor, .. } =>
+            reply(query(state, Query { list_id, section_id, parent_id, status, assignee, label,
+                due_before_ms, due_after_ms, overdue_as_of_ms, external_ref, include_archived, limit, cursor })?)
+        .Tree { state, list_id, .. } => reply(tree(state, list_id)?)
+        .Summary { state, as_of_ms, .. } => reply(summary(state, as_of_ms.value)?)
+    }
+}
+
+priv fn array_limit(key: str, _depth: u64) -> u64 {
+    match key {
+        "edits" => MAX_EDITS
+        "todos" => MAX_TODOS
+        "lists" => 256
+        "sections" => 1024
+        "checklist" => MAX_CHECKLIST
+        "externalRefs" | "labels" => 32
+        "clear" => 7
+        _ => 0
+    }
+}
+
+priv fn frame_kind(_key: str, _depth: u64, kind: std.json.Kind) -> Option<mayotray.abi.FrameError> {
+    if kind is .Null { return .Some(.InvalidRequest) }
+    .None
+}
+
+priv fn diagnose(mut p: std.json.Pull, mut nodes: u64, depth: u64, key: str) fails { Bound, std.json.Bad } {
+    bound("frameDepth", depth, mayotray.abi.MAX_DEPTH)?
+    nodes += 1
+    bound("frameNodes", nodes, mayotray.abi.MAX_NODES)?
+    match p.peek_kind()? {
+        .Object => {
+            p.enter_object()?
+            while p.next_field_key()? is .Some(raw) {
+                let name = std.json.key_str(raw)?
+                diagnose(mut p, mut nodes, depth + 1, name)?
+            }
+        }
+        .Array => {
+            let count: u64 = 0
+            p.enter_array()?
+            while p.next_elem_kind()?.is_some() {
+                count += 1
+                bound(key, count, array_limit(key, depth))?
+                diagnose(mut p, mut nodes, depth + 1, "")?
+            }
+        }
+        .Str => bound("stringBytes", p.read_str()?.len(), 8192)?
+        _ => { let _ = p.read_raw()? }
+    }
+}
+
+priv fn decode(input: [u8]) -> Request fails { Refusal, std.json.Bad, Bound } {
+    bound("frameBytes", input.len(), mayotray.abi.FRAME_LIMIT)?
+    mayotray.abi.preflight(input, mayotray.abi.Limits {
+        max_string: 8192, max_fields: 32, array_limit, check_kind: .Some(frame_kind)
+    }) catch {
+        mayotray.abi.FrameError.LimitExceeded { .. } => {
+            let p = std.json.Pull.with_surrogates(input, .Reject)
+            let nodes: u64 = 0
+            diagnose(mut p, mut nodes, 0, "")?
+            fail .InvalidRequest
+        }
+        _ => fail .InvalidRequest
+    }
+    if std.json.Cursor.new(input).field("v")?.as_u64()? != mayotray.abi.VERSION.to_u64() {
+        fail .UnsupportedVersion
+    }
+    std.json.decode_bytes<Request>(input)?
+}
+
+pub fn dispatch(input: [u8]) -> str {
+    try {
+        let request = decode(input)?
+        route(move request)?
+    } catch {
+        std.json.Bad { .. } => refusal(.InvalidRequest)
+        Cycle { path } => refusal(.CycleDetected, Details { path: .Some(path.clone()) })
+        Bound { reason, observed, limit } => refusal(.LimitExceeded, Details {
+            reason: .Some(reason.clone()), observed: .Some(observed), limit: .Some(limit)
+        })
+        code => refusal(code)
+    }
+}
