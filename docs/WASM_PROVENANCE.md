@@ -115,3 +115,35 @@ Enable `attest` if available; when requested, attestation must succeed before
 publishing. This workflow does not publish npm packages or deployments.
 Only the isolated signing job receives `id-token: write` and `attestations: write`.
 Unsigned workflow artifacts are not signed provenance.
+
+## Publish npm packages with a trusted publisher
+
+Once per public package, open its settings on npmjs.com, select **GitHub Actions**
+under **Trusted Publisher**, and enter:
+
+| Field | Value |
+| --- | --- |
+| Organization or user | `mayotray` |
+| Repository | `mayotray` |
+| Workflow filename | `npm-publish.yml` |
+| Environment name | Leave blank |
+
+Leave the publisher stage-only unless direct publication is needed. Enable
+`npm publish` under **Allowed actions** on each package before using direct
+mode. The workflow does not use stored npm credentials.
+
+An approved release tag must already exist and contain
+`.github/workflows/npm-publish.yml`. Dispatch **Publish npm packages** on that
+tag and enter the same value in `release_tag`. The workflow verifies the rebuilt
+Wasm catalog against `wasm-manifest.json` on the corresponding GitHub Release
+when that asset exists. Without the asset it warns and verifies the local
+catalog only. Publish the GitHub Release assets first to get the independent
+digest check.
+
+Start with `dry_run: true` to pack and run `npm publish --dry-run` without OIDC or
+any registry writes. The default `mode: stage` submits tarballs for maintainer
+review and 2FA approval on npmjs.com. Approve them in dependency order, starting
+with host, brain, and link and ending with cli. `mode: publish` publishes
+directly. Both modes skip exact versions already live; review pending staged
+versions before retrying a partially completed staging run. Prereleases use
+the `next` dist-tag.
