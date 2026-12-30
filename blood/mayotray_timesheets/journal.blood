@@ -16,7 +16,8 @@ priv struct Punch {
     span: Span
     approved: bool = false
     paid: i64
-    shortfall: i64 = 0
+    missing: i64 = 0
+    deducted: i64 = 0
 }
 
 @derive(Copy)
@@ -24,15 +25,23 @@ priv enum Action { Grant, Shift { index: u64 }, Rollover }
 
 priv struct Point { worker: str, day: i64, time: i64, action: Action }
 
+@derive(Copy, Eq, Ord)
+priv struct Dated { day: i64, index: u64 }
+
 priv struct Book {
     punches: Vec<Punch> = []
-    order: Vec<u64> = []
+    calendars: Map<str, u64> = []
+    ends: Vec<std.BTreeMap<i64, u64>> = []
+    pending: std.BTreeSet<Dated> = std.BTreeSet.new()
+    shifts: Map<(str, str), std.BTreeSet<Dated>> = []
+    frozen: Map<str, i64> = []
     active: Map<str, u64> = []
-    seen: Set<str> = []
+    retired: Set<str> = []
     locked: i64 = -100000001
     grants: Map<str, i64> = []
     rollovers: Map<str, i64> = []
     points: Vec<Point> = []
+    collecting: bool = false
     inputs: Set<str> = []
     outputs: Set<str> = []
 }
@@ -47,21 +56,41 @@ priv fn audit(actor: str, reason: str = "approved") fails { Refusal, Bound } {
     if !valid_id(actor) || reason.trim().is_empty() { fail .InvalidAudit }
 }
 
-priv fn position(book: Book, entry: Entry) -> u64 {
-    let lo: u64 = 0
-    let hi = book.order.len()
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        let other = book.punches[book.order[mid]].entry
-        if other.worker_id < entry.worker_id ||
-            other.worker_id == entry.worker_id && other.start_ms < entry.start_ms {
-            lo = mid + 1
-        } else { hi = mid }
+priv fn editable(book: Book, entry: Entry) fails { Refusal } {
+    open_day(book, entry.work_day)?
+    if book.locked < -MAX_DAY { return }
+    let cutoff = std.num.max(book.locked, book.frozen.lookup(entry.worker_id) ?? book.locked)
+    if entry.work_day <= cutoff { fail .PeriodLocked }
+    if entry.shift_id is .Some(id) && book.shifts.get_view((entry.worker_id.clone(), id.clone())) is .Some(days) &&
+        days.first_cloned() is .Some(first) && first.day <= cutoff {
+        fail .PeriodLocked
     }
-    lo
+}
+
+@derive(Copy)
+priv struct NextEnd { index: u64 }
+
+priv fn next_end(_ms: i64, index: u64) fails { NextEnd } { fail NextEnd { index } }
+
+priv fn reserve_span(mut book: Book, entry: Entry) fails { Collision } {
+    let worker = book.calendars.lookup(entry.worker_id) ?? book.ends.len()
+    if worker == book.ends.len() {
+        book.calendars.insert(entry.worker_id.clone(), worker)
+        book.ends.push(std.BTreeMap.new())
+    }
+    book.ends[worker].for_each_range(.Excluded { value: entry.start_ms }, .Unbounded, next_end) catch {
+        NextEnd { index } => {
+            let other = book.punches[index].entry
+            if other.start_ms < entry.end_ms {
+                fail Collision { entry_id: entry.id.clone(), other_id: other.id.clone(), worker_id: entry.worker_id.clone() }
+            }
+        }
+    }
+    book.ends[worker].insert(entry.end_ms, book.punches.len())
 }
 
 priv fn invalidate(mut book: Book, id: str, worker: str) {
+    if !book.collecting { return }
     let _ = book.inputs.insert("entry/$id")
     let _ = book.outputs.insert("worker/$worker")
     let _ = book.outputs.insert("jobCostSummary")
@@ -69,18 +98,18 @@ priv fn invalidate(mut book: Book, id: str, worker: str) {
 
 priv fn add(mut book: Book, policy: LaborPolicy, entry: Entry) fails { Refusal, Bound, Collision } {
     let span = check_entry(entry, policy)?
-    open_day(book, entry.work_day)?
-    let i = position(book, entry)
-    let first = if i > 0 { i - 1 } else { i }
-    for j in first..std.num.min(i + 1, book.order.len()) {
-        let other = book.punches[book.order[j]].entry
-        if other.worker_id == entry.worker_id && other.start_ms < entry.end_ms && other.end_ms > entry.start_ms {
-            fail Collision { entry_id: entry.id.clone(), other_id: other.id.clone(), worker_id: entry.worker_id.clone() }
-        }
-    }
+    editable(book, entry)?
+    reserve_span(mut book, entry)?
     let index = book.punches.len()
+    let dated = Dated { day: entry.work_day, index }
+    if (policy.require_approval ?? false) || weighted(policy) { let _ = book.pending.insert(dated) }
+    if entry.shift_id is .Some(id) {
+        let key = (entry.worker_id.clone(), id.clone())
+        let days = book.shifts.remove(key) ?? std.BTreeSet.new()
+        let _ = days.insert(dated)
+        book.shifts.insert(move key, move days)
+    }
     book.active.insert(entry.id.clone(), index)
-    book.order.insert(i, index) catch { _ => fail .InvalidSnapshot }
     book.punches.push(Punch { entry: entry.clone(), span,
         paid: span.end - span.start - (entry.unpaid_break_minutes ?? 0) })
     invalidate(mut book, entry.id, entry.worker_id)
@@ -89,16 +118,33 @@ priv fn add(mut book: Book, policy: LaborPolicy, entry: Entry) fails { Refusal, 
 priv fn remove_entry(mut book: Book, id: str) fails { Refusal } {
     let index = book.active.remove(id) ?? fail .UnknownEntry
     let entry = book.punches[index].entry
-    open_day(book, entry.work_day)?
-    let i = position(book, entry)
-    let _ = book.order.remove(i) catch { _ => fail .InvalidSnapshot }
+    editable(book, entry)?
+    let dated = Dated { day: entry.work_day, index }
+    let _ = book.pending.remove(dated)
+    let worker = book.calendars.get(entry.worker_id) ?? fail .InvalidSnapshot
+    let _ = book.ends[worker].remove(entry.end_ms)
+    if entry.shift_id is .Some(shift) {
+        let key = (entry.worker_id.clone(), shift.clone())
+        let days = book.shifts.remove(key) ?? fail .InvalidSnapshot
+        let _ = days.remove(dated)
+        if !days.is_empty() { book.shifts.insert(move key, move days) }
+    }
     invalidate(mut book, id, entry.worker_id)
+}
+
+priv fn approve(mut book: Book, id: str) fails { Refusal } {
+    let i = book.active.get(id) ?? fail .UnknownEntry
+    open_day(book, book.punches[i].entry.work_day)?
+    if book.punches[i].approved { fail .AlreadyApproved }
+    book.punches[i].approved = true
+    let worker = book.punches[i].entry.worker_id.clone()
+    invalidate(mut book, id, worker)
 }
 
 priv fn record(mut book: Book, policy: LaborPolicy, event: Event) fails { Refusal, Bound, Collision } {
     match event {
         .RecordEntry { entry } => {
-            if !book.seen.insert(entry.id.clone()) { fail .DuplicateId }
+            if book.active.contains(entry.id) || book.retired.contains(entry.id) { fail .DuplicateId }
             add(mut book, policy, entry)?
         }
         .AmendEntry { actor, entry, reason } => {
@@ -109,22 +155,28 @@ priv fn record(mut book: Book, policy: LaborPolicy, event: Event) fails { Refusa
         .VoidEntry { actor, entry_id, reason } => {
             audit(actor, reason)?
             remove_entry(mut book, entry_id)?
+            let _ = book.retired.insert(entry_id.clone())
         }
         .ApproveEntry { actor, entry_id } => {
             audit(actor)?
-            let i = book.active.get(entry_id) ?? fail .UnknownEntry
-            open_day(book, book.punches[i].entry.work_day)?
-            if book.punches[i].approved { fail .AlreadyApproved }
-            book.punches[i].approved = true
-            let worker = book.punches[i].entry.worker_id.clone()
-            invalidate(mut book, entry_id, worker)
+            approve(mut book, entry_id)?
+        }
+        .ApproveEntries { actor, entry_ids } => {
+            audit(actor)?
+            bound("entryIds", entry_ids.len(), MAX_EVENTS)?
+            if entry_ids.is_empty() { fail .InvalidRequest }
+            for id in entry_ids { approve(mut book, id)? }
         }
         .LockPeriod { actor, through_day } => {
             audit(actor)?
             open_day(book, through_day)?
-            if policy.require_approval ?? false {
-                for i in book.order {
-                    if book.punches[i].entry.work_day <= through_day && !book.punches[i].approved { fail .ApprovalRequired }
+            while book.pending.first_cloned() is .Some(item) {
+                if item.day > through_day { break }
+                let _ = book.pending.pop_first()
+                let row = book.punches[item.index]
+                if (policy.require_approval ?? false) && !row.approved { fail .ApprovalRequired }
+                if weighted(policy) {
+                    book.frozen.insert(row.entry.worker_id.clone(), week_start(item.day, policy) + 6)
                 }
             }
             book.locked = through_day
@@ -163,7 +215,7 @@ priv fn replay(state: Snapshot) -> Book fails { Refusal, Bound, Collision } {
     let size: u64 = 0
     std.Json.to_json(state, mut empty, mut size)
     bound("snapshotBytes", size, 2097152)?
-    let book = Book {}
+    let book = Book { punches: Vec.with_capacity(state.events.len()), active: Map.with_capacity(state.events.len()) }
     for event in state.events { record(mut book, state.policy, event)? }
     book
 }
@@ -212,6 +264,7 @@ priv fn to_event(edit: Edit) -> Event {
         .AmendEntry { actor, entry, reason } => .AmendEntry { actor: actor.clone(), entry: entry.clone(), reason: reason.clone() }
         .VoidEntry { actor, entry_id, reason } => .VoidEntry { actor: actor.clone(), entry_id: entry_id.clone(), reason: reason.clone() }
         .ApproveEntry { actor, entry_id } => .ApproveEntry { actor: actor.clone(), entry_id: entry_id.clone() }
+        .ApproveEntries { actor, entry_ids } => .ApproveEntries { actor: actor.clone(), entry_ids: entry_ids.clone() }
         .LockPeriod { actor, through_day } => .LockPeriod { actor: actor.clone(), through_day }
         .GrantPeriod { period, worker_id } => .GrantPeriod { period, worker_id: worker_id.clone() }
         .Rollover { through_day, worker_id } => .Rollover { through_day, worker_id: worker_id.clone() }
@@ -238,6 +291,7 @@ pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Mutation fails 
     let _ = compute(state.policy, book.clone(), all_days())?
     book.inputs = []
     book.outputs = []
+    book.collecting = true
     let next = state.clone()
     for edit in edits {
         let event = to_event(edit)

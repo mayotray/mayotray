@@ -26,12 +26,29 @@ priv fn premium(rule: Premium, max: i64) -> bool {
     between(rule.multiplier_bps, 10000, 50000) && between(rule.threshold_minutes, 0, max)
 }
 
+priv fn meal_rules(policy: LaborPolicy) -> Vec<MealRule> {
+    if policy.meal_break is .Some(r) {
+        return [MealRule { after_minutes: r.after_minutes, required_minutes: r.required_minutes, mode: r.mode }]
+    }
+    policy.meal_breaks.clone() ?? []
+}
+
 priv fn check_policy(p: LaborPolicy) fails { Refusal, Bound } {
     if !between(p.week_start_day, 0, 6) || !rates(p.default_hourly_rate_minor, p.default_burden_bps) ||
         !between(p.holiday_multiplier_bps ?? 10000, 10000, 50000) { fail .InvalidPolicy }
     if p.rounding is .Some(r) && !between(r.increment_minutes, 1, 60) { fail .InvalidPolicy }
-    if p.meal_break is .Some(m) && (!between(m.after_minutes, 1, 1500) ||
-        !between(m.required_minutes, 1, m.after_minutes)) { fail .InvalidPolicy }
+    if p.meal_breaks is .Some(rules) {
+        bound("mealBreaks", rules.len(), MAX_MEALS)?
+        if p.meal_break.is_some() || rules.is_empty() { fail .InvalidPolicy }
+    }
+    let after: i64 = 0
+    let required: i64 = 0
+    for rule in meal_rules(p) {
+        if !between(rule.after_minutes, after + 1, 1500) ||
+            !between(rule.required_minutes, required + 1, rule.after_minutes) { fail .InvalidPolicy }
+        after = rule.after_minutes
+        required = rule.required_minutes
+    }
     if p.daily_ot is .Some(ot) && !premium(ot, 1500) { fail .InvalidPolicy }
     if p.weekly_ot is .Some(ot) && !premium(ot, 10500) { fail .InvalidPolicy }
     if p.daily_double_time is .Some(dt) {
@@ -79,7 +96,8 @@ priv struct Span { start: i64, end: i64 }
 priv fn check_entry(e: Entry, policy: LaborPolicy) -> Span fails { Refusal, Bound } {
     if !valid_id(e.id) || !valid_id(e.worker_id) || !valid_id(e.cost_code) ||
         !between(e.work_day, -MAX_DAY, MAX_DAY) || e.start_ms >= e.end_ms ||
-        !rates(e.hourly_rate_minor, e.burden_bps) || e.shift_tag is .Some(tag) && !valid_id(tag) { fail .InvalidEntry }
+        !rates(e.hourly_rate_minor, e.burden_bps) || e.shift_tag is .Some(tag) && !valid_id(tag) ||
+        e.shift_id is .Some(id) && !valid_id(id) { fail .InvalidEntry }
     if e.metadata is .Some(meta) {
         bound("metadata", meta.len(), 16)?
         for key in meta.keys_view() {

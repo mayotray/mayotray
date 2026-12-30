@@ -1,5 +1,7 @@
 import { EngineError } from "@mayotray/host";
-import { ENGINE, type Costs, type Event, type MutationDiff, type Snapshot, type Summary } from "./types.js";
+import { ENGINE, type Costs, type Event, type MealRule, type MutationDiff, type Snapshot, type Summary } from "./types.js";
+
+export const maxEvents = 16384;
 
 export function check(condition: unknown): asserts condition {
   if (!condition) throw new EngineError("EngineProtocol");
@@ -19,11 +21,14 @@ const day = (v: unknown) => int(v, -100000000, 100000000);
 const optional = (v: unknown, max: number) => v === undefined || int(v, 0, max);
 const premium = (v: unknown, max: number) => v === undefined || fields(v, ["thresholdMinutes", "multiplierBps"]) &&
   int(v.thresholdMinutes, 0, max) && int(v.multiplierBps, 10000, 50000);
+const mealRule = (v: unknown): v is MealRule => fields(v, ["afterMinutes", "requiredMinutes", "mode"]) &&
+  int(v.afterMinutes, 1, 1500) && int(v.requiredMinutes, 1, v.afterMinutes) && (v.mode === "deduct" || v.mode === "flag");
 
 function policy(v: unknown) {
   if (!fields(v, ["weekStartDay"], ["dailyOt", "weeklyOt", "dailyDoubleTime", "defaultBurdenBps", "defaultHourlyRateMinor",
-    "holidayMultiplierBps", "mealBreak", "pto", "requireApproval", "rounding", "seventhDay", "shiftDifferentials"])) return false;
-  const { mealBreak: meal, rounding, pto, shiftDifferentials: shifts } = v;
+    "holidayMultiplierBps", "mealBreak", "mealBreaks", "regularRateBasis", "pto", "requireApproval", "rounding",
+    "seventhDay", "shiftDifferentials"])) return false;
+  const { mealBreak: meal, mealBreaks, regularRateBasis, rounding, pto, shiftDifferentials: shifts } = v;
   return int(v.weekStartDay, 0, 6) && premium(v.dailyOt, 1500) && premium(v.dailyDoubleTime, 1500) && premium(v.weeklyOt, 10500) &&
     optional(v.defaultBurdenBps, 100000) && optional(v.defaultHourlyRateMinor, 5000000) &&
     (v.holidayMultiplierBps === undefined || int(v.holidayMultiplierBps, 10000, 50000)) &&
@@ -33,8 +38,11 @@ function policy(v: unknown) {
       (s.hourlyAddMinor === undefined) && optional(s.addBps, 10000) && optional(s.hourlyAddMinor, 1000000))) &&
     (rounding === undefined || fields(rounding, ["incrementMinutes", "mode"]) && int(rounding.incrementMinutes, 1, 60) &&
       ["nearest", "floor", "ceil"].some(mode => mode === rounding.mode)) &&
-    (meal === undefined || fields(meal, ["afterMinutes", "requiredMinutes", "mode"]) && int(meal.afterMinutes, 1, 1500) &&
-      int(meal.requiredMinutes, 1, meal.afterMinutes) && (meal.mode === "deduct" || meal.mode === "flag")) &&
+    (regularRateBasis === undefined || regularRateBasis === "entry_rate" || regularRateBasis === "weighted_average") &&
+    (meal === undefined || mealRule(meal)) &&
+    (mealBreaks === undefined || meal === undefined && Array.isArray(mealBreaks) && int(mealBreaks.length, 1, 16) &&
+      mealBreaks.every((m, i) => mealRule(m) && (!i || m.afterMinutes > mealBreaks[i - 1].afterMinutes &&
+        m.requiredMinutes > mealBreaks[i - 1].requiredMinutes))) &&
     (pto === undefined || fields(pto, ["maxBalanceMinutes", "carryoverCapMinutes", "allowNegativeMinutes"],
       ["accrualMinutesPerWorkedHour", "grantMinutesPerPeriod"]) && int(pto.maxBalanceMinutes, 0, 1000000) &&
       int(pto.carryoverCapMinutes, 0, pto.maxBalanceMinutes) && int(pto.allowNegativeMinutes, 0, 1000000) &&
@@ -48,17 +56,18 @@ export function metadata(v: unknown): v is Omit<Snapshot, "events"> {
 
 function entry(v: unknown) {
   return fields(v, ["id", "workerId", "costCode", "startMs", "endMs", "workDay", "kind"],
-    ["hourlyRateMinor", "burdenBps", "shiftTag", "unpaidBreakMinutes", "metadata"]) &&
+    ["hourlyRateMinor", "burdenBps", "shiftId", "shiftTag", "unpaidBreakMinutes", "metadata"]) &&
     id(v.id) && id(v.workerId) && id(v.costCode) && day(v.workDay) && int(v.startMs, Number.MIN_SAFE_INTEGER) &&
     int(v.endMs, v.startMs + 1) && ["work", "pto", "holiday", "unpaid"].some(k => v.kind === k) &&
     optional(v.hourlyRateMinor, 5000000) && optional(v.burdenBps, 100000) && optional(v.unpaidBreakMinutes, 1500) &&
-    (v.shiftTag === undefined || id(v.shiftTag)) && (v.metadata === undefined || v.metadata !== null &&
+    (v.shiftId === undefined || id(v.shiftId)) && (v.shiftTag === undefined || id(v.shiftTag)) &&
+    (v.metadata === undefined || v.metadata !== null &&
       typeof v.metadata === "object" && !Array.isArray(v.metadata) && Object.keys(v.metadata).length <= 16 &&
       Object.entries(v.metadata).every(([key, val]) => id(key) && typeof val === "string"));
 }
 
 export function event(v: unknown): v is Event {
-  if (!fields(v, ["action"], ["entry", "entryId", "actor", "reason", "throughDay", "period", "workerId"])) return false;
+  if (!fields(v, ["action"], ["entry", "entryId", "entryIds", "actor", "reason", "throughDay", "period", "workerId"])) return false;
   switch (v.action) {
     case "recordEntry": return fields(v, ["action", "entry"]) && entry(v.entry);
     case "amendEntry": case "voidEntry": {
@@ -67,6 +76,8 @@ export function event(v: unknown): v is Event {
         typeof v.reason === "string" && v.reason.trim().length > 0 && (amend ? entry(v.entry) : id(v.entryId));
     }
     case "approveEntry": return fields(v, ["action", "actor", "entryId"]) && id(v.actor) && id(v.entryId);
+    case "approveEntries": return fields(v, ["action", "actor", "entryIds"]) && id(v.actor) &&
+      Array.isArray(v.entryIds) && int(v.entryIds.length, 1, maxEvents) && v.entryIds.every(id);
     case "lockPeriod": return fields(v, ["action", "actor", "throughDay"]) && id(v.actor) && day(v.throughDay);
     case "grantPeriod": return fields(v, ["action", "workerId", "period"]) && id(v.workerId) &&
       fields(v.period, ["startDay", "endDay"]) && day(v.period.startDay) && day(v.period.endDay);
@@ -78,7 +89,7 @@ export function event(v: unknown): v is Event {
 export function snapshot(v: unknown): v is Snapshot {
   if (!v || typeof v !== "object" || !("events" in v)) return false;
   const { events, ...meta } = v;
-  return metadata(meta) && Array.isArray(events) && events.length <= 4096 && events.every(event);
+  return metadata(meta) && Array.isArray(events) && events.length <= maxEvents && events.every(event);
 }
 
 function selectors(values: unknown, pattern: RegExp) {

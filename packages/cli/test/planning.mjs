@@ -85,6 +85,10 @@ export async function planning(run, save) {
     assert.deepEqual(run(["trace", "-", "--target", "alex"], state).items, state.events);
     assert.deepEqual(run(["impact", "-", "--target", "alex"], state).items, kit.jobCostSummary({ state }).jobs);
     assert.equal(preview(kit, state, { op: "approveEntry", actor: "manager", entryId: "shift" }, 0).counts.flags, 0);
+    const approval = { op: "approveEntries", actor: "manager", entryIds: ["shift"] };
+    assert.equal(preview(kit, state, approval, 0).counts.flags, 0);
+    const approved = apply(kit, state, approval).state;
+    assert.deepEqual(run(["trace", "-", "--target", "alex"], approved).items, approved.events);
   }
   {
     const kit = createInventory({ wasm: loadInventoryWasm() });

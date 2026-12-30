@@ -98,3 +98,77 @@ test "locks prevent moving a pre-close entry to an open day" {
     assert rejected
     assert fork(state)?.tx == "0"
 }
+
+test "the St Johns midnight rollback cannot move a locked meal or its job costs" {
+    let policy = LaborPolicy { week_start_day: 1, default_hourly_rate_minor: .Some(2000), require_approval: .Some(true),
+        meal_break: .Some(MealBreak { after_minutes: 360, required_minutes: 30, mode: .Deduct }) }
+    let first = Entry { worker_id: "w", id: "first", cost_code: "first", kind: .Work, work_day: 14919,
+        start_ms: 1289079000000, end_ms: 1289097000000 }
+    let last = Entry { worker_id: "w", id: "last", cost_code: "last", kind: .Work, work_day: 14919,
+        start_ms: 1289097060000, end_ms: 1289100600000 }
+    let gap = Entry { worker_id: "w", id: "new", cost_code: "new", kind: .Unpaid, work_day: 14920,
+        start_ms: 1289097000000, end_ms: 1289097060000 }
+    let original = apply(init(policy)?, 0, [.RecordEntry { entry: first }, .RecordEntry { entry: last }])?.state
+    let locked = apply(original, 1, [.ApproveEntry { actor: "lead", entry_id: "first" },
+        .ApproveEntry { actor: "lead", entry_id: "last" }, .LockPeriod { actor: "lead", through_day: 14919 }])?.state
+    let inserted = apply(locked, 2, [.RecordEntry { entry: gap.clone() }])?.state
+    gap.start_ms = 1289100600000
+    gap.end_ms = 1289100660000
+    let amended = apply(inserted, 3, [.AmendEntry { actor: "lead", entry: gap, reason: "later" }])?.state
+    let removed = apply(inserted, 3, [.VoidEntry { actor: "lead", entry_id: "new", reason: "reverse" }])?.state
+    let day = Period { start_day: 14919, end_day: 14919 }
+    let expected = summarize_period(locked, day)?
+    let jobs = job_cost_summary(locked, day)?
+    assert expected.workers[0].regular_min == 330 && expected.workers[0].gross_pay_minor == 11000
+    assert expected.flags[0].minutes == 29 && jobs.jobs[1].gross_pay_minor == 1000
+    for state in [inserted, amended, removed] {
+        validate(state)?
+        assert std.json.encode(summarize_period(state, day)?) == std.json.encode(expected)
+        assert std.json.encode(job_cost_summary(state, day)?) == std.json.encode(jobs)
+    }
+}
+
+test "ordinary weighted weekly overtime is independent of dual-rate order" {
+    let policy = LaborPolicy { week_start_day: 1, regular_rate_basis: .Some(.WeightedAverage),
+        weekly_ot: .Some(Premium { threshold_minutes: 2400, multiplier_bps: 15000 }) }
+    for high_first in [false, true] {
+        let edits: Vec<Edit> = []
+        for d in 4..9 {
+            let entry = shift(d.to_i64(), 600)
+            let high = if high_first { d < 6 } else { d > 6 }
+            entry.hourly_rate_minor = .Some(if high { 3000 } else { 2000 })
+            edits.push(.RecordEntry { entry })
+        }
+        let state = apply(init(policy.clone())?, 0, edits)?.state
+        let result = summarize_period(state, all_days())?.workers[0]
+        assert result.weekly_ot_min == 600 && result.gross_pay_minor == 132000
+        let friday = summarize_period(state, Period { start_day: 8, end_day: 8 })?.workers[0]
+        assert friday.gross_pay_minor == if high_first { 32000 } else { 42000 }
+    }
+}
+
+test "explicit overnight work gets one cumulative deduction across jobs but separate daily thresholds" {
+    let policy = LaborPolicy { week_start_day: 1, daily_ot: .Some(Premium { threshold_minutes: 480, multiplier_bps: 15000 }),
+        meal_breaks: .Some([MealRule { after_minutes: 301, required_minutes: 30, mode: .Deduct },
+            MealRule { after_minutes: 601, required_minutes: 60, mode: .Deduct }]) }
+    let am = shift(5, 390)
+    am.shift_id = .Some("night")
+    let pm = shift(4, 390)
+    pm.shift_id = .Some("night")
+    pm.start_ms = am.start_ms - 390 * 60000
+    pm.end_ms = am.start_ms
+    pm.unpaid_break_minutes = .Some(30)
+    let state = apply(init(policy)?, 0, [.RecordEntry { entry: am }, .RecordEntry { entry: pm },
+        .ApproveEntries { actor: "lead", entry_ids: ["e4", "e5"] }, .LockPeriod { actor: "lead", through_day: 4 }])?.state
+    let s = summarize_period(state, all_days())?
+    assert s.flags.len() == 1 && s.flags[0].minutes == 30 && s.flags[0].entry_id == "e4"
+    assert s.workers[0].regular_min == 720 && s.workers[0].daily_ot_min == 0
+    let rejected = try {
+        let _ = apply(state, 1, [.VoidEntry { actor: "lead", entry_id: "e5", reason: "late" }])?
+        false
+    } catch {
+        Refusal.PeriodLocked => true
+        _ => ?
+    }
+    assert rejected
+}

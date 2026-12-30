@@ -51,12 +51,28 @@ before applying to `mayotray.ledger`. No posting or tax filing is implicit.
   15, mode: "nearest" }` (`floor` and `ceil` also supported). Rounding uses
   epoch multiples, ties toward later time. Empty rounded spans are refused.
 - `mealBreak: { afterMinutes: 360, requiredMinutes: 30, mode: "deduct" }`
-  groups continuous work within each day, including adjacent cost codes and
-  explicit `unpaid` intervals. A gap at least as long as the required rest
-  separates shifts. Short gaps, unpaid intervals and `unpaidBreakMinutes`
-  within work count against the requirement. At the inclusive threshold,
-  `flag` reports a shortfall without changing pay; `deduct` removes only
-  the shortfall, latest work first, and reports `MealDeducted`.
+  groups untagged punches by worker and local date, then absolute start time.
+  An intervening punch on a different date cannot split a group, even if a
+  clock change repeats midnight. Adjacent jobs and explicit `unpaid` intervals
+  stay together. A missing interval at least as long as the first required rest
+  separates groups. Short gaps, explicit rest and `unpaidBreakMinutes` count
+  toward the requirement. Paid leave and holidays interrupt work.
+- Instead of `mealBreak`, supply `mealBreaks`, e.g.
+  `[{ afterMinutes: 301, requiredMinutes: 30, mode: "flag" },
+  { afterMinutes: 601, requiredMinutes: 60, mode: "flag" }]`. Both elapsed
+  thresholds and **cumulative** rest requirements must strictly increase.
+  Thresholds are inclusive: a 780-minute shift with 30 minutes of recorded
+  rest is short 30, not 60. Recorded rest satisfies the earliest rule first.
+  Each rule covers only its incremental shortfall. `flag` preserves pay;
+  `deduct` removes minutes from the latest work first. `MealMissing` and
+  `MealDeducted` report the respective totals on the first work entry.
+- Set the same `shiftId` on all parts of one shift (including explicit rest)
+  to group them in absolute time across midnight. Within a worker, each ID
+  identifies a distinct shift; gaps count as rest without splitting the shift.
+  Use distinct IDs for separate shifts. A 20:00–04:30 shift split at midnight
+  has 240 and 270 minutes. With that shared ID and the 360/30 deduction above,
+  the second part loses 30 minutes; daily OT still uses two different dates.
+  The independent `shiftTag` selects a rate differential.
 - Only net `work` minutes enter thresholds. Daily OT/DT take precedence;
   weekly OT converts otherwise regular minutes chronologically, never paying
   two premiums for one minute. `seventhDay` applies only when all seven days
@@ -65,12 +81,24 @@ before applying to `mayotray.ledger`. No posting or tax filing is implicit.
   `pto` and `holiday` pay separately; `holidayMultiplierBps` defaults to 10000.
 - A matching `shiftDifferentials` row adds `hourlyAddMinor` **or** `addBps`
   to the base hourly rate before premiums. Missing rates and burdens default
-  to policy defaults or zero. Each worker carries exact fractional wages and
+  to policy defaults or zero. In `regularRateBasis: "entry_rate"` (default),
+  premiums use each entry's rate. Each worker carries exact fractional wages and
   extra burden through a report, rounding cumulative amounts independently
   to nearest minor unit, ties up. Each job gets the chronological difference.
   This conserves both totals exactly; calculate each pay period as one report,
   not as a sum of independently rounded subperiods. Inclusive day filters
   preserve earlier weekly hours and opening leave. Omit `period` for all days.
+- `regularRateBasis: "weighted_average"` uses each worker's **whole recorded
+  workweek**, even for one-day reports. The exact rate per minute is straight
+  work earnings (including differentials) divided by paid work minutes. Leave,
+  holidays, unpaid time, burden and premiums are excluded from that ratio.
+  Each job retains its straight wages. Premium minutes add the weighted rate
+  times `(multiplierBps - 10000) / 10000` (half time at 15000, full extra
+  time at 20000). The engine rounds gross wages and extra burden on unrounded
+  wages independently, once per worker-week, nearest cent with ties up. It
+  distributes residual cents separately by largest fractional remainder
+  across entries, breaking ties by work date then start time, before filtering
+  days or combining jobs. A leave-only week has no work premium.
 - An optional `pto` policy enforces a leave balance. Earn whole minutes with
   `accrualMinutesPerWorkedHour` (unvested sixtieths travel in `remainder`),
   or set `grantMinutesPerPeriod` and append `{ op: "grantPeriod", workerId,
@@ -81,14 +109,34 @@ before applying to `mayotray.ledger`. No posting or tax filing is implicit.
   whole minutes; `allowNegativeMinutes` is the maximum debt. Opening plus
   accruals and grants less usage and forfeitures must equal closing balance.
 
+For example, with just `weeklyOt: { thresholdMinutes: 2400, multiplierBps:
+15000 }` and `regularRateBasis: "weighted_average"`, 30 hours at $20 and
+20 hours at $30 yield $1,200 straight plus 10 × $24 × ½ = **$1,320** in
+either order. With the default entry basis the same orders pay $1,350 or
+$1,300. Select the basis explicitly for your reviewed policy; see
+[29 CFR 778.115](https://www.law.cornell.edu/cfr/text/29/778.115).
+
 ## Journal and integration
 
 `apply` appends one event per edit atomically. `amendEntry` replaces the entire
 entry under the same ID and clears approval; `voidEntry` retires the ID. Both
 require `actor` and `reason`. `lockPeriod` advances a global inclusive cutoff
 and, if `requireApproval`, checks every active entry through that day. Neither
-old nor replacement dates can cross back into locked history. `transition`
-refuses rewrites. `fork` retains events and resets tx only.
+old nor replacement dates can cross back into locked history. A shift touching
+a locked day cannot gain, lose or replace parts on open days. Weighted mode
+also freezes entry edits in the rest of that worker's affected week, including
+shifts touching it: submit the complete week before locking any part of it.
+Other workers and unrelated later weeks remain editable. `transition` refuses
+rewrites. `fork` retains events and resets tx only.
+
+`{ op: "approveEntries", actor: "lead", entryIds: ["m1", "m2"] }` approves
+the listed active entries in one event. The list is nonempty; an unknown,
+repeated, already-approved or locked ID rejects the whole edit. For 250 workers
+× 14 punches, append four record batches of 1,024 / 1,024 / 1,024 / 428,
+then apply one approval list and `lockPeriod` together. That uses 3,502 events;
+individual approvals use 7,001. Replay indexes absolute ends per worker in
+ordered trees, so out-of-order imports need no repeated vector shifts. Run
+`pnpm --filter @mayotray/timesheets bench` for sorted, daily and reverse imports.
 
 `createDurableTimesheets({ wasm, store })` forwards strict host options.
 Use `compileBuild(bytes)` with `requireBuild: true`, then `create({ requestId,
@@ -104,8 +152,9 @@ preview, and both period reads. The offline CLI accepts the five common verbs,
 e.g. `mayotray trace shift.json --target alex --json`. Audit treats missing
 meals and unapproved entries as findings. Preview uses one `--set` edit.
 
-Limits: 1,024 edits per request, 4,096 journal events, 2 MiB snapshot, 32
-shift rules, 16 metadata pairs per entry. IDs are 1–64 ASCII letters, digits,
+Limits: 1,024 edits per request, 16,384 journal events, 16,384 IDs per batch
+approval, 2 MiB snapshot, 32 shift differentials, 16 meal rules and 16
+metadata pairs per entry. IDs are 1–64 ASCII letters, digits,
 `_`, `-` or `.`. Day ordinals are ±100,000,000. Maximum rounded span 1,500
 minutes; hourly rates ≤5,000,000 minor units, flat additions ≤1,000,000,
 premiums ≤50,000 bps, shift additions ≤10,000 bps and burden ≤100,000 bps.
@@ -124,7 +173,10 @@ blood pkg add --path blood/mayotray_timesheets --name mayotray.timesheets github
 
 The engine proves deterministic replay, overlap exclusion, arithmetic and
 leave conservation under supplied rules. The host owns accurate dates,
-employee identity, authorization, lawful rule selection, review of findings,
+employee identity, authorization, lawful rule selection, complete weekly
+earnings and hours, meal timing, waivers and review of findings,
 actual payroll and taxes, durable storage, trusted build and history pins,
 transport and ledger account mapping. A journal alone cannot authenticate an
 actor or prove completeness. No scripts or ambient clocks run in the guest.
+Recheck historical journals containing interleaved work dates before changing
+the pinned build: the corrected daily grouping may differ from a prior report.
