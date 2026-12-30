@@ -1,7 +1,9 @@
 import { canonical, compileBuild, createWasmBrainPort, MemoryStorage, UseLog } from "@mayotray/host";
 import { createLink } from "@mayotray/link";
 import { createWorkbook } from "@mayotray/sheet";
-import { createDurableConfig, type Edit } from "@mayotray/config";
+import { createConfig, createDurableConfig, type Edit, type Key } from "@mayotray/config";
+import { exportDotenv, importDotenv } from "@mayotray/config/dotenv";
+import { exportToml, importToml } from "@mayotray/config/toml";
 
 export const ctx = { clockMs: "0", seed: "1", timeZone: "UTC", tzVersion: "2026e" };
 export const key = "finance.min_margin_bps";
@@ -26,6 +28,51 @@ export const edits: Edit[] = [
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
+}
+
+export function runInterchange(wasm: BufferSource | WebAssembly.Module) {
+  const kit = createConfig({ wasm });
+  const keys: Key[] = [
+    { key: "finance.units", type: "i64" },
+    { key: "finance.floor_bps", type: "decimal_bps", min: "0", max: "10000" },
+    { key: "ui.banner", type: "text" },
+    { key: "ui.enabled", type: "bool", flag: true },
+    { key: "ui.review", type: "enum_ref", enumId: "ui.Review" },
+  ];
+  const definitions: Edit[] = [
+    { op: "setEnum", vocabulary: { layer: "global", id: "ui.Review", members: [{ name: "Approved", status: "active" }] } },
+    ...keys.map((schema): Edit => ({ op: "setKey", schema })),
+  ];
+  const tomlOptions = { layer: "global", keys };
+  const dotenvOptions = { layer: "app", keys, prefix: "APP_", delimiter: "__" };
+  const toml = `[finance]
+units = 9_007_199_254_740_993
+floor_bps = 2.50e2
+[ui]
+banner = 'Original'
+enabled = true
+review = "Approved"
+`;
+  const dotenv = String.raw`export APP_finance__floor_bps=300 # override
+APP_ui__banner="Public # preview\nsecond line"
+APP_ui__enabled=false
+`;
+  function apply(base: Edit[], overrides: Edit[]) {
+    const first = kit.apply({ ...kit.init({ ctx }), ctx, baseTx: "0", edits: [...definitions, ...base] });
+    const { state, diff } = kit.apply({ state: first.state, ctx, baseTx: "1", edits: overrides });
+    return { state, diff, traces: keys.map(({ key }) => kit.trace({ state, key })), audit: kit.audit({ state }) };
+  }
+  const result = apply(importToml(toml, tomlOptions), importDotenv(dotenv, dotenvOptions));
+  const canonicalToml = exportToml(result.state.assignments.filter(row => row.layer === "global"), tomlOptions);
+  const canonicalDotenv = exportDotenv(result.state.assignments.filter(row => row.layer === "app"), dotenvOptions);
+  const replayed = apply(importToml(canonicalToml, tomlOptions), importDotenv(canonicalDotenv, dotenvOptions));
+  assert(canonical(replayed) === canonical(result), "Interchange changed the config state, diff, audit or provenance");
+  assert(result.traces[0]?.effective?.value.kind === "i64" &&
+    result.traces[0].effective.value.value === "9007199254740993", "Lost precise integer");
+  assert(result.traces[1]?.effective?.winningLayer === "app" &&
+    result.traces[1].effective.overriddenLayers.join(",") === "global", "Lost layer provenance");
+  assert(result.traces[3]?.effective?.value.kind === "bool" && !result.traces[3].effective.value.value, "Lost false override");
+  return { ...result, canonicalToml, canonicalDotenv };
 }
 
 export async function runPublication(bytes: Record<"config" | "sheet" | "link", BufferSource>) {
@@ -100,6 +147,6 @@ export async function runPublication(bytes: Record<"config" | "sheet" | "link", 
   assert(before.length === after.length && before.every((byte, i) => byte === after[i]), "Read wrote to storage");
   return canonical({
     published, snapshot, trace, preview, impact, registry, slice, replay, draft: draft.state,
-    storage: new TextDecoder().decode(after),
+    storage: new TextDecoder().decode(after), interchange: runInterchange(bytes.config),
   });
 }
