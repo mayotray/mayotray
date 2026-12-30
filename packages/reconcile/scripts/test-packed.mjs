@@ -23,6 +23,8 @@ try {
     copyFileSync(new URL(`../test/${file}`, import.meta.url), join(cwd, file));
   }
   const node = execFileSync(process.execPath, ["run-packed.mjs"], { cwd });
+  const optimized = execFileSync(process.execPath, ["--no-liftoff", "--no-wasm-lazy-compilation", "run-packed.mjs"], { cwd });
+  assert.deepEqual(optimized, node, "Eager optimizing compilation changed the statement");
   assert.deepEqual(execFileSync(bun, ["run-packed.mjs"], { cwd }), node, "Bun statement differs from Node");
 
   execFileSync(bun, ["build", "statement.mjs", "--target=browser", "--format=esm", "--outfile=browser.mjs"],

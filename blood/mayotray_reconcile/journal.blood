@@ -161,9 +161,25 @@ pub fn validate(state: Snapshot) fails { Refusal, Bound } {
     let _ = replay(state)?
 }
 
+priv fn order_metadata(mut state: Snapshot) fails { Refusal } {
+    for row in mut state.items {
+        let .Some(metadata) = row.item.metadata else { continue }
+        if metadata.len() < 2 { continue }
+        let keys = metadata.keys()
+        keys.sort()
+        let ordered: Map<str, str> = []
+        for key in keys {
+            let value = metadata.get(key) ?? fail .InvalidSnapshot
+            ordered.insert(key.clone(), move value)
+        }
+        row.item.metadata = .Some(move ordered)
+    }
+}
+
 pub fn fork(state: Snapshot) -> Snapshot fails { Refusal, Bound } {
     validate(state)?
     let branch = state.clone()
+    order_metadata(mut branch)?
     branch.tx = "0"
     branch
 }
@@ -250,6 +266,7 @@ pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Mutation fails 
     for edit in edits { stage_edit(mut stage, edit)? }
     for i in 0..stage.state.items.len() { stage.state.items[i].open_amount_minor = exact(stage.book.open[i]) }
     stage.state.items.sort_by { a, b => std.text.cmp(a.item.id, b.item.id) }
+    order_metadata(mut stage.state)?
     stage.state.tx = "${base_tx + 1}"
     size(stage.state)?
     if !stage.inputs.is_empty() {

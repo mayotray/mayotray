@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canonical, compileBuild, HostError, loadEngine } from "@mayotray/host";
+import { canonical, compileBuild, HostError, loadEngine, run } from "@mayotray/host";
 import { createLedger } from "@mayotray/ledger";
 import { loadLedgerWasm } from "@mayotray/ledger/node";
 import { createReconcile, fromRows, ReconcileError, toRows } from "@mayotray/reconcile";
@@ -219,4 +219,17 @@ it("checks exact ABI shape, stale tx, tampered balances, row keys and typed erro
   const error = new ReconcileError("Overflow", { key: "a" }, { cause });
   expect(error).toBeInstanceOf(HostError);
   expect(error.cause).toBe(cause);
+});
+
+it("canonicalizes caller-defined metadata keys even on unsorted raw ABI frames", () => {
+  const metadata = { z: "last", a: "first" };
+  const line = left(1, "wire", { metadata });
+  const requests = [
+    { op: "apply", v: 1, ...input(root), edits: [{ op: "addItems", items: [line] }] },
+    { op: "fork", v: 1, state: { ...root, items: [{ item: line, openAmountMinor: "1" }] } },
+  ];
+  for (const request of requests) {
+    const frame = text => run(wasm, new TextEncoder().encode(text));
+    expect(frame(JSON.stringify(request))).toEqual(frame(canonical(request)));
+  }
 });
