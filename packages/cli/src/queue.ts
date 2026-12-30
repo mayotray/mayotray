@@ -1,5 +1,5 @@
 import { createQueue, queueWasmUrl, type Edit, type Snapshot } from "@mayotray/queue";
-import { digest, json, preview, requireDomain, wasm, type Options, type Report } from "./contract.js";
+import { contextAt, digest, json, preview, requireDomain, wasm, type Options, type Report } from "./contract.js";
 
 export function queue(state: Snapshot, args: Options): Report {
   const kit = createQueue({ wasm: wasm(queueWasmUrl) });
@@ -10,7 +10,8 @@ export function queue(state: Snapshot, args: Options): Report {
       ...row.pauses.map(p => p.endMs ?? p.startMs))));
   const base = { summary: `queue · tx ${state.tx}`, digest: digest(state) };
   if (args.verb === "preview") {
-    const { state: next, diff } = kit.apply({ state, baseTx: state.tx, ctx: state.ctx, edits: [json(args.set!) as Edit] });
+    const { state: next, diff } = kit.apply({ state, baseTx: state.tx, ctx: contextAt(args.time, state.ctx),
+      edits: [json(args.set!) as Edit] });
     return preview(state, diff, () => queue(next, { ...args, verb: "audit" }));
   }
   const { clocks, depth, agents, firstResponse, resolution } = kit.metrics({ state, asOfMs });

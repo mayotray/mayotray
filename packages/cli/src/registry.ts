@@ -120,6 +120,9 @@ const engines = {
   workflow: adapter(workflow, (store, { blueprint }) => createDurableWorkflow({ store, blueprint, wasm: wasm(workflowWasmUrl) })),
 };
 
+export const primitiveKinds = Object.keys(engines);
+const clockKinds = ["allocations", "calendar", "commitments", "markdown", "queue", "rates", "reconcile", "timesheets", "todos", "workflow"];
+
 export function kindOf(state: Row) {
   const kind = typeof state.engine === "string" && /^mayotray\.([a-z]+)\/1$/.exec(state.engine)?.[1];
   return kind && Object.hasOwn(engines, kind) ? kind as keyof typeof engines : undefined;
@@ -128,8 +131,8 @@ export function kindOf(state: Row) {
 export function primitive(state: Row, args: Options) {
   const kind = kindOf(state);
   requireInput(kind && (!args.kind || args.kind === kind), "Unrecognized input or --kind mismatch");
-  requireInput(args.time === undefined || ["calendar", "workflow", "queue"].includes(kind) &&
-    ["audit", "preview", "impact"].includes(args.verb), "Use --time with calendar, workflow or queue audit/impact/preview");
+  requireInput(args.time === undefined || clockKinds.includes(kind) && ["audit", "preview", "impact"].includes(args.verb),
+    `Use --time with audit, impact or preview for: ${clockKinds.join(", ")}`);
   requireInput(!args.cell || kind === "sheet", "Use --cell only for Sheet trace");
   requireInput(!args.explicitDepth || kind === "sheet" || kind === "graph", "Use --depth with Sheet or Graph");
   requireInput(!args.query || ["table", "inventory", "search"].includes(kind) ||

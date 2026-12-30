@@ -22,6 +22,7 @@ import { createLink, linkWasmUrl } from "@mayotray/link";
 import { createDurableMarkdown, markdownWasmUrl } from "@mayotray/markdown";
 import { createPdf, pdfWasmUrl } from "@mayotray/pdf";
 import { createDurableTodos, createTodos, todosWasmUrl } from "@mayotray/todos";
+import { exportVtodo } from "@mayotray/todos/vtodo";
 import { createWorkflow, workflowWasmUrl } from "@mayotray/workflow";
 import { history } from "./history.mjs";
 import { records } from "./records.mjs";
@@ -270,6 +271,39 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
       assert.equal(moved.diff.changedInputs.length, 3);
       run(["audit", "-"], { ...state, todos: [{}] }, 2);
       run(["trace", "-", "--target", "missing"], state, 2);
+
+      const list = { op: "upsertList", list: { id: listId, name: listId } };
+      const dated = { dueAtMs: "1767225600000" };
+      const recurring = mutate(kit, [list, create("r1", { ...dated,
+        recurrence: { kind: "daily", interval: "1", mode: "from_completion" } })]);
+      const clockMs = "1767312000000";
+      const done = { op: "setStatus", todoId: "r1", status: "done" };
+      const candidate = kit.apply({ state: recurring, baseTx: recurring.tx, ctx: { ...ctx, clockMs }, edits: [done] });
+      assert.equal(candidate.state.todos.find(todo => todo.id === "r1").completedAtMs, "1767312000000");
+      assert.equal(candidate.state.todos.find(todo => todo.recurringFromId === "r1").dueAtMs, "1767398400000");
+      const preview = run(["preview", save("todos.json", recurring), "--set", canonical(done), "--time", clockMs], "");
+      assert.deepEqual(preview.diff, candidate.diff);
+      assert.equal(preview.audit.digest, hash(candidate.state));
+      assert.equal(run(["audit", "-", "--time", clockMs], recurring).counts.total, 0);
+      assert.deepEqual(run(["impact", "-", "--target", "r1", "--time", clockMs], recurring).items, []);
+
+      const { text, losses } = exportVtodo(mutate(kit, [list, create("r1", dated)]));
+      assert.deepEqual(losses, []);
+      const tasks = save("tasks.ics", Buffer.from(text));
+      const inspectedTasks = run(["inspect", tasks], "");
+      assert.equal(inspectedTasks.summary, "todos · VTODO import");
+      assert.deepEqual(inspectedTasks.items, [{ id: "r1", listId, title: "r1", status: "open" }]);
+      assert.deepEqual(inspectedTasks.losses, []);
+      assert.equal(run(["audit", tasks, "--kind", "ics"], "").counts.total, 0);
+      const folded = text.replace("BEGIN:VTODO", "BEGIN:VT\r\n ODO");
+      assert.deepEqual(run(["inspect", "-"], folded), inspectedTasks);
+      const unsupported = text.replace("END:VTODO", "X-UNKNOWN:test\r\nEND:VTODO");
+      const refusal = run(["inspect", "-"], unsupported, 2);
+      assert.equal(refusal.summary, "LossyConversion");
+      assert.match(refusal.items[0].detail, /X-UNKNOWN/);
+      const partial = run(["inspect", "-", "--partial"], unsupported);
+      assert.equal(partial.severity, "warning");
+      assert.deepEqual(partial.losses, refusal.items);
     }
     if (group === "commitments") {
       const kit = createCommitments({ wasm: load(commitmentsWasmUrl) });
@@ -282,17 +316,35 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
       ] });
       const query = canonical({ claimId: "bill" });
       assert.equal(run(["inspect", "-"], state).items[0].backlog, "20");
+      assert.equal(run(["audit", "-"], { ...state, events: [{}] }, 2).severity, "error");
       assert.equal(run(["trace", "-", "--target", "po"], state).counts.total, 3);
       assert.equal(run(["impact", "-", "--target", "po"], state).items[0].unclaimedPerformance, "-1");
       assert.equal(run(["audit", "-", "--query", query], state, 2).items[0].compliance.performance, false);
       const edit = { action: "fulfill", agreementId, id: "r", lines: [{ lineId: "a", qty: "1" }] };
-      const result = run(["preview", save("po", state), "--set", canonical(edit), "--query", query], "");
+      const clockMs = "1767312000000";
+      const result = run(["preview", save("po", state), "--set", canonical(edit), "--query", query, "--time", clockMs], "");
+      const candidate = kit.preview({ state, baseTx: state.tx, ctx: { ...ctx, clockMs }, edits: [edit] });
       assert.equal(result.audit.ok, true);
+      assert.equal(result.audit.digest, hash(candidate.state));
+      assert.equal(candidate.state.events.at(-1).clockMs, clockMs);
       assert.equal(result.diff.tx, "2");
+      const clean = run(["audit", "-"], candidate.state);
+      assert.equal(clean.counts.events, 4);
+      assert.equal(clean.counts.total, 0);
+      assert.deepEqual(clean.items, []);
     }
     if (group === "inputs") {
-      check(["inspect", join(dir, "absent")], "", 1, { summary: "I/O ENOENT" });
-      check(["inspect", join(dir, "absent")], "", 1, "error: I/O ENOENT\n", true);
+      const missing = join(dir, "absent");
+      check(["inspect", missing], "", 1, { summary: `I/O ENOENT: ${missing}` });
+      check(["inspect", missing], "", 1, `error: I/O ENOENT: ${missing}\n`, true);
+      assert.match(run(["inspct", missing], "", 1).summary, /^Unknown command "inspct"\. Valid commands: .*inspect.*audit.*skill$/);
+      const kinds = run(["--help"], "").items.find(row => row.verb === "--kind").description;
+      assert.match(kinds, /^Valid kinds: .*calendar, .*sheet\.csv, .*todos, .*xlsx$/);
+      assert.equal(run(["inspect", missing, "--kind", "todo"], "", 1).summary, `Unknown --kind "todo". ${kinds}`);
+      const read = await (await book("42")).snapshot();
+      for (const wrapper of [read, { state: read.state, head: read.revision }]) {
+        check(["inspect", "-"], wrapper, 1, { summary: "Expected a snapshot, not a host.read() envelope; pass the .state object" });
+      }
       check(["trace", "-"], "", 1, "error: Use --target with trace, impact or lineage\n", true);
       check(["inspect", "-"], Buffer.from([255]), 1, { summary: "Expected UTF-8" });
       check(["inspect", "-"], '{"a":1,"\\u0061":2}', 1, { summary: "Duplicate JSON key" });
@@ -486,6 +538,12 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
       const imported = run(["audit", "-"], feed);
       assert.equal(imported.items[0].durationMs, "3600000");
       assert.deepEqual(imported.losses, []);
+      const eventAndTask = feed.replace("END:VCALENDAR", "BEGIN:VTODO\nUID:task\nEND:VTODO\nEND:VCALENDAR");
+      assert.equal(run(["inspect", "-"], eventAndTask, 2).summary, "InvalidIcs");
+      const partialEvent = run(["inspect", "-", "--partial"], eventAndTask);
+      assert.equal(partialEvent.summary, "calendar · ICS import");
+      assert.deepEqual(partialEvent.items, imported.items);
+      assert.match(partialEvent.losses[0].detail, /VTODO/);
       for (const bad of [
         feed.replace("20240310", "20240230"), feed.replace("PT1H", "PT0S"),
         feed.replace("UID:a", "UID:a\nUID:b"), feed.replace("UID:a", "UID:a\nRRULE:invalid"),
