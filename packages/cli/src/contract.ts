@@ -2,10 +2,13 @@ import { createHash } from "node:crypto";
 import { closeSync, openSync, readFileSync, readSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { canonical, compileBuild, HostError } from "@mayotray/host";
-import { CalendarError } from "@mayotray/calendar";
 import { N8nError } from "@mayotray/pipeline/n8n";
+import { TodoInterchangeError } from "@mayotray/todos/vtodo";
 
 export const context = { clockMs: "0", seed: "0", timeZone: "UTC", tzVersion: "2026e" };
+export function contextAt(time: number | undefined, base = context) {
+  return time === undefined ? base : { ...base, clockMs: String(time) };
+}
 export const digest = (value: unknown) => createHash("sha256").update(canonical(value)).digest("hex");
 const modules = new Map<string, WebAssembly.Module>();
 export function wasm(url: URL | undefined) {
@@ -31,7 +34,7 @@ const verbs = {
   inspect: "Summarize a snapshot, XLSX, PPTX, DOCX, CSV, n8n workflow, iCalendar or proof (CSV stdin: --kind csv|sheet.csv)",
   audit: "Check invariants and errors [--partial] [--time UTC]",
   trace: "Explain upstream inputs --target ID|JSON (Sheet: --cell A1)",
-  impact: "List downstream effects --target ID|JSON [--set EDIT_JSON] [--query JSON]",
+  impact: "List downstream effects --target ID|JSON [--set EDIT_JSON] [--query JSON] [--time UTC]",
   preview: "Simulate an edit --set A1=INPUT|EDIT_JSON [--query JSON] [--time UTC]",
   log: "List supplied history and catalogs",
   diff: "Compare pinned states A..B --pins FILE [--doc ID]",
@@ -50,6 +53,7 @@ export const usage = "mayotray VERB FILE|- [--json] [--kind KIND] [--limit 1..25
 export const help = [
   ...Object.entries(verbs).map(([verb, description]) => ({ verb, description })),
   { verb: "skill", description: "Print the bundled agent skill as Markdown (also: mayotray --skill; no file or options)" },
+  { verb: "--version", description: "Print the CLI version (also: mayotray -V; no file or options)" },
 ];
 type Verb = keyof typeof verbs;
 
@@ -63,7 +67,10 @@ export function options(args: string[]) {
   const { values, positionals, tokens } = parseArgs({ args, options: flags, allowPositionals: true, tokens: true });
   const [command, file, range] = positionals;
   if (values.help) return null;
-  requireInput(command && Object.hasOwn(verbs, command) && file && positionals.length === (command === "diff" ? 3 : 2), usage);
+  requireInput(command, usage);
+  requireInput(Object.hasOwn(verbs, command) || command === "skill",
+    `Unknown command "${command}". Valid commands: ${Object.keys(verbs).join(", ")}, skill`);
+  requireInput(command !== "skill" && file && positionals.length === (command === "diff" ? 3 : 2), usage);
   const verb = command as Verb;
   const seen = new Set<string>();
   for (const token of tokens) {
@@ -176,12 +183,14 @@ export type Report = {
   losses?: Row[]; severity?: "error" | "warning"; omitted?: number; paged?: boolean; header?: readonly string[];
   diff?: unknown; audit?: Report;
 };
+export function errorReport(summary: string, details?: Row): Report {
+  return { summary, digest: null, severity: "error", ...(details && Object.keys(details).length && { items: [details] }) };
+}
 export function domainFailure(error: unknown): Report | undefined {
-  if (error instanceof N8nError) return { summary: error.code, digest: null, severity: "error",
-    items: [{ location: error.location, detail: error.detail }] };
-  if (!(error instanceof HostError || error instanceof CalendarError)) return;
-  return { summary: error.code, digest: null, severity: "error",
-    items: Object.keys(error.details).length ? [error.details] : [] };
+  if (error instanceof N8nError || error instanceof TodoInterchangeError) {
+    return errorReport(error.code, { location: error.location, detail: error.detail });
+  }
+  if (error instanceof HostError) return errorReport(error.code, error.details);
 }
 
 export function preview(state: { engine: string }, diff: unknown, check: () => Report, items?: Row[]): Report {

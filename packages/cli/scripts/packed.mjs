@@ -27,10 +27,16 @@ try {
   const help = execFileSync(bin, ["--help"], { cwd, encoding: "utf8" });
   assert.match(help, /mayotray VERB/);
   assert.match(help, /skill\s+.*--skill/);
+  assert.match(help, /--kind\s+Valid kinds: .*todos/);
   assert.deepEqual(execFileSync(bin, ["--skill"], { cwd }),
     readFileSync(join(root, "../../.agents/skills/mayotray/SKILL.md")));
   const { groups, capture } = await import(pathToFileURL(join(cwd, "captures.mjs")).href);
   const runtimes = [process.execPath, bun];
+  for (const runtime of runtimes) {
+    for (const flag of ["--version", "-V"]) {
+      assert.equal(execFileSync(runtime, [bin, flag], { cwd, encoding: "utf8" }), `${manifest.version}\n`);
+    }
+  }
   const standalone = ["emulate", "pipeline"];
   let total = 0;
   for (const group of groups) {

@@ -1,14 +1,18 @@
 import { canonical, EngineError } from "@mayotray/host";
 import { ics } from "./calendar.js";
-import { domainFailure, envelope, help, human, Invalid, json, options, read, requireInput, text, usage,
+import { domainFailure, envelope, errorReport, help, human, Invalid, json, options, read, requireInput, text, usage,
   type Options, type Report } from "./contract.js";
 import { csv } from "./csv.js";
 import { docx } from "./domains.js";
 import { isPdfDocument, pdf } from "./pdf.js";
 import { proof, select } from "./proof.js";
 import { n8n } from "./pipeline.js";
-import { kindOf, primitive } from "./registry.js";
+import { kindOf, primitive, primitiveKinds } from "./registry.js";
 import { pptx } from "./slides.js";
+import { vtodo } from "./todos.js";
+
+const codecKinds = ["brain", "csv", "docx", "ics", "n8n", "pdf", "pptx", "sheet.csv", "slice", "table.csv", "xlsx"];
+const kinds = [...primitiveKinds, ...codecKinds].sort().join(", ");
 
 function archiveKind(bytes: Buffer, hint?: string) {
   if (hint === "xlsx" || hint === "pptx" || hint === "docx") return hint;
@@ -39,6 +43,8 @@ function archiveKind(bytes: Buffer, hint?: string) {
 }
 
 async function run(args: Options): Promise<Report> {
+  requireInput(args.kind === undefined || primitiveKinds.includes(args.kind) || codecKinds.includes(args.kind),
+    `Unknown --kind "${args.kind}". Valid kinds: ${kinds}`);
   if (/\.csv$/i.test(args.file) || args.kind === "csv" || args.kind === "table.csv" || args.kind === "sheet.csv") {
     return csv(args);
   }
@@ -53,6 +59,9 @@ async function run(args: Options): Promise<Report> {
   const data = zip || isIcs ? {} : json(decoded, workflow);
   const kind = zip ? archiveKind(bytes, args.kind) : isIcs ? "ics" : workflow(data) ? "n8n" : data.schema === "mayotray.slice/1" ? "slice" :
     ["slice", "slices", "commits", "cut", "uses", "outcomes", "catalog"].some(key => key in data) ? "brain" : kindOf(data);
+  if (!kind && ("head" in data || "revision" in data) && data.state && typeof data.state === "object") {
+    throw new Invalid("Expected a snapshot, not a host.read() envelope; pass the .state object");
+  }
   requireInput(!args.partial || zip || isIcs || kind === "n8n", "--partial requires CSV, XLSX, PPTX, DOCX, ICS or n8n");
   const history = kind === "brain" || kind === "slice";
   if (args.at) {
@@ -74,7 +83,10 @@ async function run(args: Options): Promise<Report> {
   if (kind === "docx") return docx(bytes, args);
   if (kind === "pptx") return pptx(bytes, args);
   if (kind === "n8n") return n8n(data, args);
-  return zip ? (await import("./sheet.js")).sheet(bytes, args) : ics(bytes, args);
+  if (zip) return (await import("./sheet.js")).sheet(bytes, args);
+  const unfolded = decoded.replace(/\r?\n[ \t]/g, "");
+  return /^BEGIN:VTODO\r?$/im.test(unfolded) && !/^BEGIN:VEVENT\r?$/im.test(unfolded)
+    ? vtodo(decoded, args) : ics(bytes, args);
 }
 
 function failure(error: unknown): Report {
@@ -83,14 +95,16 @@ function failure(error: unknown): Report {
   if (refusal) return refusal;
   process.exitCode = 1;
   if (error instanceof Invalid) summary = error.message;
-  else if (error instanceof EngineError) summary = error.code;
+  else if (error instanceof EngineError) return errorReport(error.code, error.details);
   else if (error instanceof Error && "code" in error && typeof error.code === "string") {
     if (error.code.startsWith("ERR_PARSE_ARGS")) summary = `Invalid arguments: ${usage}`;
-    else summary = `I/O ${error.code}`;
+    else if (error.code === "ENOENT" && "path" in error && typeof error.path === "string") {
+      summary = `I/O ENOENT: ${error.path}`;
+    } else summary = `I/O ${error.code}`;
   } else if (error instanceof TypeError || error instanceof SyntaxError || error instanceof RangeError) {
     summary = "Invalid input";
   }
-  return { summary, digest: null, severity: "error" };
+  return errorReport(summary);
 }
 
 function emit(result: Report, machine: boolean, paging = { skip: 0, limit: 50 }) {
@@ -107,7 +121,7 @@ export async function runReport(argv: string[]) {
   try {
     const args = options(argv);
     if (args) emit(await run(args), machine, args);
-    else emit({ summary: usage, digest: null, items: help }, machine);
+    else emit({ summary: usage, digest: null, items: [...help, { verb: "--kind", description: `Valid kinds: ${kinds}` }] }, machine);
   } catch (error) {
     emit(failure(error), machine);
   }

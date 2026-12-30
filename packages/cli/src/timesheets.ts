@@ -1,5 +1,5 @@
 import { createTimesheets, timesheetsWasmUrl, type Edit, type Snapshot } from "@mayotray/timesheets";
-import { context, digest, json, preview, requireDomain, wasm, type Options, type Report } from "./contract.js";
+import { contextAt, digest, json, preview, requireDomain, wasm, type Options, type Report } from "./contract.js";
 
 export function timesheets(state: Snapshot, args: Options): Report {
   const kit = createTimesheets({ wasm: wasm(timesheetsWasmUrl) });
@@ -11,7 +11,7 @@ export function timesheets(state: Snapshot, args: Options): Report {
     return { ...base, items: flags, ...(flags.some(f => f.code !== "MealDeducted") && { severity: "error" }) };
   }
   if (args.verb === "preview") {
-    const { state: next, diff } = kit.apply({ state, baseTx: state.tx, ctx: context, edits: [json(args.set!) as Edit] });
+    const { state: next, diff } = kit.apply({ state, baseTx: state.tx, ctx: contextAt(args.time), edits: [json(args.set!) as Edit] });
     return preview(state, diff, () => timesheets(next, { ...args, verb: "audit" }), next.events.slice(state.events.length));
   }
   const target = args.target!;

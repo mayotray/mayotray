@@ -1,5 +1,5 @@
 import { createReconcile, reconcileWasmUrl, type Edit, type Snapshot } from "@mayotray/reconcile";
-import { context, digest, json, preview, requireDomain, wasm, type Options, type Report } from "./contract.js";
+import { contextAt, digest, json, preview, requireDomain, wasm, type Options, type Report } from "./contract.js";
 
 export function reconcile(state: Snapshot, args: Options): Report {
   const kit = createReconcile({ wasm: wasm(reconcileWasmUrl) });
@@ -10,7 +10,7 @@ export function reconcile(state: Snapshot, args: Options): Report {
   if (args.verb === "inspect") return { ...base, items: [...state.items] };
   if (args.verb === "audit") return { ...base, items: open, ...(open.length && { severity: "error" }) };
   if (args.verb === "preview") {
-    const { state: next, diff } = kit.apply({ state, baseTx: state.tx, ctx: context, edits: [json(args.set!) as Edit] });
+    const { state: next, diff } = kit.apply({ state, baseTx: state.tx, ctx: contextAt(args.time), edits: [json(args.set!) as Edit] });
     return preview(state, diff, () => reconcile(next, { ...args, verb: "audit" }), next.events.slice(state.events.length));
   }
   const target = args.target!;

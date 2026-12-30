@@ -14,7 +14,7 @@ npm install @mayotray/cli
 
 For a local install, prefix the commands below with `pnpm exec` or `npx`.
 
-Run `mayotray --skill` (or `mayotray skill`) on its own to print the bundled agent skill to stdout. This is the exact Markdown from `.agents/skills/mayotray/SKILL.md`, including its frontmatter. It needs no network, input file or checkout.
+Run `mayotray --version` (or `mayotray -V`) to print the installed CLI version. Run `mayotray --skill` (or `mayotray skill`) on its own to print the bundled agent skill to stdout. This is the exact Markdown from `.agents/skills/mayotray/SKILL.md`, including its frontmatter. Neither command needs a network connection, input file or checkout.
 
 ```sh
 mayotray inspect close.xlsx
@@ -38,6 +38,8 @@ mayotray preview payments.json --set '{"op":"bindInput","service":"stripe","name
 mayotray audit - --kind pptx < quarterly.pptx
 mayotray inspect memo.docx --json
 mayotray audit - --kind docx --partial --json < memo.docx
+mayotray inspect tasks.ics --json
+mayotray preview todos.json --set '{"op":"setStatus","todoId":"r1","status":"done"}' --time 1767312000000 --json
 mayotray trace deck.json --target element/headline
 mayotray impact deck.slice.json --at 1 --pins trusted.json --target theme/accent
 mayotray preview deck.json --set '{"op":"setSlide","slide":{"id":"appendix","notes":"Draft"}}'
@@ -76,9 +78,11 @@ With A1 = 2, B1 = `=6/$A$1` and C1 = `=SUM(B1:B1)`, setting A1 to zero previews 
 
 `render` accepts an `@mayotray/pdf` document such as `{"kind":"layout","blocks":[{"kind":"text","text":"Quarterly review"}]}` or a native `doc`, `slides`, `ledger` or `sheet` snapshot. Use `--at` with trusted pins to render a verified historical snapshot. Only `render` writes a file: `--out` must be a new path, never `-`. Reports contain `counts.pages`, `counts.bytes` and the input digest, not the binary. `inspect` on a PDF document (or `inspect --kind pdf` on a native snapshot) measures without writing. Neither command imports existing PDFs or accepts `--partial`.
 
-Pass a public SDK snapshot (the `state` object, not its receipt). Detection uses content except for CSV, which has no reliable signature. `--kind` asserts a kit name below, `xlsx`, `pptx`, `docx`, `n8n`, `ics`, `slice` or `brain`, or selects a CSV codec; with `--at` it asserts the selected kit. Native snapshots work without history. `inspect` shows structure and counts, `audit` checks validation and invariants, and `trace` and `impact` accept `--target ID` or a JSON object. JSON selects and edits use the corresponding public SDK types, including tagged values and decimal strings.
+Pass a public SDK snapshot (the `.state` object from `host.read()`, not the whole result). Detection uses content except for CSV, which has no reliable signature. `--kind` asserts a kit name below, `xlsx`, `pptx`, `docx`, `n8n`, `ics`, `slice` or `brain`, or selects a CSV or PDF codec; with `--at` it asserts the selected kit. `mayotray --help` lists all valid kinds. Native snapshots work without history. `inspect` shows structure and counts, `audit` checks validation and invariants, and `trace` and `impact` accept `--target ID` or a JSON object. JSON selects and edits use the corresponding public SDK types, including tagged values and decimal strings.
 
-`preview --set EDIT` takes one SDK edit as JSON (Sheet: `A1=input`, empty input clears, a second `=` starts a formula). A successful detached apply returns the native `diff` and a nested `audit` report for the resulting state. The audit checks **all** findings, including pre-existing ones, before paging. Refused edits have no resulting state or diff. Calendar and Workflow audit, impact and preview require `--time` (UTC milliseconds or ISO UTC with seconds and `Z`). **Migration:** the old UTC `--at` is no longer accepted; `--at` always means history, even for a number.
+`preview --set EDIT` takes one SDK edit as JSON (Sheet: `A1=input`, empty input clears, a second `=` starts a formula). A successful detached apply returns the native `diff` and a nested `audit` report for the resulting state. The audit checks **all** findings, including pre-existing ones, before paging. Refused edits have no resulting state or diff.
+
+`--time` takes integer UTC epoch milliseconds or an ISO UTC timestamp with seconds and `Z`. For `audit`, `impact` and `preview` it is required by `calendar` and `workflow`, optional for `allocations`, `commitments`, `markdown`, `queue`, `rates`, `reconcile`, `timesheets` and `todos`, and not supported by `schedule`. Optional `--time` sets the SDK clock for preview edits, such as completion timestamps and `from_completion` recurrence in `todos`. Without it, those previews use the UTC epoch, except `commitments` uses the last event clock when available and `queue` uses the snapshot clock. Queue also uses `--time` as the SLA evaluation time; Rates uses it for `--query` when `asOfMs` is omitted. Structural targets and snapshot-only validation are unchanged by the flag. **Migration:** `--at` always selects history, even for a number.
 
 | Kit | Audit | `trace` target → evidence | `impact` target → effects |
 | --- | --- | --- | --- |
@@ -101,10 +105,21 @@ Pass a public SDK snapshot (the `state` object, not its receipt). Detection uses
 | `search` | Config and documents, optional query check | Document ID plus `--query` Query → returned hit or absence in this window, not score attribution | Document ID or `config` and `--query` → result and facet deltas for `--set` (default deletion or config reset). No claims about other queries. |
 | `sql` | Table and materialized view validation; optional `--query '{"sql":"SELECT ..."}'` returns columns in `header` and tagged cells in each item's `fields` | View name or `{"sql":"SELECT ..."}` → dependencies and plan steps | Table or view name → all directly and transitively dependent views |
 | `video` | Timeline validation; optional `--query` with a render profile compiles ordered segments without opening media | `{id,from,at}` → exact tick on the opposite clock (`from` is `timeline` or `source`) | `{digest,sourceIn,sourceOut}` → intersecting clips with exact timeline ranges. Spans include the start and exclude the end; 35,280,000 ticks per second. |
+| `allocations` | Schedule validation | Schedule ID → periods by revision, plan, posting count and termination | Schedule ID → current unposted periods |
+| `commitments` | Journal validation; `--query '{"claimId":"ID"}'` checks claim compliance and returns leg standing | Agreement ID → recorded events | Agreement ID → current line positions |
+| `markdown` | Parsed section, task and link validation | Section slug → ancestor path including the section | Section slug → descendant sections and tasks in that subtree |
+| `queue` | First-response and resolution breaches as of `--time` | Queue item ID → record and SLA clock | SLA policy ID → clocks of items using the policy |
+| `rates` | Catalog validation; `--query` with `op: "evaluateQuote"` or `"evaluateTax"` evaluates a quote or tax request | `table/TABLE`, `rule/TABLE/ID` or `tax/TABLE/ID` → all matching rule versions | Same targets → quote and tax selectors, including dependent compounding rules |
+| `reconcile` | Open items with a nonzero balance | Reconciliation item ID → matching, unmatching and period-close evidence | Item ID → related items |
+| `schedule` | Late assignments and unscheduled jobs | Job ID → job and assignment or unscheduled reason | Job ID → downstream assignment or unscheduled rows |
+| `timesheets` | Period flags, such as invalid or missing punches | Worker ID → related journal events | Worker ID → job costs for the worker's cost codes |
+| `todos` | List, section and task validation | Todo ID → ancestor path including the todo | Todo ID → descendant todos |
 
-`--query` on audit also applies to preview. Structural candidates aren't measured runtime reads. Views do not expose individual aggregate contributions.
+`--query` on audit also applies to preview. Plain `commitments` and `rates` audits report validation findings, not inventory rows; use `inspect` for exposure or table summaries. Explicit claim, quote and tax queries return their evidence even when validation succeeds. Structural candidates aren't measured runtime reads. Views do not expose individual aggregate contributions.
 
-For iCalendar 2.0, `inspect` checks the feed with the Calendar codec and lists the original unfolded components. It can display a timed event with no end as an instant. `audit` checks whether the feed imports as a detached Calendar snapshot, which requires a positive duration for timed events. `inspect --partial` and `audit --partial` show imported events and structured `losses` for omissions. Neither command expands recurrences or writes to live history.
+For iCalendar 2.0 (`--kind ics`), feeds containing `VTODO` and no `VEVENT` use `@mayotray/todos/vtodo`. `inspect` lists the imported tasks; `audit` validates the import. Both are strict unless `--partial` is passed to report supported omissions as structured `losses`.
+
+Feeds with `VEVENT` continue to use the Calendar codec, including feeds that also contain `VTODO` (Calendar reports those task components as losses with `--partial`). Calendar `inspect` lists the original unfolded events and can display a timed event with no end as an instant. Calendar `audit` checks whether the feed imports as a detached snapshot, which requires a positive duration for timed events. `inspect --partial` and `audit --partial` show imported events and structured `losses` for omissions. Neither codec path expands recurrences or writes to live history.
 
 Inventory accepts both journal-only snapshots and a checkpoint `opening` plus an active journal. `inspect` shows current `onHand`, `reserved` and `available` for bins referenced by opening lots, holds, policies or active events. Its `events` counts cover only the active journal. `audit` checks opening holds as well as new backorders; `impact` uses opening recipes until replaced. Try `mayotray preview warehouse.json --set '{"action":"checkpoint"}'` without changing the file.
 
@@ -159,7 +174,7 @@ Sheet values come from Wasm. The public SDK has no runtime read log: `trace` and
 | 1 | Usage, I/O, parse or runtime failure. |
 | 2 | Domain refusal, audit finding, failing post-change audit, unsettled Cut or failed verification. |
 
-Limits: 32 MiB per input including stdin, fatal UTF-8 decoding for text, JSON depth 32 and two million tokens, integer numbers only in native JSON (external n8n versions can be fractional), 100,000 reference work units, 256 DST probes, 256 backorder bins, 2 MiB per ICS feed, 16 MiB output, `--skip 0 --limit 50` by default (limit 1–256). The same paging applies separately to preview and audit items. Native diffs aren't truncated; oversized output refuses. SDK frame, archive and domain budgets also apply.
+Limits: 32 MiB per input including stdin, fatal UTF-8 decoding for text, JSON depth 32 and two million tokens, integer numbers only in native JSON (external n8n versions can be fractional), 100,000 reference work units, 256 DST probes, 256 backorder bins, 2 MiB per Calendar ICS feed and 8 MiB per VTODO ICS feed, 16 MiB output, `--skip 0 --limit 50` by default (limit 1–256). The same paging applies separately to preview and audit items. Native diffs aren't truncated; oversized output refuses. SDK frame, archive and domain budgets also apply.
 
 ## Trust Boundary
 
@@ -197,4 +212,4 @@ Bounds: 32 chains, 1,000 tail entries per slice, 1,024 commits overall, 64 entri
 
 ## Development
 
-From the workspace root, `pnpm --filter @mayotray/cli... build` builds all dependencies. Run `node packages/cli/dist/main.js --help`, `pnpm exec vitest run packages/cli/test`, and `pnpm -C packages/cli test:packed` (set `MAYOTRAY_BUN` to override `bun`). The packed test installs the CLI and public SDK tarballs in a temporary directory using an empty npm cache and offline mode, then checks exact streams and exit codes on both runtimes.
+From the workspace root, `pnpm --filter @mayotray/cli... build` builds all dependencies. Run `node packages/cli/dist/main.js --help`, `pnpm --filter @mayotray/cli test`, and `pnpm --filter @mayotray/cli test:packed` (set `MAYOTRAY_BUN` to override `bun`). The packed test installs the CLI and public SDK tarballs in a temporary directory using an empty npm cache and offline mode, then checks exact streams and exit codes on both runtimes.

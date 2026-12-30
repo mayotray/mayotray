@@ -1,5 +1,5 @@
 import { createMarkdown, markdownWasmUrl, type Edit, type Section, type Snapshot } from "@mayotray/markdown";
-import { context, digest, json, preview, requireDomain, wasm, type Options, type Report } from "./contract.js";
+import { contextAt, digest, json, preview, requireDomain, wasm, type Options, type Report } from "./contract.js";
 
 export function markdown(state: Snapshot, args: Options): Report {
   const kit = createMarkdown({ wasm: wasm(markdownWasmUrl) });
@@ -10,7 +10,7 @@ export function markdown(state: Snapshot, args: Options): Report {
     return { summary: `markdown · tx ${current.tx}`, digest: digest(current), counts };
   }
   if (args.verb === "preview") {
-    const { state: next, diff } = kit.apply({ state, baseTx: state.tx, ctx: context, edits: [json(args.set!) as Edit] });
+    const { state: next, diff } = kit.apply({ state, baseTx: state.tx, ctx: contextAt(args.time), edits: [json(args.set!) as Edit] });
     return preview(state, diff, () => audit(next));
   }
   const base = audit(state);
