@@ -72,9 +72,97 @@ it("reserves every pin including setup before dispatch; rejects overlapping pins
     expect(refused(() => init(jobs), "InfeasiblePin").jobId).toBe("b");
   }
   const input = init([a, b]);
-  refused(() => kit.whatIfDelay({ ...input, jobId: "a", deltaMs: 1 }), "InfeasiblePin");
-  refused(() => kit.whatIfOutage({ ...input, resourceId: "a", startMs: 10, endMs: 11 }), "InfeasiblePin");
+  expect(kit.whatIfDelay({ ...input, jobId: "a", deltaMs: 1 })).toMatchObject({
+    blockedPins: [{ jobId: "a", pin: a.pinned, reason: "releaseOrPredecessor" }],
+    newlyUnscheduled: [{ jobId: "a", reason: "PinnedConflict" }], movedJobs: [], unaffectedCount: 1,
+  });
+  expect(kit.whatIfOutage({ ...input, resourceId: "a", startMs: 10, endMs: 11 })).toMatchObject({
+    blockedPins: [{ jobId: "a", pin: a.pinned, reason: "outage" }],
+    newlyUnscheduled: [{ jobId: "a", reason: "PinnedConflict" }], movedJobs: [], unaffectedCount: 1,
+  });
   expect(kit.whatIfOutage({ ...input, resourceId: "a", startMs: 21, endMs: 22 }).unaffectedCount).toBe(2);
+});
+
+it("keeps evaluating a disrupted pin, its successors and the flexible dispatch without committing", () => {
+  const jobs = [job("a", { priority: 2 }), job("b", {
+    setupMs: 2, pinned: { resourceId: "a", startMs: 12, endMs: 22 }, predecessors: after("a"),
+  }), job("c", { predecessors: after("b"), pinned: { resourceId: "a", startMs: 40, endMs: 50 } }),
+  job("d", { predecessors: after("b") }), job("flex", { earliestStartMs: 15 })];
+  const input = init(jobs);
+  const before = kit.solve(input);
+  const delay = kit.whatIfDelay({ ...input, jobId: "a", deltaMs: 1 });
+  expect(delay.blockedPins).toEqual([
+    { jobId: "b", pin: jobs[1]!.pinned, reason: "releaseOrPredecessor" },
+    { jobId: "c", pin: jobs[2]!.pinned, reason: "predecessor" },
+  ]);
+  expect(delay.movedJobs).toMatchObject([{ jobId: "a", beforeStartMs: 0, afterStartMs: 22 }]);
+  expect(delay.newlyUnscheduled).toEqual([
+    { jobId: "b", reason: "PinnedConflict", detail: "releaseOrPredecessor" },
+    { jobId: "c", reason: "PinnedConflict", detail: "predecessor" },
+    { jobId: "d", reason: "BlockedByPredecessor", detail: "b" },
+  ]);
+  expect(delay.unaffectedCount).toBe(1);
+  const outage = kit.whatIfOutage({ ...input, resourceId: "a", startMs: 10, endMs: 11 });
+  expect(outage.blockedPins).toMatchObject([{ jobId: "b", reason: "outage" }, { jobId: "c", reason: "predecessor" }]);
+  expect(outage.movedJobs).toMatchObject([{ jobId: "flex", beforeStartMs: 50, afterStartMs: 15 }]);
+  expect(outage.newlyUnscheduled.map(u => u.jobId)).toEqual(["b", "c", "d"]);
+  expect(kit.solve(input)).toEqual(before);
+  expect(refused(() => kit.solve({ state: { ...input.state, jobs: [
+    { ...input.state.jobs[0]!, earliestStartMs: 1 }, ...input.state.jobs.slice(1),
+  ] } }), "InfeasiblePin")).toEqual({ jobId: "b", reason: "releaseOrPredecessor" });
+});
+
+it("skips small split windows and avoids manufacturing a short last visit when there is room", () => {
+  const split = job("x", { durationMs: 50, splitAllowed: true, minSegmentMs: 10, setupMs: 2 });
+  const availability = [{ startMs: 0, endMs: 3 }, { startMs: 10, endMs: 61 }, { startMs: 70, endMs: 71 }, { startMs: 90, endMs: 120 }];
+  const solve = (j: Job, windows = availability) => kit.solve(init([j], [resource("a", { availability: windows })])).assignments[0];
+  expect(solve(split)).toMatchObject({
+    setupStartMs: 10, segments: [{ startMs: 12, endMs: 52 }, { startMs: 90, endMs: 100 }],
+  });
+  expect(solve(split, availability.slice(0, 3))?.segments).toEqual([{ startMs: 12, endMs: 61 }, { startMs: 70, endMs: 71 }]);
+  expect(solve({ ...split, durationMs: 3 })?.segments).toEqual([{ startMs: 12, endMs: 15 }]);
+  for (const extra of [{ minSegmentMs: -1 }, { minSegmentMs: 0 }, { splitAllowed: false }]) {
+    refused(() => init([{ ...split, ...extra }]), "InvalidJob");
+  }
+});
+
+it("reports skipped setup windows, workloads that need splitting, and pins across a calendar gap", () => {
+  const resources = [resource("a", { setupBufferMs: 2, availability: [
+    { startMs: 0, endMs: 3 }, { startMs: 10, endMs: 19 }, { startMs: 21, endMs: 30 },
+  ] })];
+  const setup = job("x", { durationMs: 4, setupMs: 1, splitAllowed: true });
+  expect(kit.solve(init([setup], resources)).assignments[0]).toMatchObject({
+    setupStartMs: 10, setupSkippedWindow: { startMs: 0, endMs: 3 }, segments: [{ startMs: 13, endMs: 17 }],
+  });
+  expect(kit.solve(init([{ ...setup, splitAllowed: false, durationMs: 15 }], resources)).unscheduled).toMatchObject([
+    { jobId: "x", reason: "RequiresSplit", detail: expect.stringContaining("splitAllowed") },
+  ]);
+  expect(refused(() => init([{ ...setup, pinned: { resourceId: "a", startMs: 18, endMs: 22 } }], resources),
+    "InfeasiblePin")).toEqual({ jobId: "x", reason: "availabilityGap" });
+});
+
+it("places milestones in half-open windows even when capacity is fully booked and gates successors", () => {
+  const milestones = [
+    job("gate", { durationMs: 0, requiredCapacity: 0, predecessors: after("work", 6), dueMs: 18 }),
+    job("fixed", { durationMs: 0, requiredCapacity: 1000, pinned: { resourceId: "a", startMs: 4, endMs: 4 } }),
+  ];
+  const resources = [resource("a", { setupBufferMs: 1, availability: [
+    { startMs: 0, endMs: 15 }, { startMs: 20, endMs: 40 },
+  ] })];
+  const jobs = [job("work", { durationMs: 8 }), ...milestones, job("next", { durationMs: 5, predecessors: after("gate", 2) })];
+  const input = init(jobs, resources);
+  const plan = kit.solve(input);
+  expect(plan.assignments.map(a => [a.jobId, a.setupStartMs, a.segments, a.latenessMs])).toEqual([
+    ["fixed", 4, [{ startMs: 4, endMs: 4 }], 0],
+    ["gate", 20, [{ startMs: 20, endMs: 20 }], 2],
+    ["next", 22, [{ startMs: 23, endMs: 28 }], 0],
+    ["work", 0, [{ startMs: 1, endMs: 9 }], 0],
+  ]);
+  expect(plan.resourceUtilizationBps).toEqual([{ resourceId: "a", bps: 4285 }]);
+  expect(kit.whatIfOutage({ ...input, resourceId: "a", startMs: 4, endMs: 5 }).blockedPins)
+    .toEqual([{ jobId: "fixed", pin: milestones[1]!.pinned, reason: "outage" }]);
+  expect(kit.whatIfOutage({ ...input, resourceId: "a", startMs: 3, endMs: 4 }).blockedPins).toEqual([]);
+  expect(fromRows(toRows(input.state))).toEqual(input.state);
 });
 
 it("reports every unscheduled class and accounts for newly eligible jobs when a delay frees an early slot", () => {
@@ -124,14 +212,18 @@ it("commits canonical rows and sparse changes, protects stale state, and reverts
 
 it("fails closed at structural and arithmetic limits without trapping or mutating the engine", () => {
   const raw = loadEngine(wasm);
-  expect(raw.run({ op: "init", v: 1, ctx, jobs: Array(513).fill(job("x")) })).toMatchObject({
-    code: "LimitExceeded", details: { reason: "jobs", observed: 513, limit: 512 },
+  expect(raw.run({ op: "init", v: 1, ctx, jobs: Array(2049).fill(job("x")) })).toMatchObject({
+    code: "LimitExceeded", details: { reason: "jobs", observed: 2049, limit: 2048 },
+  });
+  expect(refused(() => init([], Array(257).fill(resource("a"))), "LimitExceeded")).toEqual({
+    reason: "resources", observed: 257, limit: 256,
   });
   expect(refused(() => init([], [resource("a", { capacity: 1001 })]), "LimitExceeded")).toEqual({
     reason: "capacity", observed: 1001, limit: 1000,
   });
   refused(() => init([], [resource("a", { availability: [{ startMs: 1, endMs: 10 }, { startMs: 9, endMs: 15 }] })]), "InvalidResource");
-  refused(() => init([job("a", { durationMs: 0 })]), "InvalidJob");
+  refused(() => init([job("a", { durationMs: -1 })]), "InvalidJob");
+  refused(() => init([job("a", { durationMs: 0, setupMs: 1 })]), "InvalidJob");
   refused(() => init([job("a", { durationMs: 1.5 })]), "InvalidRequest");
   refused(() => init([job("a", { dueMs: -4_000_000_000_000_001 })]), "LimitExceeded");
   const { state } = init([job("a")]);
@@ -142,3 +234,17 @@ it("fails closed at structural and arithmetic limits without trapping or mutatin
   refused(() => kit.apply({ state: { ...state, tx }, baseTx: tx, ctx, edits: [] }), "Overflow");
   expect(kit.validate({ state })).toEqual({ tx: "0" });
 });
+
+it("accepts the expanded job, edge and resource ceilings and diagnoses the first excess edge", () => {
+  const id = (i: number) => `j${String(i).padStart(4, "0")}`;
+  const jobs = Array.from({ length: 2048 }, (_, i) => job(id(i), {
+    durationMs: 0, requiredCapacity: 0,
+    predecessors: i < 16 ? [] : Array.from({ length: i < 32 ? 16 : 8 }, (_, k) => ({ jobId: id(i - 1 - k), lagMs: 0 })),
+  }));
+  const input = init(jobs);
+  expect(kit.solve(input).assignments).toHaveLength(2048);
+  expect(kit.whatIfDelay({ ...input, jobId: id(0), deltaMs: 0 }).unaffectedCount).toBe(2048);
+  jobs[2047]!.predecessors = [...jobs[2047]!.predecessors, { jobId: id(0), lagMs: 0 }];
+  expect(refused(() => init(jobs), "LimitExceeded")).toEqual({ reason: "predecessors", observed: 16385, limit: 16384 });
+  expect(init([], Array.from({ length: 256 }, (_, i) => resource(`r${i}`))).state.resources).toHaveLength(256);
+}, 20_000);

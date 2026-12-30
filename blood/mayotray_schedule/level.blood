@@ -19,6 +19,7 @@ priv fn capacity(resource: Resource, outage: Option<Interval>) -> Vec<Band> {
 }
 
 priv fn setup(job: Job, resource: Resource) -> i64 {
+    if job.duration_ms == 0 { return 0 }
     (job.setup_ms ?? 0) + (resource.setup_buffer_ms ?? 0)
 }
 
@@ -29,40 +30,68 @@ priv fn eligible(job: Job, resource: Resource) -> bool {
     true
 }
 
-priv fn placement(bands: Vec<Band>, job: Job, resource: Resource, release: i64, split: bool)
-    -> Option<Assignment> {
+priv struct Placement {
+    value: Option<Assignment> = .None
+    would_split: bool = false
+    skipped_setup: bool = false
+}
+
+priv fn placement(bands: Vec<Band>, job: Job, resource: Resource, release: i64, allow_short_tail: bool = false)
+    -> Placement {
+    let split = job.split_allowed ?? false
+    let minimum = job.min_segment_ms ?? 0
+    let units = if job.duration_ms == 0 { 0 } else { job.required_capacity }
     let remaining = job.duration_ms
+    let split_remaining = job.duration_ms
     let segments: Vec<Interval> = []
+    let skipped: Option<Interval> = .None
     let buffer = setup(job, resource)
-    let i: u64 = 0
+    let i = std.slice.partition_point<Band>(bands) { b => b.end <= release }
     while i < bands.len() {
         let first = bands[i]
         i += 1
-        if first.free < job.required_capacity || first.end <= release { continue }
+        if first.free < units { continue }
         let end = first.end
-        while i < bands.len() && bands[i].start == end && bands[i].free >= job.required_capacity {
+        while i < bands.len() && bands[i].start == end && bands[i].free >= units {
             end = bands[i].end
             i += 1
         }
-        let start = std.num.max(first.start, release) + (if segments.is_empty() { buffer } else { 0 })
-        if start >= end || !split && end - start < remaining { continue }
+        let left = std.num.max(first.start, release)
+        let start = left + (if segments.is_empty() { buffer } else { 0 })
+        if !split && split_remaining > 0 {
+            let split_start = if split_remaining == remaining { start } else { left }
+            split_remaining -= std.num.min(split_remaining, std.num.max(0, end - split_start))
+        }
+        if start >= end {
+            if skipped.is_none() { skipped = .Some(Interval { start_ms: left, end_ms: end }) }
+            continue
+        }
+        let available = end - start
+        if !split && available < remaining { continue }
+        if split && available < std.num.min(minimum, remaining) { continue }
         let duration = std.num.min(remaining, end - start)
+        if !allow_short_tail && remaining >= minimum && duration < remaining && remaining - duration < minimum {
+            duration = remaining - minimum
+            if duration < minimum { continue }
+        }
         let finish = start + duration
         segments.push(Interval { start_ms: start, end_ms: finish })
         remaining -= duration
         if remaining == 0 {
             let setup_start_ms = segments[0].start_ms - buffer
             let lateness_ms = std.num.max(0, finish - (job.due_ms ?? finish))
-            return .Some(Assignment {
-                job_id: job.id.clone(), resource_id: resource.id.clone(), segments, setup_start_ms, lateness_ms
-            })
+            return Placement { value: .Some(Assignment {
+                job_id: job.id.clone(), resource_id: resource.id.clone(), segments, setup_start_ms, lateness_ms,
+                setup_skipped_window: skipped
+            }) }
         }
     }
-    .None
+    Placement { would_split: !split && split_remaining == 0 && job.duration_ms > 0, skipped_setup: skipped.is_some() }
 }
 
 priv fn reserve(mut bands: Vec<Band>, assignment: Assignment, units: u64) {
-    let next: Vec<Band> = []
+    if assignment.segments[0].start_ms == assignment.segments[0].end_ms { return }
+    let next = Vec.with_capacity<Band>(bands.len() + 2 * assignment.segments.len())
     let k: u64 = 0
     for band in bands {
         while k < assignment.segments.len() && assignment.segments[k].end_ms <= band.start { k += 1 }
@@ -106,10 +135,32 @@ priv fn lock_pin(job: Job, pin: Pin, resources: Vec<Resource>, mut bands: Vec<Ve
     if r == resources.len() || resources[r].id != pin.resource_id { fail pin_error(job, "resource") }
     if !eligible(job, resources[r]) { fail pin_error(job, "skills") }
     let start = pin.start_ms - setup(job, resources[r])
-    let .Some(value) = placement(bands[r], job, resources[r], start, false) else {
-        fail pin_error(job, "capacityOrWindow")
+    let windows = resources[r].availability
+    let i = std.slice.partition_point<Interval>(windows) { w => w.end_ms <= start }
+    if i == windows.len() || windows[i].start_ms > start { fail pin_error(job, "availabilityWindow") }
+    let end = windows[i].end_ms
+    while end < pin.end_ms {
+        i += 1
+        if i == windows.len() { fail pin_error(job, "availabilityWindow") }
+        if windows[i].start_ms != end { fail pin_error(job, "availabilityGap") }
+        end = windows[i].end_ms
     }
-    if value.setup_start_ms != start { fail pin_error(job, "capacityOrWindow") }
+    if job.duration_ms > 0 {
+        let cursor = start
+        let j = std.slice.partition_point<Band>(bands[r]) { b => b.end <= start }
+        while cursor < pin.end_ms {
+            if j == bands[r].len() || bands[r][j].start > cursor || bands[r][j].free < job.required_capacity {
+                fail pin_error(job, "capacity")
+            }
+            cursor = bands[r][j].end
+            j += 1
+        }
+    }
+    let value = Assignment {
+        job_id: job.id.clone(), resource_id: pin.resource_id.clone(), setup_start_ms: start,
+        segments: [Interval { start_ms: pin.start_ms, end_ms: pin.end_ms }],
+        lateness_ms: std.num.max(0, pin.end_ms - (job.due_ms ?? pin.end_ms))
+    }
     reserve(mut bands[r], value, job.required_capacity)
     value
 }
@@ -132,16 +183,22 @@ priv fn choose(resources: Vec<Resource>, mut bands: Vec<Vec<Band>>, job: Job, re
     let skilled = false
     let sufficient = false
     let missed = job.due_ms.is_some()
+    let requires_split = false
+    let skipped_setup = false
     for i in 0..resources.len() {
         let r = resources[i]
         if !eligible(job, r) { continue }
         skilled = true
-        if r.capacity < job.required_capacity { continue }
+        if job.duration_ms > 0 && r.capacity < job.required_capacity { continue }
         sufficient = true
         let buffer = setup(job, r)
         let earliest = std.num.max(release, (delayed_start ?? -TIME_LIMIT) - buffer)
         if earliest + buffer + job.duration_ms <= (job.due_ms ?? std.i64.MAX) { missed = false }
-        if placement(bands[i], job, r, earliest, job.split_allowed ?? false) is .Some(candidate) {
+        let p = placement(bands[i], job, r, earliest)
+        if p.value.is_none() && job.min_segment_ms.is_some() {
+            p = placement(bands[i], job, r, earliest, true)
+        }
+        if p.value is .Some(candidate) {
             let end = finish(candidate)
             if end < earliest_finish {
                 earliest_finish = end
@@ -149,6 +206,8 @@ priv fn choose(resources: Vec<Resource>, mut bands: Vec<Vec<Band>>, job: Job, re
                 best = .Some(move candidate)
             }
         }
+        requires_split = requires_split || p.would_split
+        skipped_setup = skipped_setup || p.skipped_setup
     }
     if best is .Some(value) {
         reserve(mut bands[chosen], value, job.required_capacity)
@@ -156,7 +215,9 @@ priv fn choose(resources: Vec<Resource>, mut bands: Vec<Vec<Band>>, job: Job, re
     }
     let issue = if !skilled { unscheduled(job, .MissingSkill, "No resource has every required skill") }
         else if !sufficient { unscheduled(job, .InsufficientCapacity, "No skilled resource has enough units") }
+        else if requires_split { unscheduled(job, .RequiresSplit, "Work fits across windows on one resource only if splitAllowed is true") }
         else if missed { unscheduled(job, .MissedDeadline, "Release and duration exceed due time and no later slot fits") }
+        else if skipped_setup { unscheduled(job, .NoAvailabilityWindow, "A window was skipped because it could not fit setup and any work") }
         else { unscheduled(job, .NoAvailabilityWindow, "No remaining window fits setup and work") }
     .Unassigned { issue }
 }
@@ -169,17 +230,36 @@ priv struct Disruption {
     delayed_start: Option<i64> = .None
 }
 
-priv fn level(state: Snapshot, order: Vec<u64>, event: Disruption) -> SchedulePlan fails { ScheduleError } {
+priv struct Leveled { plan: SchedulePlan, blocked_pins: Vec<BlockedPin> }
+
+priv fn block_pin(job: Job, pin: Pin, reason: str, mut pins: Vec<BlockedPin>, mut issues: Vec<Unscheduled>) {
+    pins.push(BlockedPin { job_id: job.id.clone(), pin: pin.clone(), reason: reason.clone() })
+    issues.push(unscheduled(job, .PinnedConflict, reason))
+}
+
+priv fn level(state: Snapshot, order: Vec<u64>, event: Disruption) -> Leveled fails { ScheduleError } {
     let bands: Vec<Vec<Band>> = []
     for i in 0..state.resources.len() {
         bands.push(capacity(state.resources[i], if i == event.resource { event.gap } else { .None }))
     }
     let assigned = Vec.filled<Option<Assignment>>(state.jobs.len(), .None)
     let issues: Vec<Unscheduled> = []
+    let blocked_pins: Vec<BlockedPin> = []
     let ends = Vec.filled<Option<i64>>(state.jobs.len(), .None)
+    let speculative = event.gap.is_some() || event.delayed_start.is_some()
     for i in 0..state.jobs.len() {
-        if state.jobs[i].pinned is .Some(pin) {
-            assigned[i] = .Some(lock_pin(state.jobs[i], pin, state.resources, mut bands)?)
+        let job = state.jobs[i]
+        if job.pinned is .Some(pin) {
+            if event.gap is .Some(gap) {
+                let r = state.resources[event.resource]
+                let start = pin.start_ms - setup(job, r)
+                if pin.resource_id == r.id && start < gap.end_ms &&
+                    (gap.start_ms < pin.end_ms || job.duration_ms == 0 && gap.start_ms == pin.end_ms) {
+                    block_pin(job, pin, "outage", mut blocked_pins, mut issues)
+                    continue
+                }
+            }
+            assigned[i] = .Some(lock_pin(job, pin, state.resources, mut bands)?)
         }
     }
     let first = TIME_LIMIT
@@ -189,22 +269,30 @@ priv fn level(state: Snapshot, order: Vec<u64>, event: Disruption) -> SchedulePl
     for i in order {
         let job = state.jobs[i]
         let release = job.earliest_start_ms ?? -TIME_LIMIT
+        let predecessor: Option<str> = .None
         let blocked = for edge in job.predecessors {
             let j = job_index(state.jobs, edge.job_id)
             let .Some(end) = ends[j] else {
-                if job.pinned.is_some() { fail pin_error(job, "predecessor") }
-                issues.push(unscheduled(job, .BlockedByPredecessor, edge.job_id))
+                predecessor = .Some(edge.job_id.clone())
                 break true
             }
             release = std.num.max(release, end + edge.lag_ms)
         } else { false }
-        if blocked { continue }
         let delayed: Option<i64> = if event.job == i { event.delayed_start } else { .None }
-        if assigned[i] is .Some(pin) {
-            if pin.setup_start_ms < release || pin.segments[0].start_ms < (delayed ?? -TIME_LIMIT) {
-                fail pin_error(job, "releaseOrPredecessor")
+        if job.pinned is .Some(pin) {
+            let .Some(slot) = assigned[i] else { continue }
+            if blocked || slot.setup_start_ms < release || pin.start_ms < (delayed ?? -TIME_LIMIT) {
+                let reason = if blocked { "predecessor" } else { "releaseOrPredecessor" }
+                if !speculative { fail pin_error(job, reason) }
+                block_pin(job, pin, reason, mut blocked_pins, mut issues)
+                assigned[i] = .None
+                continue
             }
         } else {
+            if blocked {
+                issues.push(unscheduled(job, .BlockedByPredecessor, predecessor ?? ""))
+                continue
+            }
             match choose(state.resources, mut bands, job, release, delayed) {
                 .Assigned { value } => assigned[i] = .Some(move value)
                 .Unassigned { issue } => { issues.push(move issue); continue }
@@ -225,8 +313,10 @@ priv fn level(state: Snapshot, order: Vec<u64>, event: Disruption) -> SchedulePl
     let assignments: Vec<Assignment> = []
     for slot in assigned { if slot is .Some(value) { assignments.push(value.clone()) } }
     issues.sort_by { a, b => Ord.cmp(a.job_id, b.job_id) }
-    SchedulePlan {
+    blocked_pins.sort_by { a, b => Ord.cmp(a.job_id, b.job_id) }
+    let plan = SchedulePlan {
         assignments, unscheduled: issues, makespan_ms: std.num.max(0, last - first),
         total_lateness_ms: late, resource_utilization_bps: utilization_rows
     }
+    Leveled { plan, blocked_pins }
 }

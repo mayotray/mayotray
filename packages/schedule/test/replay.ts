@@ -1,5 +1,5 @@
 import { canonical, compileBuild, createWasmBrainPort, MemoryStorage } from "@mayotray/host";
-import { createDurableSchedule } from "@mayotray/schedule";
+import { createDurableSchedule, createSchedule } from "@mayotray/schedule";
 
 export async function replay(bytes: Uint8Array<ArrayBuffer>, brainWasm: WebAssembly.Module) {
   const wasm = compileBuild(bytes);
@@ -33,5 +33,22 @@ export async function replay(bytes: Uint8Array<ArrayBuffer>, brainWasm: WebAssem
       (await cold.solve({ at: "0" })).assignments.length || canonical(await cold.pin()) !== canonical(end)) {
     throw new Error("Schedule replay diverged");
   }
-  return canonical({ plan, delay, outage, restored, start, end, stored: new TextDecoder().decode(stored) });
+  const kit = createSchedule({ wasm: bytes });
+  const scenario = kit.init({ ctx, resources: [
+    { id: "bay", label: "Bay", skills: ["mill"], capacity: 2, availability: [
+      { startMs: 0, endMs: 3 }, { startMs: 5, endMs: 17 }, { startMs: 20, endMs: 50 },
+    ] },
+  ], jobs: [
+    { ...job, id: "pin", durationMs: 5, pinned: { resourceId: "bay", startMs: 30, endMs: 35 } },
+    { ...job, id: "visit", durationMs: 12, setupMs: 3, splitAllowed: true, minSegmentMs: 5 },
+    { ...job, id: "gate", durationMs: 0, requiredCapacity: 0, predecessors: [{ jobId: "visit", lagMs: 1 }] },
+  ] });
+  const scenarioPlan = kit.solve(scenario);
+  const conflict = kit.whatIfOutage({ ...scenario, resourceId: "bay", startMs: 33, endMs: 34 });
+  if (scenarioPlan.assignments[0]?.segments[0]?.startMs !== 26 ||
+      scenarioPlan.assignments[2]?.setupSkippedWindow?.endMs !== 3 ||
+      conflict.blockedPins[0]?.jobId !== "pin" || conflict.newlyUnscheduled[0]?.reason !== "PinnedConflict") {
+    throw new Error("Schedule scenario diverged");
+  }
+  return canonical({ plan, delay, outage, restored, start, end, stored: new TextDecoder().decode(stored), scenarioPlan, conflict });
 }

@@ -54,8 +54,14 @@ priv fn check_resources(resources: Vec<Resource>) fails { ScheduleError } {
 }
 
 priv fn check_job(job: Job) fails { ScheduleError } {
-    if !key(job.id) || job.required_capacity == 0 || job.duration_ms <= 0 || (job.setup_ms ?? 0) < 0 ||
+    if !key(job.id) || job.duration_ms < 0 || (job.setup_ms ?? 0) < 0 ||
+        (job.duration_ms > 0 && job.required_capacity == 0) ||
+        (job.duration_ms == 0 && (job.setup_ms ?? 0) > 0) ||
         job.priority < -SAFE || job.priority > SAFE { fail .InvalidJob }
+    if job.min_segment_ms is .Some(minimum) {
+        if minimum <= 0 || !(job.split_allowed ?? false) { fail .InvalidJob }
+        check_time(minimum)?
+    }
     bound("requiredCapacity", job.required_capacity, CAPACITY_LIMIT)?
     bound("labelBytes", job.label.len(), 512)?
     check_skills(job.required_skills)?
@@ -131,16 +137,25 @@ priv fn dispatch_order(jobs: Vec<Job>) -> Vec<u64> fails { ScheduleError } {
         _ => fail .InvalidDependency
     }
     let order: Vec<u64> = []
-    while order.len() < jobs.len() {
-        let next = jobs.len()
-        for i in 0..jobs.len() {
-            if degree[i] == 0 && (next == jobs.len() || precedes(jobs[i], jobs[next])) { next = i }
-        }
-        if next == jobs.len() { fail .InvalidDependency }
-        degree[next] = std.u64.MAX
+    let ranked: Vec<u64> = []
+    for i in 0..jobs.len() { ranked.push(i) }
+    ranked.sort_by { a, b => if a == b { .Equal } else if precedes(jobs[a], jobs[b]) { .Greater } else { .Less } }
+    let ranks = Vec.filled<u64>(jobs.len(), 0)
+    let ready = std.BinaryHeap.with_capacity<u64>(jobs.len())
+    for i in 0..ranked.len() {
+        let j = ranked[i]
+        ranks[j] = i
+        if degree[j] == 0 { ready.push(i) }
+    }
+    while ready.pop() is .Some(rank) {
+        let next = ranked[rank]
         order.push(next)
         let dependents = g.neighbors(nodes[next]) catch { _ => fail .InvalidDependency }
-        for child in dependents { degree[child.index()] -= 1 }
+        for child in dependents {
+            let j = child.index()
+            degree[j] -= 1
+            if degree[j] == 0 { ready.push(ranks[j]) }
+        }
     }
     order
 }

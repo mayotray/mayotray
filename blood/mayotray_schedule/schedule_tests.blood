@@ -46,8 +46,10 @@ test "a pinned work interval reserves setup and units before free dispatch" {
     z.setup_ms = .Some(1)
     let state = init(context(), [crew()], [a, z])?
     assert solve(state)?.assignments[0].setup_start_ms == 25
-    assert (try what_if_outage(state, "crew", 9, 10)).is_err()
-    assert (try what_if_delay(state, "z", 1)).is_err()
+    let outage = what_if_outage(state, "crew", 9, 10)?
+    assert outage.blocked_pins[0].reason == "outage"
+    assert outage.newly_unscheduled[0].reason == .PinnedConflict
+    assert what_if_delay(state, "z", 1)?.blocked_pins[0].reason == "releaseOrPredecessor"
     state.jobs[1].predecessors = [depends("a")]
     assert (try solve(state)).is_err()
 }

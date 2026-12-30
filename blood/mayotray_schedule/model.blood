@@ -2,12 +2,12 @@ namespace mayotray.schedule
 
 pub const ENGINE: str = "mayotray.schedule/1"
 pub const SCHEMA: u32 = 1
-pub const JOB_LIMIT: u64 = 512
-pub const RESOURCE_LIMIT: u64 = 64
-pub const EDGE_LIMIT: u64 = 4096
-pub const WINDOW_LIMIT: u64 = 4096
-pub const SEGMENT_LIMIT: u64 = 8192
-pub const EDIT_LIMIT: u64 = 1024
+pub const JOB_LIMIT: u64 = 2048
+pub const RESOURCE_LIMIT: u64 = 256
+pub const EDGE_LIMIT: u64 = 16384
+pub const WINDOW_LIMIT: u64 = 16384
+pub const SEGMENT_LIMIT: u64 = 32768
+pub const EDIT_LIMIT: u64 = 4096
 pub const TIME_LIMIT: i64 = 4000000000000000
 pub const CAPACITY_LIMIT: u64 = 1000
 pub const SAFE: i64 = 9007199254740991
@@ -65,6 +65,7 @@ pub struct Job {
     @std.Json(omit_empty) pub earliest_start_ms: Option<i64> = .None
     pub id: str
     pub label: str
+    @std.Json(omit_empty) pub min_segment_ms: Option<i64> = .None
     @std.Json(omit_empty) pub pinned: Option<Pin> = .None
     pub predecessors: Vec<Predecessor>
     pub priority: i64
@@ -101,11 +102,20 @@ pub struct Assignment {
     pub lateness_ms: i64
     pub resource_id: str
     pub segments: Vec<Interval>
+    @std.Json(omit_empty) pub setup_skipped_window: Option<Interval> = .None
     pub setup_start_ms: i64
 }
 
 @derive(Copy, Eq, std.Json)
-pub enum Reason { MissingSkill, InsufficientCapacity, MissedDeadline, BlockedByPredecessor, NoAvailabilityWindow }
+pub enum Reason {
+    MissingSkill
+    InsufficientCapacity
+    MissedDeadline
+    BlockedByPredecessor
+    NoAvailabilityWindow
+    RequiresSplit
+    PinnedConflict
+}
 
 @derive(Eq, std.Json)
 @std.Json(rename_all: "camelCase")
@@ -141,7 +151,12 @@ pub struct Move {
 
 @derive(Eq, std.Json)
 @std.Json(rename_all: "camelCase")
+pub struct BlockedPin { pub job_id: str, pub pin: Pin, pub reason: str }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
 pub struct Cascade {
+    @std.Json(omit_empty) pub blocked_pins: Vec<BlockedPin> = []
     pub moved_jobs: Vec<Move>
     pub newly_scheduled: Vec<Assignment>
     pub newly_unscheduled: Vec<Unscheduled>
