@@ -81,6 +81,54 @@ For downstream reports, record the chosen source revision and build with the out
 
 For strict history, set `store.requireBuild: true` and pass `wasm: compileBuild(bytes)` from `@mayotray/host` to `createDurableLedger`. The wrapper forwards `store.archive` and `store.resolveKit`. Use `ledger.reexecute(slice, { start, end })` with trusted commit pins for replay without live writes.
 
+## Exchange a chart and journal
+
+`@mayotray/ledger/beancount` and `@mayotray/ledger/iif` are opt-in, synchronous text adapters. Both work in browsers and Workers without Node, Wasm or other runtime imports outside the package. Import produces **proposed edits**, not a committed ledger. Inspect the annotations and reconcile the journal before replaying it.
+
+```ts
+import { exportBeancount, importBeancount } from "@mayotray/ledger/beancount";
+import { exportIif, importIif } from "@mayotray/ledger/iif";
+
+const bean = exportBeancount(issued, {
+  transactions: { invoice: { narration: "January sale", tags: ["invoiced"], metadata: { reference: "A1" } } },
+});
+const iif = exportIif(issued, { memos: { invoice: "January sale" } });
+for (const { edits } of [importBeancount(bean), importIif(iif)]) {
+  let { state } = ledger.init({ ctx });
+  for (let i = 0; i < edits.length; i += 256) {
+    state = ledger.apply({ state, baseTx: state.tx, ctx, edits: edits.slice(i, i + 256) }).state;
+  }
+  console.log(ledger.trialBalance({ state }).totals); // USD: debits "11000", credits "11000"
+}
+```
+
+Each `apply` is atomic, not the whole loop. Use a fresh scratch ledger and compare rows and totals, not revision numbers. Both adapters preserve native account and entry IDs, signed postings (debit positive), archive positions, exact FX terms and verified reversal links. They refuse period locks: use native snapshots and Brain for locks, history and evidence.
+
+### Beancount
+
+```beancount
+2026-01-01 open Assets:Cash USD
+2026-01-01 open Income:Sales USD
+2026-01-02 ! "Counter sale" #review
+  receipt: "A;1"
+  Assets:Cash  125.50 USD
+  Income:Sales  ; inferred as -125.50 USD
+```
+
+- `importBeancount(text, options?)` reads `open`, `close`, `*` and `!`, semicolon comments, quoted payee/narration, tags, links and metadata. `directives` keeps these annotations, including posting metadata, outside native edits. **Review pending `!` transactions**: replay posts them like `*`. One elided leg is filled only when exactly one currency has a nonzero residual. Declare accounts under `Assets`, `Liabilities`, `Equity`, `Income` or `Expenses`; each must use one currency. An unrestricted open takes its currency from postings, or `defaultCurrency` for an unused account. Close dates are inclusive; external closes archive after replay.
+- `exportBeancount(state, options?)` maps dotted IDs to paths, normalizes components and disambiguates collisions. Native accounts have no calendar open/close dates: opens use `openDate` or the earliest entry (1970-01-01 for an empty journal), closes the last date. Entry IDs are default narrations. Supply `transactions[id]` with `flag`, `payee`, `narration`, `tags`, `links` (without prefixes) or string `metadata`. The `mayotray-` metadata prefix is reserved. Prices, lots, expressions, directives such as `include`, and multi-commodity accounts are not supported.
+
+### IIF
+
+- `importIif(text, options?)` reads a tab-delimited `!ACCNT` chart (`NAME`, `ACCNTTYPE`) and `!TRNS` / `!SPL` / `!ENDTRNS` blocks. `TRNSTYPE` must be `GENERAL JOURNAL` with `DATE` (`M/D/YYYY` or ISO), `ACCNT` and signed `AMOUNT` on every leg. `accounts` and `journals` retain the source fields, including `DOCNUM`, `NAME`, `CLASS` and `MEMO`. A unique ledger-compatible `DOCNUM` becomes the entry ID. Nonzero opening balances, unknown columns, missing splits and inconsistent dates are refused. External accounts use `CURRENCY` or `defaultCurrency` (USD by default).
+- `exportIif(state, options?)` uses CRLF rows, `MM/DD/YYYY`, colon-separated subaccounts and doubled quotes in quoted fields. Supply free text in `memos[entryId]`. The `mayotray:` prefix in account `DESC` and the first split `MEMO` carries currency, scale, archive and reversal/FX information for reimport. **This is not native multi-currency support in a desktop importer.** Use single-home-currency journals there; confirm field limits, encoding and account mappings in a test company first.
+
+### Precision and refusals
+
+Amounts use decimal strings and `BigInt`, never floating point. Currency codes are three uppercase letters. Defaults are two minor digits with zero-, three- and four-digit exceptions (e.g. JPY, KWD, CLF). Pass the same `scales` on both sides for other conventions, e.g. `{ scales: { BTC: 8 } }` (0–18 digits). Nonzero sub-minor digits, zero postings, i64 overflow, unbalanced entries and ambiguous account IDs are refused. Each currency must balance separately. For two currencies without explicit FX metadata, the exact ratio of debit totals in minor units supplies the ledger rate, not a market quote.
+
+Both paths export `LedgerInterchangeError` with a `code` such as `Syntax`, `Unsupported`, `LimitExceeded`, `InvalidAmount` or `UnbalancedEntry`. Limits include 4 MiB UTF-8, 65,536 rows, 4,096 code units per text value, 16,384 per Beancount line, 64 IIF columns, 1,024 accounts, 4,096 entries, 64 postings per entry and a 2 MiB native snapshot. `pnpm --filter @mayotray/ledger test:packed` compares the same Wasm journal, trial balances and exported text byte-for-byte on Node 24, Bun 1.4 and a browser-targeted bundle.
+
 ## Install the Blood library
 
 From your Blood 0.0.26 project, run:
