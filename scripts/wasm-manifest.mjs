@@ -32,6 +32,7 @@ const catalog = {
   slides: ["mayotray_slides", "mayotray_slides_pptx"],
   sql: ["mayotray_sql"],
   table: ["csv", "table"],
+  timesheets: ["timesheets"],
   video: ["video"],
   workflow: ["workflow"],
 };

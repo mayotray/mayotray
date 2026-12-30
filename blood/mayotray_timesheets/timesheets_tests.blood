@@ -1,0 +1,100 @@
+namespace mayotray.timesheets
+
+priv fn shift(day: i64, minutes: i64, kind: Kind = .Work) -> Entry {
+    let start = day * 86400000
+    Entry { id: "e$day", worker_id: "worker", kind, work_day: day, start_ms: start, end_ms: start + minutes * 60000,
+        cost_code: "job$day", hourly_rate_minor: .Some(2400) }
+}
+
+priv fn work(day: i64, minutes: i64) -> Edit { .RecordEntry { entry: shift(day, minutes) } }
+
+priv fn rules() -> LaborPolicy {
+    LaborPolicy { week_start_day: 4, daily_ot: .Some(Premium { threshold_minutes: 480, multiplier_bps: 15000 }),
+        daily_double_time: .Some(Premium { threshold_minutes: 720, multiplier_bps: 20000 }),
+        weekly_ot: .Some(Premium { threshold_minutes: 2400, multiplier_bps: 15000 }), seventh_day: .Some(true) }
+}
+
+test "daily and seventh-day premiums consume no weekly regular allowance" {
+    let state = apply(init(rules())?, 0, [
+        work(6, 540), work(4, 480), work(5, 500), work(2, 480), work(1, 480), work(3, 480), work(0, 780), work(7, 60)
+    ])?.state
+    let summary = summarize_period(state, all_days())?
+    let w = summary.workers[0]
+    assert w.regular_min == 2460 && w.daily_ot_min == 740 && w.double_time_min == 120 && w.weekly_ot_min == 480
+    assert w.gross_pay_minor == 181200
+    let period = Period { start_day: 5, end_day: 5 }
+    let job = job_cost_summary(state, period)?.jobs[0]
+    assert job.daily_ot_min == 20 && job.weekly_ot_min == 480 && job.regular_min == 0
+}
+
+test "weekly hours exclude leave, reset on the local week boundary and support partial reads" {
+    let policy = LaborPolicy { week_start_day: 4, weekly_ot: .Some(Premium { threshold_minutes: 2400, multiplier_bps: 15000 }) }
+    let state = apply(init(policy)?, 0, [
+        work(-1, 600), work(0, 540), work(1, 540), work(2, 540), work(3, 540),
+        .RecordEntry { entry: shift(4, 480, .Holiday) }, work(5, 300)
+    ])?.state
+    let w = summarize_period(state, Period { start_day: 5, end_day: 5 })?.workers[0]
+    assert w.regular_min == 240 && w.weekly_ot_min == 60 && w.gross_pay_minor == 13200
+}
+
+test "round negative epoch punches toward the selected boundary and split a short meal across jobs" {
+    assert punch(-450000, .Some(Rounding { increment_minutes: 15, mode: .Nearest }))? == 0
+    assert punch(-1, .Some(Rounding { increment_minutes: 15, mode: .Floor }))? == -15
+    assert punch(1, .Some(Rounding { increment_minutes: 15, mode: .Ceil }))? == 15
+    let policy = LaborPolicy { week_start_day: 0,
+        meal_break: .Some(MealBreak { after_minutes: 360, required_minutes: 30, mode: .Deduct }) }
+    let last = shift(0, 360)
+    last.id = "last"
+    last.start_ms = 355 * 60000
+    let state = apply(init(policy)?, 0, [work(0, 345), .RecordEntry { entry: last }])?.state
+    let s = summarize_period(state, all_days())?
+    assert s.workers[0].regular_min == 330 && s.flags[0].minutes == 20
+}
+
+test "fractional accrual, consumption and carryover reconcile exactly" {
+    let policy = LaborPolicy { week_start_day: 0, pto: .Some(PtoPolicy { accrual_minutes_per_worked_hour: .Some(3),
+        max_balance_minutes: 20, carryover_cap_minutes: 5, allow_negative_minutes: 0 }) }
+    let state = apply(init(policy)?, 0, [
+        work(0, 35), work(1, 445), .RecordEntry { entry: shift(2, 10, .Pto) },
+        .Rollover { worker_id: "worker", through_day: 2 }
+    ])?.state
+    let account = summarize_period(state, all_days())?.pto_balances[0]
+    assert account.accrued_min == 24 && account.used_min == 10 && account.forfeited_min == 9 && account.balance_min == 5
+    let rejected = try {
+        let _ = apply(state, 1, [.VoidEntry { actor: "lead", entry_id: "e1", reason: "incorrect day" }])?
+        false
+    } catch {
+        Refusal.InsufficientPto => true
+        _ => ?
+    }
+    assert rejected
+}
+
+test "work conflicts identify both records even when their local day tags differ" {
+    let original = shift(1, 60)
+    original.start_ms = 0
+    original.end_ms = 60 * 60000
+    let rejected = try {
+        let _ = apply(init(rules())?, 0, [work(0, 60), .RecordEntry { entry: original }])?
+        false
+    } catch {
+        Collision { entry_id: "e1", other_id: "e0", worker_id: "worker" } => true
+        _ => ?
+    }
+    assert rejected
+}
+
+test "locks prevent moving a pre-close entry to an open day" {
+    let state = apply(init(rules())?, 0, [work(1, 300), .LockPeriod { actor: "lead", through_day: 1 }])?.state
+    let changed = shift(2, 300)
+    changed.id = "e1"
+    let rejected = try {
+        let _ = apply(state, 1, [.AmendEntry { actor: "lead", entry: changed, reason: "moved" }])?
+        false
+    } catch {
+        Refusal.PeriodLocked => true
+        _ => ?
+    }
+    assert rejected
+    assert fork(state)?.tx == "0"
+}

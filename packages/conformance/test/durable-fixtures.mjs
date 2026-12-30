@@ -135,6 +135,11 @@ export const durableFixtures = {
       { op: "insertRow", table: "accounts", id: "aster", values: { name: ["text", "Aster"] } },
     ],
   },
+  timesheets: {
+    open: options("createDurableTimesheets"),
+    edits: () => [{ op: "recordEntry", entry: { id: "shift", workerId: "alex", costCode: "build",
+      kind: "work", workDay: 1, startMs: 0, endMs: 3600000, hourlyRateMinor: 2400 } }],
+  },
   video: {
     open: options("createDurableVideo"),
     edits: () => {
