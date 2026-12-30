@@ -114,9 +114,23 @@ priv fn route(move request: Request) -> str fails { Refusal, Bound } {
 
 priv fn array_limit(_key: str, _depth: u64) -> u64 { mayotray.abi.MAX_NODES }
 
-priv fn frame_kind(_key: str, _depth: u64, kind: std.json.Kind) -> Option<mayotray.abi.FrameError> {
-    if kind is .Null { return .Some(.InvalidRequest) }
-    .None
+priv fn check_nulls(mut p: std.json.Pull, depth: u64) fails { Refusal, std.json.Bad } {
+    match p.peek_kind()? {
+        .Null => fail .InvalidRequest
+        .Object => {
+            p.enter_object()?
+            while p.next_field_key()? is .Some(raw) {
+                let key = std.json.key_str(raw)?
+                if depth == 1 && key == "frontmatter" { p.skip_value()? }
+                else { check_nulls(mut p, depth + 1)? }
+            }
+        }
+        .Array => {
+            p.enter_array()?
+            while p.next_elem_kind()?.is_some() { check_nulls(mut p, depth + 1)? }
+        }
+        _ => p.skip_value()?
+    }
 }
 
 priv fn diagnose(mut p: std.json.Pull, mut count: u64, depth: u64) fails { Bound, std.json.Bad } {
@@ -139,7 +153,7 @@ priv fn diagnose(mut p: std.json.Pull, mut count: u64, depth: u64) fails { Bound
 priv fn handle(input: [u8]) -> str fails { Refusal, Bound, std.json.Bad } {
     bound("frameBytes", input.len(), mayotray.abi.FRAME_LIMIT)?
     mayotray.abi.preflight(input, mayotray.abi.Limits {
-        max_fields: 128, decoded_keys: true, array_limit, check_kind: .Some(frame_kind),
+        max_fields: 128, decoded_keys: true, array_limit,
         numbers: .Canonical { min: -9007199254740991, max: 9007199254740991 }
     }) catch {
         mayotray.abi.FrameError.LimitExceeded { .. } => {
@@ -149,6 +163,10 @@ priv fn handle(input: [u8]) -> str fails { Refusal, Bound, std.json.Bad } {
             fail .InvalidRequest
         }
         _ => fail .InvalidRequest
+    }
+    if std.bytes.find(input, 0, input.len, "null") < input.len {
+        let p = std.json.Pull.with_surrogates(input, .Reject)
+        check_nulls(mut p, 0)?
     }
     if std.json.Cursor.new(input).field("v")?.as_u64()? != mayotray.abi.VERSION.to_u64() { fail .UnsupportedVersion }
     let frame = route(std.json.decode_bytes<Request>(input)?)?

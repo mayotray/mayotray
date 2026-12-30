@@ -62,6 +62,29 @@ test "unsafe destinations cannot escape into HTML even through entity decoding" 
     assert render_html("[ok](/café \"a &amp; b\")")? == "<p><a href=\"/caf%C3%A9\" title=\"a &amp; b\">ok</a></p>\n"
 }
 
+test "section append closes a real EOF fence or comment without swallowing prose" {
+    for construct in ["```js\nkeep\n# Fake\n", "  ~~~~ text\n~~~\n", "<!--\n# Fake\n"] {
+        let state = apply(init(), 0, [.SetMarkdown { source: "# Log\n\n$construct" }])?.state
+        let next = apply(state, 1, [.AppendToSection { slug: "log", markdown: "Ready." }])?.state
+        assert render_html(next.markdown)?.ends_with("<p>Ready.</p>\n")
+        assert next.sections.len() == 1
+    }
+    let state = apply(init(), 0, [.SetMarkdown { source: "# Log\n\n```text\nkeep\n```` \t\n" }])?.state
+    let next = apply(state, 1, [.AppendToSection { slug: "log", markdown: "Ready." }])?.state
+    assert next.markdown == "# Log\n\n```text\nkeep\n```` \t\n\nReady.\n"
+}
+
+test "only literal markers in prose produce tags and wikilinks" {
+    let source = "**bold**#no `code`#no [rel](./other.md)#no <https://example.org/>#no <b>x</b>#no\n"
+    let text = "&#35;entity &num;named \\#escaped #123 #1a #project/sub #yes\n\n"
+    let references = "[a\\]b] #later &#91;&#91;fake&#93;&#93; [[a*b*c]] [frag](#top)\n\n[a\\]b]: /u\n"
+    let out = extract("$source$text$references")?
+    assert out.tags == ["project/sub", "yes", "later"]
+    assert out.links.len() == 5
+    assert out.links[0].kind == "internal" && out.links[1].kind == "external"
+    assert out.links[2].target == "/u" && out.links[3].target == "a*b*c" && out.links[4].kind == "internal"
+}
+
 test "structured nesting and input refusals precede any partial reply" {
     let long = std.text.join(Vec.filled<str>(10000, ">"), "")
     let response = dispatch("{\"op\":\"parse\",\"source\":\"$long\",\"v\":1}")

@@ -23,6 +23,44 @@ it("indexes source bytes (not UTF-16 offsets) and lines across metadata, CRLF an
   expect(kit.extract(tree).toc).toEqual(tree.blocks.map(({ blockIndex, depth, slug, text }) => ({ blockIndex, depth, slug, text })));
 });
 
+it("round-trips BOM, nulls, exact decimal lexemes and nested metadata through ABI v1", () => {
+  const prefix = "\uFEFF--- \r\ntags:\r\ndraft: null\r\nweight: 1.50000000000000000000001\r\nscientific: 2e500\r\n" +
+    "authors:\r\n  - 名: Ada\r\n    profile: {roles: [writer, null], rank: 9007199254740993}\r\n" +
+    "título: Review\r\n--- \t\r\n";
+  const source = prefix + "# Body\r\n";
+  const expected = {
+    "": [["título", "Review"]],
+    authors: [{ "": [["名", "Ada"]], profile: { roles: ["writer", null], rank: "9007199254740993" } }],
+    draft: null, scientific: "2e500", tags: null, weight: "1.50000000000000000000001",
+  };
+  const tree = kit.parse(source);
+  expect(tree.frontmatter).toEqual(expected);
+  expect(tree.blocks[0].startByte).toBe(Buffer.byteLength(prefix));
+  expect(tree.blocks[0].startLine).toBe(11);
+  expect(kit.renderHtml(source)).toBe('<h1 id="body">Body</h1>\n');
+  expect(kit.renderMarkdown("\uFEFF# Body")).toBe("# Body\n");
+  const state = load(source);
+  expect(state.frontmatter).toEqual(expected);
+  expect(state.markdown).toBe("# Body\n");
+  const formatted = kit.renderMarkdown({ state });
+  expect(formatted).not.toContain("\uFEFF");
+  expect(formatted).toContain("名: Ada");
+  expect(kit.renderMarkdown(formatted)).toBe(formatted);
+  expect(kit.extract(formatted).frontmatter).toEqual(expected);
+  expect(kit.fromRows(kit.toRows(state))).toEqual(state);
+  const edited = apply(state, { op: "setFrontmatterKey", key: "título", value: { person: "Lin" } }).state;
+  expect(kit.extract(kit.renderMarkdown({ state: edited })).frontmatter[""]).toEqual([["título", { person: "Lin" }]]);
+  expect(kit.validate({ state: edited })).toEqual({ tx: "2" });
+  for (const value of [null, [[1]], [{ nested: 1 }], { "": [["名", "Lin"]] }]) {
+    expect(() => apply(state, { op: "setFrontmatterKey", key: "título", value })).toThrowError(
+      expect.objectContaining({ code: "InvalidRequest" }),
+    );
+  }
+  expect(JSON.parse(raw('{"op":"parse","source":null,"v":1}')).code).toBe("InvalidRequest");
+  expect(JSON.parse(raw(JSON.stringify({ op: "apply", v: 1, state, ctx, baseTx: state.tx,
+    edits: [{ op: "toggleTask", taskIndex: 0, checked: null }] }))).code).toBe("InvalidRequest");
+});
+
 it.each([
   ["Title\n=====\n\n###### End ###", '<h1 id="title">Title</h1>\n<h6 id="end">End</h6>\n'],
   ["###nospace\n\n####### Seven", "<p>###nospace</p>\n<p>####### Seven</p>\n"],
@@ -88,6 +126,25 @@ it("extracts a graph, task context and text without mining code, headings, URL f
   expect(kit.extract("`#code` \\#no #yes [[one]] \\[[two]] [[three]]").tags).toEqual(["yes"]);
 });
 
+it("keeps tags on real text boundaries and distinguishes internal Markdown links", () => {
+  const source = "**bold**#no `code`#no [rel](./other.md)#no <https://example.org/>#no <b>x</b>#no\n" +
+    "x &#35;entity &num;also \\#escape #123 #1a #project/sub/deep #ok\n\n" +
+    "[a\\]b] #later &#91;&#91;entity&#93;&#93; [[a*b*c]] ![[embed]] [frag](#top) [site](//example.org) " +
+    "[bad](javascript:alert(1))\n\n[a\\]b]: /u";
+  const expected = [["internal", "./other.md"], ["external", "https://example.org/"], ["internal", "/u"],
+    ["wikilink", "a*b*c"], ["wikilink", "embed"], ["internal", "#top"], ["external", "//example.org"],
+    ["external", "javascript:alert(1)"]];
+  const projection = kit.extract(source);
+  expect(projection.tags).toEqual(["project/sub/deep", "ok", "later"]);
+  expect(projection.links.map(({ kind, target }) => [kind, target])).toEqual(expected);
+  expect(kit.extract("`[[a*b*c]]` [safe](/[[a*b*c]])").links.map(l => l.target)).toEqual(["/[[a*b*c]]"]);
+  expect(kit.extract("[a\\]b] #retained \\#hidden\n\n[a\\]b]: /u").tags).toEqual(["retained"]);
+  const state = load("[relative](./a.md)");
+  const legacy = { ...state, links: [{ ...state.links[0], kind: "external" }] };
+  expect(kit.validate({ state: legacy })).toEqual({ tx: legacy.tx });
+  expect(apply(legacy, { op: "setFrontmatterKey", key: "draft", value: false }).state.links).toEqual(state.links);
+});
+
 it("does not pass raw HTML, decoded entities or attribute-breaking values to the HTML parser", () => {
   const result = kit.renderHtml('<script>alert(1)</script>\n\n&lt;img&gt; <b title="x">bad</b>\n\n![a"b](p "a&quot;b")');
   expect(result).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
@@ -127,6 +184,15 @@ it("reparses after every structural edit and replaces the entire section subtree
   const last = apply(next, { op: "insertBlock", blockIndex: kit.parse({ state: next }).blocks.length, markdown: "end" });
   expect(last.state.markdown.endsWith("keep\n\nend\n")).toBe(true);
 });
+
+it.each(["```js\nhello\n# Not a heading\n", "  ~~~~~\n~~~\n", "<!--\ncomment\n", "```\n"])(
+  "appends prose outside an unfinished block: %s", unfinished => {
+    const before = load("# Log\n\n" + unfinished);
+    const { state } = apply(before, { op: "appendToSection", slug: "log", markdown: "Ready. #next" });
+    expect(kit.renderHtml({ state })).toMatch(/<p>Ready\. #next<\/p>\n$/);
+    expect(kit.extract({ state }).tags).toEqual(["next"]);
+    expect(state.sections.map(s => s.slug)).toEqual(["log"]);
+  });
 
 it("normalizes unordered nested maps on raw frames and rejects duplicate keys, invalid snapshots and stale writes", () => {
   const state = load("---\na: 1\n---\n# Start\n");
@@ -172,13 +238,13 @@ it("bounds delimiter runs, nesting, source bytes, reference expansion and table 
   const cases = [
     [">".repeat(10000), "blockDepth", 10000, 32],
     ["*".repeat(10000) + "x" + "*".repeat(10000), "inlineDepth", 33, 32],
-    ["é".repeat(131073), "sourceBytes", 262146, 262144],
-    ["|" + "x|".repeat(128) + "\n|" + "-|".repeat(128) + "\n" + "x|\n".repeat(128), "tableCells", 16512, 16384],
+    ["é".repeat(262145), "sourceBytes", 524290, 524288],
+    ["|" + "x|".repeat(128) + "\n|" + "-|".repeat(128) + "\n" + "x|\n".repeat(256), "tableCells", 32896, 32768],
   ];
   for (const [source, reason, observed, limit] of cases) {
     expect(() => kit.parse(source)).toThrowError(expect.objectContaining({ code: "LimitExceeded", details: { reason, observed, limit } }));
   }
-  const references = "[x] ".repeat(5000) + "\n\n[x]: /" + "q".repeat(300);
+  const references = "[x] ".repeat(8000) + "\n\n[x]: /" + "q".repeat(300);
   expect(() => kit.renderHtml(references)).toThrowError(expect.objectContaining({
     code: "LimitExceeded", details: expect.objectContaining({ reason: "expandedBytes" }),
   }));
@@ -186,3 +252,24 @@ it("bounds delimiter runs, nesting, source bytes, reference expansion and table 
   expect(() => kit.parse("---\na: 1\na: 2\n---\n")).toThrow(MarkdownError);
   expect(kit.renderHtml("ok")).toBe("<p>ok</p>\n");
 });
+
+it("parses, extracts, renders, validates and structurally edits a 500 KiB technical document", () => {
+  const bytes = 500 * 1024;
+  const chapter = "## Deploy\n\nPrepare the [release](./runbook.md#release), then run `make check`. #ops/release\n\n" +
+    "- [ ] Validate the result\n- [x] Capture logs\n\n" +
+    "| Phase | Owner |\n| --- | --- |\n| Verify | Café |\n\n~~~sh\nmake check\n~~~\n\n";
+  const start = "# Runbook\n\n";
+  const count = Math.floor((bytes - Buffer.byteLength(start)) / Buffer.byteLength(chapter));
+  const body = start + chapter.repeat(count);
+  const remaining = bytes - Buffer.byteLength(body);
+  const source = body + " ".repeat(remaining - 1) + "\n";
+  expect(Buffer.byteLength(source)).toBe(bytes);
+  expect(kit.parse(source).blocks.some(block => block.kind === "table")).toBe(true);
+  expect(kit.extract(source)).toMatchObject({ tags: ["ops/release"] });
+  expect(kit.renderHtml(source)).toContain('<a href="./runbook.md#release">release</a>');
+  const state = load(source);
+  const { state: edited } = apply(state, { op: "appendToSection", slug: "runbook", markdown: "Ready." });
+  expect(kit.validate({ state: edited })).toEqual({ tx: "2" });
+  expect(kit.renderHtml({ state: edited })).toMatch(/<p>Ready\.<\/p>\n$/);
+  expect(kit.parse("é".repeat(262144)).source.length).toBe(262144);
+}, 15000);

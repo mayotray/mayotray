@@ -3,14 +3,16 @@ import type { Ctx, Tx } from "@mayotray/host";
 export type WasmSource = WebAssembly.Module | BufferSource;
 export type MarkdownOptions = { wasm: WasmSource };
 type Scalar = string | number | boolean;
-export type MetaValue = Scalar | readonly Scalar[] | Frontmatter;
+export type MetaValue = Scalar | null | readonly MetaValue[] | Frontmatter;
+type MetadataEditValue = Scalar | readonly Scalar[] | { readonly [key: string]: MetadataEditValue };
 export interface Frontmatter {
   readonly [key: string]: MetaValue;
+  readonly ""?: readonly (readonly [string, MetaValue])[];
 }
 
 export type Section = { depth: number; text: string; slug: string; blockIndex: number };
 export type Task = { taskIndex: number; checked: boolean; text: string; sectionSlug?: string };
-export type Link = { kind: "external" | "image" | "wikilink"; target: string; heading?: string; label: string };
+export type Link = { kind: "external" | "internal" | "image" | "wikilink"; target: string; heading?: string; label: string };
 export type CodeBlock = { language: string; content: string };
 export type Extract = {
   frontmatter: Frontmatter;
@@ -58,7 +60,7 @@ export type Snapshot = {
 };
 export type Edit =
   | { op: "setMarkdown"; source: string }
-  | { op: "setFrontmatterKey"; key: string; value: MetaValue }
+  | { op: "setFrontmatterKey"; key: string; value: MetadataEditValue }
   | { op: "deleteFrontmatterKey"; key: string }
   | { op: "toggleTask"; taskIndex: number; checked?: boolean }
   | { op: "replaceSection" | "appendToSection"; slug: string; markdown: string }
