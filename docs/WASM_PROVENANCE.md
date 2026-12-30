@@ -23,8 +23,10 @@ pnpm wasm:manifest
 
 The workspace pins Blood `0.0.26` (`#9278c48e`, store vintage `#33f2e756`).
 CI and release builds use [`scripts/install-blood.sh`](../scripts/install-blood.sh)
-to verify the Linux x86_64 archive's SHA-256 before extraction. The six upstream
-package locks use release commit `5e39bf1df33b6f948a10ad29dc8060682bf0233d`.
+to verify the Linux x86_64 archive's SHA-256 before extraction. All 12 upstream
+entries in [`package.lock`](../package.lock) use release commit
+`5e39bf1df33b6f948a10ad29dc8060682bf0233d`: `ansi`, `csv`, `decimal`, `graph`,
+`html`, `md`, `pdf`, `rational`, `verify` (test-only), `xml`, `yaml`, and `zip`.
 Run the workspace gate once. The Sheet builder runs only the generated dispatch
 test for each tier before producing its native peer and Wasm.
 Sheet and Table share a checkout-local `.blood/csv.cache` keyed by the isolated
@@ -73,10 +75,12 @@ pnpm wasm:verify-repro --all --against-manifest dist/wasm-manifest.json
 
 The verifier invokes the release Wasm builders, which copy repository source
 inputs into separate compiler workspaces. It varies the absolute build path
-and uses separate Blood stores, then compares raw, unstripped bytes. The default
-check covers Sheet `tier0_calc` and `tier3_full`,
-Brain `mayotray_brain.wasm`, Table `csv.wasm` (without cache reuse) and Ledger
-`ledger.wasm`. The quick check covers `tier0_calc` and Ledger.
+and uses separate Blood stores, then compares raw, unstripped bytes. The
+[`--quick` check](../scripts/verify-reproducible-wasm.mjs) covers six artifacts:
+Sheet `tier0_calc.wasm`, Ledger `ledger.wasm`, Diagram `diagram.wasm`, PDF
+`mayotray_pdf.wasm`, SQL `mayotray_sql.wasm`, and Video `video.wasm`. The default
+check adds three: Sheet `tier3_full.wasm`, Brain `mayotray_brain.wasm`, and
+Table `csv.wasm` (without cache reuse).
 `pnpm wasm:verify-repro --all` rebuilds every distinct public Wasm module; with
 `--against-manifest` it also verifies every catalog entry, including SDK copies.
 `--all` and `--quick` are mutually exclusive. With
