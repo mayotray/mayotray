@@ -47,7 +47,10 @@ const flags = {
   limit: { type: "string" }, skip: { type: "string" }, delimiter: { type: "string" }, out: { type: "string" },
 } as const;
 export const usage = "mayotray VERB FILE|- [--json] [--kind KIND] [--limit 1..256] [--skip N] [--at REV|CUT|TAG --pins FILE]";
-export const help = Object.entries(verbs).map(([verb, description]) => ({ verb, description }));
+export const help = [
+  ...Object.entries(verbs).map(([verb, description]) => ({ verb, description })),
+  { verb: "skill", description: "Print the bundled agent skill as Markdown (also: mayotray --skill; no file or options)" },
+];
 type Verb = keyof typeof verbs;
 
 function natural(value: string | undefined, fallback: number, min = 0, max = Number.MAX_SAFE_INTEGER) {

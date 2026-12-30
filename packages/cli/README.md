@@ -14,6 +14,8 @@ npm install @mayotray/cli
 
 For a local install, prefix the commands below with `pnpm exec` or `npx`.
 
+Run `mayotray --skill` (or `mayotray skill`) on its own to print the bundled agent skill to stdout. This is the exact Markdown from `.agents/skills/mayotray/SKILL.md`, including its frontmatter. It needs no network, input file or checkout.
+
 ```sh
 mayotray inspect close.xlsx
 mayotray audit close.xlsx --partial --limit 10 --skip 10 --json
