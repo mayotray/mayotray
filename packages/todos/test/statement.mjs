@@ -1,5 +1,6 @@
 import { canonical, compileBuild } from "@mayotray/host";
 import { createTodos } from "@mayotray/todos";
+import { exchange } from "./interchange.mjs";
 
 export const ctx = { clockMs: "1706803200000", seed: "1", timeZone: "UTC", tzVersion: "2026e" };
 export const input = state => ({ state, baseTx: state.tx, ctx });
@@ -45,7 +46,7 @@ export function exercise(wasm) {
 }
 
 export async function publish(wasm) {
-  const bytes = new TextEncoder().encode(canonical(exercise(wasm)));
+  const bytes = new TextEncoder().encode(canonical({ statement: exercise(wasm), interchange: exchange(wasm) }));
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   return new Uint8Array([...new Uint8Array(digest), ...bytes]);
 }
