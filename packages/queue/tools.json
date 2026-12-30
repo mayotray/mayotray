@@ -40,7 +40,7 @@
           "additionalProperties": false,
           "properties": {
             "id": {"type":"string","maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
-            "intervals": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":4096}
+            "intervals": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":16384}
           },
           "required": ["id","intervals"]
         },
@@ -75,6 +75,17 @@
           },
           "required": ["id","createdAtMs","priority","requiredSkills"]
         },
+        "ClosedClock": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "dueAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "elapsedActiveMs": {"type":"integer","minimum":0,"maximum":8000000000000000},
+            "escalationBps": {"type":"integer","minimum":1,"maximum":10000},
+            "remainingActiveMs": {"type":"integer","minimum":0,"maximum":4000000000000000}
+          },
+          "required": ["elapsedActiveMs","remainingActiveMs"]
+        },
         "Entry": {
           "type": "object",
           "additionalProperties": false,
@@ -86,6 +97,15 @@
             "assignedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "firstResponseAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "closedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "reassignedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "slaStartedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "closedSla": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": { "firstResponse": {"$ref":"#/$defs/ClosedClock"},
+                "resolution": {"$ref":"#/$defs/ClosedClock"} },
+              "required": ["firstResponse","resolution"]
+            },
             "pauses": {
               "type": "array",
               "items": {
@@ -126,7 +146,7 @@
             "agents": {"type":"array","items":{"$ref":"#/$defs/Agent"},"minItems":0,"maxItems":128},
             "calendars": {"type":"array","items":{"$ref":"#/$defs/Calendar"},"minItems":0,"maxItems":64},
             "policies": {"type":"array","items":{"$ref":"#/$defs/Policy"},"minItems":0,"maxItems":128},
-            "items": {"type":"array","items":{"$ref":"#/$defs/Entry"},"minItems":0,"maxItems":1024}
+            "items": {"type":"array","items":{"$ref":"#/$defs/Entry"},"minItems":0,"maxItems":4096}
           },
           "required": ["engine","schema","tx","ctx","agents","calendars","policies","items"]
         },
@@ -163,7 +183,7 @@
       "additionalProperties": false,
       "properties": {
         "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
-        "depth": {"type":"integer","minimum":0,"maximum":1024},
+        "depth": {"type":"integer","minimum":0,"maximum":4096},
         "items": {
           "type": "array",
           "items": {
@@ -171,7 +191,7 @@
             "additionalProperties": false,
             "properties": {
               "agentId": {"type":"string","maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
-              "activeLoad": {"type":"integer","minimum":0,"maximum":1024},
+              "activeLoad": {"type":"integer","minimum":0,"maximum":4096},
               "utilizationBps": {"type":"integer","minimum":0,"maximum":10000}
             },
             "required": ["agentId","activeLoad","utilizationBps"]
@@ -225,7 +245,7 @@
           "additionalProperties": false,
           "properties": {
             "id": {"type":"string","maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
-            "intervals": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":4096}
+            "intervals": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":16384}
           },
           "required": ["id","intervals"]
         },
@@ -260,6 +280,17 @@
           },
           "required": ["id","createdAtMs","priority","requiredSkills"]
         },
+        "ClosedClock": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "dueAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "elapsedActiveMs": {"type":"integer","minimum":0,"maximum":8000000000000000},
+            "escalationBps": {"type":"integer","minimum":1,"maximum":10000},
+            "remainingActiveMs": {"type":"integer","minimum":0,"maximum":4000000000000000}
+          },
+          "required": ["elapsedActiveMs","remainingActiveMs"]
+        },
         "Entry": {
           "type": "object",
           "additionalProperties": false,
@@ -271,6 +302,15 @@
             "assignedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "firstResponseAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "closedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "reassignedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "slaStartedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "closedSla": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": { "firstResponse": {"$ref":"#/$defs/ClosedClock"},
+                "resolution": {"$ref":"#/$defs/ClosedClock"} },
+              "required": ["firstResponse","resolution"]
+            },
             "pauses": {
               "type": "array",
               "items": {
@@ -311,7 +351,7 @@
             "agents": {"type":"array","items":{"$ref":"#/$defs/Agent"},"minItems":0,"maxItems":128},
             "calendars": {"type":"array","items":{"$ref":"#/$defs/Calendar"},"minItems":0,"maxItems":64},
             "policies": {"type":"array","items":{"$ref":"#/$defs/Policy"},"minItems":0,"maxItems":128},
-            "items": {"type":"array","items":{"$ref":"#/$defs/Entry"},"minItems":0,"maxItems":1024}
+            "items": {"type":"array","items":{"$ref":"#/$defs/Entry"},"minItems":0,"maxItems":4096}
           },
           "required": ["engine","schema","tx","ctx","agents","calendars","policies","items"]
         },
@@ -363,9 +403,10 @@
                   "remainingActiveMs": {"type":"integer","minimum":0,"maximum":9007199254740991},
                   "dueAtMs": {"oneOf":[{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},{"type":"null"}]},
                   "breached": {"type":"boolean"},
+                  "horizonExhausted": {"type":"boolean"},
                   "escalationBps": {"oneOf":[{"type":"integer","minimum":1,"maximum":10000},{"type":"null"}]}
                 },
-                "required": ["elapsedActiveMs","remainingActiveMs","dueAtMs","breached","escalationBps"]
+                "required": ["elapsedActiveMs","remainingActiveMs","dueAtMs","breached","escalationBps","horizonExhausted"]
               },
               "itemId": {"type":"string","maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
               "resolution": {
@@ -376,9 +417,10 @@
                   "remainingActiveMs": {"type":"integer","minimum":0,"maximum":9007199254740991},
                   "dueAtMs": {"oneOf":[{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},{"type":"null"}]},
                   "breached": {"type":"boolean"},
+                  "horizonExhausted": {"type":"boolean"},
                   "escalationBps": {"oneOf":[{"type":"integer","minimum":1,"maximum":10000},{"type":"null"}]}
                 },
-                "required": ["elapsedActiveMs","remainingActiveMs","dueAtMs","breached","escalationBps"]
+                "required": ["elapsedActiveMs","remainingActiveMs","dueAtMs","breached","escalationBps","horizonExhausted"]
               }
             },
             "required": ["firstResponse","itemId","resolution"]
@@ -433,7 +475,7 @@
           "additionalProperties": false,
           "properties": {
             "id": {"type":"string","maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
-            "intervals": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":4096}
+            "intervals": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":16384}
           },
           "required": ["id","intervals"]
         },
@@ -468,6 +510,17 @@
           },
           "required": ["id","createdAtMs","priority","requiredSkills"]
         },
+        "ClosedClock": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "dueAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "elapsedActiveMs": {"type":"integer","minimum":0,"maximum":8000000000000000},
+            "escalationBps": {"type":"integer","minimum":1,"maximum":10000},
+            "remainingActiveMs": {"type":"integer","minimum":0,"maximum":4000000000000000}
+          },
+          "required": ["elapsedActiveMs","remainingActiveMs"]
+        },
         "Entry": {
           "type": "object",
           "additionalProperties": false,
@@ -479,6 +532,15 @@
             "assignedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "firstResponseAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "closedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "reassignedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "slaStartedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "closedSla": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": { "firstResponse": {"$ref":"#/$defs/ClosedClock"},
+                "resolution": {"$ref":"#/$defs/ClosedClock"} },
+              "required": ["firstResponse","resolution"]
+            },
             "pauses": {
               "type": "array",
               "items": {
@@ -519,7 +581,7 @@
             "agents": {"type":"array","items":{"$ref":"#/$defs/Agent"},"minItems":0,"maxItems":128},
             "calendars": {"type":"array","items":{"$ref":"#/$defs/Calendar"},"minItems":0,"maxItems":64},
             "policies": {"type":"array","items":{"$ref":"#/$defs/Policy"},"minItems":0,"maxItems":128},
-            "items": {"type":"array","items":{"$ref":"#/$defs/Entry"},"minItems":0,"maxItems":1024}
+            "items": {"type":"array","items":{"$ref":"#/$defs/Entry"},"minItems":0,"maxItems":4096}
           },
           "required": ["engine","schema","tx","ctx","agents","calendars","policies","items"]
         },
@@ -570,9 +632,10 @@
                   "remainingActiveMs": {"type":"integer","minimum":0,"maximum":9007199254740991},
                   "dueAtMs": {"oneOf":[{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},{"type":"null"}]},
                   "breached": {"type":"boolean"},
+                  "horizonExhausted": {"type":"boolean"},
                   "escalationBps": {"oneOf":[{"type":"integer","minimum":1,"maximum":10000},{"type":"null"}]}
                 },
-                "required": ["elapsedActiveMs","remainingActiveMs","dueAtMs","breached","escalationBps"]
+                "required": ["elapsedActiveMs","remainingActiveMs","dueAtMs","breached","escalationBps","horizonExhausted"]
               },
               "itemId": {"type":"string","maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
               "resolution": {
@@ -583,9 +646,10 @@
                   "remainingActiveMs": {"type":"integer","minimum":0,"maximum":9007199254740991},
                   "dueAtMs": {"oneOf":[{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},{"type":"null"}]},
                   "breached": {"type":"boolean"},
+                  "horizonExhausted": {"type":"boolean"},
                   "escalationBps": {"oneOf":[{"type":"integer","minimum":1,"maximum":10000},{"type":"null"}]}
                 },
-                "required": ["elapsedActiveMs","remainingActiveMs","dueAtMs","breached","escalationBps"]
+                "required": ["elapsedActiveMs","remainingActiveMs","dueAtMs","breached","escalationBps","horizonExhausted"]
               }
             },
             "required": ["firstResponse","itemId","resolution"]
@@ -617,6 +681,17 @@
           },
           "required": ["id","createdAtMs","priority","requiredSkills"]
         },
+        "ClosedClock": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "dueAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "elapsedActiveMs": {"type":"integer","minimum":0,"maximum":8000000000000000},
+            "escalationBps": {"type":"integer","minimum":1,"maximum":10000},
+            "remainingActiveMs": {"type":"integer","minimum":0,"maximum":4000000000000000}
+          },
+          "required": ["elapsedActiveMs","remainingActiveMs"]
+        },
         "Entry": {
           "type": "object",
           "additionalProperties": false,
@@ -628,6 +703,15 @@
             "assignedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "firstResponseAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "closedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "reassignedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "slaStartedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "closedSla": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": { "firstResponse": {"$ref":"#/$defs/ClosedClock"},
+                "resolution": {"$ref":"#/$defs/ClosedClock"} },
+              "required": ["firstResponse","resolution"]
+            },
             "pauses": {
               "type": "array",
               "items": {
@@ -651,7 +735,7 @@
   },
   {
     "name": "mayotray.queue.impact",
-    "description": "List current clocks affected by an SLA policy. Verify history selectors in the host; skip/limit page items and omitted counts other rows.",
+    "description": "List current clocks referencing an SLA policy. Verify history selectors in the host; skip/limit page items and omitted counts other rows.",
     "mode": "inspect",
     "inputSchema": {
       "type": "object",
@@ -691,7 +775,7 @@
           "additionalProperties": false,
           "properties": {
             "id": {"type":"string","maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
-            "intervals": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":4096}
+            "intervals": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":16384}
           },
           "required": ["id","intervals"]
         },
@@ -726,6 +810,17 @@
           },
           "required": ["id","createdAtMs","priority","requiredSkills"]
         },
+        "ClosedClock": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "dueAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "elapsedActiveMs": {"type":"integer","minimum":0,"maximum":8000000000000000},
+            "escalationBps": {"type":"integer","minimum":1,"maximum":10000},
+            "remainingActiveMs": {"type":"integer","minimum":0,"maximum":4000000000000000}
+          },
+          "required": ["elapsedActiveMs","remainingActiveMs"]
+        },
         "Entry": {
           "type": "object",
           "additionalProperties": false,
@@ -737,6 +832,15 @@
             "assignedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "firstResponseAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "closedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "reassignedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "slaStartedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "closedSla": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": { "firstResponse": {"$ref":"#/$defs/ClosedClock"},
+                "resolution": {"$ref":"#/$defs/ClosedClock"} },
+              "required": ["firstResponse","resolution"]
+            },
             "pauses": {
               "type": "array",
               "items": {
@@ -777,7 +881,7 @@
             "agents": {"type":"array","items":{"$ref":"#/$defs/Agent"},"minItems":0,"maxItems":128},
             "calendars": {"type":"array","items":{"$ref":"#/$defs/Calendar"},"minItems":0,"maxItems":64},
             "policies": {"type":"array","items":{"$ref":"#/$defs/Policy"},"minItems":0,"maxItems":128},
-            "items": {"type":"array","items":{"$ref":"#/$defs/Entry"},"minItems":0,"maxItems":1024}
+            "items": {"type":"array","items":{"$ref":"#/$defs/Entry"},"minItems":0,"maxItems":4096}
           },
           "required": ["engine","schema","tx","ctx","agents","calendars","policies","items"]
         },
@@ -828,9 +932,10 @@
                   "remainingActiveMs": {"type":"integer","minimum":0,"maximum":9007199254740991},
                   "dueAtMs": {"oneOf":[{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},{"type":"null"}]},
                   "breached": {"type":"boolean"},
+                  "horizonExhausted": {"type":"boolean"},
                   "escalationBps": {"oneOf":[{"type":"integer","minimum":1,"maximum":10000},{"type":"null"}]}
                 },
-                "required": ["elapsedActiveMs","remainingActiveMs","dueAtMs","breached","escalationBps"]
+                "required": ["elapsedActiveMs","remainingActiveMs","dueAtMs","breached","escalationBps","horizonExhausted"]
               },
               "itemId": {"type":"string","maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
               "resolution": {
@@ -841,9 +946,10 @@
                   "remainingActiveMs": {"type":"integer","minimum":0,"maximum":9007199254740991},
                   "dueAtMs": {"oneOf":[{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},{"type":"null"}]},
                   "breached": {"type":"boolean"},
+                  "horizonExhausted": {"type":"boolean"},
                   "escalationBps": {"oneOf":[{"type":"integer","minimum":1,"maximum":10000},{"type":"null"}]}
                 },
-                "required": ["elapsedActiveMs","remainingActiveMs","dueAtMs","breached","escalationBps"]
+                "required": ["elapsedActiveMs","remainingActiveMs","dueAtMs","breached","escalationBps","horizonExhausted"]
               }
             },
             "required": ["firstResponse","itemId","resolution"]
@@ -940,7 +1046,29 @@
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                  "op": {"enum":["respond","resumeSla","complete","cancel","reopen"]},
+                  "op": {"const":"reassign"},
+                  "itemId": {"type":"string","maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "atMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                  "agentId": {"type":"string","maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"}
+                },
+                "required": ["op","itemId","atMs","agentId"]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "op": {"const":"reopen"},
+                  "itemId": {"type":"string","maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "atMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                  "resetSla": {"type":"boolean","default":true}
+                },
+                "required": ["op","itemId","atMs"]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "op": {"enum":["respond","resumeSla","complete","cancel"]},
                   "itemId": {"type":"string","maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
                   "atMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
                 },
@@ -949,7 +1077,7 @@
             ]
           },
           "minItems": 1,
-          "maxItems": 2048
+          "maxItems": 8192
         }
       },
       "required": ["source","limit","skip","asOfMs","edits"],
@@ -980,7 +1108,7 @@
           "additionalProperties": false,
           "properties": {
             "id": {"type":"string","maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
-            "intervals": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":4096}
+            "intervals": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":16384}
           },
           "required": ["id","intervals"]
         },
@@ -1015,6 +1143,17 @@
           },
           "required": ["id","createdAtMs","priority","requiredSkills"]
         },
+        "ClosedClock": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "dueAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "elapsedActiveMs": {"type":"integer","minimum":0,"maximum":8000000000000000},
+            "escalationBps": {"type":"integer","minimum":1,"maximum":10000},
+            "remainingActiveMs": {"type":"integer","minimum":0,"maximum":4000000000000000}
+          },
+          "required": ["elapsedActiveMs","remainingActiveMs"]
+        },
         "Entry": {
           "type": "object",
           "additionalProperties": false,
@@ -1026,6 +1165,15 @@
             "assignedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "firstResponseAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "closedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "reassignedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "slaStartedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "closedSla": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": { "firstResponse": {"$ref":"#/$defs/ClosedClock"},
+                "resolution": {"$ref":"#/$defs/ClosedClock"} },
+              "required": ["firstResponse","resolution"]
+            },
             "pauses": {
               "type": "array",
               "items": {
@@ -1066,7 +1214,7 @@
             "agents": {"type":"array","items":{"$ref":"#/$defs/Agent"},"minItems":0,"maxItems":128},
             "calendars": {"type":"array","items":{"$ref":"#/$defs/Calendar"},"minItems":0,"maxItems":64},
             "policies": {"type":"array","items":{"$ref":"#/$defs/Policy"},"minItems":0,"maxItems":128},
-            "items": {"type":"array","items":{"$ref":"#/$defs/Entry"},"minItems":0,"maxItems":1024}
+            "items": {"type":"array","items":{"$ref":"#/$defs/Entry"},"minItems":0,"maxItems":4096}
           },
           "required": ["engine","schema","tx","ctx","agents","calendars","policies","items"]
         },
@@ -1186,9 +1334,10 @@
                       "remainingActiveMs": {"type":"integer","minimum":0,"maximum":9007199254740991},
                       "dueAtMs": {"oneOf":[{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},{"type":"null"}]},
                       "breached": {"type":"boolean"},
+                      "horizonExhausted": {"type":"boolean"},
                       "escalationBps": {"oneOf":[{"type":"integer","minimum":1,"maximum":10000},{"type":"null"}]}
                     },
-                    "required": ["elapsedActiveMs","remainingActiveMs","dueAtMs","breached","escalationBps"]
+                    "required": ["elapsedActiveMs","remainingActiveMs","dueAtMs","breached","escalationBps","horizonExhausted"]
                   },
                   "itemId": {"type":"string","maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
                   "resolution": {
@@ -1199,9 +1348,10 @@
                       "remainingActiveMs": {"type":"integer","minimum":0,"maximum":9007199254740991},
                       "dueAtMs": {"oneOf":[{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},{"type":"null"}]},
                       "breached": {"type":"boolean"},
+                      "horizonExhausted": {"type":"boolean"},
                       "escalationBps": {"oneOf":[{"type":"integer","minimum":1,"maximum":10000},{"type":"null"}]}
                     },
-                    "required": ["elapsedActiveMs","remainingActiveMs","dueAtMs","breached","escalationBps"]
+                    "required": ["elapsedActiveMs","remainingActiveMs","dueAtMs","breached","escalationBps","horizonExhausted"]
                   }
                 },
                 "required": ["firstResponse","itemId","resolution"]
@@ -1278,7 +1428,7 @@
           "additionalProperties": false,
           "properties": {
             "id": {"type":"string","maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
-            "intervals": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":4096}
+            "intervals": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":16384}
           },
           "required": ["id","intervals"]
         },
@@ -1313,6 +1463,17 @@
           },
           "required": ["id","createdAtMs","priority","requiredSkills"]
         },
+        "ClosedClock": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "dueAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "elapsedActiveMs": {"type":"integer","minimum":0,"maximum":8000000000000000},
+            "escalationBps": {"type":"integer","minimum":1,"maximum":10000},
+            "remainingActiveMs": {"type":"integer","minimum":0,"maximum":4000000000000000}
+          },
+          "required": ["elapsedActiveMs","remainingActiveMs"]
+        },
         "Entry": {
           "type": "object",
           "additionalProperties": false,
@@ -1324,6 +1485,15 @@
             "assignedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "firstResponseAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "closedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "reassignedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "slaStartedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "closedSla": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": { "firstResponse": {"$ref":"#/$defs/ClosedClock"},
+                "resolution": {"$ref":"#/$defs/ClosedClock"} },
+              "required": ["firstResponse","resolution"]
+            },
             "pauses": {
               "type": "array",
               "items": {
@@ -1364,7 +1534,7 @@
             "agents": {"type":"array","items":{"$ref":"#/$defs/Agent"},"minItems":0,"maxItems":128},
             "calendars": {"type":"array","items":{"$ref":"#/$defs/Calendar"},"minItems":0,"maxItems":64},
             "policies": {"type":"array","items":{"$ref":"#/$defs/Policy"},"minItems":0,"maxItems":128},
-            "items": {"type":"array","items":{"$ref":"#/$defs/Entry"},"minItems":0,"maxItems":1024}
+            "items": {"type":"array","items":{"$ref":"#/$defs/Entry"},"minItems":0,"maxItems":4096}
           },
           "required": ["engine","schema","tx","ctx","agents","calendars","policies","items"]
         },
@@ -1475,7 +1645,7 @@
           "additionalProperties": false,
           "properties": {
             "id": {"type":"string","maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
-            "intervals": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":4096}
+            "intervals": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":16384}
           },
           "required": ["id","intervals"]
         },
@@ -1510,6 +1680,17 @@
           },
           "required": ["id","createdAtMs","priority","requiredSkills"]
         },
+        "ClosedClock": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "dueAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "elapsedActiveMs": {"type":"integer","minimum":0,"maximum":8000000000000000},
+            "escalationBps": {"type":"integer","minimum":1,"maximum":10000},
+            "remainingActiveMs": {"type":"integer","minimum":0,"maximum":4000000000000000}
+          },
+          "required": ["elapsedActiveMs","remainingActiveMs"]
+        },
         "Entry": {
           "type": "object",
           "additionalProperties": false,
@@ -1521,6 +1702,15 @@
             "assignedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "firstResponseAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "closedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "reassignedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "slaStartedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "closedSla": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": { "firstResponse": {"$ref":"#/$defs/ClosedClock"},
+                "resolution": {"$ref":"#/$defs/ClosedClock"} },
+              "required": ["firstResponse","resolution"]
+            },
             "pauses": {
               "type": "array",
               "items": {
@@ -1561,7 +1751,7 @@
             "agents": {"type":"array","items":{"$ref":"#/$defs/Agent"},"minItems":0,"maxItems":128},
             "calendars": {"type":"array","items":{"$ref":"#/$defs/Calendar"},"minItems":0,"maxItems":64},
             "policies": {"type":"array","items":{"$ref":"#/$defs/Policy"},"minItems":0,"maxItems":128},
-            "items": {"type":"array","items":{"$ref":"#/$defs/Entry"},"minItems":0,"maxItems":1024}
+            "items": {"type":"array","items":{"$ref":"#/$defs/Entry"},"minItems":0,"maxItems":4096}
           },
           "required": ["engine","schema","tx","ctx","agents","calendars","policies","items"]
         },
@@ -1598,16 +1788,16 @@
       "additionalProperties": false,
       "properties": {
         "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
-        "depth": {"type":"integer","minimum":0,"maximum":1024},
+        "depth": {"type":"integer","minimum":0,"maximum":4096},
         "firstResponse": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "atRisk": {"type":"integer","minimum":0,"maximum":1024},
+            "atRisk": {"type":"integer","minimum":0,"maximum":4096},
             "attainmentBps": {"oneOf":[{"type":"integer","minimum":0,"maximum":10000},{"type":"null"}]},
-            "met": {"type":"integer","minimum":0,"maximum":1024},
-            "pending": {"type":"integer","minimum":0,"maximum":1024},
-            "breached": {"type":"integer","minimum":0,"maximum":1024}
+            "met": {"type":"integer","minimum":0,"maximum":4096},
+            "pending": {"type":"integer","minimum":0,"maximum":4096},
+            "breached": {"type":"integer","minimum":0,"maximum":4096}
           },
           "required": ["atRisk","attainmentBps","met","pending","breached"]
         },
@@ -1615,11 +1805,11 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "atRisk": {"type":"integer","minimum":0,"maximum":1024},
+            "atRisk": {"type":"integer","minimum":0,"maximum":4096},
             "attainmentBps": {"oneOf":[{"type":"integer","minimum":0,"maximum":10000},{"type":"null"}]},
-            "met": {"type":"integer","minimum":0,"maximum":1024},
-            "pending": {"type":"integer","minimum":0,"maximum":1024},
-            "breached": {"type":"integer","minimum":0,"maximum":1024}
+            "met": {"type":"integer","minimum":0,"maximum":4096},
+            "pending": {"type":"integer","minimum":0,"maximum":4096},
+            "breached": {"type":"integer","minimum":0,"maximum":4096}
           },
           "required": ["atRisk","attainmentBps","met","pending","breached"]
         },
@@ -1627,7 +1817,7 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "count": {"type":"integer","minimum":0,"maximum":1024},
+            "count": {"type":"integer","minimum":0,"maximum":4096},
             "p50": {"oneOf":[{"type":"integer","minimum":0,"maximum":9007199254740991},{"type":"null"}]},
             "p95": {"oneOf":[{"type":"integer","minimum":0,"maximum":9007199254740991},{"type":"null"}]}
           },
@@ -1637,7 +1827,7 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "count": {"type":"integer","minimum":0,"maximum":1024},
+            "count": {"type":"integer","minimum":0,"maximum":4096},
             "p50": {"oneOf":[{"type":"integer","minimum":0,"maximum":9007199254740991},{"type":"null"}]},
             "p95": {"oneOf":[{"type":"integer","minimum":0,"maximum":9007199254740991},{"type":"null"}]}
           },
@@ -1652,7 +1842,7 @@
                 "additionalProperties": false,
                 "properties": {
                   "agentId": {"type":"string","maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
-                  "activeLoad": {"type":"integer","minimum":0,"maximum":1024},
+                  "activeLoad": {"type":"integer","minimum":0,"maximum":4096},
                   "utilizationBps": {"type":"integer","minimum":0,"maximum":10000}
                 },
                 "required": ["agentId","activeLoad","utilizationBps"]
@@ -1662,14 +1852,14 @@
                 "additionalProperties": false,
                 "properties": {
                   "priority": {"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},
-                  "count": {"type":"integer","minimum":0,"maximum":1024}
+                  "count": {"type":"integer","minimum":0,"maximum":4096}
                 },
                 "required": ["priority","count"]
               },
               {
                 "type": "object",
                 "additionalProperties": false,
-                "properties": {"skill":{"type":"string","minLength":1,"maxLength":96},"count":{"type":"integer","minimum":0,"maximum":1024}},
+                "properties": {"skill":{"type":"string","minLength":1,"maxLength":96},"count":{"type":"integer","minimum":0,"maximum":4096}},
                 "required": ["skill","count"]
               },
               {
@@ -1684,9 +1874,10 @@
                       "remainingActiveMs": {"type":"integer","minimum":0,"maximum":9007199254740991},
                       "dueAtMs": {"oneOf":[{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},{"type":"null"}]},
                       "breached": {"type":"boolean"},
+                      "horizonExhausted": {"type":"boolean"},
                       "escalationBps": {"oneOf":[{"type":"integer","minimum":1,"maximum":10000},{"type":"null"}]}
                     },
-                    "required": ["elapsedActiveMs","remainingActiveMs","dueAtMs","breached","escalationBps"]
+                    "required": ["elapsedActiveMs","remainingActiveMs","dueAtMs","breached","escalationBps","horizonExhausted"]
                   },
                   "itemId": {"type":"string","maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
                   "resolution": {
@@ -1697,9 +1888,10 @@
                       "remainingActiveMs": {"type":"integer","minimum":0,"maximum":9007199254740991},
                       "dueAtMs": {"oneOf":[{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},{"type":"null"}]},
                       "breached": {"type":"boolean"},
+                      "horizonExhausted": {"type":"boolean"},
                       "escalationBps": {"oneOf":[{"type":"integer","minimum":1,"maximum":10000},{"type":"null"}]}
                     },
-                    "required": ["elapsedActiveMs","remainingActiveMs","dueAtMs","breached","escalationBps"]
+                    "required": ["elapsedActiveMs","remainingActiveMs","dueAtMs","breached","escalationBps","horizonExhausted"]
                   }
                 },
                 "required": ["firstResponse","itemId","resolution"]
@@ -1756,7 +1948,7 @@
           "additionalProperties": false,
           "properties": {
             "id": {"type":"string","maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
-            "intervals": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":4096}
+            "intervals": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":16384}
           },
           "required": ["id","intervals"]
         },
@@ -1791,6 +1983,17 @@
           },
           "required": ["id","createdAtMs","priority","requiredSkills"]
         },
+        "ClosedClock": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "dueAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "elapsedActiveMs": {"type":"integer","minimum":0,"maximum":8000000000000000},
+            "escalationBps": {"type":"integer","minimum":1,"maximum":10000},
+            "remainingActiveMs": {"type":"integer","minimum":0,"maximum":4000000000000000}
+          },
+          "required": ["elapsedActiveMs","remainingActiveMs"]
+        },
         "Entry": {
           "type": "object",
           "additionalProperties": false,
@@ -1802,6 +2005,15 @@
             "assignedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "firstResponseAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "closedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "reassignedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "slaStartedAtMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "closedSla": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": { "firstResponse": {"$ref":"#/$defs/ClosedClock"},
+                "resolution": {"$ref":"#/$defs/ClosedClock"} },
+              "required": ["firstResponse","resolution"]
+            },
             "pauses": {
               "type": "array",
               "items": {
@@ -1842,7 +2054,7 @@
             "agents": {"type":"array","items":{"$ref":"#/$defs/Agent"},"minItems":0,"maxItems":128},
             "calendars": {"type":"array","items":{"$ref":"#/$defs/Calendar"},"minItems":0,"maxItems":64},
             "policies": {"type":"array","items":{"$ref":"#/$defs/Policy"},"minItems":0,"maxItems":128},
-            "items": {"type":"array","items":{"$ref":"#/$defs/Entry"},"minItems":0,"maxItems":1024}
+            "items": {"type":"array","items":{"$ref":"#/$defs/Entry"},"minItems":0,"maxItems":4096}
           },
           "required": ["engine","schema","tx","ctx","agents","calendars","policies","items"]
         },
@@ -1893,9 +2105,10 @@
                   "remainingActiveMs": {"type":"integer","minimum":0,"maximum":9007199254740991},
                   "dueAtMs": {"oneOf":[{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},{"type":"null"}]},
                   "breached": {"type":"boolean"},
+                  "horizonExhausted": {"type":"boolean"},
                   "escalationBps": {"oneOf":[{"type":"integer","minimum":1,"maximum":10000},{"type":"null"}]}
                 },
-                "required": ["elapsedActiveMs","remainingActiveMs","dueAtMs","breached","escalationBps"]
+                "required": ["elapsedActiveMs","remainingActiveMs","dueAtMs","breached","escalationBps","horizonExhausted"]
               },
               "itemId": {"type":"string","maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
               "resolution": {
@@ -1906,9 +2119,10 @@
                   "remainingActiveMs": {"type":"integer","minimum":0,"maximum":9007199254740991},
                   "dueAtMs": {"oneOf":[{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},{"type":"null"}]},
                   "breached": {"type":"boolean"},
+                  "horizonExhausted": {"type":"boolean"},
                   "escalationBps": {"oneOf":[{"type":"integer","minimum":1,"maximum":10000},{"type":"null"}]}
                 },
-                "required": ["elapsedActiveMs","remainingActiveMs","dueAtMs","breached","escalationBps"]
+                "required": ["elapsedActiveMs","remainingActiveMs","dueAtMs","breached","escalationBps","horizonExhausted"]
               }
             },
             "required": ["firstResponse","itemId","resolution"]

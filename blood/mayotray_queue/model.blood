@@ -2,10 +2,11 @@ namespace mayotray.queue
 
 pub const ENGINE: str = "mayotray.queue/1"
 pub const SCHEMA: u32 = 1
-pub const ITEM_LIMIT: u64 = 1024
+pub const ITEM_LIMIT: u64 = 4096
 pub const AGENT_LIMIT: u64 = 128
-pub const WINDOW_LIMIT: u64 = 4096
-pub const EDIT_LIMIT: u64 = 2048
+pub const WINDOW_LIMIT: u64 = 16384
+pub const EDIT_LIMIT: u64 = 8192
+priv const TOTAL_PAUSE_LIMIT: u64 = 32768
 pub const TIME_LIMIT: i64 = 4000000000000000
 priv const SAFE: i64 = 9007199254740991
 
@@ -85,16 +86,35 @@ pub struct Pause {
     pub start_ms: i64
 }
 
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct ClosedClock {
+    @std.Json(omit_empty) pub due_at_ms: Option<i64> = .None
+    pub elapsed_active_ms: i64
+    @std.Json(omit_empty) pub escalation_bps: Option<i64> = .None
+    pub remaining_active_ms: i64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct ClosedSla {
+    pub first_response: ClosedClock
+    pub resolution: ClosedClock
+}
+
 @derive(std.Json)
 @std.Json(deny_unknown_fields, rename_all: "camelCase")
 pub struct Entry {
     @std.Json(omit_empty) pub agent_id: Option<str> = .None
     @std.Json(omit_empty) pub assigned_at_ms: Option<i64> = .None
     @std.Json(omit_empty) pub closed_at_ms: Option<i64> = .None
+    @std.Json(omit_empty) pub closed_sla: Option<ClosedSla> = .None
     @std.Json(omit_empty) pub first_response_at_ms: Option<i64> = .None
     pub item: Item
     pub opened_at_ms: i64
     pub pauses: Vec<Pause>
+    @std.Json(omit_empty) pub reassigned_at_ms: Option<i64> = .None
+    @std.Json(omit_empty) pub sla_started_at_ms: Option<i64> = .None
     pub status: Status
 }
 
@@ -130,12 +150,13 @@ pub enum Edit {
     UpsertPolicy { policy: SlaPolicy }
     Enqueue { item: Item }
     Dispatch { at_ms: i64, policy: Routing }
+    Reassign { item_id: str, agent_id: str, at_ms: i64 }
     Respond { item_id: str, at_ms: i64 }
     PauseSla { item_id: str, at_ms: i64, reason: str }
     ResumeSla { item_id: str, at_ms: i64 }
     Complete { item_id: str, at_ms: i64 }
     Cancel { item_id: str, at_ms: i64 }
-    Reopen { item_id: str, at_ms: i64 }
+    Reopen { item_id: str, at_ms: i64, reset_sla: bool = true }
 }
 
 @derive(Eq, std.Json)
@@ -163,6 +184,7 @@ pub struct Clock {
     pub due_at_ms: Option<i64>
     pub elapsed_active_ms: i64
     pub escalation_bps: Option<i64>
+    pub horizon_exhausted: bool
     pub remaining_active_ms: i64
 }
 

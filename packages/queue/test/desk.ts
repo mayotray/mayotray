@@ -33,7 +33,7 @@ export function oracle(windows: readonly Interval[], opened: number, stop: numbe
   }
   const escalationBps = thresholds.filter(n => BigInt(elapsedActiveMs) * 10000n >= BigInt(target) * BigInt(n)).at(-1) ?? null;
   return { elapsedActiveMs, remainingActiveMs: Math.max(0, target - elapsedActiveMs), dueAtMs,
-    escalationBps, breached: elapsedActiveMs >= target };
+    escalationBps, breached: elapsedActiveMs >= target, horizonExhausted: dueAtMs === null };
 }
 
 export function desk(kit: QueueClient) {
@@ -82,6 +82,72 @@ export function desk(kit: QueueClient) {
     const activeLoad = expected.filter(r => r.agentId === a.id && Number(r.itemId.slice(5)) % 3).length;
     assert.deepEqual(metrics.agents.find(r => r.agentId === a.id), { agentId: a.id, activeLoad, utilizationBps: activeLoad * 400 });
   }
+  return [
+    { request: { op: "dispatch", ...initial, ...dispatch }, value: plan },
+    { request: { op: "metrics", state, asOfMs }, value: metrics },
+  ];
+}
+
+export function scaledDesk(kit: QueueClient) {
+  const day = 86_400_000;
+  const hour = 3_600_000;
+  const asOfMs = 340 * day;
+  const end = 330 * day;
+  const atMs = 310 * day;
+  const intervals = Array.from({ length: 365 }, (_, i) => ({
+    startMs: i * day + 6 * hour + i * 37, endMs: i * day + 16 * hour - i * 17,
+  }));
+  const agents: Agent[] = Array.from({ length: 50 }, (_, i) => ({
+    id: `a${String(i).padStart(2, "0")}`, skills: [`team-${i % 5}`], maxConcurrent: 50, active: true,
+  }));
+  const items: Item[] = Array.from({ length: 2500 }, (_, i) => ({
+    id: `case-${String(i).padStart(4, "0")}`, createdAtMs: i * 29_377_317 % atMs,
+    priority: i % 13 - 6, requiredSkills: [`team-${i % 5}`], slaPolicyId: "desk",
+  }));
+  const slaPolicy = { ...policy, firstResponseTargetMs: 20 * hour, resolutionTargetMs: 160 * hour };
+  const initial = kit.init({ ctx, agents, items, policies: [slaPolicy], calendars: [{ id: "light", intervals }] });
+  const dispatch = { atMs, policy: { mode: "priority_with_aging", agingStepMs: day, agingBoost: 2 } } as const;
+  const elapsed = (from: number, to: number) => intervals.reduce((n, w) =>
+    n + Math.max(0, Math.min(to, w.endMs) - Math.max(from, w.startMs)), 0);
+  const ranked = items.map(item => ({ item, score: item.priority + 2 * Math.floor(elapsed(item.createdAtMs, atMs) / day) }));
+  ranked.sort((a, b) => b.score - a.score || a.item.createdAtMs - b.item.createdAtMs || a.item.id.localeCompare(b.item.id));
+  const capacity = new Map(agents.map(a => [a.id, a.maxConcurrent]));
+  const assignments = ranked.map(({ item }) => {
+    const a = agents.find(a => capacity.get(a.id)! > 0 && a.skills[0] === item.requiredSkills[0])!;
+    capacity.set(a.id, capacity.get(a.id)! - 1);
+    return { itemId: item.id, agentId: a.id };
+  });
+  const plan = kit.dispatch({ ...initial, ...dispatch });
+  assert.deepEqual(plan, { assignments, cursor: null, unassigned: [] });
+  const edits: Edit[] = [{ op: "dispatch", ...dispatch }, ...items.filter((_, i) => i % 5 === 0)
+    .map(({ id }): Edit => ({ op: "complete", itemId: id, atMs: end }))];
+  const { state } = kit.apply({ ...initial, ctx, baseTx: "0", edits });
+  const metrics = kit.metrics({ state, asOfMs });
+  const clock = (from: number, to: number, target: number): Clock => {
+    const elapsedActiveMs = elapsed(from, to);
+    let dueAtMs = null, remaining = target;
+    for (const { startMs, endMs } of intervals) {
+      const start = Math.max(from, startMs);
+      if (start >= endMs) continue;
+      if (endMs - start >= remaining) {
+        dueAtMs = start + remaining;
+        break;
+      }
+      remaining -= endMs - start;
+    }
+    const escalationBps = slaPolicy.escalationThresholdsBps.filter(t =>
+      BigInt(elapsedActiveMs) * 10000n >= BigInt(target) * BigInt(t)).at(-1) ?? null;
+    return { elapsedActiveMs, remainingActiveMs: Math.max(0, target - elapsedActiveMs), dueAtMs,
+      escalationBps, breached: elapsedActiveMs >= target, horizonExhausted: dueAtMs === null };
+  };
+  assert.deepEqual(metrics.clocks, items.map(({ id, createdAtMs }, i) => ({
+    itemId: id,
+    firstResponse: clock(createdAtMs, i % 5 === 0 ? end : asOfMs, slaPolicy.firstResponseTargetMs),
+    resolution: clock(createdAtMs, i % 5 === 0 ? end : asOfMs, slaPolicy.resolutionTargetMs),
+  })));
+  assert.equal(metrics.depth, 0);
+  assert.equal(metrics.resolutionMs.count, 500);
+  assert.equal(metrics.agents.reduce((n, a) => n + a.activeLoad, 0), 2000);
   return [
     { request: { op: "dispatch", ...initial, ...dispatch }, value: plan },
     { request: { op: "metrics", state, asOfMs }, value: metrics },

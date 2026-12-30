@@ -1,5 +1,5 @@
 import { EngineError } from "@mayotray/host";
-import { ENGINE } from "./types.js";
+import { ENGINE, ITEM_LIMIT, WINDOW_LIMIT } from "./types.js";
 import type { Agent, DispatchPlan, Entry, Metrics, MutationDiff, Sla, SlaCalendar, SlaPolicy, Snapshot } from "./types.js";
 
 export function check(condition: unknown): asserts condition {
@@ -20,7 +20,7 @@ export const integer = (v: unknown, min = Number.MIN_SAFE_INTEGER, max = Number.
   typeof v === "number" && Number.isSafeInteger(v) && v >= min && v <= max;
 const maxTime = 4_000_000_000_000_000;
 const ms = (v: unknown) => integer(v, -maxTime, maxTime);
-const count = (v: unknown) => integer(v, 0, 1024);
+const count = (v: unknown) => integer(v, 0, ITEM_LIMIT);
 const labels = (v: unknown) => Array.isArray(v) && v.length <= 32 && v.every(s => typeof s === "string" && s.length > 0);
 
 export type Meta = Omit<Snapshot, "agents" | "calendars" | "items" | "policies">;
@@ -41,7 +41,7 @@ export function agent(v: unknown): v is Agent {
 }
 
 export function calendar(v: unknown): v is SlaCalendar {
-  return fields(v, ["id", "intervals"]) && id(v.id) && Array.isArray(v.intervals) && v.intervals.length <= 4096 &&
+  return fields(v, ["id", "intervals"]) && id(v.id) && Array.isArray(v.intervals) && v.intervals.length <= WINDOW_LIMIT &&
     v.intervals.every((w, i, all) => fields(w, ["startMs", "endMs"]) && ms(w.startMs) && ms(w.endMs) &&
       w.startMs < w.endMs && (i === 0 || all[i - 1].endMs <= w.startMs));
 }
@@ -59,7 +59,8 @@ function map(v: unknown) {
 }
 
 export function entry(v: unknown): v is Entry {
-  if (!fields(v, ["item", "status", "openedAtMs", "pauses"], ["agentId", "assignedAtMs", "firstResponseAtMs", "closedAtMs"]) ||
+  if (!fields(v, ["item", "status", "openedAtMs", "pauses"],
+    ["agentId", "assignedAtMs", "firstResponseAtMs", "closedAtMs", "closedSla", "reassignedAtMs", "slaStartedAtMs"]) ||
       !ms(v.openedAtMs) || !Array.isArray(v.pauses) || v.pauses.length > 64 ||
       !v.pauses.every(p => fields(p, ["startMs", "reason"], ["endMs"]) && ms(p.startMs) && typeof p.reason === "string" &&
         (p.endMs === undefined || ms(p.endMs) && p.endMs >= p.startMs))) return false;
@@ -68,7 +69,9 @@ export function entry(v: unknown): v is Entry {
     id(item.id) && integer(item.priority) && ms(item.createdAtMs) && item.createdAtMs <= v.openedAtMs && labels(item.requiredSkills) &&
     (item.tags === undefined || labels(item.tags)) && (item.metadata === undefined || map(item.metadata)) &&
     (item.slaPolicyId === undefined || id(item.slaPolicyId)) && (v.agentId === undefined || id(v.agentId)) &&
-    [v.assignedAtMs, v.firstResponseAtMs, v.closedAtMs].every(t => t === undefined || ms(t)) &&
+    [v.assignedAtMs, v.firstResponseAtMs, v.closedAtMs, v.reassignedAtMs, v.slaStartedAtMs].every(t => t === undefined || ms(t)) &&
+    (v.closedSla === undefined || v.status === "completed" && item.slaPolicyId !== undefined &&
+      fields(v.closedSla, ["firstResponse", "resolution"]) && closedClock(v.closedSla.firstResponse) && closedClock(v.closedSla.resolution)) &&
     (v.assignedAtMs === undefined) === (v.agentId === undefined) &&
     (v.closedAtMs !== undefined) === (v.status === "completed" || v.status === "cancelled") &&
     ["queued", "assigned", "paused", "completed", "cancelled"].some(s => s === v.status);
@@ -79,7 +82,7 @@ export function snapshot(v: unknown): v is Snapshot {
   const { agents, calendars, items, policies, ...meta } = v;
   return metadata(meta) && Array.isArray(agents) && agents.length <= 128 && agents.every(agent) &&
     Array.isArray(calendars) && calendars.length <= 64 && calendars.every(calendar) &&
-    Array.isArray(items) && items.length <= 1024 && items.every(entry) &&
+    Array.isArray(items) && items.length <= ITEM_LIMIT && items.every(entry) &&
     Array.isArray(policies) && policies.length <= 128 && policies.every(policy);
 }
 
@@ -105,9 +108,16 @@ export function plan(v: unknown): v is DispatchPlan {
       ["NoMatchingSkill", "AllAgentsAtCapacity", "NoActiveAgents"].some(r => r === a.reason));
 }
 
+function closedClock(v: unknown) {
+  return fields(v, ["elapsedActiveMs", "remainingActiveMs"], ["dueAtMs", "escalationBps"]) &&
+    integer(v.elapsedActiveMs, 0, 2 * maxTime) && integer(v.remainingActiveMs, 0, maxTime) &&
+    (v.dueAtMs === undefined || ms(v.dueAtMs)) && (v.escalationBps === undefined || integer(v.escalationBps, 1, 10000));
+}
+
 function clock(v: unknown) {
-  return fields(v, ["elapsedActiveMs", "remainingActiveMs", "breached", "dueAtMs", "escalationBps"]) &&
-    integer(v.elapsedActiveMs, 0) && integer(v.remainingActiveMs, 0) && v.breached === (v.remainingActiveMs === 0) &&
+  return fields(v, ["elapsedActiveMs", "remainingActiveMs", "breached", "dueAtMs", "escalationBps", "horizonExhausted"]) &&
+    integer(v.elapsedActiveMs, 0, 2 * maxTime) && integer(v.remainingActiveMs, 0, maxTime) && v.breached === (v.remainingActiveMs === 0) &&
+    typeof v.horizonExhausted === "boolean" && (!v.horizonExhausted || v.dueAtMs === null && !v.breached) &&
     (v.dueAtMs === null || ms(v.dueAtMs)) && (v.escalationBps === null || integer(v.escalationBps, 1, 10000));
 }
 

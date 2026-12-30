@@ -57,6 +57,8 @@ export interface QueueClient extends Kit<Snapshot, Edit, MutationDiff, never> {
   sla(input: State & { itemId: string; asOfMs: number }): Sla;
   pauseSla(input: MutationInput & Action & { reason: string }): Mutation;
   resumeSla(input: MutationInput & Action): Mutation;
+  reassign(input: MutationInput & Action & { agentId: string }): Mutation;
+  reopen(input: MutationInput & Action & { resetSla?: boolean }): Mutation;
 }
 
 export function createQueue({ wasm }: { wasm: WasmSource }): QueueClient {
@@ -117,6 +119,10 @@ export function createQueue({ wasm }: { wasm: WasmSource }): QueueClient {
     transition: input => mutate("transition", input),
     pauseSla: ({ itemId, atMs, reason, ...base }) => mutate("apply", { ...base, edits: [{ op: "pauseSla", itemId, atMs, reason }] }),
     resumeSla: ({ itemId, atMs, ...base }) => mutate("apply", { ...base, edits: [{ op: "resumeSla", itemId, atMs }] }),
+    reassign: ({ itemId, atMs, agentId, ...base }) => mutate("apply", { ...base, edits: [{ op: "reassign", itemId, atMs, agentId }] }),
+    reopen: ({ itemId, atMs, resetSla, ...base }) => mutate("apply", {
+      ...base, edits: [{ op: "reopen", itemId, atMs, ...(resetSla === undefined ? {} : { resetSla }) }],
+    }),
     dispatch(input) {
       const value = call("dispatch", input);
       check(plan(value));

@@ -6,6 +6,7 @@ export function queue(state: Snapshot, args: Options): Report {
   kit.validate({ state });
   const asOfMs = args.time ?? Math.max(Number(state.ctx.clockMs), ...state.items.map(row =>
     row.closedAtMs ?? Math.max(row.firstResponseAtMs ?? row.openedAtMs, row.assignedAtMs ?? row.openedAtMs,
+      row.reassignedAtMs ?? row.openedAtMs,
       ...row.pauses.map(p => p.endMs ?? p.startMs))));
   const base = { summary: `queue · tx ${state.tx}`, digest: digest(state) };
   if (args.verb === "preview") {

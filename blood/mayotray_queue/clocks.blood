@@ -3,54 +3,79 @@ namespace mayotray.queue
 @derive(Copy)
 priv struct Meter {
     stop: i64
-    target: i64
     elapsed: i64 = 0
-    projected: i64 = 0
-    due: Option<i64> = .None
+    remaining: i64
+    reached: Option<i64> = .None
+    blocked: bool = false
+}
+
+priv fn calendar_totals(state: Snapshot) -> Vec<Vec<i64>> {
+    let totals: Vec<Vec<i64>> = Vec.with_capacity(state.calendars.len())
+    for calendar in state.calendars {
+        let prefix: Vec<i64> = Vec.with_capacity(calendar.intervals.len() + 1)
+        let total: i64 = 0
+        prefix.push(total)
+        for window in calendar.intervals {
+            total += window.end_ms - window.start_ms
+            prefix.push(total)
+        }
+        totals.push(move prefix)
+    }
+    totals
+}
+
+priv fn active_at(calendar: SlaCalendar, prefix: Vec<i64>, at: i64) -> i64 {
+    let i = std.slice.partition_point<Interval>(calendar.intervals) { w => w.end_ms <= at }
+    if i == calendar.intervals.len() { return prefix[i] }
+    prefix[i] + std.num.max(0, at - calendar.intervals[i].start_ms)
 }
 
 priv fn count(mut meter: Meter, start: i64, end: i64) {
     if end <= start { return }
     if start < meter.stop { meter.elapsed += std.num.min(end, meter.stop) - start }
-    if meter.due.is_none() && meter.target > 0 {
-        let remaining = meter.target - meter.projected
-        if end - start >= remaining { meter.due = .Some(start + remaining) }
-        else { meter.projected += end - start }
+    if meter.reached.is_none() {
+        if end - start >= meter.remaining { meter.reached = .Some(start + meter.remaining) }
+        else { meter.remaining -= end - start }
     }
 }
 
-priv fn walk(row: Entry, calendar: SlaCalendar, stop: i64, target: i64, stopped: bool) -> Meter {
-    let meter = Meter { stop, target }
-    let i: u64 = 0
-    for w in calendar.intervals {
-        let start = std.num.max(w.start_ms, row.opened_at_ms)
-        if start >= w.end_ms { continue }
-        if start >= stop && (target == 0 || meter.due.is_some()) { break }
-        while i < row.pauses.len() {
-            let pause = row.pauses[i]
-            if pause.start_ms >= w.end_ms || pause.start_ms > stop || stopped && pause.start_ms == stop { break }
-            count(mut meter, start, pause.start_ms)
-            let .Some(end) = pause.end_ms else { return meter }
-            start = std.num.max(start, end)
-            if end >= w.end_ms { break }
-            i += 1
+priv fn walk(row: Entry, calendar: SlaCalendar, prefix: Vec<i64>, stop: i64, target: i64, stopped: bool) -> Meter {
+    let meter = Meter { stop: active_at(calendar, prefix, stop), remaining: target }
+    let start = active_at(calendar, prefix, row.sla_started_at_ms ?? row.opened_at_ms)
+    let horizon = prefix[calendar.intervals.len()]
+    for pause in row.pauses {
+        if pause.start_ms > stop || stopped && pause.start_ms == stop { break }
+        let hold = active_at(calendar, prefix, pause.start_ms)
+        count(mut meter, start, hold)
+        let .Some(end) = pause.end_ms else {
+            meter.blocked = hold < horizon
+            return meter
         }
-        count(mut meter, start, w.end_ms)
+        start = active_at(calendar, prefix, end)
     }
+    count(mut meter, start, horizon)
     meter
 }
 
-priv fn waited(state: Snapshot, row: Entry, stop: i64) -> i64 {
+priv fn waited(state: Snapshot, book: Book, row: Entry, stop: i64) -> i64 {
     if row.item.sla_policy_id is .Some(id) {
         let p = policy_index(state, id)
         let c = calendar_index(state, state.policies[p].calendar_id)
-        return walk(row, state.calendars[c], stop, 0, true).elapsed
+        let cal = state.calendars[c]
+        let prefix = book.calendar_ms[c]
+        return active_at(cal, prefix, stop) - active_at(cal, prefix, row.opened_at_ms)
     }
     stop - row.opened_at_ms
 }
 
-priv fn clock(row: Entry, calendar: SlaCalendar, stop: i64, target: i64, tiers: Vec<i64>, stopped: bool) -> Clock {
-    let m = walk(row, calendar, stop, target, stopped)
+priv fn clock(row: Entry, calendar: SlaCalendar, prefix: Vec<i64>, stop: i64, target: i64,
+    tiers: Vec<i64>, stopped: bool) -> Clock {
+    let m = walk(row, calendar, prefix, stop, target, stopped)
+    let due: Option<i64> = .None
+    if m.reached is .Some(t) {
+        let i = std.slice.partition_point<i64>(prefix) { total => total < t }
+        due = .Some(calendar.intervals[i - 1].end_ms - (prefix[i] - t))
+    }
     let escalation_bps: Option<i64> = .None
     for tier in tiers {
         let threshold = target / 10000 * tier + (target % 10000 * tier + 9999) / 10000
@@ -58,20 +83,47 @@ priv fn clock(row: Entry, calendar: SlaCalendar, stop: i64, target: i64, tiers: 
         escalation_bps = .Some(tier)
     }
     Clock {
-        breached: m.elapsed >= target, due_at_ms: m.due, elapsed_active_ms: m.elapsed,
-        escalation_bps, remaining_active_ms: std.num.max(0, target - m.elapsed)
+        breached: m.elapsed >= target, due_at_ms: due, elapsed_active_ms: m.elapsed,
+        escalation_bps, horizon_exhausted: due.is_none() && !m.blocked,
+        remaining_active_ms: std.num.max(0, target - m.elapsed)
     }
 }
 
-priv fn clocks(state: Snapshot, row: Entry, id: str, at: i64) -> Sla {
+priv fn closed_clock(value: Clock) -> ClosedClock {
+    ClosedClock {
+        due_at_ms: value.due_at_ms, elapsed_active_ms: value.elapsed_active_ms,
+        escalation_bps: value.escalation_bps, remaining_active_ms: value.remaining_active_ms
+    }
+}
+
+priv fn restore_clock(value: ClosedClock) -> Clock {
+    Clock {
+        breached: value.remaining_active_ms == 0, due_at_ms: value.due_at_ms,
+        elapsed_active_ms: value.elapsed_active_ms, escalation_bps: value.escalation_bps,
+        horizon_exhausted: value.due_at_ms.is_none(), remaining_active_ms: value.remaining_active_ms
+    }
+}
+
+priv fn freeze(state: Snapshot, book: Book, row: Entry, id: str) -> ClosedSla {
+    let pair = clocks(state, book, row, id, row.closed_at_ms ?? row.opened_at_ms)
+    ClosedSla { first_response: closed_clock(pair.first_response), resolution: closed_clock(pair.resolution) }
+}
+
+priv fn clocks(state: Snapshot, book: Book, row: Entry, id: str, at: i64) -> Sla {
+    if row.closed_sla is .Some(pair) {
+        return Sla { first_response: restore_clock(pair.first_response), item_id: row.item.id.clone(),
+            resolution: restore_clock(pair.resolution) }
+    }
     let policy = state.policies[policy_index(state, id)]
-    let cal = state.calendars[calendar_index(state, policy.calendar_id)]
+    let c = calendar_index(state, policy.calendar_id)
+    let cal = state.calendars[c]
+    let prefix = book.calendar_ms[c]
     let end = row.closed_at_ms ?? at
     Sla {
-        first_response: clock(row, cal, row.first_response_at_ms ?? end, policy.first_response_target_ms,
+        first_response: clock(row, cal, prefix, row.first_response_at_ms ?? end, policy.first_response_target_ms,
             policy.escalation_thresholds_bps, row.first_response_at_ms.is_some()),
         item_id: row.item.id.clone(),
-        resolution: clock(row, cal, end, policy.resolution_target_ms, policy.escalation_thresholds_bps, row.closed_at_ms.is_some())
+        resolution: clock(row, cal, prefix, end, policy.resolution_target_ms, policy.escalation_thresholds_bps, row.closed_at_ms.is_some())
     }
 }
 
@@ -83,5 +135,5 @@ pub fn sla(state: Snapshot, item_id: str, as_of_ms: i64) -> Sla fails { QueueErr
         fail .UnknownItem
     }
     let .Some(id) = state.items[i].item.sla_policy_id else { fail .InvalidPolicy }
-    clocks(state, state.items[i], id, as_of_ms)
+    clocks(state, book, state.items[i], id, as_of_ms)
 }

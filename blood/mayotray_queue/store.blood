@@ -113,6 +113,7 @@ priv fn stage(mut state: Snapshot, mut book: Book, edit: Edit) fails { QueueErro
             }
         }
         .UpsertCalendar { calendar } => {
+            book.config_dirty = true
             let i = calendar_index(state, calendar.id)
             if i < state.calendars.len() && state.calendars[i].id == calendar.id { state.calendars[i] = calendar.clone() }
             else {
@@ -121,6 +122,7 @@ priv fn stage(mut state: Snapshot, mut book: Book, edit: Edit) fails { QueueErro
             }
         }
         .UpsertPolicy { policy } => {
+            book.config_dirty = true
             let i = policy_index(state, policy.id)
             if i < state.policies.len() && state.policies[i].id == policy.id { state.policies[i] = policy.clone() }
             else {
@@ -147,6 +149,21 @@ priv fn stage(mut state: Snapshot, mut book: Book, edit: Edit) fails { QueueErro
             }
             state.cursor = plan.cursor.clone()
         }
+        .Reassign { item_id, agent_id, at_ms } => {
+            let i = action(state, mut book, item_id, at_ms)?
+            let status = state.items[i].status
+            if !(status is .Assigned | .Paused) || state.items[i].agent_id == .Some(agent_id.clone()) {
+                fail .InvalidTransition
+            }
+            if status == .Assigned {
+                claim(state, mut book, state.items[i].item, agent_id)?
+                release(mut book, state.items[i])?
+            } else {
+                let _ = available(state, book, state.items[i].item, agent_id)?
+            }
+            state.items[i].agent_id = .Some(agent_id.clone())
+            state.items[i].reassigned_at_ms = .Some(at_ms)
+        }
         .Respond { item_id, at_ms } => {
             let i = action(state, mut book, item_id, at_ms)?
             if state.items[i].status != .Assigned || state.items[i].first_response_at_ms.is_some() { fail .InvalidTransition }
@@ -170,16 +187,36 @@ priv fn stage(mut state: Snapshot, mut book: Book, edit: Edit) fails { QueueErro
         .Complete { item_id, at_ms } => {
             let i = action(state, mut book, item_id, at_ms)?
             close(mut state.items[i], mut book, at_ms, .Completed)?
+            if state.items[i].item.sla_policy_id is .Some(id) {
+                if book.config_dirty {
+                    check_config(state)?
+                    book.calendar_ms = calendar_totals(state)
+                    book.config_dirty = false
+                }
+                let n = policy_index(state, id)
+                if n == state.policies.len() || state.policies[n].id != id { fail .InvalidItem }
+                state.items[i].closed_sla = .Some(freeze(state, book, state.items[i], id))
+            }
         }
         .Cancel { item_id, at_ms } => {
             let i = action(state, mut book, item_id, at_ms)?
             close(mut state.items[i], mut book, at_ms, .Cancelled)?
         }
-        .Reopen { item_id, at_ms } => {
+        .Reopen { item_id, at_ms, reset_sla } => {
             let i = action(state, mut book, item_id, at_ms)?
-            if !(state.items[i].status is .Completed | .Cancelled) { fail .InvalidTransition }
-            let item = state.items[i].item.clone()
-            state.items[i] = Entry { item, opened_at_ms: at_ms, pauses: [], status: .Queued }
+            let row = state.items[i]
+            let .Some(end) = row.closed_at_ms else { fail .InvalidTransition }
+            let next = Entry { item: row.item.clone(), opened_at_ms: at_ms, pauses: [], status: .Queued }
+            if !reset_sla && row.item.sla_policy_id.is_some() {
+                next.sla_started_at_ms = .Some(row.sla_started_at_ms ?? row.opened_at_ms)
+                next.first_response_at_ms = row.first_response_at_ms
+                next.pauses = row.pauses.clone()
+                if at_ms > end {
+                    bound("pauses", next.pauses.len() + 1, 64)?
+                    next.pauses.push(Pause { start_ms: end, end_ms: .Some(at_ms), reason: "Closed cycle" })
+                }
+            }
+            state.items[i] = move next
         }
     }
 }
@@ -248,6 +285,12 @@ pub fn apply(state: Snapshot, base_tx: str, ctx: Context, edits: Vec<Edit>) -> M
     let next = state.clone()
     next.tx = successor(state, base_tx)?
     next.ctx = ctx.clone()
+    for i in 0..state.items.len() {
+        let row = state.items[i]
+        if row.status == .Completed && row.closed_sla.is_none() && row.item.sla_policy_id is .Some(id) {
+            next.items[i].closed_sla = .Some(freeze(state, book, row, id))
+        }
+    }
     let plans: u64 = 0
     for edit in edits {
         if edit is .Dispatch { .. } {
