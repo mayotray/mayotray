@@ -1,8 +1,10 @@
 import { createWasmBrainPort, MemoryStorage } from "@mayotray/host";
 import {
-  compileBuild, createDurableWorkflow, selectWorkflow, workflowRef, WorkflowError,
+  compileBuild, createDurableWorkflow, createWorkflow, selectWorkflow, workflowRef, WorkflowError,
   type Blueprint, type Edit, type EventInput, type WorkflowStoreOptions,
 } from "@mayotray/workflow";
+import { exportScxml, importScxml } from "@mayotray/workflow/scxml";
+import descriptors from "@mayotray/workflow/scxml/tools.json" with { type: "json" };
 
 export const ctx = { clockMs: "0", seed: "1", timeZone: "UTC", tzVersion: "2026e" };
 export const friday = Date.parse("2026-03-06T16:00:00Z");
@@ -44,6 +46,15 @@ export const event: EventInput = {
   ],
 };
 export const votes = [{ actor: "cfo", role: "finance", atUtc: monday }, { actor: "director", atUtc: monday + 2 * hour }];
+
+export function scxmlPurchase(bytes: BufferSource) {
+  const kit = createWorkflow({ wasm: bytes });
+  const projection = exportScxml(blueprint, { partial: true });
+  const imported = importScxml(projection.text);
+  const initial = kit.init({ ctx, blueprint: imported.blueprint });
+  const { state, diff } = kit.apply({ ...initial, baseTx: "0", ctx, edits: [...submit, { op: "advance", id, event }] });
+  return { projection, imported, state, diff, tools: descriptors.map(tool => tool.name) };
+}
 
 export function options(brain: WebAssembly.Module): WorkflowStoreOptions {
   return {
