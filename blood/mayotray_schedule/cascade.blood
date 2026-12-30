@@ -1,0 +1,57 @@
+namespace mayotray.schedule
+
+priv fn assignment(plan: SchedulePlan, id: str) -> Option<Assignment> {
+    let i = std.slice.partition_point<Assignment>(plan.assignments) { a => a.job_id < id }
+    if i == plan.assignments.len() || plan.assignments[i].job_id != id { return .None }
+    .Some(plan.assignments[i].clone())
+}
+
+priv fn issue(plan: SchedulePlan, id: str) -> Option<Unscheduled> {
+    let i = std.slice.partition_point<Unscheduled>(plan.unscheduled) { a => a.job_id < id }
+    if i == plan.unscheduled.len() || plan.unscheduled[i].job_id != id { return .None }
+    .Some(plan.unscheduled[i].clone())
+}
+
+priv fn cascade(before: SchedulePlan, after: SchedulePlan) -> Cascade {
+    let moved_jobs: Vec<Move> = []
+    let newly_scheduled: Vec<Assignment> = []
+    let newly_unscheduled: Vec<Unscheduled> = []
+    let unaffected_count: u64 = 0
+    for a in after.assignments {
+        let .Some(b) = assignment(before, a.job_id) else { newly_scheduled.push(a.clone()); continue }
+        if a == b { unaffected_count += 1; continue }
+        let before_start_ms = b.segments[0].start_ms
+        let after_start_ms = a.segments[0].start_ms
+        moved_jobs.push(Move {
+            job_id: a.job_id.clone(), before_resource: b.resource_id.clone(), after_resource: a.resource_id.clone(),
+            before_start_ms, after_start_ms, slip_ms: after_start_ms - before_start_ms,
+            newly_late: b.lateness_ms == 0 && a.lateness_ms > 0, before_end_ms: finish(b), after_end_ms: finish(a)
+        })
+    }
+    for u in after.unscheduled {
+        if assignment(before, u.job_id).is_some() { newly_unscheduled.push(u.clone()) }
+        else { unaffected_count += 1 }
+    }
+    Cascade { moved_jobs, newly_scheduled, newly_unscheduled, unaffected_count }
+}
+
+pub fn what_if_delay(state: Snapshot, job_id: str, delta_ms: i64) -> Cascade fails { ScheduleError } {
+    let order = prepare(state)?
+    if delta_ms < 0 { fail .InvalidRequest }
+    check_time(delta_ms)?
+    let before = level(state, order, Disruption {})?
+    let .Some(a) = assignment(before, job_id) else { fail .InvalidJob }
+    let event = Disruption { job: job_index(state.jobs, job_id), delayed_start: .Some(a.segments[0].start_ms + delta_ms) }
+    cascade(before, level(state, order, event)?)
+}
+
+pub fn what_if_outage(state: Snapshot, resource_id: str, start_ms: i64, end_ms: i64) -> Cascade fails { ScheduleError } {
+    let order = prepare(state)?
+    if start_ms >= end_ms { fail .InvalidRequest }
+    check_time(start_ms)?
+    check_time(end_ms)?
+    let resource = resource_index(state.resources, resource_id)
+    if resource == state.resources.len() || state.resources[resource].id != resource_id { fail .InvalidResource }
+    let event = Disruption { resource, gap: .Some(Interval { start_ms, end_ms }) }
+    cascade(level(state, order, Disruption {})?, level(state, order, event)?)
+}

@@ -15,6 +15,7 @@ const domains = {
   pipeline: {},
   plan: { schedule: "read", compare: "read" },
   policy: {},
+  schedule: { solve: "read", whatIfDelay: "read", whatIfOutage: "read" },
   search: { query: "read" },
   sheet: { read: "read" },
   slides: { renderSlideSvg: "export", renderDeckSvg: "export" },

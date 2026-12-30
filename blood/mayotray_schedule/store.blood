@@ -1,0 +1,184 @@
+namespace mayotray.schedule
+
+@derive(Eq, std.Json)
+pub struct Named { pub key: str, pub r#namespace: str }
+
+@derive(Eq, std.Json)
+pub struct Element { pub named: Named }
+
+@derive(Eq, std.Json)
+pub struct Change { pub element: Element }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MutationDiff {
+    pub base_tx: str
+    pub changed_inputs: Vec<Change>
+    pub recomputed_dependents: Vec<Change>
+    pub tx: str
+    pub v: u32
+}
+
+@derive(std.Json)
+pub struct Mutation { pub diff: MutationDiff, pub state: Snapshot }
+
+priv fn transaction(text: str) -> u64 fails { ScheduleError } {
+    let n = std.num.parse_u64(text) catch { _ => fail .InvalidRequest }
+    if "$n" != text { fail .InvalidRequest }
+    n
+}
+
+priv fn prepare(state: Snapshot) -> Vec<u64> fails { ScheduleError } {
+    if state.engine != ENGINE || state.schema != SCHEMA { fail .EngineMismatch }
+    let _ = transaction(state.tx) catch { _ => fail .InvalidSnapshot }
+    let _ = transaction(state.ctx.seed) catch { _ => fail .InvalidContext }
+    let clock = std.num.parse_i64(state.ctx.clock_ms) catch { _ => fail .InvalidContext }
+    if "$clock" != state.ctx.clock_ms || state.ctx.time_zone.is_empty() || state.ctx.tz_version.is_empty() {
+        fail .InvalidContext
+    }
+    bound("zoneBytes", state.ctx.time_zone.len(), 128)?
+    bound("versionBytes", state.ctx.tz_version.len(), 128)?
+    check_resources(state.resources)?
+    let order = dispatch_order(state.jobs)?
+    bound("snapshotBytes", std.json.encode(state).len(), 2097152)?
+    order
+}
+
+pub fn solve(state: Snapshot) -> SchedulePlan fails { ScheduleError } {
+    level(state, prepare(state)?, Disruption {})?
+}
+
+pub fn validate(state: Snapshot) fails { ScheduleError } { let _ = solve(state)? }
+
+priv fn normalize(mut job: Job) {
+    job.required_skills.sort()
+    job.predecessors.sort_by { a, b => Ord.cmp(a.job_id, b.job_id) }
+}
+
+pub fn init(ctx: Context, move resources: Vec<Resource> = [], move jobs: Vec<Job> = [])
+    -> Snapshot fails { ScheduleError } {
+    bound("resources", resources.len(), RESOURCE_LIMIT)?
+    bound("jobs", jobs.len(), JOB_LIMIT)?
+    for r in mut resources { r.skills.sort() }
+    for job in mut jobs { normalize(mut job) }
+    resources.sort_by { a, b => Ord.cmp(a.id, b.id) }
+    jobs.sort_by { a, b => Ord.cmp(a.id, b.id) }
+    let state = Snapshot { ctx: ctx.clone(), engine: ENGINE, jobs, resources, schema: SCHEMA, tx: "0" }
+    validate(state)?
+    state
+}
+
+pub fn fork(state: Snapshot) -> Snapshot fails { ScheduleError } {
+    validate(state)?
+    let next = state.clone()
+    next.tx = "0"
+    next
+}
+
+priv fn stage(mut state: Snapshot, edit: Edit) fails { ScheduleError } {
+    match edit {
+        .UpsertResource { resource } => {
+            let i = resource_index(state.resources, resource.id)
+            let row = resource.clone()
+            row.skills.sort()
+            if i < state.resources.len() && state.resources[i].id == resource.id {
+                state.resources[i] = move row
+            } else {
+                bound("resources", state.resources.len() + 1, RESOURCE_LIMIT)?
+                state.resources.insert(i, move row) catch { _ => fail .InvalidResource }
+            }
+        }
+        .DeleteResource { id } => {
+            let i = resource_index(state.resources, id)
+            if i == state.resources.len() || state.resources[i].id != id { fail .InvalidResource }
+            let _ = state.resources.remove(i) catch { _ => fail .InvalidResource }
+        }
+        .UpsertJob { job } => {
+            let i = job_index(state.jobs, job.id)
+            let row = job.clone()
+            normalize(mut row)
+            if i < state.jobs.len() && state.jobs[i].id == job.id {
+                state.jobs[i] = move row
+            } else {
+                bound("jobs", state.jobs.len() + 1, JOB_LIMIT)?
+                state.jobs.insert(i, move row) catch { _ => fail .InvalidJob }
+            }
+        }
+        .DeleteJob { id } => {
+            let i = job_index(state.jobs, id)
+            if i == state.jobs.len() || state.jobs[i].id != id { fail .InvalidJob }
+            let _ = state.jobs.remove(i) catch { _ => fail .InvalidJob }
+        }
+    }
+}
+
+priv fn change(scope: str, key: str) -> Change {
+    Change { element: Element { named: Named { key: key.clone(), r#namespace: "mayotray.schedule.$scope" } } }
+}
+
+priv fn differences(old: Snapshot, new: Snapshot, before: SchedulePlan, after: SchedulePlan) -> MutationDiff {
+    let inputs: Vec<Change> = []
+    let dependents: Vec<Change> = []
+    for job in old.jobs {
+        let j = job_index(new.jobs, job.id)
+        if j == new.jobs.len() || new.jobs[j].id != job.id || new.jobs[j] != job {
+            inputs.push(change("job", job.id))
+        } else if assignment(before, job.id) != assignment(after, job.id) || issue(before, job.id) != issue(after, job.id) {
+            dependents.push(change("job", job.id))
+        }
+    }
+    for job in new.jobs {
+        let j = job_index(old.jobs, job.id)
+        if j == old.jobs.len() || old.jobs[j].id != job.id { inputs.push(change("job", job.id)) }
+    }
+    for i in 0..old.resources.len() {
+        let r = old.resources[i]
+        let j = resource_index(new.resources, r.id)
+        if j == new.resources.len() || new.resources[j].id != r.id || new.resources[j] != r {
+            inputs.push(change("resource", r.id))
+        } else if before.resource_utilization_bps[i] != after.resource_utilization_bps[j] {
+            dependents.push(change("resource", r.id))
+        }
+    }
+    for r in new.resources {
+        let i = resource_index(old.resources, r.id)
+        if i == old.resources.len() || old.resources[i].id != r.id { inputs.push(change("resource", r.id)) }
+    }
+    if before != after { dependents.push(change("plan", "dispatch")) }
+    MutationDiff {
+        base_tx: old.tx.clone(), changed_inputs: inputs, recomputed_dependents: dependents, tx: new.tx.clone(), v: 1
+    }
+}
+
+priv fn successor(state: Snapshot, base_tx: str) -> str fails { ScheduleError } {
+    let tx = transaction(base_tx)?
+    if state.tx != base_tx { fail .Conflict { head_tx: state.tx.clone() } }
+    if tx == std.u64.MAX { fail .Overflow }
+    "${tx + 1}"
+}
+
+priv fn commit(state: Snapshot, before: SchedulePlan, move next: Snapshot) -> Mutation fails { ScheduleError } {
+    let after = solve(next)?
+    let diff = differences(state, next, before, after)
+    Mutation { diff, state: next }
+}
+
+pub fn apply(state: Snapshot, base_tx: str, ctx: Context, edits: Vec<Edit>) -> Mutation fails { ScheduleError } {
+    bound("edits", edits.len(), EDIT_LIMIT)?
+    let before = solve(state)?
+    let next = state.clone()
+    next.tx = successor(state, base_tx)?
+    next.ctx = ctx.clone()
+    for edit in edits { stage(mut next, edit)? }
+    commit(state, before, move next)?
+}
+
+pub fn transition(state: Snapshot, base_tx: str, ctx: Context, target: Snapshot) -> Mutation fails { ScheduleError } {
+    let before = solve(state)?
+    let tx = successor(state, base_tx)?
+    let _ = prepare(target)?
+    let next = target.clone()
+    next.tx = tx
+    next.ctx = ctx.clone()
+    commit(state, before, move next)?
+}

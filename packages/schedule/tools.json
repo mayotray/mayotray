@@ -1,0 +1,1787 @@
+[
+  {
+    "name": "mayotray.schedule.inspect",
+    "description": "Validate and count jobs and resources, listing job durations in ID order. Verify history selectors in the host. Page items by skip and limit; omitted counts all other rows.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "$defs": {
+        "Interval": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "startMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "endMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+          },
+          "required": ["startMs","endMs"]
+        },
+        "Job": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "label": {"type":"string","minLength":0,"maxLength":512},
+            "durationMs": {"type":"integer","minimum":1,"maximum":4000000000000000},
+            "requiredSkills": {
+              "type": "array",
+              "items": {"type":"string","minLength":1,"maxLength":96},
+              "minItems": 0,
+              "maxItems": 32,
+              "uniqueItems": true
+            },
+            "requiredCapacity": {"type":"integer","minimum":1,"maximum":1000},
+            "earliestStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "dueMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "priority": {"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},
+            "predecessors": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "lagMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+                },
+                "required": ["jobId","lagMs"]
+              },
+              "minItems": 0,
+              "maxItems": 512
+            },
+            "setupMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
+            "pinned": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "resourceId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                "startMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                "endMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+              },
+              "required": ["resourceId","startMs","endMs"]
+            },
+            "splitAllowed": {"type":"boolean"}
+          },
+          "required": ["id","label","durationMs","requiredSkills","requiredCapacity","priority","predecessors"]
+        },
+        "Resource": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "label": {"type":"string","minLength":0,"maxLength":512},
+            "capacity": {"type":"integer","minimum":1,"maximum":1000},
+            "skills": {
+              "type": "array",
+              "items": {"type":"string","minLength":1,"maxLength":96},
+              "minItems": 0,
+              "maxItems": 32,
+              "uniqueItems": true
+            },
+            "availability": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":4096},
+            "setupBufferMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
+            "costRateMinorPerHour": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["id","label","capacity","skills","availability"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ctx": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "clockMs": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+                "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+                "timeZone": {"type":"string","minLength":1,"maxLength":128},
+                "tzVersion": {"type":"string","minLength":1,"maxLength":128}
+              },
+              "required": ["clockMs","seed","timeZone","tzVersion"]
+            },
+            "engine": {"const":"mayotray.schedule/1"},
+            "jobs": {"type":"array","items":{"$ref":"#/$defs/Job"},"minItems":0,"maxItems":512},
+            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"minItems":0,"maxItems":64},
+            "schema": {"const":1},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+          },
+          "required": ["ctx","engine","jobs","resources","schema","tx"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":1024},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":256}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":1024}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "jobs": {"type":"integer","minimum":0,"maximum":512},
+        "resources": {"type":"integer","minimum":0,"maximum":64},
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+              "durationMs": {"type":"integer","minimum":1,"maximum":4000000000000000}
+            },
+            "required": ["id","durationMs"]
+          },
+          "minItems": 0,
+          "maxItems": 256
+        },
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","jobs","resources","items","omitted"]
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.schedule.audit",
+    "description": "Solve and report late assignments followed by unscheduled jobs. Clean requires neither. Verify history selectors in the host. Page items by skip and limit; omitted counts all other rows.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "$defs": {
+        "Interval": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "startMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "endMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+          },
+          "required": ["startMs","endMs"]
+        },
+        "Job": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "label": {"type":"string","minLength":0,"maxLength":512},
+            "durationMs": {"type":"integer","minimum":1,"maximum":4000000000000000},
+            "requiredSkills": {
+              "type": "array",
+              "items": {"type":"string","minLength":1,"maxLength":96},
+              "minItems": 0,
+              "maxItems": 32,
+              "uniqueItems": true
+            },
+            "requiredCapacity": {"type":"integer","minimum":1,"maximum":1000},
+            "earliestStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "dueMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "priority": {"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},
+            "predecessors": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "lagMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+                },
+                "required": ["jobId","lagMs"]
+              },
+              "minItems": 0,
+              "maxItems": 512
+            },
+            "setupMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
+            "pinned": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "resourceId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                "startMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                "endMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+              },
+              "required": ["resourceId","startMs","endMs"]
+            },
+            "splitAllowed": {"type":"boolean"}
+          },
+          "required": ["id","label","durationMs","requiredSkills","requiredCapacity","priority","predecessors"]
+        },
+        "Resource": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "label": {"type":"string","minLength":0,"maxLength":512},
+            "capacity": {"type":"integer","minimum":1,"maximum":1000},
+            "skills": {
+              "type": "array",
+              "items": {"type":"string","minLength":1,"maxLength":96},
+              "minItems": 0,
+              "maxItems": 32,
+              "uniqueItems": true
+            },
+            "availability": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":4096},
+            "setupBufferMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
+            "costRateMinorPerHour": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["id","label","capacity","skills","availability"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ctx": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "clockMs": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+                "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+                "timeZone": {"type":"string","minLength":1,"maxLength":128},
+                "tzVersion": {"type":"string","minLength":1,"maxLength":128}
+              },
+              "required": ["clockMs","seed","timeZone","tzVersion"]
+            },
+            "engine": {"const":"mayotray.schedule/1"},
+            "jobs": {"type":"array","items":{"$ref":"#/$defs/Job"},"minItems":0,"maxItems":512},
+            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"minItems":0,"maxItems":64},
+            "schema": {"const":1},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+          },
+          "required": ["ctx","engine","jobs","resources","schema","tx"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":1024},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":256}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":1024}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "clean": {"type":"boolean"},
+        "items": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "resourceId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "setupStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                  "latenessMs": {"type":"integer","minimum":0,"maximum":9007199254740991},
+                  "segments": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "startMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                        "endMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+                      },
+                      "required": ["startMs","endMs"]
+                    },
+                    "minItems": 1,
+                    "maxItems": 8192
+                  }
+                },
+                "required": ["jobId","resourceId","setupStartMs","latenessMs","segments"]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "reason": {
+                    "enum": ["MissingSkill","InsufficientCapacity","MissedDeadline","BlockedByPredecessor","NoAvailabilityWindow"]
+                  },
+                  "detail": {"type":"string","minLength":1,"maxLength":512}
+                },
+                "required": ["jobId","reason","detail"]
+              }
+            ]
+          },
+          "minItems": 0,
+          "maxItems": 256
+        },
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","clean","items","omitted"]
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.schedule.trace",
+    "description": "Explain one job with its predecessor lags and its assigned intervals or refusal. Verify history selectors in the host. Page items by skip and limit; omitted counts all other rows.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"}
+      },
+      "required": ["source","limit","skip","jobId"],
+      "$defs": {
+        "Interval": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "startMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "endMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+          },
+          "required": ["startMs","endMs"]
+        },
+        "Job": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "label": {"type":"string","minLength":0,"maxLength":512},
+            "durationMs": {"type":"integer","minimum":1,"maximum":4000000000000000},
+            "requiredSkills": {
+              "type": "array",
+              "items": {"type":"string","minLength":1,"maxLength":96},
+              "minItems": 0,
+              "maxItems": 32,
+              "uniqueItems": true
+            },
+            "requiredCapacity": {"type":"integer","minimum":1,"maximum":1000},
+            "earliestStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "dueMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "priority": {"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},
+            "predecessors": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "lagMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+                },
+                "required": ["jobId","lagMs"]
+              },
+              "minItems": 0,
+              "maxItems": 512
+            },
+            "setupMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
+            "pinned": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "resourceId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                "startMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                "endMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+              },
+              "required": ["resourceId","startMs","endMs"]
+            },
+            "splitAllowed": {"type":"boolean"}
+          },
+          "required": ["id","label","durationMs","requiredSkills","requiredCapacity","priority","predecessors"]
+        },
+        "Resource": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "label": {"type":"string","minLength":0,"maxLength":512},
+            "capacity": {"type":"integer","minimum":1,"maximum":1000},
+            "skills": {
+              "type": "array",
+              "items": {"type":"string","minLength":1,"maxLength":96},
+              "minItems": 0,
+              "maxItems": 32,
+              "uniqueItems": true
+            },
+            "availability": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":4096},
+            "setupBufferMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
+            "costRateMinorPerHour": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["id","label","capacity","skills","availability"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ctx": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "clockMs": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+                "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+                "timeZone": {"type":"string","minLength":1,"maxLength":128},
+                "tzVersion": {"type":"string","minLength":1,"maxLength":128}
+              },
+              "required": ["clockMs","seed","timeZone","tzVersion"]
+            },
+            "engine": {"const":"mayotray.schedule/1"},
+            "jobs": {"type":"array","items":{"$ref":"#/$defs/Job"},"minItems":0,"maxItems":512},
+            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"minItems":0,"maxItems":64},
+            "schema": {"const":1},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+          },
+          "required": ["ctx","engine","jobs","resources","schema","tx"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":1024},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":256}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":1024}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "predecessors": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+              "lagMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+            },
+            "required": ["jobId","lagMs"]
+          },
+          "minItems": 0,
+          "maxItems": 512
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "resourceId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "setupStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                  "latenessMs": {"type":"integer","minimum":0,"maximum":9007199254740991},
+                  "segments": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "startMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                        "endMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+                      },
+                      "required": ["startMs","endMs"]
+                    },
+                    "minItems": 1,
+                    "maxItems": 8192
+                  }
+                },
+                "required": ["jobId","resourceId","setupStartMs","latenessMs","segments"]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "reason": {
+                    "enum": ["MissingSkill","InsufficientCapacity","MissedDeadline","BlockedByPredecessor","NoAvailabilityWindow"]
+                  },
+                  "detail": {"type":"string","minLength":1,"maxLength":512}
+                },
+                "required": ["jobId","reason","detail"]
+              }
+            ]
+          },
+          "minItems": 0,
+          "maxItems": 256
+        },
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","predecessors","items","omitted"]
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.schedule.impact",
+    "description": "Compute the full impact of shifting the baseline work start of one job by deltaMs. List moved, newly scheduled and newly unscheduled jobs. Verify history selectors in the host. Page items by skip and limit; omitted counts all other rows.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+        "deltaMs": {"type":"integer","minimum":0,"maximum":4000000000000000}
+      },
+      "required": ["source","limit","skip","jobId","deltaMs"],
+      "$defs": {
+        "Interval": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "startMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "endMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+          },
+          "required": ["startMs","endMs"]
+        },
+        "Job": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "label": {"type":"string","minLength":0,"maxLength":512},
+            "durationMs": {"type":"integer","minimum":1,"maximum":4000000000000000},
+            "requiredSkills": {
+              "type": "array",
+              "items": {"type":"string","minLength":1,"maxLength":96},
+              "minItems": 0,
+              "maxItems": 32,
+              "uniqueItems": true
+            },
+            "requiredCapacity": {"type":"integer","minimum":1,"maximum":1000},
+            "earliestStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "dueMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "priority": {"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},
+            "predecessors": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "lagMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+                },
+                "required": ["jobId","lagMs"]
+              },
+              "minItems": 0,
+              "maxItems": 512
+            },
+            "setupMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
+            "pinned": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "resourceId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                "startMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                "endMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+              },
+              "required": ["resourceId","startMs","endMs"]
+            },
+            "splitAllowed": {"type":"boolean"}
+          },
+          "required": ["id","label","durationMs","requiredSkills","requiredCapacity","priority","predecessors"]
+        },
+        "Resource": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "label": {"type":"string","minLength":0,"maxLength":512},
+            "capacity": {"type":"integer","minimum":1,"maximum":1000},
+            "skills": {
+              "type": "array",
+              "items": {"type":"string","minLength":1,"maxLength":96},
+              "minItems": 0,
+              "maxItems": 32,
+              "uniqueItems": true
+            },
+            "availability": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":4096},
+            "setupBufferMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
+            "costRateMinorPerHour": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["id","label","capacity","skills","availability"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ctx": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "clockMs": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+                "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+                "timeZone": {"type":"string","minLength":1,"maxLength":128},
+                "tzVersion": {"type":"string","minLength":1,"maxLength":128}
+              },
+              "required": ["clockMs","seed","timeZone","tzVersion"]
+            },
+            "engine": {"const":"mayotray.schedule/1"},
+            "jobs": {"type":"array","items":{"$ref":"#/$defs/Job"},"minItems":0,"maxItems":512},
+            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"minItems":0,"maxItems":64},
+            "schema": {"const":1},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+          },
+          "required": ["ctx","engine","jobs","resources","schema","tx"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":1024},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":256}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":1024}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "items": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "beforeResource": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "afterResource": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "beforeStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                  "afterStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                  "beforeEndMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                  "afterEndMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                  "slipMs": {"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},
+                  "newlyLate": {"type":"boolean"}
+                },
+                "required": [
+                  "jobId",
+                  "beforeResource",
+                  "afterResource",
+                  "beforeStartMs",
+                  "afterStartMs",
+                  "beforeEndMs",
+                  "afterEndMs",
+                  "slipMs",
+                  "newlyLate"
+                ]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "resourceId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "setupStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                  "latenessMs": {"type":"integer","minimum":0,"maximum":9007199254740991},
+                  "segments": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "startMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                        "endMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+                      },
+                      "required": ["startMs","endMs"]
+                    },
+                    "minItems": 1,
+                    "maxItems": 8192
+                  }
+                },
+                "required": ["jobId","resourceId","setupStartMs","latenessMs","segments"]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "reason": {
+                    "enum": ["MissingSkill","InsufficientCapacity","MissedDeadline","BlockedByPredecessor","NoAvailabilityWindow"]
+                  },
+                  "detail": {"type":"string","minLength":1,"maxLength":512}
+                },
+                "required": ["jobId","reason","detail"]
+              }
+            ]
+          },
+          "minItems": 0,
+          "maxItems": 256
+        },
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","items","omitted"]
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.schedule.preview",
+    "description": "Apply the edits to an isolated snapshot at its own tx and context. Return the native mutation diff and post-edit audit without writing. Verify history selectors in the host. Page items by skip and limit; omitted counts all other rows.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "edits": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"op":{"const":"upsertResource"},"resource":{"$ref":"#/$defs/Resource"}},
+                "required": ["op","resource"]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "op": {"const":"deleteResource"},
+                  "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"}
+                },
+                "required": ["op","id"]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"op":{"const":"upsertJob"},"job":{"$ref":"#/$defs/Job"}},
+                "required": ["op","job"]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "op": {"const":"deleteJob"},
+                  "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"}
+                },
+                "required": ["op","id"]
+              }
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 1024
+        }
+      },
+      "required": ["source","limit","skip","edits"],
+      "$defs": {
+        "Interval": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "startMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "endMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+          },
+          "required": ["startMs","endMs"]
+        },
+        "Job": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "label": {"type":"string","minLength":0,"maxLength":512},
+            "durationMs": {"type":"integer","minimum":1,"maximum":4000000000000000},
+            "requiredSkills": {
+              "type": "array",
+              "items": {"type":"string","minLength":1,"maxLength":96},
+              "minItems": 0,
+              "maxItems": 32,
+              "uniqueItems": true
+            },
+            "requiredCapacity": {"type":"integer","minimum":1,"maximum":1000},
+            "earliestStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "dueMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "priority": {"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},
+            "predecessors": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "lagMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+                },
+                "required": ["jobId","lagMs"]
+              },
+              "minItems": 0,
+              "maxItems": 512
+            },
+            "setupMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
+            "pinned": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "resourceId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                "startMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                "endMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+              },
+              "required": ["resourceId","startMs","endMs"]
+            },
+            "splitAllowed": {"type":"boolean"}
+          },
+          "required": ["id","label","durationMs","requiredSkills","requiredCapacity","priority","predecessors"]
+        },
+        "Resource": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "label": {"type":"string","minLength":0,"maxLength":512},
+            "capacity": {"type":"integer","minimum":1,"maximum":1000},
+            "skills": {
+              "type": "array",
+              "items": {"type":"string","minLength":1,"maxLength":96},
+              "minItems": 0,
+              "maxItems": 32,
+              "uniqueItems": true
+            },
+            "availability": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":4096},
+            "setupBufferMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
+            "costRateMinorPerHour": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["id","label","capacity","skills","availability"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ctx": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "clockMs": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+                "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+                "timeZone": {"type":"string","minLength":1,"maxLength":128},
+                "tzVersion": {"type":"string","minLength":1,"maxLength":128}
+              },
+              "required": ["clockMs","seed","timeZone","tzVersion"]
+            },
+            "engine": {"const":"mayotray.schedule/1"},
+            "jobs": {"type":"array","items":{"$ref":"#/$defs/Job"},"minItems":0,"maxItems":512},
+            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"minItems":0,"maxItems":64},
+            "schema": {"const":1},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+          },
+          "required": ["ctx","engine","jobs","resources","schema","tx"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":1024},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":256}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":1024}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "diff": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "v": {"const":1},
+            "baseTx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "changedInputs": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "element": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "named": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "key": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                          "namespace": {"enum":["mayotray.schedule.job","mayotray.schedule.resource","mayotray.schedule.plan"]}
+                        },
+                        "required": ["key","namespace"]
+                      }
+                    },
+                    "required": ["named"]
+                  }
+                },
+                "required": ["element"]
+              },
+              "minItems": 0,
+              "maxItems": 1153
+            },
+            "recomputedDependents": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "element": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "named": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "key": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                          "namespace": {"enum":["mayotray.schedule.job","mayotray.schedule.resource","mayotray.schedule.plan"]}
+                        },
+                        "required": ["key","namespace"]
+                      }
+                    },
+                    "required": ["named"]
+                  }
+                },
+                "required": ["element"]
+              },
+              "minItems": 0,
+              "maxItems": 1153
+            }
+          },
+          "required": ["v","baseTx","tx","changedInputs","recomputedDependents"]
+        },
+        "audit": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+            "clean": {"type":"boolean"},
+            "items": {
+              "type": "array",
+              "items": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                      "resourceId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                      "setupStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                      "latenessMs": {"type":"integer","minimum":0,"maximum":9007199254740991},
+                      "segments": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "properties": {
+                            "startMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                            "endMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+                          },
+                          "required": ["startMs","endMs"]
+                        },
+                        "minItems": 1,
+                        "maxItems": 8192
+                      }
+                    },
+                    "required": ["jobId","resourceId","setupStartMs","latenessMs","segments"]
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                      "reason": {
+                        "enum": [
+                          "MissingSkill",
+                          "InsufficientCapacity",
+                          "MissedDeadline",
+                          "BlockedByPredecessor",
+                          "NoAvailabilityWindow"
+                        ]
+                      },
+                      "detail": {"type":"string","minLength":1,"maxLength":512}
+                    },
+                    "required": ["jobId","reason","detail"]
+                  }
+                ]
+              },
+              "minItems": 0,
+              "maxItems": 256
+            },
+            "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["tx","clean","items","omitted"]
+        }
+      },
+      "required": ["tx","diff","audit"]
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.schedule.solve",
+    "description": "Reserve appointments and level crews or machines. Return capacity-weighted basis points and page assignments followed by unscheduled jobs. Verify history selectors in the host. Page items by skip and limit; omitted counts all other rows.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "$defs": {
+        "Interval": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "startMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "endMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+          },
+          "required": ["startMs","endMs"]
+        },
+        "Job": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "label": {"type":"string","minLength":0,"maxLength":512},
+            "durationMs": {"type":"integer","minimum":1,"maximum":4000000000000000},
+            "requiredSkills": {
+              "type": "array",
+              "items": {"type":"string","minLength":1,"maxLength":96},
+              "minItems": 0,
+              "maxItems": 32,
+              "uniqueItems": true
+            },
+            "requiredCapacity": {"type":"integer","minimum":1,"maximum":1000},
+            "earliestStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "dueMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "priority": {"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},
+            "predecessors": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "lagMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+                },
+                "required": ["jobId","lagMs"]
+              },
+              "minItems": 0,
+              "maxItems": 512
+            },
+            "setupMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
+            "pinned": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "resourceId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                "startMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                "endMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+              },
+              "required": ["resourceId","startMs","endMs"]
+            },
+            "splitAllowed": {"type":"boolean"}
+          },
+          "required": ["id","label","durationMs","requiredSkills","requiredCapacity","priority","predecessors"]
+        },
+        "Resource": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "label": {"type":"string","minLength":0,"maxLength":512},
+            "capacity": {"type":"integer","minimum":1,"maximum":1000},
+            "skills": {
+              "type": "array",
+              "items": {"type":"string","minLength":1,"maxLength":96},
+              "minItems": 0,
+              "maxItems": 32,
+              "uniqueItems": true
+            },
+            "availability": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":4096},
+            "setupBufferMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
+            "costRateMinorPerHour": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["id","label","capacity","skills","availability"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ctx": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "clockMs": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+                "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+                "timeZone": {"type":"string","minLength":1,"maxLength":128},
+                "tzVersion": {"type":"string","minLength":1,"maxLength":128}
+              },
+              "required": ["clockMs","seed","timeZone","tzVersion"]
+            },
+            "engine": {"const":"mayotray.schedule/1"},
+            "jobs": {"type":"array","items":{"$ref":"#/$defs/Job"},"minItems":0,"maxItems":512},
+            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"minItems":0,"maxItems":64},
+            "schema": {"const":1},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+          },
+          "required": ["ctx","engine","jobs","resources","schema","tx"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":1024},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":256}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":1024}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "makespanMs": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "totalLatenessMs": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "resourceUtilizationBps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "resourceId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+              "bps": {"type":"integer","minimum":0,"maximum":10000}
+            },
+            "required": ["resourceId","bps"]
+          },
+          "minItems": 0,
+          "maxItems": 64
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "resourceId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "setupStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                  "latenessMs": {"type":"integer","minimum":0,"maximum":9007199254740991},
+                  "segments": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "startMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                        "endMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+                      },
+                      "required": ["startMs","endMs"]
+                    },
+                    "minItems": 1,
+                    "maxItems": 8192
+                  }
+                },
+                "required": ["jobId","resourceId","setupStartMs","latenessMs","segments"]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "reason": {
+                    "enum": ["MissingSkill","InsufficientCapacity","MissedDeadline","BlockedByPredecessor","NoAvailabilityWindow"]
+                  },
+                  "detail": {"type":"string","minLength":1,"maxLength":512}
+                },
+                "required": ["jobId","reason","detail"]
+              }
+            ]
+          },
+          "minItems": 0,
+          "maxItems": 256
+        },
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","makespanMs","totalLatenessMs","resourceUtilizationBps","items","omitted"]
+    },
+    "mode": "read"
+  },
+  {
+    "name": "mayotray.schedule.whatIfDelay",
+    "description": "Hold work until its baseline start plus deltaMs, then page moved, newly scheduled and newly unscheduled jobs without changing state. Verify history selectors in the host. Page items by skip and limit; omitted counts all other rows.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+        "deltaMs": {"type":"integer","minimum":0,"maximum":4000000000000000}
+      },
+      "required": ["source","limit","skip","jobId","deltaMs"],
+      "$defs": {
+        "Interval": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "startMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "endMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+          },
+          "required": ["startMs","endMs"]
+        },
+        "Job": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "label": {"type":"string","minLength":0,"maxLength":512},
+            "durationMs": {"type":"integer","minimum":1,"maximum":4000000000000000},
+            "requiredSkills": {
+              "type": "array",
+              "items": {"type":"string","minLength":1,"maxLength":96},
+              "minItems": 0,
+              "maxItems": 32,
+              "uniqueItems": true
+            },
+            "requiredCapacity": {"type":"integer","minimum":1,"maximum":1000},
+            "earliestStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "dueMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "priority": {"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},
+            "predecessors": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "lagMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+                },
+                "required": ["jobId","lagMs"]
+              },
+              "minItems": 0,
+              "maxItems": 512
+            },
+            "setupMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
+            "pinned": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "resourceId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                "startMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                "endMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+              },
+              "required": ["resourceId","startMs","endMs"]
+            },
+            "splitAllowed": {"type":"boolean"}
+          },
+          "required": ["id","label","durationMs","requiredSkills","requiredCapacity","priority","predecessors"]
+        },
+        "Resource": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "label": {"type":"string","minLength":0,"maxLength":512},
+            "capacity": {"type":"integer","minimum":1,"maximum":1000},
+            "skills": {
+              "type": "array",
+              "items": {"type":"string","minLength":1,"maxLength":96},
+              "minItems": 0,
+              "maxItems": 32,
+              "uniqueItems": true
+            },
+            "availability": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":4096},
+            "setupBufferMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
+            "costRateMinorPerHour": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["id","label","capacity","skills","availability"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ctx": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "clockMs": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+                "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+                "timeZone": {"type":"string","minLength":1,"maxLength":128},
+                "tzVersion": {"type":"string","minLength":1,"maxLength":128}
+              },
+              "required": ["clockMs","seed","timeZone","tzVersion"]
+            },
+            "engine": {"const":"mayotray.schedule/1"},
+            "jobs": {"type":"array","items":{"$ref":"#/$defs/Job"},"minItems":0,"maxItems":512},
+            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"minItems":0,"maxItems":64},
+            "schema": {"const":1},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+          },
+          "required": ["ctx","engine","jobs","resources","schema","tx"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":1024},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":256}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":1024}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "unaffectedCount": {"type":"integer","minimum":0,"maximum":512},
+        "items": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "beforeResource": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "afterResource": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "beforeStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                  "afterStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                  "beforeEndMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                  "afterEndMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                  "slipMs": {"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},
+                  "newlyLate": {"type":"boolean"}
+                },
+                "required": [
+                  "jobId",
+                  "beforeResource",
+                  "afterResource",
+                  "beforeStartMs",
+                  "afterStartMs",
+                  "beforeEndMs",
+                  "afterEndMs",
+                  "slipMs",
+                  "newlyLate"
+                ]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "resourceId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "setupStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                  "latenessMs": {"type":"integer","minimum":0,"maximum":9007199254740991},
+                  "segments": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "startMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                        "endMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+                      },
+                      "required": ["startMs","endMs"]
+                    },
+                    "minItems": 1,
+                    "maxItems": 8192
+                  }
+                },
+                "required": ["jobId","resourceId","setupStartMs","latenessMs","segments"]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "reason": {
+                    "enum": ["MissingSkill","InsufficientCapacity","MissedDeadline","BlockedByPredecessor","NoAvailabilityWindow"]
+                  },
+                  "detail": {"type":"string","minLength":1,"maxLength":512}
+                },
+                "required": ["jobId","reason","detail"]
+              }
+            ]
+          },
+          "minItems": 0,
+          "maxItems": 256
+        },
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","unaffectedCount","items","omitted"]
+    },
+    "mode": "read"
+  },
+  {
+    "name": "mayotray.schedule.whatIfOutage",
+    "description": "Remove a half-open window from one resource and page moved, newly scheduled and newly unscheduled jobs. Infeasible appointments fail closed. Verify history selectors in the host. Page items by skip and limit; omitted counts all other rows.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "resourceId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+        "startMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+        "endMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+      },
+      "required": ["source","limit","skip","resourceId","startMs","endMs"],
+      "$defs": {
+        "Interval": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "startMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "endMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+          },
+          "required": ["startMs","endMs"]
+        },
+        "Job": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "label": {"type":"string","minLength":0,"maxLength":512},
+            "durationMs": {"type":"integer","minimum":1,"maximum":4000000000000000},
+            "requiredSkills": {
+              "type": "array",
+              "items": {"type":"string","minLength":1,"maxLength":96},
+              "minItems": 0,
+              "maxItems": 32,
+              "uniqueItems": true
+            },
+            "requiredCapacity": {"type":"integer","minimum":1,"maximum":1000},
+            "earliestStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "dueMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+            "priority": {"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},
+            "predecessors": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "lagMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+                },
+                "required": ["jobId","lagMs"]
+              },
+              "minItems": 0,
+              "maxItems": 512
+            },
+            "setupMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
+            "pinned": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "resourceId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                "startMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                "endMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+              },
+              "required": ["resourceId","startMs","endMs"]
+            },
+            "splitAllowed": {"type":"boolean"}
+          },
+          "required": ["id","label","durationMs","requiredSkills","requiredCapacity","priority","predecessors"]
+        },
+        "Resource": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+            "label": {"type":"string","minLength":0,"maxLength":512},
+            "capacity": {"type":"integer","minimum":1,"maximum":1000},
+            "skills": {
+              "type": "array",
+              "items": {"type":"string","minLength":1,"maxLength":96},
+              "minItems": 0,
+              "maxItems": 32,
+              "uniqueItems": true
+            },
+            "availability": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":4096},
+            "setupBufferMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
+            "costRateMinorPerHour": {"type":"integer","minimum":0,"maximum":9007199254740991}
+          },
+          "required": ["id","label","capacity","skills","availability"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ctx": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "clockMs": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+                "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+                "timeZone": {"type":"string","minLength":1,"maxLength":128},
+                "tzVersion": {"type":"string","minLength":1,"maxLength":128}
+              },
+              "required": ["clockMs","seed","timeZone","tzVersion"]
+            },
+            "engine": {"const":"mayotray.schedule/1"},
+            "jobs": {"type":"array","items":{"$ref":"#/$defs/Job"},"minItems":0,"maxItems":512},
+            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"minItems":0,"maxItems":64},
+            "schema": {"const":1},
+            "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+          },
+          "required": ["ctx","engine","jobs","resources","schema","tx"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1,"maxLength":1024},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1,"maxLength":256}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":1024}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "unaffectedCount": {"type":"integer","minimum":0,"maximum":512},
+        "items": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "beforeResource": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "afterResource": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "beforeStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                  "afterStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                  "beforeEndMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                  "afterEndMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                  "slipMs": {"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},
+                  "newlyLate": {"type":"boolean"}
+                },
+                "required": [
+                  "jobId",
+                  "beforeResource",
+                  "afterResource",
+                  "beforeStartMs",
+                  "afterStartMs",
+                  "beforeEndMs",
+                  "afterEndMs",
+                  "slipMs",
+                  "newlyLate"
+                ]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "resourceId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "setupStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                  "latenessMs": {"type":"integer","minimum":0,"maximum":9007199254740991},
+                  "segments": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "startMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
+                        "endMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}
+                      },
+                      "required": ["startMs","endMs"]
+                    },
+                    "minItems": 1,
+                    "maxItems": 8192
+                  }
+                },
+                "required": ["jobId","resourceId","setupStartMs","latenessMs","segments"]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "reason": {
+                    "enum": ["MissingSkill","InsufficientCapacity","MissedDeadline","BlockedByPredecessor","NoAvailabilityWindow"]
+                  },
+                  "detail": {"type":"string","minLength":1,"maxLength":512}
+                },
+                "required": ["jobId","reason","detail"]
+              }
+            ]
+          },
+          "minItems": 0,
+          "maxItems": 256
+        },
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","unaffectedCount","items","omitted"]
+    },
+    "mode": "read"
+  }
+]

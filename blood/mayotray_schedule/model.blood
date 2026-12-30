@@ -1,0 +1,149 @@
+namespace mayotray.schedule
+
+pub const ENGINE: str = "mayotray.schedule/1"
+pub const SCHEMA: u32 = 1
+pub const JOB_LIMIT: u64 = 512
+pub const RESOURCE_LIMIT: u64 = 64
+pub const EDGE_LIMIT: u64 = 4096
+pub const WINDOW_LIMIT: u64 = 4096
+pub const SEGMENT_LIMIT: u64 = 8192
+pub const EDIT_LIMIT: u64 = 1024
+pub const TIME_LIMIT: i64 = 4000000000000000
+pub const CAPACITY_LIMIT: u64 = 1000
+pub const SAFE: i64 = 9007199254740991
+
+@derive(Eq, Show)
+pub enum ScheduleError {
+    InvalidRequest
+    UnsupportedVersion
+    InvalidContext
+    EngineMismatch
+    InvalidSnapshot
+    InvalidResource
+    InvalidJob
+    InvalidDependency
+    Conflict { head_tx: str }
+    CycleDetected { path: Vec<str> }
+    InfeasiblePin { job_id: str, reason: str }
+    LimitExceeded { reason: str, observed: u64, limit: u64 }
+    Overflow
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Context { pub clock_ms: str, pub seed: str, pub time_zone: str, pub tz_version: str }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Interval { pub end_ms: i64, pub start_ms: i64 }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Resource {
+    pub availability: Vec<Interval>
+    pub capacity: u64
+    @std.Json(omit_empty) pub cost_rate_minor_per_hour: Option<i64> = .None
+    pub id: str
+    pub label: str
+    @std.Json(omit_empty) pub setup_buffer_ms: Option<i64> = .None
+    pub skills: Vec<str>
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Predecessor { pub job_id: str, pub lag_ms: i64 }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Pin { pub end_ms: i64, pub resource_id: str, pub start_ms: i64 }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Job {
+    @std.Json(omit_empty) pub due_ms: Option<i64> = .None
+    pub duration_ms: i64
+    @std.Json(omit_empty) pub earliest_start_ms: Option<i64> = .None
+    pub id: str
+    pub label: str
+    @std.Json(omit_empty) pub pinned: Option<Pin> = .None
+    pub predecessors: Vec<Predecessor>
+    pub priority: i64
+    pub required_capacity: u64
+    pub required_skills: Vec<str>
+    @std.Json(omit_empty) pub setup_ms: Option<i64> = .None
+    @std.Json(omit_empty) pub split_allowed: Option<bool> = .None
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Snapshot {
+    pub ctx: Context
+    pub engine: str
+    pub jobs: Vec<Job>
+    pub resources: Vec<Resource>
+    pub schema: u32
+    pub tx: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, tag: "op", rename_all: "camelCase")
+pub enum Edit {
+    UpsertJob { job: Job }
+    DeleteJob { id: str }
+    UpsertResource { resource: Resource }
+    DeleteResource { id: str }
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Assignment {
+    pub job_id: str
+    pub lateness_ms: i64
+    pub resource_id: str
+    pub segments: Vec<Interval>
+    pub setup_start_ms: i64
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum Reason { MissingSkill, InsufficientCapacity, MissedDeadline, BlockedByPredecessor, NoAvailabilityWindow }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Unscheduled { pub detail: str, pub job_id: str, pub reason: Reason }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Utilization { pub bps: u64, pub resource_id: str }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SchedulePlan {
+    pub assignments: Vec<Assignment>
+    pub makespan_ms: i64
+    pub resource_utilization_bps: Vec<Utilization>
+    pub total_lateness_ms: i64
+    pub unscheduled: Vec<Unscheduled>
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Move {
+    pub after_end_ms: i64
+    pub after_resource: str
+    pub after_start_ms: i64
+    pub before_end_ms: i64
+    pub before_resource: str
+    pub before_start_ms: i64
+    pub job_id: str
+    pub newly_late: bool
+    pub slip_ms: i64
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Cascade {
+    pub moved_jobs: Vec<Move>
+    pub newly_scheduled: Vec<Assignment>
+    pub newly_unscheduled: Vec<Unscheduled>
+    pub unaffected_count: u64
+}

@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import { canonical } from "@mayotray/host";
 import { createPlan } from "@mayotray/plan";
 import { loadPlanWasm } from "@mayotray/plan/node";
+import { createSchedule } from "@mayotray/schedule";
+import { loadScheduleWasm } from "@mayotray/schedule/node";
 import { createInventory } from "@mayotray/inventory";
 import { loadInventoryWasm } from "@mayotray/inventory/node";
 
@@ -44,6 +46,19 @@ export async function planning(run, save) {
     assert.deepEqual(audit.items, kit.schedule({ state: apply(kit, state, overlap).state }).conflicts);
     const cycle = task({ ...build, dependencies: [{ from: "launch", kind: "FS" }] });
     assert.equal(run(["preview", "-", "--set", canonical(cycle)], state, 2).summary, "CycleDetected");
+  }
+  {
+    const kit = createSchedule({ wasm: loadScheduleWasm() });
+    const job = { id: "fit", label: "Fit", durationMs: 20, requiredCapacity: 1, requiredSkills: [], priority: 0, predecessors: [] };
+    const check = { ...job, id: "check", predecessors: [{ jobId: "fit", lagMs: 5 }] };
+    const { state } = kit.init({ ctx, jobs: [job, check], resources: [
+      { id: "crew", label: "Crew", capacity: 1, skills: [], availability: [{ startMs: 0, endMs: 50 }] },
+    ] });
+    assert.equal(run(["inspect", "-"], state).counts.makespanMs, 45);
+    assert.equal(run(["audit", "-"], state).counts.late, 0);
+    assert.equal(run(["trace", "-", "--target", "check"], state).items[1].setupStartMs, 25);
+    assert.equal(run(["impact", "-", "--target", "fit"], state).items[0].jobId, "check");
+    assert.equal(preview(kit, state, { op: "deleteResource", id: "crew" }, 2).counts.unscheduled, 2);
   }
   {
     const kit = createInventory({ wasm: loadInventoryWasm() });

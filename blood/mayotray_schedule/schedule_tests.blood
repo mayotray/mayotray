@@ -1,0 +1,104 @@
+namespace mayotray.schedule
+
+priv fn context() -> Context {
+    Context { clock_ms: "0", seed: "1", time_zone: "UTC", tz_version: "2026e" }
+}
+
+priv fn crew() -> Resource {
+    Resource {
+        id: "crew", label: "Crew", skills: ["fit"], capacity: 2,
+        availability: [Interval { start_ms: 0, end_ms: 20 }, Interval { start_ms: 25, end_ms: 50 }]
+    }
+}
+
+priv fn work(id: str) -> Job {
+    Job {
+        id: id.clone(), label: "Fit", duration_ms: 10, required_capacity: 1, required_skills: ["fit"],
+        predecessors: [], priority: 0
+    }
+}
+
+priv fn depends(id: str) -> Predecessor { Predecessor { job_id: id.clone(), lag_ms: 1 } }
+
+test "level through changing residual capacity, then split around the shift gap" {
+    let a = work("a")
+    let b = work("b")
+    let c = work("c")
+    b.duration_ms = 17
+    c.required_capacity = 2
+    c.priority = -1
+    c.split_allowed = .Some(true)
+    c.setup_ms = .Some(1)
+    c.due_ms = .Some(30)
+    let state = init(context(), [crew()], [c, b, a])?
+    let plan = solve(state)?
+    assert plan.assignments[2].setup_start_ms == 17
+    assert plan.assignments[2].segments == [Interval { start_ms: 18, end_ms: 20 }, Interval { start_ms: 25, end_ms: 33 }]
+    assert plan.total_lateness_ms == 3 && plan.makespan_ms == 33
+    assert plan.resource_utilization_bps[0].bps == 5444
+}
+
+test "a pinned work interval reserves setup and units before free dispatch" {
+    let a = work("a")
+    let z = work("z")
+    z.pinned = .Some(Pin { resource_id: "crew", start_ms: 10, end_ms: 20 })
+    z.required_capacity = 2
+    z.setup_ms = .Some(1)
+    let state = init(context(), [crew()], [a, z])?
+    assert solve(state)?.assignments[0].setup_start_ms == 25
+    assert (try what_if_outage(state, "crew", 9, 10)).is_err()
+    assert (try what_if_delay(state, "z", 1)).is_err()
+    state.jobs[1].predecessors = [depends("a")]
+    assert (try solve(state)).is_err()
+}
+
+test "dependency releases follow completion and disruption analysis is read only" {
+    let a = work("a")
+    let b = work("b")
+    b.predecessors = [depends("a")]
+    b.due_ms = .Some(35)
+    let state = init(context(), [crew()], [a, b])?
+    let before = solve(state)?
+    let diff = what_if_delay(state, "a", 15)?
+    assert diff.moved_jobs.len() == 2 && diff.moved_jobs[1].newly_late
+    assert diff.moved_jobs[1].slip_ms == 11
+    assert what_if_outage(state, "crew", 0, 50)?.newly_unscheduled[1].reason == .BlockedByPredecessor
+    assert before == solve(state)?
+}
+
+test "cycle witnesses are closed paths; a stale edit never commits" {
+    let state = init(context(), [crew()], [work("a"), work("b")])?
+    assert (try apply(state, "1", context(), [])).is_err()
+    state.jobs[0].predecessors = [depends("b")]
+    state.jobs[1].predecessors = [depends("a")]
+    let result = try solve(state)
+    let .Err(.CycleDetected { path }) = result else { assert false; return }
+    assert path.len() == 3 && path[0] == path[2] && path[0] != path[1]
+}
+
+test "edits normalize rows, track changed assignments and round trip via transition" {
+    let state = init(context(), [], [work("a")])?
+    let added = apply(state, "0", context(), [.UpsertResource { resource: crew() }])?
+    assert added.diff.changed_inputs[0].element.named.key == "crew"
+    assert added.diff.recomputed_dependents[0].element.named.key == "a"
+    let restored = transition(added.state, "1", context(), state)?
+    assert fork(restored.state)? == state
+}
+
+test "extreme integer utilization and lateness have checked bounds" {
+    let r = crew()
+    r.capacity = CAPACITY_LIMIT
+    r.availability = [Interval { start_ms: -TIME_LIMIT, end_ms: TIME_LIMIT }]
+    let a = work("a")
+    a.duration_ms = TIME_LIMIT
+    a.required_capacity = CAPACITY_LIMIT
+    a.due_ms = .Some(-TIME_LIMIT)
+    let state = init(context(), [r], [a])?
+    assert solve(state)?.resource_utilization_bps[0].bps == 5000
+    state.jobs[0].earliest_start_ms = .Some(0)
+    let b = state.jobs[0].clone()
+    b.id = "b"
+    b.earliest_start_ms = .None
+    state.jobs.push(move b)
+    assert (try solve(state)).is_err()
+}
