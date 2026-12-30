@@ -1,10 +1,15 @@
+import { HostError } from "@mayotray/host";
+
 export type UblErrorCode = "InvalidXml" | "UnsafeXml" | "InvalidDocument" | "Unsupported" | "LimitExceeded"
   | "InvalidDecimal" | "Inexact" | "Overflow" | "Mismatch" | "InvalidOptions";
 
-export class UblError extends Error {
-  constructor(readonly code: UblErrorCode, readonly field: string) {
-    super(`${code}: ${field}`);
+export class UblError extends HostError {
+  declare readonly code: UblErrorCode;
+
+  constructor(code: UblErrorCode, readonly field: string) {
+    super(code, { field });
     this.name = "UblError";
+    this.message = `${code}: ${field}`;
   }
 }
 

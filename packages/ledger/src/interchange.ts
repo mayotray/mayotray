@@ -1,12 +1,16 @@
+import { HostError } from "@mayotray/host";
 import type { Account, Edit, Entry, Line, Rate, Snapshot } from "./types.js";
 
 type Code = "Syntax" | "Unsupported" | "LimitExceeded" | "InvalidDate" | "InvalidAccount" |
   "InvalidAmount" | "InvalidEntry" | "InvalidRate" | "UnbalancedEntry";
 
-export class LedgerInterchangeError extends Error {
+export class LedgerInterchangeError extends HostError {
+  declare readonly code: Code;
   override name = "LedgerInterchangeError";
-  constructor(readonly code: Code, reason: string) {
-    super(`${code}: ${reason}`);
+
+  constructor(code: Code, reason: string) {
+    super(code, { reason });
+    this.message = `${code}: ${reason}`;
   }
 }
 
@@ -41,7 +45,7 @@ export function date(value: string): string {
 
 export type CurrencyOptions = { scales?: Readonly<Record<string, number>> };
 
-const zero = new Set("BIF CLP DJF GNF ISK JPY KMF KRW PYG RWF UGX VND VUV XAF XOF XPF".split(" "));
+const zero = new Set("BIF CLP DJF GNF ISK JPY KMF KRW PYG RWF UGX UYI VND VUV XAF XOF XPF".split(" "));
 const three = new Set("BHD IQD JOD KWD LYD OMR TND".split(" "));
 
 export function scale(currency: string, options: CurrencyOptions, declared?: string): number {

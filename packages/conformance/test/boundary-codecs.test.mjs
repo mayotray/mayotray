@@ -1,9 +1,19 @@
+import { createRequire } from "node:module";
 import { calendarEvent, localDateTime } from "@mayotray/calendar";
 import { exportIcs, IcsRefusal } from "@mayotray/calendar/ics";
+import * as ubl from "@mayotray/commitments/ubl";
+import * as dotenv from "@mayotray/config/dotenv";
+import * as toml from "@mayotray/config/toml";
 import { DocxError } from "@mayotray/doc/docx";
 import { loadDocxWasm } from "@mayotray/doc/docx/node";
-import { loadEngine } from "@mayotray/host";
+import * as dot from "@mayotray/graph/dot";
+import * as jgf from "@mayotray/graph/jgf";
+import { HostError, loadEngine } from "@mayotray/host";
+import * as beancount from "@mayotray/ledger/beancount";
+import * as iif from "@mayotray/ledger/iif";
 import { createN8nCodec, N8nError } from "@mayotray/pipeline/n8n";
+import * as camt053 from "@mayotray/reconcile/camt053";
+import * as ofx from "@mayotray/reconcile/ofx";
 import { XlsxRefusal } from "@mayotray/sheet/xlsx";
 import { createSheetCsvCodec } from "@mayotray/sheet/csv";
 import { loadSheetCsvWasm } from "@mayotray/sheet/csv/node";
@@ -13,9 +23,75 @@ import { createSlides } from "@mayotray/slides";
 import { loadSlidesWasm } from "@mayotray/slides/node";
 import { createPptxCodec, PptxError } from "@mayotray/slides/pptx";
 import { loadSlidesPptxWasm } from "@mayotray/slides/pptx/node";
+import * as todoTxt from "@mayotray/todos/todotxt";
+import * as vtodo from "@mayotray/todos/vtodo";
+import * as edl from "@mayotray/video/edl";
+import * as fcpxml from "@mayotray/video/fcpxml";
+import * as otio from "@mayotray/video/otio";
+import Ajv2020 from "ajv/dist/2020.js";
 import { expect, it } from "vitest";
 import { calendarCtx, codecSetup, docxSetup, externalDocx, externalXlsx, sheetCtx, window } from "./tool-fixtures-codecs.mjs";
 import { unsupported } from "./tool-fixtures-pipeline.mjs";
+
+const require = createRequire(import.meta.url);
+const schemas = new Ajv2020({ strictRequired: true });
+const interchange = [
+  ["commitments/ubl", ubl, "importUbl", "UblError",
+    require("@mayotray/commitments/ubl/tools.json")],
+  ["config/dotenv", dotenv, "importDotenv", "ConfigInterchangeError",
+    require("@mayotray/config/dotenv/tools.json")],
+  ["config/toml", toml, "importToml", "ConfigInterchangeError",
+    require("@mayotray/config/toml/tools.json")],
+  ["graph/dot", dot, "importDot", "GraphInterchangeError",
+    require("@mayotray/graph/dot/tools.json")],
+  ["graph/jgf", jgf, "importJgf", "GraphInterchangeError",
+    require("@mayotray/graph/jgf/tools.json")],
+  ["ledger/beancount", beancount, "importBeancount", "LedgerInterchangeError",
+    require("@mayotray/ledger/beancount/tools.json")],
+  ["ledger/iif", iif, "importIif", "LedgerInterchangeError",
+    require("@mayotray/ledger/iif/tools.json")],
+  ["reconcile/camt053", camt053, "importCamt053", "StatementError",
+    require("@mayotray/reconcile/camt053/tools.json")],
+  ["reconcile/ofx", ofx, "importOfx", "StatementError",
+    require("@mayotray/reconcile/ofx/tools.json")],
+  ["todos/todotxt", todoTxt, "importTodoTxt", "TodoInterchangeError",
+    require("@mayotray/todos/todotxt/tools.json")],
+  ["todos/vtodo", vtodo, "importVtodo", "TodoInterchangeError",
+    require("@mayotray/todos/vtodo/tools.json")],
+  ["video/edl", edl, "importEdl", "VideoInterchangeError",
+    require("@mayotray/video/edl/tools.json")],
+  ["video/fcpxml", fcpxml, "importFcpxml", "VideoInterchangeError",
+    require("@mayotray/video/fcpxml/tools.json")],
+  ["video/otio", otio, "importOtio", "VideoInterchangeError",
+    require("@mayotray/video/otio/tools.json")],
+];
+
+it.each(interchange)("%s publishes schema-backed tools and refuses invalid input as HostError",
+  (subpath, sdk, importer, errorName, catalog) => {
+    const prefix = `mayotray.${subpath.replace("/", ".")}.`;
+    const names = catalog.map(tool => tool.name);
+    expect(new Set(names).size).toBe(catalog.length);
+    expect(names).toContain(prefix + importer);
+    expect(names).toEqual(expect.arrayContaining(Object.keys(sdk)
+      .filter(name => name.startsWith("export")).map(name => prefix + name)));
+    for (const { name, description, mode, inputSchema, outputSchema } of catalog) {
+      expect(name.startsWith(prefix)).toBe(true);
+      const verb = name.slice(prefix.length);
+      expect(sdk[verb]).toBeTypeOf("function");
+      expect(description.trim()).not.toBe("");
+      expect(mode).toBe(verb.startsWith("import") ? "read" : "export");
+      for (const schema of [inputSchema, outputSchema]) {
+        expect(schema.$schema).toBe("https://json-schema.org/draft/2020-12/schema");
+        expect(schema.additionalProperties).toBe(false);
+        expect(schemas.compile(schema)({})).toBe(false);
+      }
+    }
+    const error = sdk[errorName];
+    expect(error).toBeTypeOf("function");
+    expect(() => sdk[importer](null)).toThrow(expect.toSatisfy(caught =>
+      caught instanceof HostError && caught instanceof error && caught.name === errorName &&
+      typeof caught.code === "string" && caught.details !== null && typeof caught.details === "object"));
+  });
 
 it("refuses n8n code nodes by default and discloses partial conversion without running them", () => {
   const codec = createN8nCodec();

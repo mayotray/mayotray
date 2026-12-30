@@ -1,4 +1,4 @@
-import { canonical } from "@mayotray/host";
+import { canonical, HostError, parseCanonical } from "@mayotray/host";
 import { fields, metadata, profile as validProfile, rate, snapshot } from "./protocol.js";
 import { ENGINE, SCHEMA, TICKS_PER_SECOND } from "./types.js";
 import type { Asset, Clip, Marker, Profile, Rate, Snapshot } from "./types.js";
@@ -7,15 +7,54 @@ export const defaultProfile: Profile = { fps: { num: 24, den: 1 }, sampleRate: 4
 export const ticks = BigInt(TICKS_PER_SECOND);
 const encoder = new TextEncoder();
 const limit = 8 * 1024 * 1024;
+const maxJsonDepth = 32;
 
-export function requireValue(condition: unknown, reason: string): asserts condition {
-  if (!condition) throw new RangeError(`Invalid or unsupported video interchange: ${reason}`);
+export type VideoInterchangeErrorCode = "InvalidDocument" | "InvalidJson" | "InvalidXml" | "LimitExceeded";
+
+export class VideoInterchangeError extends HostError {
+  declare readonly code: VideoInterchangeErrorCode;
+
+  constructor(code: VideoInterchangeErrorCode, reason?: string) {
+    super(code, reason === undefined ? {} : { reason });
+    this.name = "VideoInterchangeError";
+    if (reason !== undefined) this.message = `Invalid or unsupported video interchange: ${reason}`;
+  }
 }
 
-export function bounded(text: string): string {
-  requireValue(typeof text === "string" && text.length <= limit && text.isWellFormed() &&
-    encoder.encode(text).length <= limit, "expected up to 8 MiB of UTF-8");
+export function requireValue(condition: unknown, reason: string, code: VideoInterchangeErrorCode = "InvalidDocument"): asserts condition {
+  if (!condition) throw new VideoInterchangeError(code, reason);
+}
+
+export function bounded(text: string, code: VideoInterchangeErrorCode = "InvalidDocument"): string {
+  requireValue(typeof text === "string", "expected UTF-8 text", code);
+  requireValue(text.length <= limit, "expected up to 8 MiB of UTF-8", "LimitExceeded");
+  requireValue(text.isWellFormed(), "expected well-formed UTF-8 text", code);
+  requireValue(encoder.encode(text).length <= limit, "expected up to 8 MiB of UTF-8", "LimitExceeded");
   return text;
+}
+
+export function requireJsonDepth(text: string, reason: string) {
+  let depth = 0, quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quoted) {
+      if (c === "\\") i++;
+      else if (c === '"') quoted = false;
+    } else if (c === '"') quoted = true;
+    else if (c === "{" || c === "[") {
+      if (++depth > maxJsonDepth) throw new VideoInterchangeError("LimitExceeded", `${reason} exceeds ${maxJsonDepth}`);
+    } else if ((c === "}" || c === "]") && depth > 0) depth--;
+  }
+}
+
+export function readCanonical(text: string, field: string): unknown {
+  requireJsonDepth(text, `${field} JSON nesting`);
+  try {
+    return parseCanonical(text);
+  } catch (error) {
+    if (!(error instanceof SyntaxError || error instanceof TypeError)) throw error;
+    throw new VideoInterchangeError("InvalidJson", `${field}: expected canonical JSON`);
+  }
 }
 
 export function exact(n: bigint, d: bigint): number {
@@ -46,7 +85,13 @@ export function readHeader(value: unknown) {
 const tracks = { video: 0, audio: 1, caption: 2 };
 
 export function prepare(state: Snapshot) {
-  requireValue(snapshot(state) && encoder.encode(canonical(state)).length <= 1048576, "snapshot");
+  let valid = false;
+  try {
+    valid = snapshot(state) && encoder.encode(canonical(state)).length <= 1048576;
+  } catch (error) {
+    if (!(error instanceof TypeError || error instanceof RangeError)) throw error;
+  }
+  requireValue(valid, "snapshot");
   const assets = new Map(state.assets.map(a => [a.digest, a]));
   const cuts = [...state.clips].sort((a, b) => tracks[a.track] - tracks[b.track] || a.lane - b.lane || a.start - b.start);
   let last: Clip | undefined;

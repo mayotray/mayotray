@@ -1,13 +1,18 @@
+import { HostError } from "@mayotray/host";
+import { isSecretKey } from "./secret-key.js";
 import type { Assignment, Key, Value } from "./types.js";
 
 type Format = "toml" | "dotenv";
 export type InterchangeErrorCode =
   | "InvalidSyntax" | "DuplicateKey" | "LimitExceeded" | "Unsupported" | "InvalidValue" | "UnsafeSecret";
 
-export class ConfigInterchangeError extends Error {
-  constructor(readonly format: Format, readonly code: InterchangeErrorCode, reason: string, readonly offset?: number) {
-    super(`${format}: ${code}${offset === undefined ? "" : ` at offset ${offset}`}: ${reason}`);
+export class ConfigInterchangeError extends HostError {
+  declare readonly code: InterchangeErrorCode;
+
+  constructor(readonly format: Format, code: InterchangeErrorCode, reason: string, readonly offset?: number) {
+    super(code, offset === undefined ? { format, reason } : { format, reason, offset });
     this.name = "ConfigInterchangeError";
+    this.message = `${format}: ${code}${offset === undefined ? "" : ` at offset ${offset}`}: ${reason}`;
   }
 }
 
@@ -149,7 +154,7 @@ class Layer {
     if (text.length > 4096 || utf8.encode(text).length > 4096) this.fail("LimitExceeded", "Config text exceeds 4096 bytes");
     if (!scalarUnicode(text)) this.fail("InvalidValue", "Invalid Unicode in config text");
     if (looksCredential(text) ||
-      /(?:^|[._])(?:password|secret|token|api_?key|private_?key)$/i.test(key)) {
+      isSecretKey(key)) {
       this.fail("UnsafeSecret", "Expected public config text");
     }
     return text;

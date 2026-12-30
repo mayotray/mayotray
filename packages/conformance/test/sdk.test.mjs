@@ -426,15 +426,16 @@ describe("packed public packages", () => {
     if (!["cli", "cloudflare"].includes(dir)) {
       it("packs plain JSON tool catalogs and bundles them without SDK or Node code", async () => {
         const { exports, dependencies, optionalDependencies, peerDependencies } = json(join(packedPath(), "package.json"));
+        const catalogs = Object.keys(exports).filter(key => key === "./tools.json" || key.endsWith("/tools.json"));
         const required = ["./tools.json", ...variants.filter(({ subpath }) => subpath).map(({ subpath }) => `.${subpath}/tools.json`)];
-        if (dir === "calendar") required.push("./ics/tools.json");
-        if (dir === "pipeline") required.push("./n8n/tools.json");
-        required.sort();
-        expect(Object.keys(exports).filter(key => key.endsWith("/tools.json")).sort()).toEqual(required);
+        expect(catalogs).toEqual(expect.arrayContaining(required));
         for (const deps of [dependencies, optionalDependencies, peerDependencies]) {
           expect(Object.keys(deps ?? {}).filter(dependency => /(?:^|[/_-])(?:mcp|modelcontextprotocol)(?:$|[/_-])/i.test(dependency))).toEqual([]);
         }
-        for (const key of required) {
+        for (const key of catalogs) {
+          if (key !== "./tools.json") {
+            expect(exportTargets(exports[key.slice(0, -"/tools.json".length)]).some(target => runtimeFile.test(target))).toBe(true);
+          }
           expect(exports[key]).toBe(key);
           expect(manifest.files).toContain(key.slice(2));
           const file = join(packedPath(), key);

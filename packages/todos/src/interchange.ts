@@ -1,3 +1,4 @@
+import { HostError } from "@mayotray/host";
 import type { List, Recurrence, Section, Snapshot, Todo } from "./types.js";
 
 export type TodoInterchangeOptions = { partial?: boolean };
@@ -6,10 +7,13 @@ export type TodoExportResult = { text: string; losses: TodoInterchangeLoss[] };
 export type TodoImportResult = { state: Snapshot; losses: TodoInterchangeLoss[] };
 export type TodoInterchangeErrorCode = "InvalidSyntax" | "InvalidSnapshot" | "LimitExceeded" | "Unsupported" | "LossyConversion";
 
-export class TodoInterchangeError extends Error {
-  constructor(readonly code: TodoInterchangeErrorCode, readonly location: string, readonly detail: string) {
-    super(`${code} at ${location}: ${detail}`);
+export class TodoInterchangeError extends HostError {
+  declare readonly code: TodoInterchangeErrorCode;
+
+  constructor(code: TodoInterchangeErrorCode, readonly location: string, readonly detail: string) {
+    super(code, { location, detail });
     this.name = "TodoInterchangeError";
+    this.message = `${code} at ${location}: ${detail}`;
   }
 }
 

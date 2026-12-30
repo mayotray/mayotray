@@ -1,8 +1,11 @@
 import { canonical } from "@mayotray/host";
-import { assemble, bounded, defaultProfile, duration, exact, frameTicks, header, prepare, readHeader, requireValue, ticks } from "./interchange.js";
+import { assemble, bounded, defaultProfile, duration, exact, frameTicks, header, prepare, readHeader,
+  requireJsonDepth, requireValue, ticks, VideoInterchangeError } from "./interchange.js";
 import { asset, fields, marker, rate } from "./protocol.js";
 import { TICKS_PER_SECOND } from "./types.js";
 import type { Asset, Clip, Marker, Profile, Rate, Snapshot } from "./types.js";
+
+export { VideoInterchangeError, type VideoInterchangeErrorCode } from "./interchange.js";
 
 function time(at: number, fps: Rate) {
   const numerator = BigInt(at) * BigInt(fps.num);
@@ -114,21 +117,27 @@ function readReference(value: unknown, fps: Rate): Asset {
 }
 
 function readJson(text: string): unknown {
-  const value: unknown = JSON.parse(bounded(text));
+  text = bounded(text, "InvalidJson");
+  requireJsonDepth(text, "OTIO nesting");
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    throw new VideoInterchangeError("InvalidJson", "malformed OTIO JSON");
+  }
   const stack: Set<string>[] = [];
   for (const token of text.matchAll(/"(?:[^"\\]|\\.)*"\s*:?|[{}[\]]|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g)) {
     const part = token[0];
-    if (part === "{" || part === "[") {
-      requireValue(stack.length < 32, "OTIO nesting");
-      stack.push(new Set());
-    } else if (part === "}" || part === "]") stack.pop();
+    if (part === "{" || part === "[") stack.push(new Set());
+    else if (part === "}" || part === "]") stack.pop();
     else if (part.endsWith(":")) {
       const key = JSON.parse(part.slice(0, -1));
       const keys = stack.at(-1)!;
-      requireValue(!keys.has(key), "duplicate JSON field");
+      requireValue(!keys.has(key), "duplicate JSON field", "InvalidJson");
       keys.add(key);
     } else if (!part.startsWith('"')) {
-      requireValue(String(Number(part)) === part.replace(/\.0+$/, ""), "imprecise JSON number");
+      requireValue(String(Number(part)) === part.replace(/\.0+$/, ""), "imprecise JSON number", "InvalidJson");
     }
   }
   return value;

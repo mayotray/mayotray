@@ -1,0 +1,56 @@
+[
+  {
+    "name": "mayotray.ledger.iif.importIif",
+    "description": "Resolve textRef as a IIF journal. Store the returned edits and parsed accounts and journals without applying the edits. Currency scales default to ISO 4217 where supported.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "textRef": {"type": "string", "minLength": 1, "maxLength": 512},
+        "defaultCurrency": {"type": "string", "pattern": "^[A-Z]{3}$"},
+        "scales": {
+          "type": "object",
+          "propertyNames": {"type": "string", "pattern": "^[A-Z]{3}$"},
+          "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 18}
+        }
+      },
+      "required": ["textRef"],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {"journalRef": {"type": "string", "minLength": 1, "maxLength": 512}},
+      "required": ["journalRef"],
+      "additionalProperties": false
+    },
+    "mode": "read"
+  },
+  {
+    "name": "mayotray.ledger.iif.exportIif",
+    "description": "Resolve snapshotRef as a ledger snapshot and optionally memosRef as entry memos. Store IIF journal text; unsupported history fails closed.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "snapshotRef": {"type": "string", "minLength": 1, "maxLength": 512},
+        "scales": {
+          "type": "object",
+          "propertyNames": {"type": "string", "pattern": "^[A-Z]{3}$"},
+          "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 18}
+        },
+        "memosRef": {"type": "string", "minLength": 1, "maxLength": 512}
+      },
+      "required": ["snapshotRef"],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {"textRef": {"type": "string", "minLength": 1, "maxLength": 512}},
+      "required": ["textRef"],
+      "additionalProperties": false
+    },
+    "mode": "export"
+  }
+]

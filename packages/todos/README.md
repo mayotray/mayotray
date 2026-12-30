@@ -156,7 +156,8 @@ input order. Validate it with the engine before using it as a new board.
 import { exportVtodo, importVtodo } from "@mayotray/todos/vtodo";
 import { exportTodoTxt, importTodoTxt } from "@mayotray/todos/todotxt";
 
-const calendar = exportVtodo(state, { stampMs: "1798588800000" });
+const calendar = exportVtodo(state, { stampMs: "1798588800000", partial: true });
+console.log(calendar.losses);
 const imported = importVtodo(calendar.text);
 kit.validate({ state: imported.state });
 
