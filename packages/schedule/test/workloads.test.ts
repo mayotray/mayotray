@@ -58,7 +58,7 @@ function verify(state: Snapshot, plan: SchedulePlan) {
     const r = state.resources.find(r => r.id === a.resourceId)!;
     assert.ok(job.requiredSkills.every(skill => r.skills.includes(skill)));
     assert.ok(a.setupStartMs >= (job.earliestStartMs ?? -Infinity));
-    assert.equal(a.segments[0]!.startMs - a.setupStartMs, (job.setupMs ?? 0) + (r.setupBufferMs ?? 0));
+    assert.equal(a.segments[0]!.startMs - a.setupStartMs, job.durationMs ? (job.setupMs ?? 0) + (r.setupBufferMs ?? 0) : 0);
     if (!job.splitAllowed || job.pinned) assert.equal(a.segments.length, 1);
     if (job.pinned) assert.deepEqual({ resourceId: r.id, ...a.segments[0] }, job.pinned);
     assert.equal(a.segments.reduce((n, s) => n + s.endMs - s.startMs, 0), job.durationMs);
@@ -78,6 +78,11 @@ function verify(state: Snapshot, plan: SchedulePlan) {
     for (const job of state.jobs) {
       const a = assignments.get(job.id)!;
       if (a.resourceId !== r.id) continue;
+      if (!job.durationMs) {
+        assert.equal(a.segments.length, 1);
+        assert.ok(r.availability.some(w => w.startMs <= a.setupStartMs && a.setupStartMs < w.endMs));
+        continue;
+      }
       for (const [k, segment] of a.segments.entries()) {
         const start = k === 0 ? a.setupStartMs : segment.startMs;
         assert.ok(segment.endMs > segment.startMs && (!k || a.segments[k - 1]!.endMs < start));
@@ -147,12 +152,14 @@ it("dispatches 30 visits to six crews with four appointments and verifies every 
       beforeEndMs: b.segments.at(-1)!.endMs, afterEndMs: a.segments.at(-1)!.endMs,
       slipMs: a.segments[0]!.startMs - b.segments[0]!.startMs, newlyLate: !b.latenessMs && a.latenessMs > 0 }];
   });
-  expect(result).toEqual({ movedJobs: moves, newlyUnscheduled: [], newlyScheduled: [], unaffectedCount: 30 - moves.length });
+  expect(result).toEqual({ blockedPins: [], movedJobs: moves, newlyUnscheduled: [], newlyScheduled: [], unaffectedCount: 30 - moves.length });
   expect(moves.find(m => m.jobId === id(4))?.slipMs).toBe(2 * hour);
   expect(moves.some(m => m.jobId !== id(4) && m.newlyLate)).toBe(true);
   expect(kit.solve({ state })).toEqual(plan);
   benchmark({ op: "solve", v: 1, state }, plan);
-  benchmark({ op: "whatIfDelay", v: 1, state, ...delay }, result);
+  const { blockedPins, ...wireResult } = result;
+  expect(blockedPins).toEqual([]);
+  benchmark({ op: "whatIfDelay", v: 1, state, ...delay }, wireResult);
 });
 
 it("levels 120 dependent operations across 12 multi-bay machines, independent of insertion order", () => {
@@ -167,6 +174,59 @@ it("levels 120 dependent operations across 12 multi-bay machines, independent of
   expect(kit.solve(reversed)).toEqual(plan);
   benchmark({ op: "solve", v: 1, state }, plan);
 });
+
+it("levels 1,000 jobs on 60 resources without an overload at any millisecond", () => {
+  const id = (i: number) => `j${String(i).padStart(4, "0")}`;
+  const horizon = 1600;
+  const resources: Resource[] = Array.from({ length: 60 }, (_, i) => ({
+    id: `r${i}`, label: `Station ${i}`, capacity: 2 + i % 3, skills: [`team${i % 6}`, `station${i}`],
+    setupBufferMs: i % 2,
+    availability: Array.from({ length: horizon / 80 }, (_, shift) => ({
+      startMs: shift * 80 + i % 5, endMs: shift * 80 + i % 5 + 52,
+    })),
+  }));
+  const jobs = Array.from({ length: 1000 }, (_, i): Job => {
+    const milestone = i >= 60 && i % 37 === 0;
+    const splitAllowed = i % 3 !== 0;
+    return {
+      id: id(i), label: `Order ${i}`, durationMs: milestone ? 0 : 13 + i % (splitAllowed ? 49 : 31),
+      requiredSkills: [i < 60 ? `station${i}` : `team${i % 6}`], requiredCapacity: milestone ? 0 : 1 + i % 2,
+      earliestStartMs: i % 90, dueMs: 150 + i % 500, priority: i % 9,
+      setupMs: milestone ? 0 : i % 4, splitAllowed, ...(splitAllowed && !milestone ? { minSegmentMs: 8 } : {}),
+      predecessors: [
+        ...(i >= 60 ? [{ jobId: id(i - 60), lagMs: i % 7 - 2 }] : []),
+        ...(i >= 120 && i % 4 === 0 ? [{ jobId: id(i - 119), lagMs: 2 }] : []),
+      ],
+    };
+  });
+  const { state } = kit.init({ ctx, resources, jobs });
+  const plan = kit.solve({ state });
+  expect(verify(state, plan)).toBe(4);
+  expect(plan.resourceUtilizationBps.filter(r => r.bps > 0)).toHaveLength(60);
+  expect(plan.assignments.some(a => a.segments.length > 1)).toBe(true);
+  const rows = new Map(resources.map(r => [r.id, {
+    load: new Uint16Array(horizon),
+    available: Uint16Array.from({ length: horizon }, (_, ms) =>
+      r.availability.some(w => w.startMs <= ms && ms < w.endMs) ? r.capacity : 0),
+  }]));
+  const units = new Map(jobs.map(j => [j.id, j.requiredCapacity]));
+  for (const a of plan.assignments) {
+    const { load } = rows.get(a.resourceId)!;
+    for (const [i, s] of a.segments.entries()) {
+      const start = i === 0 ? a.setupStartMs : s.startMs;
+      assert.ok(start >= 0 && s.endMs <= horizon);
+      for (let ms = start; ms < s.endMs; ms++) load[ms]! += units.get(a.jobId)!;
+    }
+  }
+  let overloads = 0;
+  for (const { load, available } of rows.values()) {
+    for (let ms = 0; ms < horizon; ms++) if (load[ms]! > available[ms]!) overloads++;
+  }
+  expect(overloads).toBe(0);
+  console.log(`schedule 1000 jobs × 60 resources, ${jobs.reduce((n, j) => n + j.predecessors.length, 0)} edges: ` +
+    `${horizon * resources.length} resource-ms checked, ${overloads} overloads`);
+  benchmark({ op: "solve", v: 1, state }, plan);
+}, 20_000);
 
 it("matches a per-millisecond dispatch oracle on fragmented shifts with varying setup, demand and release", () => {
   let seed = 77;

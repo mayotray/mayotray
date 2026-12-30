@@ -1,5 +1,5 @@
 import { canonical, HostError, loadEngine, type Ctx, type Kit, type Tx } from "@mayotray/host";
-import { cascade, check, diff, fields, id, integer, plan, snapshot, tx } from "./protocol.js";
+import { cascade, check, diff, fields, id, integer, jobLimit, plan, snapshot, tx } from "./protocol.js";
 import { fromRows, toRows } from "./rows.js";
 import type {
   Cascade, Delay, Edit, Job, Mutation, MutationDiff, Outage, Resource, ScheduleInfo, SchedulePlan, Snapshot, WasmSource,
@@ -35,7 +35,7 @@ function refusal(code: string, details: Record<string, unknown>) {
   if (code === "Conflict") check(fields(details, ["headTx"]) && tx(details.headTx));
   else if (code === "CycleDetected") {
     check(fields(details, ["path"]) && Array.isArray(details.path) && details.path.length >= 2 &&
-      details.path.length <= 513 && details.path.every(id) && details.path[0] === details.path.at(-1));
+      details.path.length <= jobLimit + 1 && details.path.every(id) && details.path[0] === details.path.at(-1));
   } else if (code === "InfeasiblePin") {
     check(fields(details, ["jobId", "reason"]) && id(details.jobId) && typeof details.reason === "string");
   } else if (code === "LimitExceeded") {
@@ -93,7 +93,10 @@ export function createSchedule({ wasm }: { wasm: WasmSource }): ScheduleClient {
     const value = call(op, input);
     check(cascade(value) && value.movedJobs.length + value.newlyScheduled.length +
       value.newlyUnscheduled.length + value.unaffectedCount === input.state.jobs.length);
-    return value;
+    const blockedPins = value.blockedPins ?? [];
+    const conflicts = new Map(value.newlyUnscheduled.filter(u => u.reason === "PinnedConflict").map(u => [u.jobId, u.detail]));
+    check(blockedPins.every(p => conflicts.get(p.jobId) === p.reason && conflicts.delete(p.jobId)) && conflicts.size === 0);
+    return { ...value, blockedPins };
   }
 
   return {

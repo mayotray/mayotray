@@ -25,6 +25,7 @@ export type Job = {
   dueMs?: number;
   priority: number;
   predecessors: readonly Predecessor[];
+  minSegmentMs?: number;
   setupMs?: number;
   pinned?: Pin;
   splitAllowed?: boolean;
@@ -57,12 +58,14 @@ export type Assignment = {
   jobId: string;
   resourceId: string;
   segments: Interval[];
+  setupSkippedWindow?: Interval;
   setupStartMs: number;
   latenessMs: number;
 };
 export type Unscheduled = {
   jobId: string;
-  reason: "MissingSkill" | "InsufficientCapacity" | "MissedDeadline" | "BlockedByPredecessor" | "NoAvailabilityWindow";
+  reason: "MissingSkill" | "InsufficientCapacity" | "MissedDeadline" | "BlockedByPredecessor" |
+    "NoAvailabilityWindow" | "RequiresSplit" | "PinnedConflict";
   detail: string;
 };
 export type SchedulePlan = {
@@ -86,8 +89,10 @@ export type MovedJob = {
   newlyLate: boolean;
 };
 export type Cascade = {
+  blockedPins: BlockedPin[];
   movedJobs: MovedJob[];
   newlyScheduled: Assignment[];
   newlyUnscheduled: Unscheduled[];
   unaffectedCount: number;
 };
+export type BlockedPin = { jobId: string; pin: Pin; reason: "outage" | "predecessor" | "releaseOrPredecessor" };

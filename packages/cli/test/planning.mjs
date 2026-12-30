@@ -89,6 +89,16 @@ export async function planning(run, save) {
     assert.equal(run(["trace", "-", "--target", "check"], state).items[1].setupStartMs, 25);
     assert.equal(run(["impact", "-", "--target", "fit"], state).items[0].jobId, "check");
     assert.equal(preview(kit, state, { op: "deleteResource", id: "crew" }, 2).counts.unscheduled, 2);
+    const { state: split } = kit.init({ ctx, jobs: [
+      { ...job, durationMs: 15, setupMs: 3, splitAllowed: true, minSegmentMs: 5 },
+      { ...check, durationMs: 0, requiredCapacity: 0 },
+    ], resources: [{
+      id: "crew", label: "Crew", capacity: 1, skills: [], availability: [
+        { startMs: 0, endMs: 3 }, { startMs: 5, endMs: 18 }, { startMs: 20, endMs: 40 },
+      ],
+    }] });
+    assert.deepEqual(run(["inspect", "-"], split).items, kit.solve({ state: split }).assignments);
+    assert.deepEqual(run(["trace", "-", "--target", "fit"], split).items[1].setupSkippedWindow, { startMs: 0, endMs: 3 });
   }
   {
     const kit = createTimesheets({ wasm: loadTimesheetsWasm() });

@@ -27,7 +27,7 @@
           "properties": {
             "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
             "label": {"type":"string","minLength":0,"maxLength":512},
-            "durationMs": {"type":"integer","minimum":1,"maximum":4000000000000000},
+            "durationMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
             "requiredSkills": {
               "type": "array",
               "items": {"type":"string","minLength":1,"maxLength":96},
@@ -35,7 +35,7 @@
               "maxItems": 32,
               "uniqueItems": true
             },
-            "requiredCapacity": {"type":"integer","minimum":1,"maximum":1000},
+            "requiredCapacity": {"type":"integer","minimum":0,"maximum":1000},
             "earliestStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "dueMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "priority": {"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},
@@ -51,9 +51,10 @@
                 "required": ["jobId","lagMs"]
               },
               "minItems": 0,
-              "maxItems": 512
+              "maxItems": 2048
             },
             "setupMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
+            "minSegmentMs": {"type":"integer","minimum":1,"maximum":4000000000000000},
             "pinned": {
               "type": "object",
               "additionalProperties": false,
@@ -66,6 +67,10 @@
             },
             "splitAllowed": {"type":"boolean"}
           },
+          "allOf": [
+            {"if":{"properties":{"durationMs":{"const":0}}},"then":{"properties":{"setupMs":{"const":0}}},"else":{"properties":{"requiredCapacity":{"minimum":1}}}},
+            {"if":{"properties":{"minSegmentMs":{}},"required":["minSegmentMs"]},"then":{"required":["splitAllowed"],"properties":{"splitAllowed":{"const":true}}}}
+          ],
           "required": ["id","label","durationMs","requiredSkills","requiredCapacity","priority","predecessors"]
         },
         "Resource": {
@@ -82,7 +87,7 @@
               "maxItems": 32,
               "uniqueItems": true
             },
-            "availability": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":4096},
+            "availability": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":16384},
             "setupBufferMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
             "costRateMinorPerHour": {"type":"integer","minimum":0,"maximum":9007199254740991}
           },
@@ -104,8 +109,8 @@
               "required": ["clockMs","seed","timeZone","tzVersion"]
             },
             "engine": {"const":"mayotray.schedule/1"},
-            "jobs": {"type":"array","items":{"$ref":"#/$defs/Job"},"minItems":0,"maxItems":512},
-            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"minItems":0,"maxItems":64},
+            "jobs": {"type":"array","items":{"$ref":"#/$defs/Job"},"minItems":0,"maxItems":2048},
+            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"minItems":0,"maxItems":256},
             "schema": {"const":1},
             "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
           },
@@ -144,8 +149,8 @@
       "additionalProperties": false,
       "properties": {
         "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
-        "jobs": {"type":"integer","minimum":0,"maximum":512},
-        "resources": {"type":"integer","minimum":0,"maximum":64},
+        "jobs": {"type":"integer","minimum":0,"maximum":2048},
+        "resources": {"type":"integer","minimum":0,"maximum":256},
         "items": {
           "type": "array",
           "items": {
@@ -153,7 +158,7 @@
             "additionalProperties": false,
             "properties": {
               "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
-              "durationMs": {"type":"integer","minimum":1,"maximum":4000000000000000}
+              "durationMs": {"type":"integer","minimum":0,"maximum":4000000000000000}
             },
             "required": ["id","durationMs"]
           },
@@ -194,7 +199,7 @@
           "properties": {
             "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
             "label": {"type":"string","minLength":0,"maxLength":512},
-            "durationMs": {"type":"integer","minimum":1,"maximum":4000000000000000},
+            "durationMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
             "requiredSkills": {
               "type": "array",
               "items": {"type":"string","minLength":1,"maxLength":96},
@@ -202,7 +207,7 @@
               "maxItems": 32,
               "uniqueItems": true
             },
-            "requiredCapacity": {"type":"integer","minimum":1,"maximum":1000},
+            "requiredCapacity": {"type":"integer","minimum":0,"maximum":1000},
             "earliestStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "dueMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "priority": {"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},
@@ -218,9 +223,10 @@
                 "required": ["jobId","lagMs"]
               },
               "minItems": 0,
-              "maxItems": 512
+              "maxItems": 2048
             },
             "setupMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
+            "minSegmentMs": {"type":"integer","minimum":1,"maximum":4000000000000000},
             "pinned": {
               "type": "object",
               "additionalProperties": false,
@@ -233,6 +239,10 @@
             },
             "splitAllowed": {"type":"boolean"}
           },
+          "allOf": [
+            {"if":{"properties":{"durationMs":{"const":0}}},"then":{"properties":{"setupMs":{"const":0}}},"else":{"properties":{"requiredCapacity":{"minimum":1}}}},
+            {"if":{"properties":{"minSegmentMs":{}},"required":["minSegmentMs"]},"then":{"required":["splitAllowed"],"properties":{"splitAllowed":{"const":true}}}}
+          ],
           "required": ["id","label","durationMs","requiredSkills","requiredCapacity","priority","predecessors"]
         },
         "Resource": {
@@ -249,7 +259,7 @@
               "maxItems": 32,
               "uniqueItems": true
             },
-            "availability": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":4096},
+            "availability": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":16384},
             "setupBufferMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
             "costRateMinorPerHour": {"type":"integer","minimum":0,"maximum":9007199254740991}
           },
@@ -271,8 +281,8 @@
               "required": ["clockMs","seed","timeZone","tzVersion"]
             },
             "engine": {"const":"mayotray.schedule/1"},
-            "jobs": {"type":"array","items":{"$ref":"#/$defs/Job"},"minItems":0,"maxItems":512},
-            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"minItems":0,"maxItems":64},
+            "jobs": {"type":"array","items":{"$ref":"#/$defs/Job"},"minItems":0,"maxItems":2048},
+            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"minItems":0,"maxItems":256},
             "schema": {"const":1},
             "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
           },
@@ -322,6 +332,7 @@
                 "properties": {
                   "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
                   "resourceId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "setupSkippedWindow": {"type":"object","additionalProperties":false,"properties":{"startMs":{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},"endMs":{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}},"required":["startMs","endMs"]},
                   "setupStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
                   "latenessMs": {"type":"integer","minimum":0,"maximum":9007199254740991},
                   "segments": {
@@ -336,7 +347,7 @@
                       "required": ["startMs","endMs"]
                     },
                     "minItems": 1,
-                    "maxItems": 8192
+                    "maxItems": 32768
                   }
                 },
                 "required": ["jobId","resourceId","setupStartMs","latenessMs","segments"]
@@ -347,7 +358,7 @@
                 "properties": {
                   "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
                   "reason": {
-                    "enum": ["MissingSkill","InsufficientCapacity","MissedDeadline","BlockedByPredecessor","NoAvailabilityWindow"]
+                    "enum": ["MissingSkill","InsufficientCapacity","MissedDeadline","BlockedByPredecessor","NoAvailabilityWindow","RequiresSplit","PinnedConflict"]
                   },
                   "detail": {"type":"string","minLength":1,"maxLength":512}
                 },
@@ -393,7 +404,7 @@
           "properties": {
             "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
             "label": {"type":"string","minLength":0,"maxLength":512},
-            "durationMs": {"type":"integer","minimum":1,"maximum":4000000000000000},
+            "durationMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
             "requiredSkills": {
               "type": "array",
               "items": {"type":"string","minLength":1,"maxLength":96},
@@ -401,7 +412,7 @@
               "maxItems": 32,
               "uniqueItems": true
             },
-            "requiredCapacity": {"type":"integer","minimum":1,"maximum":1000},
+            "requiredCapacity": {"type":"integer","minimum":0,"maximum":1000},
             "earliestStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "dueMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "priority": {"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},
@@ -417,9 +428,10 @@
                 "required": ["jobId","lagMs"]
               },
               "minItems": 0,
-              "maxItems": 512
+              "maxItems": 2048
             },
             "setupMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
+            "minSegmentMs": {"type":"integer","minimum":1,"maximum":4000000000000000},
             "pinned": {
               "type": "object",
               "additionalProperties": false,
@@ -432,6 +444,10 @@
             },
             "splitAllowed": {"type":"boolean"}
           },
+          "allOf": [
+            {"if":{"properties":{"durationMs":{"const":0}}},"then":{"properties":{"setupMs":{"const":0}}},"else":{"properties":{"requiredCapacity":{"minimum":1}}}},
+            {"if":{"properties":{"minSegmentMs":{}},"required":["minSegmentMs"]},"then":{"required":["splitAllowed"],"properties":{"splitAllowed":{"const":true}}}}
+          ],
           "required": ["id","label","durationMs","requiredSkills","requiredCapacity","priority","predecessors"]
         },
         "Resource": {
@@ -448,7 +464,7 @@
               "maxItems": 32,
               "uniqueItems": true
             },
-            "availability": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":4096},
+            "availability": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":16384},
             "setupBufferMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
             "costRateMinorPerHour": {"type":"integer","minimum":0,"maximum":9007199254740991}
           },
@@ -470,8 +486,8 @@
               "required": ["clockMs","seed","timeZone","tzVersion"]
             },
             "engine": {"const":"mayotray.schedule/1"},
-            "jobs": {"type":"array","items":{"$ref":"#/$defs/Job"},"minItems":0,"maxItems":512},
-            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"minItems":0,"maxItems":64},
+            "jobs": {"type":"array","items":{"$ref":"#/$defs/Job"},"minItems":0,"maxItems":2048},
+            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"minItems":0,"maxItems":256},
             "schema": {"const":1},
             "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
           },
@@ -522,7 +538,7 @@
             "required": ["jobId","lagMs"]
           },
           "minItems": 0,
-          "maxItems": 512
+          "maxItems": 2048
         },
         "items": {
           "type": "array",
@@ -534,6 +550,7 @@
                 "properties": {
                   "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
                   "resourceId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "setupSkippedWindow": {"type":"object","additionalProperties":false,"properties":{"startMs":{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},"endMs":{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}},"required":["startMs","endMs"]},
                   "setupStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
                   "latenessMs": {"type":"integer","minimum":0,"maximum":9007199254740991},
                   "segments": {
@@ -548,7 +565,7 @@
                       "required": ["startMs","endMs"]
                     },
                     "minItems": 1,
-                    "maxItems": 8192
+                    "maxItems": 32768
                   }
                 },
                 "required": ["jobId","resourceId","setupStartMs","latenessMs","segments"]
@@ -559,7 +576,7 @@
                 "properties": {
                   "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
                   "reason": {
-                    "enum": ["MissingSkill","InsufficientCapacity","MissedDeadline","BlockedByPredecessor","NoAvailabilityWindow"]
+                    "enum": ["MissingSkill","InsufficientCapacity","MissedDeadline","BlockedByPredecessor","NoAvailabilityWindow","RequiresSplit","PinnedConflict"]
                   },
                   "detail": {"type":"string","minLength":1,"maxLength":512}
                 },
@@ -606,7 +623,7 @@
           "properties": {
             "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
             "label": {"type":"string","minLength":0,"maxLength":512},
-            "durationMs": {"type":"integer","minimum":1,"maximum":4000000000000000},
+            "durationMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
             "requiredSkills": {
               "type": "array",
               "items": {"type":"string","minLength":1,"maxLength":96},
@@ -614,7 +631,7 @@
               "maxItems": 32,
               "uniqueItems": true
             },
-            "requiredCapacity": {"type":"integer","minimum":1,"maximum":1000},
+            "requiredCapacity": {"type":"integer","minimum":0,"maximum":1000},
             "earliestStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "dueMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "priority": {"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},
@@ -630,9 +647,10 @@
                 "required": ["jobId","lagMs"]
               },
               "minItems": 0,
-              "maxItems": 512
+              "maxItems": 2048
             },
             "setupMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
+            "minSegmentMs": {"type":"integer","minimum":1,"maximum":4000000000000000},
             "pinned": {
               "type": "object",
               "additionalProperties": false,
@@ -645,6 +663,10 @@
             },
             "splitAllowed": {"type":"boolean"}
           },
+          "allOf": [
+            {"if":{"properties":{"durationMs":{"const":0}}},"then":{"properties":{"setupMs":{"const":0}}},"else":{"properties":{"requiredCapacity":{"minimum":1}}}},
+            {"if":{"properties":{"minSegmentMs":{}},"required":["minSegmentMs"]},"then":{"required":["splitAllowed"],"properties":{"splitAllowed":{"const":true}}}}
+          ],
           "required": ["id","label","durationMs","requiredSkills","requiredCapacity","priority","predecessors"]
         },
         "Resource": {
@@ -661,7 +683,7 @@
               "maxItems": 32,
               "uniqueItems": true
             },
-            "availability": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":4096},
+            "availability": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":16384},
             "setupBufferMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
             "costRateMinorPerHour": {"type":"integer","minimum":0,"maximum":9007199254740991}
           },
@@ -683,8 +705,8 @@
               "required": ["clockMs","seed","timeZone","tzVersion"]
             },
             "engine": {"const":"mayotray.schedule/1"},
-            "jobs": {"type":"array","items":{"$ref":"#/$defs/Job"},"minItems":0,"maxItems":512},
-            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"minItems":0,"maxItems":64},
+            "jobs": {"type":"array","items":{"$ref":"#/$defs/Job"},"minItems":0,"maxItems":2048},
+            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"minItems":0,"maxItems":256},
             "schema": {"const":1},
             "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
           },
@@ -759,6 +781,7 @@
                 "properties": {
                   "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
                   "resourceId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "setupSkippedWindow": {"type":"object","additionalProperties":false,"properties":{"startMs":{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},"endMs":{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}},"required":["startMs","endMs"]},
                   "setupStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
                   "latenessMs": {"type":"integer","minimum":0,"maximum":9007199254740991},
                   "segments": {
@@ -773,7 +796,7 @@
                       "required": ["startMs","endMs"]
                     },
                     "minItems": 1,
-                    "maxItems": 8192
+                    "maxItems": 32768
                   }
                 },
                 "required": ["jobId","resourceId","setupStartMs","latenessMs","segments"]
@@ -784,7 +807,7 @@
                 "properties": {
                   "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
                   "reason": {
-                    "enum": ["MissingSkill","InsufficientCapacity","MissedDeadline","BlockedByPredecessor","NoAvailabilityWindow"]
+                    "enum": ["MissingSkill","InsufficientCapacity","MissedDeadline","BlockedByPredecessor","NoAvailabilityWindow","RequiresSplit","PinnedConflict"]
                   },
                   "detail": {"type":"string","minLength":1,"maxLength":512}
                 },
@@ -848,7 +871,7 @@
             ]
           },
           "minItems": 1,
-          "maxItems": 1024
+          "maxItems": 4096
         }
       },
       "required": ["source","limit","skip","edits"],
@@ -868,7 +891,7 @@
           "properties": {
             "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
             "label": {"type":"string","minLength":0,"maxLength":512},
-            "durationMs": {"type":"integer","minimum":1,"maximum":4000000000000000},
+            "durationMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
             "requiredSkills": {
               "type": "array",
               "items": {"type":"string","minLength":1,"maxLength":96},
@@ -876,7 +899,7 @@
               "maxItems": 32,
               "uniqueItems": true
             },
-            "requiredCapacity": {"type":"integer","minimum":1,"maximum":1000},
+            "requiredCapacity": {"type":"integer","minimum":0,"maximum":1000},
             "earliestStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "dueMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "priority": {"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},
@@ -892,9 +915,10 @@
                 "required": ["jobId","lagMs"]
               },
               "minItems": 0,
-              "maxItems": 512
+              "maxItems": 2048
             },
             "setupMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
+            "minSegmentMs": {"type":"integer","minimum":1,"maximum":4000000000000000},
             "pinned": {
               "type": "object",
               "additionalProperties": false,
@@ -907,6 +931,10 @@
             },
             "splitAllowed": {"type":"boolean"}
           },
+          "allOf": [
+            {"if":{"properties":{"durationMs":{"const":0}}},"then":{"properties":{"setupMs":{"const":0}}},"else":{"properties":{"requiredCapacity":{"minimum":1}}}},
+            {"if":{"properties":{"minSegmentMs":{}},"required":["minSegmentMs"]},"then":{"required":["splitAllowed"],"properties":{"splitAllowed":{"const":true}}}}
+          ],
           "required": ["id","label","durationMs","requiredSkills","requiredCapacity","priority","predecessors"]
         },
         "Resource": {
@@ -923,7 +951,7 @@
               "maxItems": 32,
               "uniqueItems": true
             },
-            "availability": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":4096},
+            "availability": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":16384},
             "setupBufferMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
             "costRateMinorPerHour": {"type":"integer","minimum":0,"maximum":9007199254740991}
           },
@@ -945,8 +973,8 @@
               "required": ["clockMs","seed","timeZone","tzVersion"]
             },
             "engine": {"const":"mayotray.schedule/1"},
-            "jobs": {"type":"array","items":{"$ref":"#/$defs/Job"},"minItems":0,"maxItems":512},
-            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"minItems":0,"maxItems":64},
+            "jobs": {"type":"array","items":{"$ref":"#/$defs/Job"},"minItems":0,"maxItems":2048},
+            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"minItems":0,"maxItems":256},
             "schema": {"const":1},
             "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
           },
@@ -1067,6 +1095,7 @@
                     "properties": {
                       "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
                       "resourceId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                      "setupSkippedWindow": {"type":"object","additionalProperties":false,"properties":{"startMs":{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},"endMs":{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}},"required":["startMs","endMs"]},
                       "setupStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
                       "latenessMs": {"type":"integer","minimum":0,"maximum":9007199254740991},
                       "segments": {
@@ -1081,7 +1110,7 @@
                           "required": ["startMs","endMs"]
                         },
                         "minItems": 1,
-                        "maxItems": 8192
+                        "maxItems": 32768
                       }
                     },
                     "required": ["jobId","resourceId","setupStartMs","latenessMs","segments"]
@@ -1097,7 +1126,9 @@
                           "InsufficientCapacity",
                           "MissedDeadline",
                           "BlockedByPredecessor",
-                          "NoAvailabilityWindow"
+                          "NoAvailabilityWindow",
+                          "RequiresSplit",
+                          "PinnedConflict"
                         ]
                       },
                       "detail": {"type":"string","minLength":1,"maxLength":512}
@@ -1146,7 +1177,7 @@
           "properties": {
             "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
             "label": {"type":"string","minLength":0,"maxLength":512},
-            "durationMs": {"type":"integer","minimum":1,"maximum":4000000000000000},
+            "durationMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
             "requiredSkills": {
               "type": "array",
               "items": {"type":"string","minLength":1,"maxLength":96},
@@ -1154,7 +1185,7 @@
               "maxItems": 32,
               "uniqueItems": true
             },
-            "requiredCapacity": {"type":"integer","minimum":1,"maximum":1000},
+            "requiredCapacity": {"type":"integer","minimum":0,"maximum":1000},
             "earliestStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "dueMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "priority": {"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},
@@ -1170,9 +1201,10 @@
                 "required": ["jobId","lagMs"]
               },
               "minItems": 0,
-              "maxItems": 512
+              "maxItems": 2048
             },
             "setupMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
+            "minSegmentMs": {"type":"integer","minimum":1,"maximum":4000000000000000},
             "pinned": {
               "type": "object",
               "additionalProperties": false,
@@ -1185,6 +1217,10 @@
             },
             "splitAllowed": {"type":"boolean"}
           },
+          "allOf": [
+            {"if":{"properties":{"durationMs":{"const":0}}},"then":{"properties":{"setupMs":{"const":0}}},"else":{"properties":{"requiredCapacity":{"minimum":1}}}},
+            {"if":{"properties":{"minSegmentMs":{}},"required":["minSegmentMs"]},"then":{"required":["splitAllowed"],"properties":{"splitAllowed":{"const":true}}}}
+          ],
           "required": ["id","label","durationMs","requiredSkills","requiredCapacity","priority","predecessors"]
         },
         "Resource": {
@@ -1201,7 +1237,7 @@
               "maxItems": 32,
               "uniqueItems": true
             },
-            "availability": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":4096},
+            "availability": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":16384},
             "setupBufferMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
             "costRateMinorPerHour": {"type":"integer","minimum":0,"maximum":9007199254740991}
           },
@@ -1223,8 +1259,8 @@
               "required": ["clockMs","seed","timeZone","tzVersion"]
             },
             "engine": {"const":"mayotray.schedule/1"},
-            "jobs": {"type":"array","items":{"$ref":"#/$defs/Job"},"minItems":0,"maxItems":512},
-            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"minItems":0,"maxItems":64},
+            "jobs": {"type":"array","items":{"$ref":"#/$defs/Job"},"minItems":0,"maxItems":2048},
+            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"minItems":0,"maxItems":256},
             "schema": {"const":1},
             "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
           },
@@ -1277,7 +1313,7 @@
             "required": ["resourceId","bps"]
           },
           "minItems": 0,
-          "maxItems": 64
+          "maxItems": 256
         },
         "items": {
           "type": "array",
@@ -1289,6 +1325,7 @@
                 "properties": {
                   "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
                   "resourceId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "setupSkippedWindow": {"type":"object","additionalProperties":false,"properties":{"startMs":{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},"endMs":{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}},"required":["startMs","endMs"]},
                   "setupStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
                   "latenessMs": {"type":"integer","minimum":0,"maximum":9007199254740991},
                   "segments": {
@@ -1303,7 +1340,7 @@
                       "required": ["startMs","endMs"]
                     },
                     "minItems": 1,
-                    "maxItems": 8192
+                    "maxItems": 32768
                   }
                 },
                 "required": ["jobId","resourceId","setupStartMs","latenessMs","segments"]
@@ -1314,7 +1351,7 @@
                 "properties": {
                   "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
                   "reason": {
-                    "enum": ["MissingSkill","InsufficientCapacity","MissedDeadline","BlockedByPredecessor","NoAvailabilityWindow"]
+                    "enum": ["MissingSkill","InsufficientCapacity","MissedDeadline","BlockedByPredecessor","NoAvailabilityWindow","RequiresSplit","PinnedConflict"]
                   },
                   "detail": {"type":"string","minLength":1,"maxLength":512}
                 },
@@ -1361,7 +1398,7 @@
           "properties": {
             "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
             "label": {"type":"string","minLength":0,"maxLength":512},
-            "durationMs": {"type":"integer","minimum":1,"maximum":4000000000000000},
+            "durationMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
             "requiredSkills": {
               "type": "array",
               "items": {"type":"string","minLength":1,"maxLength":96},
@@ -1369,7 +1406,7 @@
               "maxItems": 32,
               "uniqueItems": true
             },
-            "requiredCapacity": {"type":"integer","minimum":1,"maximum":1000},
+            "requiredCapacity": {"type":"integer","minimum":0,"maximum":1000},
             "earliestStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "dueMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "priority": {"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},
@@ -1385,9 +1422,10 @@
                 "required": ["jobId","lagMs"]
               },
               "minItems": 0,
-              "maxItems": 512
+              "maxItems": 2048
             },
             "setupMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
+            "minSegmentMs": {"type":"integer","minimum":1,"maximum":4000000000000000},
             "pinned": {
               "type": "object",
               "additionalProperties": false,
@@ -1400,6 +1438,10 @@
             },
             "splitAllowed": {"type":"boolean"}
           },
+          "allOf": [
+            {"if":{"properties":{"durationMs":{"const":0}}},"then":{"properties":{"setupMs":{"const":0}}},"else":{"properties":{"requiredCapacity":{"minimum":1}}}},
+            {"if":{"properties":{"minSegmentMs":{}},"required":["minSegmentMs"]},"then":{"required":["splitAllowed"],"properties":{"splitAllowed":{"const":true}}}}
+          ],
           "required": ["id","label","durationMs","requiredSkills","requiredCapacity","priority","predecessors"]
         },
         "Resource": {
@@ -1416,7 +1458,7 @@
               "maxItems": 32,
               "uniqueItems": true
             },
-            "availability": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":4096},
+            "availability": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":16384},
             "setupBufferMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
             "costRateMinorPerHour": {"type":"integer","minimum":0,"maximum":9007199254740991}
           },
@@ -1438,8 +1480,8 @@
               "required": ["clockMs","seed","timeZone","tzVersion"]
             },
             "engine": {"const":"mayotray.schedule/1"},
-            "jobs": {"type":"array","items":{"$ref":"#/$defs/Job"},"minItems":0,"maxItems":512},
-            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"minItems":0,"maxItems":64},
+            "jobs": {"type":"array","items":{"$ref":"#/$defs/Job"},"minItems":0,"maxItems":2048},
+            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"minItems":0,"maxItems":256},
             "schema": {"const":1},
             "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
           },
@@ -1478,11 +1520,21 @@
       "additionalProperties": false,
       "properties": {
         "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
-        "unaffectedCount": {"type":"integer","minimum":0,"maximum":512},
+        "unaffectedCount": {"type":"integer","minimum":0,"maximum":2048},
         "items": {
           "type": "array",
           "items": {
             "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "pin": {"type":"object","additionalProperties":false,"properties":{"resourceId":{"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},"startMs":{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},"endMs":{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}},"required":["resourceId","startMs","endMs"]},
+                  "reason": {"enum":["outage","predecessor","releaseOrPredecessor"]}
+                },
+                "required": ["jobId","pin","reason"]
+              },
               {
                 "type": "object",
                 "additionalProperties": false,
@@ -1515,6 +1567,7 @@
                 "properties": {
                   "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
                   "resourceId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "setupSkippedWindow": {"type":"object","additionalProperties":false,"properties":{"startMs":{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},"endMs":{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}},"required":["startMs","endMs"]},
                   "setupStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
                   "latenessMs": {"type":"integer","minimum":0,"maximum":9007199254740991},
                   "segments": {
@@ -1529,7 +1582,7 @@
                       "required": ["startMs","endMs"]
                     },
                     "minItems": 1,
-                    "maxItems": 8192
+                    "maxItems": 32768
                   }
                 },
                 "required": ["jobId","resourceId","setupStartMs","latenessMs","segments"]
@@ -1540,7 +1593,7 @@
                 "properties": {
                   "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
                   "reason": {
-                    "enum": ["MissingSkill","InsufficientCapacity","MissedDeadline","BlockedByPredecessor","NoAvailabilityWindow"]
+                    "enum": ["MissingSkill","InsufficientCapacity","MissedDeadline","BlockedByPredecessor","NoAvailabilityWindow","RequiresSplit","PinnedConflict"]
                   },
                   "detail": {"type":"string","minLength":1,"maxLength":512}
                 },
@@ -1559,7 +1612,7 @@
   },
   {
     "name": "mayotray.schedule.whatIfOutage",
-    "description": "Remove a half-open window from one resource and page moved, newly scheduled and newly unscheduled jobs. Infeasible appointments fail closed. Verify history selectors in the host. Page items by skip and limit; omitted counts all other rows.",
+    "description": "Remove a half-open window from one resource and page moved, newly scheduled and newly unscheduled jobs. Pin conflicts retain their original appointment and are reported alongside other changes. Verify history selectors in the host. Page items by skip and limit; omitted counts all other rows.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -1588,7 +1641,7 @@
           "properties": {
             "id": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
             "label": {"type":"string","minLength":0,"maxLength":512},
-            "durationMs": {"type":"integer","minimum":1,"maximum":4000000000000000},
+            "durationMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
             "requiredSkills": {
               "type": "array",
               "items": {"type":"string","minLength":1,"maxLength":96},
@@ -1596,7 +1649,7 @@
               "maxItems": 32,
               "uniqueItems": true
             },
-            "requiredCapacity": {"type":"integer","minimum":1,"maximum":1000},
+            "requiredCapacity": {"type":"integer","minimum":0,"maximum":1000},
             "earliestStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "dueMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
             "priority": {"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},
@@ -1612,9 +1665,10 @@
                 "required": ["jobId","lagMs"]
               },
               "minItems": 0,
-              "maxItems": 512
+              "maxItems": 2048
             },
             "setupMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
+            "minSegmentMs": {"type":"integer","minimum":1,"maximum":4000000000000000},
             "pinned": {
               "type": "object",
               "additionalProperties": false,
@@ -1627,6 +1681,10 @@
             },
             "splitAllowed": {"type":"boolean"}
           },
+          "allOf": [
+            {"if":{"properties":{"durationMs":{"const":0}}},"then":{"properties":{"setupMs":{"const":0}}},"else":{"properties":{"requiredCapacity":{"minimum":1}}}},
+            {"if":{"properties":{"minSegmentMs":{}},"required":["minSegmentMs"]},"then":{"required":["splitAllowed"],"properties":{"splitAllowed":{"const":true}}}}
+          ],
           "required": ["id","label","durationMs","requiredSkills","requiredCapacity","priority","predecessors"]
         },
         "Resource": {
@@ -1643,7 +1701,7 @@
               "maxItems": 32,
               "uniqueItems": true
             },
-            "availability": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":4096},
+            "availability": {"type":"array","items":{"$ref":"#/$defs/Interval"},"minItems":0,"maxItems":16384},
             "setupBufferMs": {"type":"integer","minimum":0,"maximum":4000000000000000},
             "costRateMinorPerHour": {"type":"integer","minimum":0,"maximum":9007199254740991}
           },
@@ -1665,8 +1723,8 @@
               "required": ["clockMs","seed","timeZone","tzVersion"]
             },
             "engine": {"const":"mayotray.schedule/1"},
-            "jobs": {"type":"array","items":{"$ref":"#/$defs/Job"},"minItems":0,"maxItems":512},
-            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"minItems":0,"maxItems":64},
+            "jobs": {"type":"array","items":{"$ref":"#/$defs/Job"},"minItems":0,"maxItems":2048},
+            "resources": {"type":"array","items":{"$ref":"#/$defs/Resource"},"minItems":0,"maxItems":256},
             "schema": {"const":1},
             "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
           },
@@ -1705,11 +1763,21 @@
       "additionalProperties": false,
       "properties": {
         "tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
-        "unaffectedCount": {"type":"integer","minimum":0,"maximum":512},
+        "unaffectedCount": {"type":"integer","minimum":0,"maximum":2048},
         "items": {
           "type": "array",
           "items": {
             "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "pin": {"type":"object","additionalProperties":false,"properties":{"resourceId":{"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},"startMs":{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},"endMs":{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}},"required":["resourceId","startMs","endMs"]},
+                  "reason": {"enum":["outage","predecessor","releaseOrPredecessor"]}
+                },
+                "required": ["jobId","pin","reason"]
+              },
               {
                 "type": "object",
                 "additionalProperties": false,
@@ -1742,6 +1810,7 @@
                 "properties": {
                   "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
                   "resourceId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
+                  "setupSkippedWindow": {"type":"object","additionalProperties":false,"properties":{"startMs":{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},"endMs":{"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000}},"required":["startMs","endMs"]},
                   "setupStartMs": {"type":"integer","minimum":-4000000000000000,"maximum":4000000000000000},
                   "latenessMs": {"type":"integer","minimum":0,"maximum":9007199254740991},
                   "segments": {
@@ -1756,7 +1825,7 @@
                       "required": ["startMs","endMs"]
                     },
                     "minItems": 1,
-                    "maxItems": 8192
+                    "maxItems": 32768
                   }
                 },
                 "required": ["jobId","resourceId","setupStartMs","latenessMs","segments"]
@@ -1767,7 +1836,7 @@
                 "properties": {
                   "jobId": {"type":"string","minLength":1,"maxLength":96,"pattern":"^[A-Za-z0-9_.-]+$"},
                   "reason": {
-                    "enum": ["MissingSkill","InsufficientCapacity","MissedDeadline","BlockedByPredecessor","NoAvailabilityWindow"]
+                    "enum": ["MissingSkill","InsufficientCapacity","MissedDeadline","BlockedByPredecessor","NoAvailabilityWindow","RequiresSplit","PinnedConflict"]
                   },
                   "detail": {"type":"string","minLength":1,"maxLength":512}
                 },
