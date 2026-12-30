@@ -1,0 +1,232 @@
+namespace mayotray.schedule
+
+@derive(Copy)
+priv struct Band { start: i64, end: i64, free: u64 }
+
+priv fn capacity(resource: Resource, outage: Option<Interval>) -> Vec<Band> {
+    let bands: Vec<Band> = []
+    for w in resource.availability {
+        if outage is .Some(gap) {
+            if gap.start_ms < w.end_ms && gap.end_ms > w.start_ms {
+                if gap.start_ms > w.start_ms { bands.push(Band { start: w.start_ms, end: gap.start_ms, free: resource.capacity }) }
+                if gap.end_ms < w.end_ms { bands.push(Band { start: gap.end_ms, end: w.end_ms, free: resource.capacity }) }
+                continue
+            }
+        }
+        bands.push(Band { start: w.start_ms, end: w.end_ms, free: resource.capacity })
+    }
+    bands
+}
+
+priv fn setup(job: Job, resource: Resource) -> i64 {
+    (job.setup_ms ?? 0) + (resource.setup_buffer_ms ?? 0)
+}
+
+priv fn eligible(job: Job, resource: Resource) -> bool {
+    for skill in job.required_skills {
+        if !resource.skills.contains(skill) { return false }
+    }
+    true
+}
+
+priv fn placement(bands: Vec<Band>, job: Job, resource: Resource, release: i64, split: bool)
+    -> Option<Assignment> {
+    let remaining = job.duration_ms
+    let segments: Vec<Interval> = []
+    let buffer = setup(job, resource)
+    let i: u64 = 0
+    while i < bands.len() {
+        let first = bands[i]
+        i += 1
+        if first.free < job.required_capacity || first.end <= release { continue }
+        let end = first.end
+        while i < bands.len() && bands[i].start == end && bands[i].free >= job.required_capacity {
+            end = bands[i].end
+            i += 1
+        }
+        let start = std.num.max(first.start, release) + (if segments.is_empty() { buffer } else { 0 })
+        if start >= end || !split && end - start < remaining { continue }
+        let duration = std.num.min(remaining, end - start)
+        let finish = start + duration
+        segments.push(Interval { start_ms: start, end_ms: finish })
+        remaining -= duration
+        if remaining == 0 {
+            let setup_start_ms = segments[0].start_ms - buffer
+            let lateness_ms = std.num.max(0, finish - (job.due_ms ?? finish))
+            return .Some(Assignment {
+                job_id: job.id.clone(), resource_id: resource.id.clone(), segments, setup_start_ms, lateness_ms
+            })
+        }
+    }
+    .None
+}
+
+priv fn reserve(mut bands: Vec<Band>, assignment: Assignment, units: u64) {
+    let next: Vec<Band> = []
+    let k: u64 = 0
+    for band in bands {
+        while k < assignment.segments.len() && assignment.segments[k].end_ms <= band.start { k += 1 }
+        if k == assignment.segments.len() { next.push(band); continue }
+        let left = if k == 0 { assignment.setup_start_ms } else { assignment.segments[k].start_ms }
+        if left >= band.end { next.push(band); continue }
+        let start = std.num.max(left, band.start)
+        let end = std.num.min(assignment.segments[k].end_ms, band.end)
+        if band.start < start { next.push(Band { start: band.start, end: start, free: band.free }) }
+        next.push(Band { start, end, free: band.free - units })
+        if end < band.end { next.push(Band { start: end, end: band.end, free: band.free }) }
+    }
+    bands = move next
+}
+
+priv fn utilization(r: Resource, bands: Vec<Band>) -> Utilization {
+    let total: u64 = 0
+    let used: u64 = 0
+    for band in bands {
+        let duration = (band.end - band.start).to_u64()
+        total += r.capacity * duration
+        used += (r.capacity - band.free) * duration
+    }
+    let low: u64 = 0
+    let high: u64 = 10001
+    while total > 0 && high > low + 1 {
+        let mid = (low + high) / 2
+        let threshold = total / 10000 * mid + (total % 10000 * mid + 9999) / 10000
+        if used >= threshold { low = mid } else { high = mid }
+    }
+    Utilization { resource_id: r.id.clone(), bps: low }
+}
+
+priv fn pin_error(job: Job, reason: str) -> ScheduleError {
+    .InfeasiblePin { job_id: job.id.clone(), reason: reason.clone() }
+}
+
+priv fn lock_pin(job: Job, pin: Pin, resources: Vec<Resource>, mut bands: Vec<Vec<Band>>)
+    -> Assignment fails { ScheduleError } {
+    let r = resource_index(resources, pin.resource_id)
+    if r == resources.len() || resources[r].id != pin.resource_id { fail pin_error(job, "resource") }
+    if !eligible(job, resources[r]) { fail pin_error(job, "skills") }
+    let start = pin.start_ms - setup(job, resources[r])
+    let .Some(value) = placement(bands[r], job, resources[r], start, false) else {
+        fail pin_error(job, "capacityOrWindow")
+    }
+    if value.setup_start_ms != start { fail pin_error(job, "capacityOrWindow") }
+    reserve(mut bands[r], value, job.required_capacity)
+    value
+}
+
+priv fn finish(value: Assignment) -> i64 {
+    value.segments[value.segments.len() - 1].end_ms
+}
+
+priv fn unscheduled(job: Job, move reason: Reason, detail: str) -> Unscheduled {
+    Unscheduled { job_id: job.id.clone(), reason, detail: detail.clone() }
+}
+
+priv enum Outcome { Assigned { value: Assignment }, Unassigned { issue: Unscheduled } }
+
+priv fn choose(resources: Vec<Resource>, mut bands: Vec<Vec<Band>>, job: Job, release: i64, delayed_start: Option<i64>)
+    -> Outcome {
+    let best: Option<Assignment> = .None
+    let chosen: u64 = 0
+    let earliest_finish = std.i64.MAX
+    let skilled = false
+    let sufficient = false
+    let missed = job.due_ms.is_some()
+    for i in 0..resources.len() {
+        let r = resources[i]
+        if !eligible(job, r) { continue }
+        skilled = true
+        if r.capacity < job.required_capacity { continue }
+        sufficient = true
+        let buffer = setup(job, r)
+        let earliest = std.num.max(release, (delayed_start ?? -TIME_LIMIT) - buffer)
+        if earliest + buffer + job.duration_ms <= (job.due_ms ?? std.i64.MAX) { missed = false }
+        if placement(bands[i], job, r, earliest, job.split_allowed ?? false) is .Some(candidate) {
+            let end = finish(candidate)
+            if end < earliest_finish {
+                earliest_finish = end
+                chosen = i
+                best = .Some(move candidate)
+            }
+        }
+    }
+    if best is .Some(value) {
+        reserve(mut bands[chosen], value, job.required_capacity)
+        return .Assigned { value }
+    }
+    let issue = if !skilled { unscheduled(job, .MissingSkill, "No resource has every required skill") }
+        else if !sufficient { unscheduled(job, .InsufficientCapacity, "No skilled resource has enough units") }
+        else if missed { unscheduled(job, .MissedDeadline, "Release and duration exceed due time and no later slot fits") }
+        else { unscheduled(job, .NoAvailabilityWindow, "No remaining window fits setup and work") }
+    .Unassigned { issue }
+}
+
+@derive(Copy)
+priv struct Disruption {
+    resource: u64 = RESOURCE_LIMIT
+    gap: Option<Interval> = .None
+    job: u64 = JOB_LIMIT
+    delayed_start: Option<i64> = .None
+}
+
+priv fn level(state: Snapshot, order: Vec<u64>, event: Disruption) -> SchedulePlan fails { ScheduleError } {
+    let bands: Vec<Vec<Band>> = []
+    for i in 0..state.resources.len() {
+        bands.push(capacity(state.resources[i], if i == event.resource { event.gap } else { .None }))
+    }
+    let assigned = Vec.filled<Option<Assignment>>(state.jobs.len(), .None)
+    let issues: Vec<Unscheduled> = []
+    let ends = Vec.filled<Option<i64>>(state.jobs.len(), .None)
+    for i in 0..state.jobs.len() {
+        if state.jobs[i].pinned is .Some(pin) {
+            assigned[i] = .Some(lock_pin(state.jobs[i], pin, state.resources, mut bands)?)
+        }
+    }
+    let first = TIME_LIMIT
+    let last = -TIME_LIMIT
+    let late: i64 = 0
+    let segments: u64 = 0
+    for i in order {
+        let job = state.jobs[i]
+        let release = job.earliest_start_ms ?? -TIME_LIMIT
+        let blocked = for edge in job.predecessors {
+            let j = job_index(state.jobs, edge.job_id)
+            let .Some(end) = ends[j] else {
+                if job.pinned.is_some() { fail pin_error(job, "predecessor") }
+                issues.push(unscheduled(job, .BlockedByPredecessor, edge.job_id))
+                break true
+            }
+            release = std.num.max(release, end + edge.lag_ms)
+        } else { false }
+        if blocked { continue }
+        let delayed: Option<i64> = if event.job == i { event.delayed_start } else { .None }
+        if assigned[i] is .Some(pin) {
+            if pin.setup_start_ms < release || pin.segments[0].start_ms < (delayed ?? -TIME_LIMIT) {
+                fail pin_error(job, "releaseOrPredecessor")
+            }
+        } else {
+            match choose(state.resources, mut bands, job, release, delayed) {
+                .Assigned { value } => assigned[i] = .Some(move value)
+                .Unassigned { issue } => { issues.push(move issue); continue }
+            }
+        }
+        let .Some(value) = assigned[i] else { fail .InvalidJob }
+        let end = finish(value)
+        ends[i] = .Some(end)
+        first = std.num.min(first, value.setup_start_ms)
+        last = std.num.max(last, end)
+        late += value.lateness_ms
+        if late > SAFE { fail .Overflow }
+        segments += value.segments.len()
+        bound("segments", segments, SEGMENT_LIMIT)?
+    }
+    let utilization_rows: Vec<Utilization> = []
+    for i in 0..bands.len() { utilization_rows.push(utilization(state.resources[i], bands[i])) }
+    let assignments: Vec<Assignment> = []
+    for slot in assigned { if slot is .Some(value) { assignments.push(value.clone()) } }
+    issues.sort_by { a, b => Ord.cmp(a.job_id, b.job_id) }
+    SchedulePlan {
+        assignments, unscheduled: issues, makespan_ms: std.num.max(0, last - first),
+        total_lateness_ms: late, resource_utilization_bps: utilization_rows
+    }
+}

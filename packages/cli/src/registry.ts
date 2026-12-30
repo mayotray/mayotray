@@ -14,6 +14,7 @@ import { createDurableLedger, ledgerWasmUrl } from "@mayotray/ledger";
 import { createDurablePipeline, pipelineWasmUrl } from "@mayotray/pipeline";
 import { createDurablePlan, planWasmUrl } from "@mayotray/plan";
 import { createDurablePolicy, policyWasmUrl } from "@mayotray/policy";
+import { createDurableSchedule, scheduleWasmUrl } from "@mayotray/schedule";
 import { createDurableSearch, searchWasmUrl } from "@mayotray/search";
 import { createDurableSlides, slidesWasmUrl } from "@mayotray/slides";
 import { createDurableSql, sqlWasmUrl } from "@mayotray/sql";
@@ -30,6 +31,7 @@ import { pipeline } from "./pipeline.js";
 import { inventory, plan } from "./planning.js";
 import { policy } from "./policy.js";
 import { facts, search, table } from "./records.js";
+import { schedule } from "./schedule.js";
 import { slides } from "./slides.js";
 import { sql } from "./sql.js";
 import { video } from "./video.js";
@@ -85,6 +87,7 @@ const engines = {
   pipeline: adapter(pipeline, store => createDurablePipeline({ store, wasm: wasm(pipelineWasmUrl) })),
   plan: adapter(plan, (store, { calendar }) => createDurablePlan({ store, calendar, wasm: wasm(planWasmUrl) })),
   policy: adapter(policy, store => createDurablePolicy({ store, wasm: wasm(policyWasmUrl) })),
+  schedule: adapter(schedule, store => createDurableSchedule({ store, wasm: wasm(scheduleWasmUrl) })),
   search: adapter(search, store => createDurableSearch({ store, wasm: wasm(searchWasmUrl) })),
   slides: adapter(slides, store => createDurableSlides({ store, wasm: wasm(slidesWasmUrl) })),
   sql: adapter(sql, store => createDurableSql({ store, wasm: wasm(sqlWasmUrl) })),

@@ -86,6 +86,15 @@ export const durableFixtures = {
       } },
     ],
   },
+  schedule: {
+    open: options("createDurableSchedule"),
+    edits: () => [
+      { op: "upsertResource", resource: { id: "crew", label: "Crew", capacity: 1, skills: ["fit"],
+        availability: [{ startMs: 0, endMs: 100 }] } },
+      { op: "upsertJob", job: { id: "fit", label: "Fit", durationMs: 20, priority: 1, requiredSkills: ["fit"],
+        requiredCapacity: 1, predecessors: [] } },
+    ],
+  },
   search: {
     wasm: "mayotray_search.wasm",
     open: options("createDurableSearch"),

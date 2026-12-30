@@ -1,0 +1,146 @@
+namespace mayotray.schedule
+
+priv fn bound(reason: str, observed: u64, limit: u64) fails { ScheduleError } {
+    if observed > limit { fail .LimitExceeded { reason: reason.clone(), observed, limit } }
+}
+
+priv fn key(id: str) -> bool {
+    if id.is_empty() || id.len() > 96 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c is '-' | '_' | '.') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn check_skills(skills: Vec<str>) fails { ScheduleError } {
+    bound("skills", skills.len(), 32)?
+    for i in 0..skills.len() {
+        if skills[i].is_empty() || i > 0 && skills[i - 1] >= skills[i] { fail .InvalidSnapshot }
+        bound("skillBytes", skills[i].len(), 96)?
+    }
+}
+
+priv fn check_time(ms: i64) fails { ScheduleError } {
+    if ms < -SAFE || ms > SAFE { fail .InvalidRequest }
+    bound("absoluteMs", (if ms < 0 { -ms } else { ms }).to_u64(), TIME_LIMIT.to_u64())?
+}
+
+priv fn check_resources(resources: Vec<Resource>) fails { ScheduleError } {
+    bound("resources", resources.len(), RESOURCE_LIMIT)?
+    let windows: u64 = 0
+    for i in 0..resources.len() {
+        let r = resources[i]
+        if !key(r.id) || r.capacity == 0 || (r.setup_buffer_ms ?? 0) < 0 ||
+            (r.cost_rate_minor_per_hour ?? 0) < 0 || (r.cost_rate_minor_per_hour ?? 0) > SAFE { fail .InvalidResource }
+        if i > 0 && resources[i - 1].id >= r.id { fail .InvalidSnapshot }
+        bound("capacity", r.capacity, CAPACITY_LIMIT)?
+        bound("labelBytes", r.label.len(), 512)?
+        check_skills(r.skills)?
+        check_time(r.setup_buffer_ms ?? 0)?
+        windows += r.availability.len()
+        bound("windows", windows, WINDOW_LIMIT)?
+        for j in 0..r.availability.len() {
+            let window = r.availability[j]
+            check_time(window.start_ms)?
+            check_time(window.end_ms)?
+            if window.start_ms >= window.end_ms || j > 0 && r.availability[j - 1].end_ms > window.start_ms {
+                fail .InvalidResource
+            }
+        }
+    }
+}
+
+priv fn check_job(job: Job) fails { ScheduleError } {
+    if !key(job.id) || job.required_capacity == 0 || job.duration_ms <= 0 || (job.setup_ms ?? 0) < 0 ||
+        job.priority < -SAFE || job.priority > SAFE { fail .InvalidJob }
+    bound("requiredCapacity", job.required_capacity, CAPACITY_LIMIT)?
+    bound("labelBytes", job.label.len(), 512)?
+    check_skills(job.required_skills)?
+    check_time(job.duration_ms)?
+    check_time(job.setup_ms ?? 0)?
+    check_time(job.earliest_start_ms ?? 0)?
+    check_time(job.due_ms ?? 0)?
+    if job.pinned is .Some(pin) {
+        check_time(pin.start_ms)?
+        check_time(pin.end_ms)?
+        if pin.end_ms - pin.start_ms != job.duration_ms { fail pin_error(job, "duration") }
+    }
+}
+
+priv fn job_index(jobs: Vec<Job>, id: str) -> u64 {
+    std.slice.partition_point<Job>(jobs) { j => j.id < id }
+}
+
+priv fn resource_index(resources: Vec<Resource>, id: str) -> u64 {
+    std.slice.partition_point<Resource>(resources) { r => r.id < id }
+}
+
+priv fn precedes(a: Job, b: Job) -> bool {
+    if a.priority != b.priority { return a.priority > b.priority }
+    if a.due_ms != b.due_ms { return (a.due_ms ?? std.i64.MAX) < (b.due_ms ?? std.i64.MAX) }
+    if a.earliest_start_ms != b.earliest_start_ms {
+        return (a.earliest_start_ms ?? std.i64.MIN) < (b.earliest_start_ms ?? std.i64.MIN)
+    }
+    a.id < b.id
+}
+
+priv fn cycle(g: graph.DiGraph<(), ()>, node: graph.NodeId, jobs: Vec<Job>) -> Vec<str> fails { ScheduleError } {
+    let tree = g.bfs_tree(node) catch { _ => fail .InvalidDependency }
+    let incoming = g.in_neighbors(node) catch { _ => fail .InvalidDependency }
+    for parent in incoming {
+        if tree.path_to(parent) is .Some(path) {
+            let result: Vec<str> = []
+            for member in path { result.push(jobs[member.index()].id.clone()) }
+            result.push(jobs[node.index()].id.clone())
+            return result
+        }
+    }
+    fail .InvalidDependency
+}
+
+priv fn dispatch_order(jobs: Vec<Job>) -> Vec<u64> fails { ScheduleError } {
+    bound("jobs", jobs.len(), JOB_LIMIT)?
+    let g: graph.DiGraph<(), ()> = graph.DiGraph.new()
+    let nodes: Vec<graph.NodeId> = []
+    let degree: Vec<u64> = []
+    let count: u64 = 0
+    for i in 0..jobs.len() {
+        if i > 0 && jobs[i - 1].id >= jobs[i].id { fail .InvalidSnapshot }
+        check_job(jobs[i])?
+        nodes.push(g.add_node(()) catch { _ => fail .InvalidJob })
+        degree.push(jobs[i].predecessors.len())
+        count += degree[i]
+        bound("predecessors", count, EDGE_LIMIT)?
+    }
+    for i in 0..jobs.len() {
+        let edges = jobs[i].predecessors
+        for k in 0..edges.len() {
+            let edge = edges[k]
+            check_time(edge.lag_ms)?
+            if k > 0 && edges[k - 1].job_id >= edge.job_id { fail .InvalidDependency }
+            let j = job_index(jobs, edge.job_id)
+            if j == jobs.len() || jobs[j].id != edge.job_id { fail .InvalidDependency }
+            let _ = g.add_edge(nodes[j], nodes[i], ()) catch { _ => fail .InvalidDependency }
+        }
+    }
+    let _ = g.toposort() catch {
+        graph.Error.Cycle { node } => fail .CycleDetected { path: cycle(g, node, jobs)? }
+        _ => fail .InvalidDependency
+    }
+    let order: Vec<u64> = []
+    while order.len() < jobs.len() {
+        let next = jobs.len()
+        for i in 0..jobs.len() {
+            if degree[i] == 0 && (next == jobs.len() || precedes(jobs[i], jobs[next])) { next = i }
+        }
+        if next == jobs.len() { fail .InvalidDependency }
+        degree[next] = std.u64.MAX
+        order.push(next)
+        let dependents = g.neighbors(nodes[next]) catch { _ => fail .InvalidDependency }
+        for child in dependents { degree[child.index()] -= 1 }
+    }
+    order
+}
