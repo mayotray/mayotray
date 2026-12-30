@@ -27,6 +27,7 @@ const loadSdk = {
   pipeline: () => Promise.all([import("@mayotray/pipeline"), import("@mayotray/pipeline/node")]),
   plan: () => Promise.all([import("@mayotray/plan"), import("@mayotray/plan/node")]),
   policy: () => Promise.all([import("@mayotray/policy"), import("@mayotray/policy/node")]),
+  reconcile: () => Promise.all([import("@mayotray/reconcile"), import("@mayotray/reconcile/node")]),
   schedule: () => Promise.all([import("@mayotray/schedule"), import("@mayotray/schedule/node")]),
   search: () => Promise.all([import("@mayotray/search"), import("@mayotray/search/node")]),
   sheet: () => Promise.all([import("@mayotray/sheet"), import("@mayotray/sheet/node")]),

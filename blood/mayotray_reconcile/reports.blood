@@ -1,0 +1,120 @@
+namespace mayotray.reconcile
+
+priv fn add(mut amount: Exact, delta: i64) fails { Refusal } {
+    amount.value = amount.value.checked_add(delta) ?? fail .Overflow
+}
+
+priv fn accumulate(mut totals: VarianceTotals, variance: Variance) fails { Refusal } {
+    let n = variance.amount_minor.value
+    match variance.kind {
+        .Fee => add(mut totals.fee, n)?
+        .Fx => add(mut totals.fx, n)?
+        .Other => add(mut totals.other, n)?
+        .Rounding => add(mut totals.rounding, n)?
+        .Tax => add(mut totals.tax, n)?
+        .WriteOff => add(mut totals.write_off, n)?
+    }
+}
+
+priv fn statement_currency(state: Snapshot, period: Period) -> str fails { Refusal } {
+    if period.currency is .Some(code) {
+        check_currency(code)?
+        return code.clone()
+    }
+    if state.items.is_empty() { fail .CurrencyMismatch }
+    let currency = state.items[0].item.currency
+    for row in state.items {
+        if row.item.currency != currency { fail .CurrencyMismatch }
+    }
+    currency.clone()
+}
+
+priv fn certify(state: Snapshot, book: Book, period: Period, end: u64) -> Certificate fails { Refusal } {
+    let currency = statement_currency(state, period)?
+    let cutoff = period.cutoff_ms.value
+    if book.closed.get_view(currency) is .Some(prior) {
+        if cutoff <= prior.cutoff_ms.value { fail .PeriodClosed }
+        if period.statement_start_minor != prior.statement_end_minor { fail .UnbalancedPeriod }
+    }
+    let open = book.open.clone()
+    let cleared = exact(0)
+    let zero = exact(0)
+    let totals = VarianceTotals { fee: zero, fx: zero, other: zero, rounding: zero, tax: zero, write_off: zero }
+    for pos in 0..end {
+        let .Clear { group } = state.events[pos] else { continue }
+        if book.reversed.contains(group.id) { continue }
+        let first = state.items[position(book, group.left_allocations[0].item_id)?].item
+        if first.currency != currency || locked(book, first) { continue }
+        let due = first.date_ms.value <= cutoff
+        for entry in group.left_allocations {
+            let item = state.items[position(book, entry.item_id)?].item
+            if due != (item.date_ms.value <= cutoff) { fail .CrossPeriod }
+            if due { add(mut cleared, entry.amount_minor.value)? }
+        }
+        if due {
+            for variance in group.variances { accumulate(mut totals, variance)? }
+        } else {
+            for entry in group.right_allocations {
+                let i = position(book, entry.item_id)?
+                let restored = open[i].checked_add(entry.amount_minor.value) ?? fail .Overflow
+                open[i] = restored
+            }
+        }
+    }
+    let exceptions: Vec<Outstanding> = []
+    let transit: Vec<Outstanding> = []
+    for i in 0..state.items.len() {
+        let item = state.items[i].item
+        if item.currency != currency || item.date_ms.value > cutoff || open[i] == 0 { continue }
+        let row = Outstanding { item_id: item.id.clone(), open_amount_minor: exact(open[i]) }
+        if item.side == .Right { transit.push(move row) } else { exceptions.push(move row) }
+    }
+    exceptions.sort_by { a, b => std.text.cmp(a.item_id, b.item_id) }
+    transit.sort_by { a, b => std.text.cmp(a.item_id, b.item_id) }
+    let expected = period.statement_start_minor.value.checked_add(cleared.value) ?? fail .Overflow
+    let statement = period.clone()
+    statement.currency = .Some(currency.clone())
+    Certificate {
+        balanced: exceptions.is_empty() && expected == period.statement_end_minor.value,
+        cleared_left_minor: cleared, currency, exceptions, in_transit: transit, period: statement, variance_totals: totals
+    }
+}
+
+pub fn certificate(state: Snapshot, period: Period) -> Certificate fails { Refusal, Bound } {
+    certify(state, replay(state)?, period, state.events.len())?
+}
+
+priv fn adjustment(group: ClearingGroup, currency: str, variance: Variance) -> Posting {
+    let n = variance.amount_minor.value
+    let amount = exact(if n < 0 { -n } else { n })
+    let account = match variance.kind {
+        .Fee => "fee"
+        .Fx => "fx"
+        .Rounding => "rounding"
+        .WriteOff => "write_off"
+        .Tax => "tax"
+        .Other => "other"
+    }
+    Posting {
+        clearing_id: group.id.clone(), kind: variance.kind, reason: variance.reason.clone(),
+        lines: [
+            Line { account_id: account, currency: currency.clone(), amount, side: if n > 0 { "debit" } else { "credit" } },
+            Line { account_id: "reconciliation", currency: currency.clone(), amount, side: if n > 0 { "credit" } else { "debit" } }
+        ]
+    }
+}
+
+pub fn to_ledger_postings(state: Snapshot) -> Vec<Posting> fails { Refusal, Bound } {
+    let book = replay(state)?
+    let postings: Vec<Posting> = []
+    for event in state.events {
+        let .Clear { group } = event else { continue }
+        if book.reversed.contains(group.id) { continue }
+        let currency = state.items[position(book, group.left_allocations[0].item_id)?].item.currency
+        for variance in group.variances {
+            bound("postings", postings.len() + 1, 4096)?
+            postings.push(adjustment(group, currency, variance))
+        }
+    }
+    postings
+}

@@ -1,0 +1,105 @@
+namespace mayotray.reconcile
+
+priv fn line(id: str, side: Side, n: i64, day: i64 = 0) -> Item {
+    Item { id: id.clone(), side, amount_minor: exact(n), currency: "USD", date_ms: exact(day) }
+}
+
+priv fn allocated(id: str, n: i64) -> Allocation {
+    Allocation { item_id: id.clone(), amount_minor: exact(n) }
+}
+
+priv fn pair(id: str, n: i64) -> Edit {
+    .Clear { group: ClearingGroup {
+        id: id.clone(), left_allocations: [allocated("a", n)], right_allocations: [allocated("b", n)], variances: []
+    } }
+}
+
+priv fn refused(state: Snapshot, tx: u64, move edit: Edit) -> Refusal {
+    let _ = apply(state, tx, [edit]) catch {
+        Bound { .. } => return .LimitExceeded
+        code => return code
+    }
+    assert false
+    .InvalidRequest
+}
+
+test "partial applications replay signed balances and audited reversals" {
+    let state = apply(init(), 0, [
+        .AddItems { items: [line("a", .Left, -60000), line("b", .Right, -100000)] },
+        pair("partial", -60000)
+    ])?.state
+    assert state.items[0].open_amount_minor == exact(0)
+    assert state.items[1].open_amount_minor == exact(-40000)
+    assert refused(state, 1, pair("over", -1)) == .OverAllocated
+    let undone = apply(state, 1, [.Unmatch { clearing_id: "partial" }])?.state
+    assert undone.items[0].open_amount_minor == exact(-60000)
+    assert undone.items[1].open_amount_minor == exact(-100000)
+    assert refused(undone, 2, .Unmatch { clearing_id: "partial" }) == .AlreadyReversed
+    assert refused(undone, 2, pair("partial", -1)) == .DuplicateId
+    let forged = state.clone()
+    forged.items[0].open_amount_minor = exact(1)
+    assert refused(forged, 1, pair("another", -1)) == .InvalidSnapshot
+}
+
+test "the minimum signed allocation round trips without negation" {
+    let state = apply(init(), 0, [
+        .AddItems { items: [line("a", .Left, std.i64.MIN), line("b", .Right, std.i64.MIN)] },
+        pair("debit", std.i64.MIN), .Unmatch { clearing_id: "debit" }
+    ])?.state
+    validate(state)?
+    assert state.items[0].open_amount_minor.value == std.i64.MIN
+}
+
+test "a three-line fee split balances, posts, closes and locks" {
+    let state = apply(init(), 0, [
+        .AddItems { items: [line("wire", .Left, 148500), line("a", .Right, 50000),
+            line("b", .Right, 60000), line("c", .Right, 40000)] },
+        .AutoMatch { rules: [Rule { id: "split", kind: "subset_sum_1_to_n",
+            max_variance_minor: .Some(exact(1500)), variance_kind: .Some(.Fee) }] }
+    ])?.state
+    let period = Period { cutoff_ms: exact(1), statement_start_minor: exact(100), statement_end_minor: exact(148600) }
+    let report = certificate(state, period)?
+    assert report.balanced && report.variance_totals.fee == exact(1500)
+    let postings = to_ledger_postings(state)?
+    assert postings.len() == 1 && postings[0].lines[0].side == "debit"
+    assert postings[0].lines[1].amount == exact(1500)
+    let closed = apply(state, 1, [.ClosePeriod { period }])?.state
+    validate(closed)?
+    assert refused(closed, 2, .Unmatch { clearing_id: "auto-1" }) == .PeriodClosed
+}
+
+test "tied subsets quarantine the entire overlap, never even on a weaker rule" {
+    let state = apply(init(), 0, [.AddItems { items: [
+        line("a", .Left, 10), line("b", .Right, 3), line("c", .Right, 7), line("d", .Right, 7)
+    ] }])?.state
+    let result = propose_matches(state, [Rule { kind: "subset_sum_1_to_n", id: "sum" },
+        Rule { kind: "tolerance_1_to_1", id: "fallback", max_date_window_ms: .Some(exact(1)),
+            max_variance_minor: .Some(exact(7)) }])?
+    assert result.proposals.is_empty()
+    assert result.exceptions.len() == 1
+    assert result.exceptions[0].competing_ids == ["a", "b", "c", "d"]
+}
+
+test "a right-side tie cannot be won by traversal order" {
+    let state = apply(init(), 0, [.AddItems { items: [
+        line("late", .Left, 100, 2), line("early", .Left, 100), line("invoice", .Right, 100, 1)
+    ] }])?.state
+    let result = propose_matches(state, [Rule { kind: "tolerance_1_to_1", id: "amount",
+        max_date_window_ms: .Some(exact(1)) }])?
+    assert result.proposals.is_empty() && result.exceptions[0].competing_ids.len() == 3
+}
+
+test "over-budget searches refuse instead of reporting a false unique solution" {
+    let state = apply(init(), 0, [.AddItems { items: [
+        line("a", .Left, 9), line("b", .Right, 4), line("c", .Right, 5), line("d", .Right, 5)
+    ] }])?.state
+    let rules: Vec<Rule> = [Rule { kind: "subset_sum_1_to_n", id: "sum", max_steps: .Some(2) }]
+    let stopped = try {
+        let _ = propose_matches(state, rules)?
+        false
+    } catch {
+        Bound { reason: "maxSteps", observed: 3, limit: 2 } => true
+        _ => ?
+    }
+    assert stopped
+}

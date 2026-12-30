@@ -25,6 +25,7 @@ const catalog = {
   pipeline: ["mayotray_pipeline"],
   plan: ["plan"],
   policy: ["mayotray_policy"],
+  reconcile: ["reconcile"],
   schedule: ["schedule"],
   search: ["mayotray_search"],
   sheet: ["csv", "sheet_xlsx", "tier0_calc", "tier1_table", "tier2_finance", "tier3_full"],

@@ -1,0 +1,264 @@
+namespace mayotray.reconcile
+
+pub fn init() -> Snapshot {
+    Snapshot { engine: ENGINE, events: [], items: [], schema: SCHEMA, tx: "0" }
+}
+
+priv fn unsigned(text: str) -> u64 fails { Refusal } {
+    let n = std.num.parse_u64(text) ?? fail .InvalidRequest
+    if "$n" != text { fail .InvalidRequest }
+    n
+}
+
+priv fn valid_id(text: str) -> bool {
+    if text.is_empty() || text.len() > 64 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(std.text.is_ascii_upper(c) || std.text.is_ascii_lower(c) ||
+            c >= '0' && c <= '9' || c is '-' | '_' | '.') { return false }
+    }
+    true
+}
+
+priv fn check_currency(code: str) fails { Refusal } {
+    if code.len() != 3 { fail .CurrencyMismatch }
+    for i in 0..3 {
+        if !std.text.is_ascii_upper(code.byte(i)) { fail .CurrencyMismatch }
+    }
+}
+
+priv struct Book {
+    positions: Map<str, u64> = []
+    open: Vec<i64> = []
+    groups: Map<str, u64> = []
+    reversed: Set<str> = []
+    closed: Map<str, Period> = []
+    closes: u64 = 0
+}
+
+priv fn locked(book: Book, item: Item) -> bool {
+    if book.closed.get_view(item.currency) is .Some(period) {
+        return item.date_ms.value <= period.cutoff_ms.value
+    }
+    false
+}
+
+priv fn register(mut book: Book, item: Item) fails { Refusal, Bound } {
+    bound("items", book.open.len() + 1, MAX_ITEMS)?
+    if !valid_id(item.id) || item.amount_minor.value == 0 { fail .InvalidItem }
+    if item.r#ref is .Some(text) { bound("refBytes", text.len(), 512)? }
+    if item.memo is .Some(text) { bound("memoBytes", text.len(), 512)? }
+    if item.counterparty is .Some(text) { bound("counterpartyBytes", text.len(), 512)? }
+    check_currency(item.currency)?
+    if locked(book, item) { fail .PeriodClosed }
+    if item.metadata is .Some(meta) {
+        bound("metadata", meta.len(), 16)?
+        for key in meta.keys_view() {
+            if !valid_id(key) { fail .InvalidItem }
+            if meta.get_view(key) is .Some(value) { bound("metadataValueBytes", value.len(), 512)? }
+        }
+    }
+    if book.positions.contains(item.id) { fail .DuplicateId }
+    book.positions.insert(item.id.clone(), book.open.len())
+    book.open.push(item.amount_minor.value)
+}
+
+priv fn position(book: Book, id: str) -> u64 fails { Refusal } {
+    book.positions.get(id) ?? fail .UnknownItem
+}
+
+priv fn allocations(state: Snapshot, mut book: Book, entries: Vec<Allocation>, side: Side,
+    currency: str, undo: bool) -> i64 fails { Refusal } {
+    let seen: Set<str> = []
+    let sum: i64 = 0
+    for entry in entries {
+        let i = position(book, entry.item_id)?
+        let item = state.items[i].item
+        if item.side != side { fail .WrongSide }
+        if item.currency != currency { fail .CurrencyMismatch }
+        if side == .Left && locked(book, item) { fail .PeriodClosed }
+        if !seen.insert(entry.item_id.clone()) { fail .InvalidAllocation }
+        let n = entry.amount_minor.value
+        if n == 0 || (n < 0) != (item.amount_minor.value < 0) { fail .InvalidAllocation }
+        let open = book.open[i]
+        if !undo && (n > 0 && n > open || n < 0 && n < open) { fail .OverAllocated }
+        let balance = if undo { open.checked_add(n) ?? fail .Overflow } else { open.checked_sub(n) ?? fail .Overflow }
+        book.open[i] = balance
+        sum = sum.checked_add(n) ?? fail .Overflow
+    }
+    sum
+}
+
+priv fn settle(state: Snapshot, mut book: Book, group: ClearingGroup, undo: bool) fails { Refusal, Bound } {
+    if !valid_id(group.id) || group.rule_id is .Some(id) && !valid_id(id) { fail .InvalidRequest }
+    bound("leftAllocations", group.left_allocations.len(), 64)?
+    bound("rightAllocations", group.right_allocations.len(), 64)?
+    bound("variances", group.variances.len(), 16)?
+    if group.left_allocations.is_empty() || group.right_allocations.is_empty() { fail .InvalidAllocation }
+    let currency = state.items[position(book, group.left_allocations[0].item_id)?].item.currency
+    let left = allocations(state, mut book, group.left_allocations, .Left, currency, undo)?
+    let right = allocations(state, mut book, group.right_allocations, .Right, currency, undo)?
+    let delta: i64 = 0
+    for variance in group.variances {
+        let n = variance.amount_minor.value
+        bound("reasonBytes", variance.reason.len(), 512)?
+        if n == 0 || n == std.i64.MIN || variance.reason.trim().is_empty() { fail .InvalidVariance }
+        delta = delta.checked_add(n) ?? fail .Overflow
+    }
+    let adjusted = left.checked_add(delta) ?? fail .Overflow
+    if adjusted != right { fail .UnbalancedClearing }
+}
+
+priv fn record(state: Snapshot, mut book: Book, event: Event, at: u64) fails { Refusal, Bound } {
+    match event {
+        .Clear { group } => {
+            if book.groups.contains(group.id) { fail .DuplicateId }
+            book.groups.insert(group.id.clone(), at)
+            settle(state, mut book, group, false)?
+        }
+        .Unmatch { clearing_id } => {
+            let pos = book.groups.get(clearing_id) ?? fail .UnknownClearing
+            if !book.reversed.insert(clearing_id.clone()) { fail .AlreadyReversed }
+            let .Clear { group } = state.events[pos] else { fail .InvalidSnapshot }
+            settle(state, mut book, group, true)?
+        }
+        .ClosePeriod { certificate } => {
+            bound("periods", book.closes + 1, 64)?
+            if !certificate.balanced || certificate.period.currency.is_none() ||
+                certify(state, book, certificate.period, at)? != certificate { fail .InvalidSnapshot }
+            book.closed.insert(certificate.currency.clone(), certificate.period.clone())
+            book.closes += 1
+        }
+    }
+}
+
+priv fn size(state: Snapshot) fails { Bound } {
+    let empty: [u8; 0] = []
+    let bytes: u64 = 0
+    std.Json.to_json(state, mut empty, mut bytes)
+    bound("snapshotBytes", bytes, SNAPSHOT_LIMIT)?
+}
+
+priv fn replay(state: Snapshot) -> Book fails { Refusal, Bound } {
+    if state.schema != SCHEMA { fail .UnsupportedVersion }
+    if state.engine != ENGINE { fail .EngineMismatch }
+    let _ = unsigned(state.tx)?
+    bound("events", state.events.len(), MAX_EVENTS)?
+    size(state)?
+    let book = Book {}
+    for i in 0..state.items.len() {
+        if i > 0 && state.items[i - 1].item.id >= state.items[i].item.id { fail .InvalidSnapshot }
+        register(mut book, state.items[i].item)?
+    }
+    for i in 0..state.events.len() { record(state, mut book, state.events[i], i)? }
+    for i in 0..state.items.len() {
+        if state.items[i].open_amount_minor.value != book.open[i] { fail .InvalidSnapshot }
+    }
+    book
+}
+
+pub fn validate(state: Snapshot) fails { Refusal, Bound } {
+    let _ = replay(state)?
+}
+
+pub fn fork(state: Snapshot) -> Snapshot fails { Refusal, Bound } {
+    validate(state)?
+    let branch = state.clone()
+    branch.tx = "0"
+    branch
+}
+
+priv struct Stage {
+    state: Snapshot
+    book: Book
+    inputs: Set<str> = []
+    dependents: Set<str> = []
+    exceptions: Vec<AmbiguousCandidate> = []
+    matched: bool = false
+}
+
+priv fn invalidate(mut stage: Stage, group: ClearingGroup) {
+    let _ = stage.inputs.insert("clearing/${group.id}")
+    for allocation in group.left_allocations { let _ = stage.dependents.insert("open/${allocation.item_id}") }
+    for allocation in group.right_allocations { let _ = stage.dependents.insert("open/${allocation.item_id}") }
+    if !group.variances.is_empty() { let _ = stage.dependents.insert("ledgerPostings") }
+}
+
+priv fn append(mut stage: Stage, move event: Event) fails { Refusal, Bound } {
+    let at = stage.state.events.len()
+    bound("events", at + 1, MAX_EVENTS)?
+    record(stage.state, mut stage.book, event, at)?
+    match event {
+        .Clear { group } => invalidate(mut stage, group)
+        .Unmatch { clearing_id } => {
+            let pos = stage.book.groups.get(clearing_id) ?? fail .UnknownClearing
+            let .Clear { group } = stage.state.events[pos] else { fail .InvalidSnapshot }
+            invalidate(mut stage, group)
+        }
+        .ClosePeriod { certificate } => {
+            let _ = stage.inputs.insert("closedThrough/${certificate.currency}")
+        }
+    }
+    stage.state.events.push(move event)
+}
+
+priv fn stage_edit(mut stage: Stage, edit: Edit) fails { Refusal, Bound } {
+    match edit {
+        .AddItems { items } => {
+            if items.is_empty() { fail .InvalidRequest }
+            for item in items {
+                register(mut stage.book, item)?
+                let _ = stage.inputs.insert("item/${item.id}")
+                let _ = stage.dependents.insert("open/${item.id}")
+                stage.state.items.push(Balance { item: item.clone(), open_amount_minor: item.amount_minor })
+            }
+        }
+        .Clear { group } => append(mut stage, .Clear { group: group.clone() })?
+        .Unmatch { clearing_id } => append(mut stage, .Unmatch { clearing_id: clearing_id.clone() })?
+        .AutoMatch { rules } => {
+            if stage.matched { fail .InvalidRequest }
+            stage.matched = true
+            let matches = propose(stage.state, stage.book, rules)?
+            stage.exceptions = matches.exceptions
+            for group in move matches.proposals { append(mut stage, .Clear { group })? }
+        }
+        .ClosePeriod { period } => {
+            let certificate = certify(stage.state, stage.book, period, stage.state.events.len())?
+            if !certificate.balanced { fail .UnbalancedPeriod }
+            append(mut stage, .ClosePeriod { certificate })?
+        }
+    }
+}
+
+priv fn changes(keys: Set<str>) -> Vec<Change> {
+    let ordered = keys.items()
+    ordered.sort()
+    let list: Vec<Change> = []
+    for key in move ordered {
+        list.push(Change { element: Element { named: Named { key, r#namespace: "mayotray.reconcile" } } })
+    }
+    list
+}
+
+pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Mutation fails { Refusal, Bound } {
+    bound("edits", edits.len(), MAX_EDITS)?
+    if edits.is_empty() { fail .InvalidRequest }
+    let book = replay(state)?
+    if state.tx != "$base_tx" { fail .Conflict }
+    if base_tx == std.u64.MAX { fail .Overflow }
+    let stage = Stage { state: state.clone(), book }
+    for edit in edits { stage_edit(mut stage, edit)? }
+    for i in 0..stage.state.items.len() { stage.state.items[i].open_amount_minor = exact(stage.book.open[i]) }
+    stage.state.items.sort_by { a, b => std.text.cmp(a.item.id, b.item.id) }
+    stage.state.tx = "${base_tx + 1}"
+    size(stage.state)?
+    if !stage.inputs.is_empty() {
+        let _ = stage.dependents.insert("certificate")
+        let _ = stage.dependents.insert("proposals")
+    }
+    let diff = MutationDiff {
+        base_tx: state.tx.clone(), changed_inputs: changes(stage.inputs), exceptions: stage.exceptions,
+        recomputed_dependents: changes(stage.dependents), tx: stage.state.tx.clone(), v: mayotray.abi.VERSION
+    }
+    Mutation { state: stage.state, diff }
+}
