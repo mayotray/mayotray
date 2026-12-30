@@ -1,0 +1,173 @@
+namespace mayotray.commitments
+
+pub fn init() -> Snapshot {
+    Snapshot { engine: ENGINE, events: [], schema: SCHEMA, tx: "0" }
+}
+
+priv fn unsigned(value: str) -> u64 fails { Refusal } {
+    let n = std.num.parse_u64(value) catch { _ => fail .InvalidRequest }
+    if "$n" != value { fail .InvalidRequest }
+    n
+}
+
+priv fn add(a: i64, b: i64) -> i64 fails { Refusal } {
+    a.checked_add(b) ?? fail .Overflow
+}
+
+priv fn product(qty: i64, price: i64) -> i64 fails { Refusal } {
+    qty.checked_mul(price) ?? fail .Overflow
+}
+
+priv fn bound(observed: u64, limit: u64, reason: str, mut details: Details) fails { Refusal } {
+    if observed > limit {
+        details.limit = .Some(limit)
+        details.observed = .Some(observed)
+        details.reason = .Some(reason.clone())
+        fail .LimitExceeded
+    }
+}
+
+priv fn text(value: str, mut details: Details) fails { Refusal } {
+    bound(value.len(), 1024, "textBytes", mut details)?
+    if value.trim().is_empty() { fail .InvalidRequest }
+}
+
+priv fn identify(id: str, mut details: Details) fails { Refusal } {
+    bound(id.len(), 64, "idBytes", mut details)?
+    if id.is_empty() { fail .InvalidRequest }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c is '.' | '-' | '_') {
+            fail .InvalidRequest
+        }
+    }
+}
+
+priv fn lines(count: u64, mut details: Details) fails { Refusal } {
+    if count == 0 { fail .InvalidQuantity }
+    bound(count, MAX_LINES, "lines", mut details)?
+}
+
+priv fn agreement_id(edit: Edit) -> view str {
+    match edit {
+        .Offer { agreement_id, .. } | .Commit { agreement_id, .. } | .Tender { agreement_id, .. } |
+        .Fulfill { agreement_id, .. } | .Release { agreement_id, .. } | .Claim { agreement_id, .. } |
+        .Hold { agreement_id, .. } => agreement_id
+    }
+}
+
+priv fn stage(mut book: Book, edit: Edit, now: i64, mut output: Output, mut details: Details) fails { Refusal } {
+    let key = agreement_id(edit)
+    if edit is .Offer { counterparty_id, currency, lines, valid_until_ms, value_ceiling_minor, .. } {
+        identify(key, mut details)?
+        text(counterparty_id, mut details)?
+        if currency.len() != 3 { fail .CurrencyMismatch }
+        for i in 0..3 {
+            if currency.byte(i) < 'A' || currency.byte(i) > 'Z' { fail .CurrencyMismatch }
+        }
+        let i = book.positions.get(key) ?? book.orders.len()
+        if i == book.orders.len() {
+            book.positions.insert(key.to_owned(), i)
+            book.orders.push(Order { id: key.to_owned(), counterparty_id: counterparty_id.clone(), currency: currency.clone() })
+        } else if book.orders[i].counterparty_id != counterparty_id || book.orders[i].currency != currency {
+            fail .TermsImmutable
+        }
+        offer(mut book.orders[i], lines, valid_until_ms, value_ceiling_minor, mut output, mut details)?
+        return
+    }
+    let i = book.positions.get(key) ?? fail .NotFound
+    if edit is .Fulfill { id, .. } | .Claim { id, .. } {
+        identify(id, mut details)?
+        if !book.event_ids.insert(id.clone()) { fail .DuplicateId }
+    }
+    match edit {
+        .Offer { .. } => fail .InvalidRequest
+        .Commit { lines, .. } => commit(mut book.orders[i], lines, now, mut output, mut details)?
+        .Tender { lines, reason, .. } | .Release { lines, reason, .. } | .Fulfill { lines, reason, .. } =>
+            perform(mut book.orders[i], edit, lines, reason, mut output, mut details)?
+        .Claim { id, lines, credits, .. } => {
+            book.claim_orders.insert(id.clone(), i)
+            claim(mut book.orders[i], id, lines, credits, mut output, mut details)?
+        }
+        .Hold { amount_minor, claim_id, leg_id, tag, .. } =>
+            hold(mut book.orders[i], claim_id, leg_id, tag, amount_minor.value, mut output, mut details)?
+    }
+}
+
+priv fn size(state: Snapshot, mut details: Details) fails { Refusal } {
+    let empty: [u8; 0] = []
+    let bytes: u64 = 0
+    std.Json.to_json(state, mut empty, mut bytes)
+    bound(bytes, SNAPSHOT_LIMIT, "snapshotBytes", mut details)?
+}
+
+priv fn replay(state: Snapshot, target: Option<u64>, mut output: Output, mut details: Details) -> Book fails { Refusal } {
+    if state.engine != ENGINE { fail .EngineMismatch }
+    if state.schema != SCHEMA { fail .UnsupportedVersion }
+    let _ = unsigned(state.tx)?
+    bound(state.events.len(), MAX_EVENTS, "events", mut details)?
+    size(state, mut details)?
+    let book = Book {}
+    for i in 0..state.events.len() {
+        let event = state.events[i]
+        output.index = i
+        output.capture = target == .Some(i)
+        stage(mut book, event.edit, event.clock_ms.value, mut output, mut details)?
+    }
+    book
+}
+
+priv fn open_state(state: Snapshot, mut details: Details) -> Book fails { Refusal } {
+    let output = Output {}
+    replay(state, .None, mut output, mut details)?
+}
+
+pub fn validate(state: Snapshot) fails { Refusal } {
+    let details = Details {}
+    let _ = open_state(state, mut details)?
+}
+
+priv fn selectors(keys: Set<str>) -> Vec<Change> {
+    let sorted = keys.items()
+    sorted.sort()
+    let changes: Vec<Change> = []
+    for key in move sorted {
+        changes.push(Change { element: Element { named: Named { key, r#namespace: "mayotray.commitments" } } })
+    }
+    changes
+}
+
+pub fn apply(state: Snapshot, base_tx: u64, now: i64, edits: Vec<Edit>, mut details: Details) -> Mutation fails { Refusal } {
+    details = Details {}
+    bound(edits.len(), MAX_EDITS, "edits", mut details)?
+    let book = open_state(state, mut details)?
+    if state.tx != "$base_tx" {
+        details.head_tx = .Some(state.tx.clone())
+        fail .Conflict
+    }
+    if base_tx == std.u64.MAX { fail .Overflow }
+    bound(state.events.len() + edits.len(), MAX_EVENTS, "events", mut details)?
+    let next = state.clone()
+    let inputs: Set<str> = []
+    let dependents: Set<str> = []
+    let output = Output {}
+    for i in 0..edits.len() {
+        details.edit_index = .Some(i)
+        let edit = edits[i]
+        stage(mut book, edit, now, mut output, mut details)?
+        let id = agreement_id(edit)
+        let _ = inputs.insert("agreement/$id")
+        let _ = dependents.insert("positions/$id")
+        let _ = dependents.insert("standing/$id")
+        let _ = dependents.insert("exposure")
+        let _ = dependents.insert("movements/${next.events.len()}")
+        next.events.push(Event { clock_ms: exact(now), edit: edit.clone() })
+    }
+    next.tx = "${base_tx + 1}"
+    size(next, mut details)?
+    let diff = MutationDiff {
+        base_tx: state.tx.clone(), changed_inputs: selectors(inputs), recomputed_dependents: selectors(dependents),
+        tx: next.tx.clone(), v: mayotray.abi.VERSION
+    }
+    Mutation { diff, state: next }
+}

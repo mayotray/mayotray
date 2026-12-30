@@ -1,0 +1,129 @@
+namespace mayotray.commitments
+
+priv fn leg_key(charge: Charge) -> view str fails { Refusal } {
+    if charge.line_id is .Some(line) {
+        if charge.leg_id is .Some(_) || charge.direction is .Some(_) { fail .InvalidRequest }
+        return line
+    }
+    let .Some(id) = charge.leg_id else { fail .InvalidRequest }
+    if charge.qty.value != 0 || charge.direction is .None { fail .InvalidRequest }
+    id
+}
+
+priv fn adjust_hold(mut leg: Leg, tag: str, amount: i64) fails { Refusal } {
+    let slice = leg.holds.get(tag) ?? 0
+    if amount == 0 { fail .InvalidHold }
+    if amount > leg.amount - leg.held { fail .ExceedsUnheld }
+    if amount < -slice { fail .ExceedsHeld }
+    leg.holds.insert(tag.clone(), slice + amount)
+    leg.held += amount
+}
+
+priv fn hold(mut order: Order, id: str, key: str, tag: str, amount: i64,
+    mut output: Output, mut details: Details) fails { Refusal } {
+    text(tag, mut details)?
+    let i = order.claim_ids.get(id) ?? fail .BadReference
+    if order.claims[i].credits is .Some(_) { fail .BadReference }
+    let j = order.claims[i].keys.get(key) ?? fail .BadReference
+    adjust_hold(mut order.claims[i].legs[j], tag, amount)?
+    emit(mut output, order, order.claims[i].legs[j].direction, key, "unheld", "held", 0, amount, 0, .Some(tag.clone()))
+}
+
+priv fn routes(order: Order, charge: Charge, key: str, mut details: Details) -> Map<str, i64> fails { Refusal } {
+    let result: Map<str, i64> = []
+    let .Some(edges) = charge.against else { return result }
+    bound(edges.len(), MAX_RECEIPTS, "receipts", mut details)?
+    let qty = charge.qty.value
+    if qty == 0 || edges.is_empty() { fail .BadRouting }
+    let total: i64 = 0
+    for edge in edges {
+        let id = edge.fulfillment_id
+        let n = edge.qty.value
+        if n == 0 || (n < 0) != (qty < 0) || result.contains(id) { fail .BadRouting }
+        if !order.receipts.contains("$id/$key") { fail .BadReference }
+        result.insert(id.clone(), n)
+        total = add(total, n)?
+    }
+    if total != qty { fail .BadRouting }
+    result
+}
+
+priv fn credit(mut leg: Leg, charge: Charge, edges: Map<str, i64>, mut details: Details) fails { Refusal } {
+    let qty = charge.qty.value
+    let amount = charge.amount_minor.value
+    if qty < -leg.qty || amount < -leg.amount { fail .ExceedsReferenced }
+    for receipt in edges.keys() {
+        let slice = leg.routes.get(receipt) ?? fail .BadRouting
+        let n = edges.get(receipt) ?? fail .BadRouting
+        if n < -slice { fail .BadRouting }
+        leg.routes.insert(receipt.clone(), slice + n)
+    }
+    if charge.extinguish_holds is .Some(slices) {
+        bound(slices.len(), MAX_LINES, "extinguishHolds", mut details)?
+        let seen: Set<str> = []
+        let left = -amount
+        for slice in slices {
+            let n = slice.amount_minor.value
+            if n <= 0 || n > left || !seen.insert(slice.tag.clone()) { fail .InvalidHold }
+            adjust_hold(mut leg, slice.tag, -n)?
+            left -= n
+        }
+    }
+    if -amount > leg.amount - leg.held { fail .ExceedsUnheld }
+    leg.amount += amount
+    leg.qty += qty
+}
+
+priv fn claim(mut order: Order, id: str, items: Vec<Charge>, credits: Option<str>,
+    mut output: Output, mut details: Details) fails { Refusal } {
+    lines(items.len(), mut details)?
+    let demand = Demand { id: id.clone(), credits: credits.clone() }
+    let total: i64 = 0
+    for charge in items {
+        let key = leg_key(charge)?.to_owned()
+        identify(key, mut details)?
+        if demand.keys.contains(key) { fail .DuplicateId }
+        let q = charge.qty.value
+        let a = charge.amount_minor.value
+        if q == 0 && a == 0 { fail .InvalidQuantity }
+        if q < 0 && a > 0 || q > 0 && a < 0 { fail .MixedSign }
+        let negative = q < 0 || a < 0
+        if negative != (credits is .Some(_)) { fail .BadReference }
+        total = add(total, a)?
+        let edges = routes(order, charge, key, mut details)?
+        let direction = if charge.line_id is .Some(line) {
+            let index = order.keys.get(line) ?? fail .NotFound
+            order.lines[index].line.direction
+        } else { charge.direction ?? fail .InvalidRequest }
+        if credits is .Some(original) {
+            let i = order.claim_ids.get(original) ?? fail .BadReference
+            if order.claims[i].credits is .Some(_) { fail .BadReference }
+            let j = order.claims[i].keys.get(key) ?? fail .BadReference
+            let leg = order.claims[i].legs[j]
+            if leg.direction != direction || leg.charge.line_id != charge.line_id { fail .BadReference }
+            credit(mut order.claims[i].legs[j], charge, edges, mut details)?
+            if charge.extinguish_holds is .Some(slices) {
+                for slice in slices {
+                    emit(mut output, order, direction, key, "unheld", "held", 0, -slice.amount_minor.value, 0, .Some(slice.tag.clone()))
+                }
+            }
+        } else if charge.extinguish_holds is .Some(_) { fail .InvalidHold }
+        let basis: i64 = 0
+        if charge.line_id is .Some(line) {
+            let i = order.keys.get(line) ?? fail .NotFound
+            let price = order.lines[i].line.unit_price_minor.value
+            let next = add(order.lines[i].claimed_qty, q)?
+            let _ = product(next, price)?
+            basis = product(q, price)?
+            order.lines[i].claimed_qty = next
+            order.lines[i].claimed_minor = add(order.lines[i].claimed_minor, a)?
+        }
+        emit(mut output, order, direction, key, "unclaimed", "claimed", q, basis, a - basis)
+        demand.keys.insert(key, demand.legs.len())
+        demand.legs.push(Leg {
+            charge: charge.clone(), direction, qty: std.num.max(0, q), amount: std.num.max(0, a), routes: edges
+        })
+    }
+    order.claim_ids.insert(id.clone(), order.claims.len())
+    order.claims.push(move demand)
+}

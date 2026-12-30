@@ -5,6 +5,11 @@ import { describe, expect, it } from "vitest";
 const domains = {
   allocations: { getSchedule: "read", toLedgerPostings: "export" },
   calendar: { expand: "read", proposeSlots: "read" },
+  commitments: {
+    positions: "read", standing: "read", exposure: "read", toLedgerMovements: "export",
+    receive: "inspect", inspectAccept: "inspect", inspectReject: "inspect", returnGoods: "inspect",
+    invoice: "inspect", bill: "inspect", creditMemo: "inspect", placeHold: "inspect", releaseHold: "inspect",
+  },
   config: { resolveEnumMember: "read" },
   diagram: {},
   doc: { renderResolvedAst: "read", renderMarkdown: "export" },

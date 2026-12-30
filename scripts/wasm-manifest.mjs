@@ -13,6 +13,7 @@ const catalog = {
   brain: ["mayotray_brain"],
   calendar: ["calendar"],
   cloudflare: ["sheet_xlsx"],
+  commitments: ["commitments"],
   config: ["mayotray_config"],
   diagram: ["diagram"],
   doc: ["mayotray_doc", "mayotray_doc_docx"],

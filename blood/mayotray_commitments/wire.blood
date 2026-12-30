@@ -1,0 +1,108 @@
+namespace mayotray.commitments
+
+pub fn describe() -> mayotray.abi.Info {
+    mayotray.abi.Info {
+        kit: "mayotray.commitments", schema: SCHEMA,
+        capabilities: [
+            "apply", "exposure", "fork", "init", "positions", "standing", "toLedgerMovements", "validate"
+        ]
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+priv struct Context { clock_ms: str, seed: str, time_zone: str, tz_version: str }
+
+priv fn clock(ctx: Context) -> i64 fails { Refusal } {
+    let now = std.num.parse_i64(ctx.clock_ms) catch { _ => fail .InvalidContext }
+    let seed = unsigned(ctx.seed) catch { _ => fail .InvalidContext }
+    if "$now" != ctx.clock_ms || seed > std.i64.MAX.to_u64() || ctx.time_zone != "UTC" || ctx.tz_version != "2026e" {
+        fail .InvalidContext
+    }
+    now
+}
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
+priv enum Request {
+    Info { v: u32 }
+    Init { v: u32, ctx: Context }
+    Validate { v: u32, state: Snapshot }
+    Fork { v: u32, state: Snapshot }
+    Apply { v: u32, state: Snapshot, base_tx: str, ctx: Context, edits: Vec<Edit> }
+    Transition { v: u32, state: Snapshot, base_tx: str, ctx: Context, target: Snapshot }
+    Positions { v: u32, state: Snapshot, agreement_id: str, order_only_lines: Option<Vec<str>> }
+    Standing { v: u32, state: Snapshot, claim_id: str }
+    Exposure { v: u32, state: Snapshot }
+    ToLedgerMovements { v: u32, state: Snapshot, event_index: u64 }
+}
+
+@derive(std.Json)
+priv struct Genesis { state: Snapshot }
+
+@derive(std.Json)
+priv struct Valid { tx: str }
+
+@derive(Copy, std.Json)
+priv struct Success<T> { ok: bool, v: u32, value: T }
+
+@derive(std.Json)
+priv struct Failure { code: Refusal, details: Details, ok: bool, v: u32 }
+
+priv fn refusal(code: Refusal, move details: Details) -> str {
+    std.json.encode(Failure { code, details, ok: false, v: mayotray.abi.VERSION })
+}
+
+priv fn reply<T: std.Json>(move value: T) -> str {
+    std.json.encode(Success { ok: true, v: mayotray.abi.VERSION, value })
+}
+
+priv fn route(move request: Request, mut details: Details) -> str fails { Refusal } {
+    match move request {
+        .Info { .. } => reply(describe())
+        .Init { ctx, .. } => {
+            let _ = clock(ctx)?
+            reply(Genesis { state: init() })
+        }
+        .Validate { state, .. } => {
+            let _ = open_state(state, mut details)?
+            reply(Valid { tx: state.tx })
+        }
+        .Fork { state, .. } => {
+            let _ = open_state(state, mut details)?
+            state.tx = "0"
+            reply(Genesis { state })
+        }
+        .Apply { state, base_tx, ctx, edits, .. } => reply(apply(state, unsigned(base_tx)?, clock(ctx)?, edits, mut details)?)
+        .Transition { .. } => fail .AppendOnly
+        .Positions { state, agreement_id, order_only_lines, .. } => reply(positions(state, agreement_id, order_only_lines)?)
+        .Standing { state, claim_id, .. } => reply(standing(state, claim_id)?)
+        .Exposure { state, .. } => reply(exposure(state)?)
+        .ToLedgerMovements { state, event_index, .. } => reply(to_ledger_movements(state, event_index)?)
+    }
+}
+
+priv fn array_limit(key: str, _depth: u64) -> u64 {
+    match key {
+        "events" | "edits" | "lines" | "against" | "extinguishHolds" | "orderOnlyLines" => mayotray.abi.MAX_NODES
+        _ => 0
+    }
+}
+
+priv fn decode(input: [u8]) -> Request fails { Refusal, std.json.Bad } {
+    mayotray.abi.preflight(input, mayotray.abi.Limits { array_limit }) catch {
+        mayotray.abi.FrameError.LimitExceeded { .. } => fail .LimitExceeded
+        _ => fail .InvalidRequest
+    }
+    if std.json.Cursor.new(input).field("v")?.as_u64()? != mayotray.abi.VERSION.to_u64() { fail .UnsupportedVersion }
+    std.json.decode_bytes<Request>(input)?
+}
+
+pub fn dispatch(input: [u8]) -> str {
+    let details = Details {}
+    let request = decode(input) catch {
+        std.json.Bad { .. } => return refusal(.InvalidRequest, Details {})
+        code => return refusal(code, Details {})
+    }
+    route(move request, mut details) catch { code => refusal(code, move details) }
+}

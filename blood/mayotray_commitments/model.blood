@@ -1,0 +1,273 @@
+namespace mayotray.commitments
+
+pub const ENGINE: str = "mayotray.commitments/1"
+pub const SCHEMA: u32 = 1
+pub const MAX_LINES: u64 = 1024
+pub const MAX_EDITS: u64 = 128
+pub const MAX_EVENTS: u64 = 2048
+pub const MAX_RECEIPTS: u64 = 64
+pub const SNAPSHOT_LIMIT: u64 = 2097152
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Refusal {
+    InvalidRequest
+    InvalidContext
+    UnsupportedVersion
+    EngineMismatch
+    Conflict
+    LimitExceeded
+    Overflow
+    DuplicateId
+    NotFound
+    TermsImmutable
+    Expired
+    BelowCommitted
+    ExceedsOffer
+    ExceedsCeiling
+    ExceedsPending
+    ExceedsOpen
+    ExceedsReferenced
+    BadRouting
+    MixedSign
+    InvalidHold
+    ExceedsUnheld
+    ExceedsHeld
+    InvalidQuantity
+    InvalidPrice
+    InvalidTolerance
+    CurrencyMismatch
+    BadReference
+    AppendOnly
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Details {
+    @std.Json(omit_empty) pub edit_index: Option<u64> = .None
+    @std.Json(omit_empty) pub head_tx: Option<str> = .None
+    @std.Json(omit_empty) pub limit: Option<u64> = .None
+    @std.Json(omit_empty) pub observed: Option<u64> = .None
+    @std.Json(omit_empty) pub reason: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct Exact { pub value: i64 }
+
+pub fn exact(value: i64) -> Exact { Exact { value } }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Direction { Inbound, Outbound }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Tolerance {
+    pub abs_minor: Exact = exact(0)
+    pub price_bps: u32 = 0
+    pub qty_over_bps: u32 = 0
+    pub qty_under_bps: u32 = 0
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Line {
+    pub direction: Direction
+    pub item_ref: str
+    pub line_id: str
+    pub qty_offered: Exact
+    pub tolerance: Option<Tolerance> = .None
+    pub unit: str
+    pub unit_price_minor: Exact
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Qty {
+    pub line_id: str
+    pub qty: Exact
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Route {
+    pub fulfillment_id: str
+    pub qty: Exact
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct HoldSlice {
+    pub amount_minor: Exact
+    pub tag: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Charge {
+    pub against: Option<Vec<Route>> = .None
+    pub amount_minor: Exact
+    pub direction: Option<Direction> = .None
+    pub extinguish_holds: Option<Vec<HoldSlice>> = .None
+    pub leg_id: Option<str> = .None
+    pub line_id: Option<str> = .None
+    pub qty: Exact
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "action", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
+pub enum Edit {
+    Offer { agreement_id: str, counterparty_id: str, currency: str, lines: Vec<Line>, valid_until_ms: Option<Exact>, value_ceiling_minor: Option<Exact> }
+    Commit { agreement_id: str, lines: Option<Vec<Qty>> }
+    Tender { agreement_id: str, lines: Vec<Qty>, reason: Option<str> }
+    Fulfill { agreement_id: str, id: str, lines: Vec<Qty>, reason: Option<str>, reverses: Option<str> }
+    Release { agreement_id: str, lines: Vec<Qty>, reason: Option<str> }
+    Claim { agreement_id: str, credits: Option<str>, id: str, lines: Vec<Charge> }
+    Hold { agreement_id: str, amount_minor: Exact, claim_id: str, leg_id: str, tag: str }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Event { pub clock_ms: Exact, pub edit: Edit }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Snapshot {
+    pub engine: str
+    pub events: Vec<Event>
+    pub schema: u32
+    pub tx: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Named { pub key: str, pub r#namespace: str }
+
+@derive(Eq, Show, std.Json)
+pub struct Element { pub named: Named }
+
+@derive(Eq, Show, std.Json)
+pub struct Change { pub element: Element }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MutationDiff {
+    pub base_tx: str
+    pub changed_inputs: Vec<Change>
+    pub recomputed_dependents: Vec<Change>
+    pub tx: str
+    pub v: u32
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Mutation { pub diff: MutationDiff, pub state: Snapshot }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Compliance {
+    pub order: bool = true
+    pub performance: bool = true
+    pub price: bool = true
+    pub routing: bool = true
+    pub tendered: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Position {
+    pub accrued: Exact
+    pub advance: Exact
+    pub awaiting: Exact
+    pub backlog: Exact
+    pub claimed_minor: Exact
+    pub claimed_qty: Exact
+    pub closed: bool
+    pub committed: Exact
+    pub compliance: Compliance
+    pub fulfilled: Exact
+    pub in_inspection: Exact
+    pub line: Line
+    pub offered: Exact
+    pub on_offer: Exact
+    pub released: Exact
+    pub tendered: Exact
+    pub unclaimed_order: Exact
+    pub unclaimed_performance: Exact
+    pub unclaimed_tendered: Exact
+    pub variance_minor: Exact
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Positions {
+    pub agreement_id: str
+    pub closed: bool
+    pub committed_minor: Exact
+    pub counterparty_id: str
+    pub currency: str
+    pub fulfilled: bool
+    pub in_force: bool
+    pub lines: Vec<Position>
+    pub valid_until_ms: Option<Exact> = .None
+    pub value_ceiling_minor: Option<Exact> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct LegStanding {
+    pub against: Vec<Route>
+    pub amount_minor: Exact
+    pub compliance: Compliance
+    pub direction: Direction
+    pub held_by_tag: Vec<HoldSlice>
+    pub leg_id: str
+    pub line_id: Option<str> = .None
+    pub qty: Exact
+    pub remaining_minor: Exact
+    pub remaining_qty: Exact
+    pub unclaimed_order: Option<Exact> = .None
+    pub unclaimed_performance: Option<Exact> = .None
+    pub unclaimed_tendered: Option<Exact> = .None
+    pub unheld_minor: Exact
+    pub variance_minor: Exact
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Standing {
+    pub agreement_id: str
+    pub claim_id: str
+    pub compliance: Compliance
+    pub credits: Option<str> = .None
+    pub currency: str
+    pub held_by_tag: Vec<HoldSlice>
+    pub legs: Vec<LegStanding>
+    pub remaining_minor: Exact
+    pub unheld_minor: Exact
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Exposure {
+    pub backlog: Exact = exact(0)
+    pub currency: str
+    pub direction: Direction
+    pub held_by_tag: Vec<HoldSlice>
+    pub unbilled: Exact = exact(0)
+    pub unearned: Exact = exact(0)
+    pub unheld: Exact = exact(0)
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Movement {
+    pub agreement_id: str
+    pub currency: str
+    pub direction: Direction
+    pub event_index: u64
+    pub from_stage: str
+    pub leg_id: str
+    pub qty: Exact
+    pub tag: Option<str> = .None
+    pub to_stage: str
+    pub value_minor: Exact
+    pub variance_minor: Exact
+}

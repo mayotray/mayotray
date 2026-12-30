@@ -17,6 +17,7 @@ const corrupt = { code: "CorruptHistory" };
 const loadSdk = {
   allocations: () => Promise.all([import("@mayotray/allocations"), import("@mayotray/allocations/node")]),
   calendar: () => Promise.all([import("@mayotray/calendar"), import("@mayotray/calendar/node")]),
+  commitments: () => Promise.all([import("@mayotray/commitments"), import("@mayotray/commitments/node")]),
   config: () => Promise.all([import("@mayotray/config"), import("@mayotray/config/node")]),
   diagram: () => Promise.all([import("@mayotray/diagram"), import("@mayotray/diagram/node")]),
   doc: () => Promise.all([import("@mayotray/doc"), import("@mayotray/doc/node")]),
