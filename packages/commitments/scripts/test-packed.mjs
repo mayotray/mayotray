@@ -23,7 +23,8 @@ try {
   execFileSync("npm", ["install", "--offline", "--cache", join(dir, "empty-cache"), "--ignore-scripts", "--no-fund",
     "--no-audit", "--no-update-notifier", ...tarballs.map(path => `./${path}`)], { cwd: dir, stdio: "inherit" });
   const installed = name => join(dir, "node_modules", "@mayotray", name);
-  for (const file of ["README.md", "LICENSE", "dist/index.d.ts", "dist/node.d.ts", "dist/wasm/commitments.wasm"]) {
+  for (const file of ["README.md", "LICENSE", "dist/index.d.ts", "dist/node.d.ts", "dist/ubl.d.ts", "dist/ubl.js",
+    "dist/wasm/commitments.wasm"]) {
     assert.ok(existsSync(join(installed("commitments"), file)), `Commitments tarball omitted ${file}`);
   }
   for (const fixture of ["purchase.ts", "run-packed.mjs"]) {
@@ -35,13 +36,19 @@ try {
   assert.ok(nodeResult.length > 0);
   assert.equal(JSON.parse(nodeResult).current.closed, true);
   assert.equal(JSON.parse(nodeResult).standing.unheldMinor, "1900");
+  const { ubl } = JSON.parse(nodeResult);
+  assert.equal(ubl.positions.closed, true);
+  assert.equal(ubl.history[1].remainingMinor, "5225");
+  assert.equal(ubl.xml.length, 4);
   assert.deepEqual(bunResult, nodeResult, "positions, holds and movements must match across runtimes");
   console.log(`Three tarballs installed offline; ${nodeResult.length} identical bytes on Node 24 and Bun 1.4.`);
 
   execFileSync(bun, ["build", "purchase.ts", "--target=browser", "--format=esm", "--outfile=browser.mjs"],
     { cwd: dir, stdio: "inherit" });
   const url = pathToFileURL(join(dir, "browser.mjs"));
-  const bundle = new SourceTextModule(readFileSync(url, "utf8"), {
+  const code = readFileSync(url, "utf8");
+  assert.doesNotMatch(code, /\bnode:/);
+  const bundle = new SourceTextModule(code, {
     initializeImportMeta(meta) { meta.url = url.href; },
   });
   await bundle.link(specifier => { throw new Error(`Unexpected browser import: ${specifier}`); });
@@ -56,7 +63,7 @@ try {
   } finally {
     for (const [key, descriptor] of saved) if (descriptor) Object.defineProperty(globalThis, key, descriptor);
   }
-  console.log("Packed browser positions, holds and movements match without Node globals or imports.");
+  console.log("Packed browser positions, holds, movements and UBL lifecycle match without Node globals or imports.");
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }
