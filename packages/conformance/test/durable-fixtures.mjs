@@ -86,6 +86,15 @@ export const durableFixtures = {
       } },
     ],
   },
+  reconcile: {
+    open: options("createDurableReconcile"),
+    edits: () => [
+      { op: "addItems", items: ["left", "right"].map(side => ({
+        id: side, side, currency: "USD", amountMinor: "1200", dateMs: "0", ref: "invoice-1",
+      })) },
+      { op: "autoMatch", rules: [{ id: "by-reference", kind: "exact_ref_amount" }] },
+    ],
+  },
   schedule: {
     open: options("createDurableSchedule"),
     edits: () => [

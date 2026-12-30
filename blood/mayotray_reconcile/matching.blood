@@ -1,0 +1,284 @@
+namespace mayotray.reconcile
+
+priv const MAX_STEPS: u64 = 100000
+priv const MAX_PAIRS: u64 = 4194304
+priv const MAX_CHOICES: u64 = 8192
+
+@derive(Copy)
+priv struct Pass {
+    exact_ref: bool
+    anchor: Side
+    same_party: bool
+    window: i64
+    tolerance: i64
+    group_size: u64
+    pool: u64
+    steps: u64
+}
+
+priv fn configure(rule: Rule) -> Pass fails { Refusal, Bound } {
+    if !valid_id(rule.id) { fail .InvalidRule }
+    let subset = rule.kind is "subset_sum_1_to_n" | "n_to_1"
+    let exact_ref = rule.kind == "exact_ref_amount"
+    if !subset && !exact_ref && rule.kind != "tolerance_1_to_1" { fail .InvalidRule }
+    if !subset && (rule.max_group_size.is_some() || rule.max_candidates.is_some() || rule.max_steps.is_some()) {
+        fail .InvalidRule
+    }
+    if exact_ref && (rule.max_variance_minor.is_some() || rule.max_date_window_ms.is_some() ||
+        rule.match_counterparty.is_some() || rule.variance_kind.is_some()) { fail .InvalidRule }
+    if rule.kind == "tolerance_1_to_1" && rule.max_date_window_ms.is_none() { fail .InvalidRule }
+    let pass = Pass {
+        exact_ref, anchor: if rule.kind == "n_to_1" { .Right } else { .Left },
+        same_party: rule.match_counterparty ?? false,
+        window: (rule.max_date_window_ms ?? exact(std.i64.MAX)).value,
+        tolerance: (rule.max_variance_minor ?? exact(0)).value,
+        group_size: if subset { rule.max_group_size ?? 8 } else { 1 },
+        pool: rule.max_candidates ?? 24, steps: rule.max_steps ?? MAX_STEPS
+    }
+    bound("maxGroupSize", pass.group_size, 8)?
+    bound("maxCandidates", pass.pool, 24)?
+    bound("maxSteps", pass.steps, MAX_STEPS)?
+    if pass.tolerance < 0 || pass.window < 0 || subset &&
+        (pass.group_size < 2 || pass.pool < 2 || pass.steps == 0) { fail .InvalidRule }
+    pass
+}
+
+priv struct Choice {
+    members: Vec<u64>
+    delta: i64
+    penalty: i64
+    distance: i64
+    ordinal: u64
+}
+
+priv struct Search {
+    choices: Vec<Choice> = []
+    pairs: u64 = 0
+    steps: u64 = 0
+    total_steps: u64 = 0
+}
+
+priv fn consider(mut search: Search, pass: Pass, members: Vec<u64>, target: i64, sum: i64,
+    distance: i64) fails { Bound } {
+    let delta = if pass.anchor == .Left { sum - target } else { target - sum }
+    let penalty = if delta < 0 { -delta } else { delta }
+    if penalty > pass.tolerance { return }
+    let ordinal = search.choices.len()
+    bound("choices", ordinal + 1, MAX_CHOICES)?
+    search.choices.push(Choice { members: members.clone(), delta, penalty, distance, ordinal })
+}
+
+@derive(Copy)
+priv struct Candidate { index: u64, distance: i64 }
+
+priv fn subsets(mut search: Search, pass: Pass, book: Book, pool: Vec<Candidate>,
+    mut members: Vec<u64>, start: u64, sum: i64, distance: i64) fails { Bound } {
+    let target = book.open[members[0]]
+    for i in start..pool.len() {
+        search.steps += 1
+        search.total_steps += 1
+        bound("maxSteps", search.steps, pass.steps)?
+        bound("subsetSteps", search.total_steps, MAX_STEPS)?
+        let candidate = pool[i]
+        let next = sum.checked_add(book.open[candidate.index]) catch { std.Overflow { .. } => continue }
+        let gap = std.num.max(distance, candidate.distance)
+        members.push(candidate.index)
+        if members.len() >= 3 { consider(mut search, pass, members, target, next, gap)? }
+        if members.len() <= pass.group_size {
+            subsets(mut search, pass, book, pool, mut members, i + 1, next, gap)?
+        }
+        let _ = members.pop() ?? 0
+    }
+}
+
+priv fn normalized(text: Option<str>) -> str {
+    if text is .Some(s) { return std.text.ascii_lower_str(s.trim()) }
+    ""
+}
+
+priv struct Pools {
+    left: Vec<u64> = []
+    right: Vec<u64> = []
+    refs: Vec<str> = []
+    parties: Vec<str> = []
+}
+
+priv fn pools(state: Snapshot, book: Book) -> Pools {
+    let result = Pools {}
+    for i in 0..state.items.len() {
+        let item = state.items[i].item
+        result.refs.push(normalized(item.r#ref))
+        result.parties.push(normalized(item.counterparty))
+        if book.open[i] == 0 { continue }
+        if item.side == .Left { result.left.push(i) } else { result.right.push(i) }
+    }
+    result.left.sort_by { a, b => std.text.cmp(state.items[a].item.id, state.items[b].item.id) }
+    result.right.sort_by { a, b => std.text.cmp(state.items[a].item.id, state.items[b].item.id) }
+    result
+}
+
+priv fn enumerate(mut search: Search, pass: Pass, state: Snapshot, book: Book, data: Pools,
+    anchors: Vec<u64>, others: Vec<u64>, blocked: Vec<bool>) fails { Bound } {
+    for a in anchors {
+        if blocked[a] || pass.exact_ref && data.refs[a].is_empty() ||
+            pass.same_party && data.parties[a].is_empty() { continue }
+        let pool: Vec<Candidate> = []
+        let anchor = state.items[a].item
+        let target = book.open[a]
+        for b in others {
+            if blocked[b] { continue }
+            search.pairs += 1
+            bound("pairs", search.pairs, MAX_PAIRS)?
+            let amount = book.open[b]
+            if (target < 0) != (amount < 0) || pass.exact_ref && (amount != target || data.refs[a] != data.refs[b]) ||
+                pass.same_party && data.parties[a] != data.parties[b] { continue }
+            let item = state.items[b].item
+            if item.currency != anchor.currency { continue }
+            let distance: i64 = 0
+            if !pass.exact_ref {
+                let x = anchor.date_ms.value
+                let y = item.date_ms.value
+                distance = std.num.max(x, y).checked_sub(std.num.min(x, y)) catch { std.Overflow { .. } => continue }
+                if distance > pass.window { continue }
+            }
+            if pass.group_size == 1 {
+                if amount - target <= pass.tolerance && target - amount <= pass.tolerance {
+                    consider(mut search, pass, [a, b], target, amount, distance)?
+                }
+            } else {
+                if target > 0 && amount - target > pass.tolerance || target < 0 && target - amount > pass.tolerance { continue }
+                bound("maxCandidates", pool.len() + 1, pass.pool)?
+                pool.push(Candidate { index: b, distance })
+            }
+        }
+        if pool.len() >= 2 {
+            let members: Vec<u64> = [a]
+            subsets(mut search, pass, book, pool, mut members, 0, 0, 0)?
+        }
+    }
+}
+
+priv fn proposal(choice: Choice, state: Snapshot, book: Book, rule: Rule, id: str) -> ClearingGroup {
+    let left: Vec<Allocation> = []
+    let right: Vec<Allocation> = []
+    for index in choice.members {
+        let item = state.items[index].item
+        let entry = Allocation { item_id: item.id.clone(), amount_minor: exact(book.open[index]) }
+        if item.side == .Left { left.push(move entry) } else { right.push(move entry) }
+    }
+    let variances: Vec<Variance> = []
+    if choice.delta != 0 {
+        variances.push(Variance {
+            amount_minor: exact(choice.delta), kind: rule.variance_kind ?? .Other, reason: "Rule ${rule.id}"
+        })
+    }
+    ClearingGroup { id: id.clone(), left_allocations: left, right_allocations: right, rule_id: .Some(rule.id.clone()), variances }
+}
+
+priv struct Plan {
+    result: Matches = Matches {}
+    blocked: Vec<bool>
+    serial: u64
+}
+
+priv fn root(mut links: Vec<u64>, start: u64) -> u64 {
+    let i = start
+    while links[i] != i {
+        let parent = links[links[i]]
+        links[i] = parent
+        i = parent
+    }
+    i
+}
+
+priv fn resolve(mut plan: Plan, state: Snapshot, book: Book, rule: Rule, mut choices: Vec<Choice>) {
+    choices.sort_by { a, b =>
+        if a.penalty != b.penalty { a.penalty.cmp(b.penalty) }
+        else if a.distance != b.distance { a.distance.cmp(b.distance) }
+        else { a.ordinal.cmp(b.ordinal) }
+    }
+    let links: Vec<u64> = []
+    let counts: Vec<u64> = []
+    let conflicts: Vec<Vec<str>> = []
+    for i in 0..state.items.len() {
+        links.push(i)
+        counts.push(0)
+        conflicts.push([])
+    }
+    let first: u64 = 0
+    let active: Vec<u64> = []
+    while first < choices.len() {
+        let end = first
+        active.clear()
+        while end < choices.len() && choices[end].penalty == choices[first].penalty &&
+            choices[end].distance == choices[first].distance {
+            let choice = choices[end]
+            let free = true
+            for i in choice.members {
+                if plan.blocked[i] { free = false }
+            }
+            if free {
+                active.push(end)
+                let anchor = root(mut links, choice.members[0])
+                for i in choice.members {
+                    let parent = root(mut links, i)
+                    links[parent] = anchor
+                }
+            }
+            end += 1
+        }
+        for pos in active {
+            let parent = root(mut links, choices[pos].members[0])
+            counts[parent] += 1
+        }
+        for pos in active {
+            let choice = choices[pos]
+            let parent = root(mut links, choice.members[0])
+            for i in choice.members {
+                if counts[parent] > 1 && !plan.blocked[i] { conflicts[parent].push(state.items[i].item.id.clone()) }
+                plan.blocked[i] = true
+            }
+            if counts[parent] == 1 {
+                while book.groups.contains("auto-${plan.serial}") { plan.serial += 1 }
+                plan.result.proposals.push(proposal(choice, state, book, rule, "auto-${plan.serial}"))
+                plan.serial += 1
+            }
+        }
+        for pos in active {
+            let parent = root(mut links, choices[pos].members[0])
+            if conflicts[parent].is_empty() { continue }
+            let competing_ids = conflicts.replace(parent, []) ?? []
+            competing_ids.sort()
+            plan.result.exceptions.push(AmbiguousCandidate {
+                code: "AmbiguousCandidate", competing_ids, rule_id: rule.id.clone()
+            })
+        }
+        first = end
+    }
+}
+
+priv fn propose(state: Snapshot, book: Book, rules: Vec<Rule>) -> Matches fails { Refusal, Bound } {
+    if rules.is_empty() { fail .InvalidRule }
+    bound("rules", rules.len(), 16)?
+    let ids: Set<str> = []
+    let data = pools(state, book)
+    let plan = Plan { blocked: Vec.filled(state.items.len(), false), serial: state.events.len() + 1 }
+    let search = Search {}
+    for rule in rules {
+        if !ids.insert(rule.id.clone()) { fail .DuplicateId }
+        let pass = configure(rule)?
+        search.steps = 0
+        search.choices.clear()
+        if pass.anchor == .Left {
+            enumerate(mut search, pass, state, book, data, data.left, data.right, plan.blocked)?
+        } else {
+            enumerate(mut search, pass, state, book, data, data.right, data.left, plan.blocked)?
+        }
+        resolve(mut plan, state, book, rule, mut search.choices)
+    }
+    plan.result
+}
+
+pub fn propose_matches(state: Snapshot, rules: Vec<Rule>) -> Matches fails { Refusal, Bound } {
+    propose(state, replay(state)?, rules)?
+}

@@ -1,0 +1,2133 @@
+[
+  {
+    "name": "mayotray.reconcile.inspect",
+    "description": "Validate then page balances by item ID, including fully cleared items. Resolve and verify history sources in the host first. Omitted is total minus returned rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "$defs": {
+        "Allocation": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"itemId":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},"amountMinor":{"$ref":"#/$defs/Exact","not":{"const":"0"}}},
+          "required": ["itemId","amountMinor"]
+        },
+        "Balance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"item":{"$ref":"#/$defs/Item"},"openAmountMinor":{"$ref":"#/$defs/Exact"}},
+          "required": ["item","openAmountMinor"]
+        },
+        "Certificate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "period": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+                "cutoffMs": {"$ref":"#/$defs/Exact"},
+                "statementStartMinor": {"$ref":"#/$defs/Exact"},
+                "statementEndMinor": {"$ref":"#/$defs/Exact"}
+              },
+              "required": ["currency","cutoffMs","statementStartMinor","statementEndMinor"]
+            },
+            "balanced": {"type":"boolean"},
+            "clearedLeftMinor": {"$ref":"#/$defs/Exact"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "varianceTotals": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "fee": {"$ref":"#/$defs/Exact"},
+                "fx": {"$ref":"#/$defs/Exact"},
+                "rounding": {"$ref":"#/$defs/Exact"},
+                "write_off": {"$ref":"#/$defs/Exact"},
+                "tax": {"$ref":"#/$defs/Exact"},
+                "other": {"$ref":"#/$defs/Exact"}
+              },
+              "required": ["fee","fx","rounding","write_off","tax","other"]
+            }
+          },
+          "required": ["period","balanced","clearedLeftMinor","currency","inTransit","exceptions","varianceTotals"]
+        },
+        "ClearingGroup": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "variances": {"type":"array","items":{"$ref":"#/$defs/Variance"},"maxItems":16,"minItems":0},
+            "ruleId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}
+          },
+          "required": ["id","leftAllocations","rightAllocations","variances"]
+        },
+        "Event": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"action":{"const":"clear"},"group":{"$ref":"#/$defs/ClearingGroup"}},
+              "required": ["action","group"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"action":{"const":"unmatch"},"clearingId":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}},
+              "required": ["action","clearingId"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"action":{"const":"closePeriod"},"certificate":{"$ref":"#/$defs/Certificate"}},
+              "required": ["action","certificate"]
+            }
+          ]
+        },
+        "Exact": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])"
+        },
+        "Item": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "side": {"type":"string","enum":["left","right"]},
+            "dateMs": {"$ref":"#/$defs/Exact"},
+            "amountMinor": {"$ref":"#/$defs/Exact","not":{"const":"0"}},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "ref": {"type":"string","maxLength":512},
+            "counterparty": {"type":"string","maxLength":512},
+            "memo": {"type":"string","maxLength":512},
+            "metadata": {
+              "type": "object",
+              "propertyNames": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+              "additionalProperties": {"type":"string","maxLength":512},
+              "maxProperties": 16
+            }
+          },
+          "required": ["id","side","dateMs","amountMinor","currency"]
+        },
+        "Outstanding": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "itemId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "openAmountMinor": {"$ref":"#/$defs/Exact","not":{"const":"0"}}
+          },
+          "required": ["itemId","openAmountMinor"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.reconcile/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "items": {"type":"array","items":{"$ref":"#/$defs/Balance"},"maxItems":4096,"minItems":0},
+            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":4096,"minItems":0}
+          },
+          "required": ["engine","schema","tx","items","events"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"type":"string","enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "Variance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"type":"string","enum":["fee","fx","rounding","write_off","tax","other"]},
+            "amountMinor": {"$ref":"#/$defs/Exact","not":{"type":"string","enum":["0","-9223372036854775808"]}},
+            "reason": {"type":"string","maxLength":512,"pattern":"\\S"}
+          },
+          "required": ["kind","amountMinor","reason"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "rows": {"type":"array","items":{"$ref":"#/$defs/Balance"},"maxItems":256,"minItems":0},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","rows","omitted","total"],
+      "$defs": {
+        "Balance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"item":{"$ref":"#/$defs/Item"},"openAmountMinor":{"$ref":"#/$defs/Exact"}},
+          "required": ["item","openAmountMinor"]
+        },
+        "Exact": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])"
+        },
+        "Item": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "side": {"type":"string","enum":["left","right"]},
+            "dateMs": {"$ref":"#/$defs/Exact"},
+            "amountMinor": {"$ref":"#/$defs/Exact","not":{"const":"0"}},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "ref": {"type":"string","maxLength":512},
+            "counterparty": {"type":"string","maxLength":512},
+            "memo": {"type":"string","maxLength":512},
+            "metadata": {
+              "type": "object",
+              "propertyNames": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+              "additionalProperties": {"type":"string","maxLength":512},
+              "maxProperties": 16
+            }
+          },
+          "required": ["id","side","dateMs","amountMinor","currency"]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.reconcile.audit",
+    "description": "Validate the journal and page open items. Clean means none remain on either side. Resolve and verify history sources in the host first. Omitted is total minus returned rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "$defs": {
+        "Allocation": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"itemId":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},"amountMinor":{"$ref":"#/$defs/Exact","not":{"const":"0"}}},
+          "required": ["itemId","amountMinor"]
+        },
+        "Balance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"item":{"$ref":"#/$defs/Item"},"openAmountMinor":{"$ref":"#/$defs/Exact"}},
+          "required": ["item","openAmountMinor"]
+        },
+        "Certificate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "period": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+                "cutoffMs": {"$ref":"#/$defs/Exact"},
+                "statementStartMinor": {"$ref":"#/$defs/Exact"},
+                "statementEndMinor": {"$ref":"#/$defs/Exact"}
+              },
+              "required": ["currency","cutoffMs","statementStartMinor","statementEndMinor"]
+            },
+            "balanced": {"type":"boolean"},
+            "clearedLeftMinor": {"$ref":"#/$defs/Exact"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "varianceTotals": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "fee": {"$ref":"#/$defs/Exact"},
+                "fx": {"$ref":"#/$defs/Exact"},
+                "rounding": {"$ref":"#/$defs/Exact"},
+                "write_off": {"$ref":"#/$defs/Exact"},
+                "tax": {"$ref":"#/$defs/Exact"},
+                "other": {"$ref":"#/$defs/Exact"}
+              },
+              "required": ["fee","fx","rounding","write_off","tax","other"]
+            }
+          },
+          "required": ["period","balanced","clearedLeftMinor","currency","inTransit","exceptions","varianceTotals"]
+        },
+        "ClearingGroup": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "variances": {"type":"array","items":{"$ref":"#/$defs/Variance"},"maxItems":16,"minItems":0},
+            "ruleId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}
+          },
+          "required": ["id","leftAllocations","rightAllocations","variances"]
+        },
+        "Event": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"action":{"const":"clear"},"group":{"$ref":"#/$defs/ClearingGroup"}},
+              "required": ["action","group"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"action":{"const":"unmatch"},"clearingId":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}},
+              "required": ["action","clearingId"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"action":{"const":"closePeriod"},"certificate":{"$ref":"#/$defs/Certificate"}},
+              "required": ["action","certificate"]
+            }
+          ]
+        },
+        "Exact": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])"
+        },
+        "Item": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "side": {"type":"string","enum":["left","right"]},
+            "dateMs": {"$ref":"#/$defs/Exact"},
+            "amountMinor": {"$ref":"#/$defs/Exact","not":{"const":"0"}},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "ref": {"type":"string","maxLength":512},
+            "counterparty": {"type":"string","maxLength":512},
+            "memo": {"type":"string","maxLength":512},
+            "metadata": {
+              "type": "object",
+              "propertyNames": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+              "additionalProperties": {"type":"string","maxLength":512},
+              "maxProperties": 16
+            }
+          },
+          "required": ["id","side","dateMs","amountMinor","currency"]
+        },
+        "Outstanding": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "itemId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "openAmountMinor": {"$ref":"#/$defs/Exact","not":{"const":"0"}}
+          },
+          "required": ["itemId","openAmountMinor"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.reconcile/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "items": {"type":"array","items":{"$ref":"#/$defs/Balance"},"maxItems":4096,"minItems":0},
+            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":4096,"minItems":0}
+          },
+          "required": ["engine","schema","tx","items","events"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"type":"string","enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "Variance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"type":"string","enum":["fee","fx","rounding","write_off","tax","other"]},
+            "amountMinor": {"$ref":"#/$defs/Exact","not":{"type":"string","enum":["0","-9223372036854775808"]}},
+            "reason": {"type":"string","maxLength":512,"pattern":"\\S"}
+          },
+          "required": ["kind","amountMinor","reason"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "rows": {"type":"array","items":{"$ref":"#/$defs/Balance"},"maxItems":256,"minItems":0},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "clean": {"type":"boolean"}
+      },
+      "required": ["tx","rows","omitted","total","clean"],
+      "$defs": {
+        "Balance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"item":{"$ref":"#/$defs/Item"},"openAmountMinor":{"$ref":"#/$defs/Exact"}},
+          "required": ["item","openAmountMinor"]
+        },
+        "Exact": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])"
+        },
+        "Item": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "side": {"type":"string","enum":["left","right"]},
+            "dateMs": {"$ref":"#/$defs/Exact"},
+            "amountMinor": {"$ref":"#/$defs/Exact","not":{"const":"0"}},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "ref": {"type":"string","maxLength":512},
+            "counterparty": {"type":"string","maxLength":512},
+            "memo": {"type":"string","maxLength":512},
+            "metadata": {
+              "type": "object",
+              "propertyNames": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+              "additionalProperties": {"type":"string","maxLength":512},
+              "maxProperties": 16
+            }
+          },
+          "required": ["id","side","dateMs","amountMinor","currency"]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.reconcile.trace",
+    "description": "Page clearings and their reversals for an item, in journal order. Resolve and verify history sources in the host first. Omitted is total minus returned rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "itemId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}
+      },
+      "required": ["source","limit","skip","itemId"],
+      "$defs": {
+        "Allocation": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"itemId":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},"amountMinor":{"$ref":"#/$defs/Exact","not":{"const":"0"}}},
+          "required": ["itemId","amountMinor"]
+        },
+        "Balance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"item":{"$ref":"#/$defs/Item"},"openAmountMinor":{"$ref":"#/$defs/Exact"}},
+          "required": ["item","openAmountMinor"]
+        },
+        "Certificate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "period": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+                "cutoffMs": {"$ref":"#/$defs/Exact"},
+                "statementStartMinor": {"$ref":"#/$defs/Exact"},
+                "statementEndMinor": {"$ref":"#/$defs/Exact"}
+              },
+              "required": ["currency","cutoffMs","statementStartMinor","statementEndMinor"]
+            },
+            "balanced": {"type":"boolean"},
+            "clearedLeftMinor": {"$ref":"#/$defs/Exact"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "varianceTotals": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "fee": {"$ref":"#/$defs/Exact"},
+                "fx": {"$ref":"#/$defs/Exact"},
+                "rounding": {"$ref":"#/$defs/Exact"},
+                "write_off": {"$ref":"#/$defs/Exact"},
+                "tax": {"$ref":"#/$defs/Exact"},
+                "other": {"$ref":"#/$defs/Exact"}
+              },
+              "required": ["fee","fx","rounding","write_off","tax","other"]
+            }
+          },
+          "required": ["period","balanced","clearedLeftMinor","currency","inTransit","exceptions","varianceTotals"]
+        },
+        "ClearingGroup": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "variances": {"type":"array","items":{"$ref":"#/$defs/Variance"},"maxItems":16,"minItems":0},
+            "ruleId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}
+          },
+          "required": ["id","leftAllocations","rightAllocations","variances"]
+        },
+        "Event": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"action":{"const":"clear"},"group":{"$ref":"#/$defs/ClearingGroup"}},
+              "required": ["action","group"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"action":{"const":"unmatch"},"clearingId":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}},
+              "required": ["action","clearingId"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"action":{"const":"closePeriod"},"certificate":{"$ref":"#/$defs/Certificate"}},
+              "required": ["action","certificate"]
+            }
+          ]
+        },
+        "Exact": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])"
+        },
+        "Item": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "side": {"type":"string","enum":["left","right"]},
+            "dateMs": {"$ref":"#/$defs/Exact"},
+            "amountMinor": {"$ref":"#/$defs/Exact","not":{"const":"0"}},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "ref": {"type":"string","maxLength":512},
+            "counterparty": {"type":"string","maxLength":512},
+            "memo": {"type":"string","maxLength":512},
+            "metadata": {
+              "type": "object",
+              "propertyNames": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+              "additionalProperties": {"type":"string","maxLength":512},
+              "maxProperties": 16
+            }
+          },
+          "required": ["id","side","dateMs","amountMinor","currency"]
+        },
+        "Outstanding": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "itemId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "openAmountMinor": {"$ref":"#/$defs/Exact","not":{"const":"0"}}
+          },
+          "required": ["itemId","openAmountMinor"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.reconcile/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "items": {"type":"array","items":{"$ref":"#/$defs/Balance"},"maxItems":4096,"minItems":0},
+            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":4096,"minItems":0}
+          },
+          "required": ["engine","schema","tx","items","events"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"type":"string","enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "Variance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"type":"string","enum":["fee","fx","rounding","write_off","tax","other"]},
+            "amountMinor": {"$ref":"#/$defs/Exact","not":{"type":"string","enum":["0","-9223372036854775808"]}},
+            "reason": {"type":"string","maxLength":512,"pattern":"\\S"}
+          },
+          "required": ["kind","amountMinor","reason"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "rows": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":256,"minItems":0},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","rows","omitted","total"],
+      "$defs": {
+        "Allocation": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"itemId":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},"amountMinor":{"$ref":"#/$defs/Exact","not":{"const":"0"}}},
+          "required": ["itemId","amountMinor"]
+        },
+        "Certificate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "period": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+                "cutoffMs": {"$ref":"#/$defs/Exact"},
+                "statementStartMinor": {"$ref":"#/$defs/Exact"},
+                "statementEndMinor": {"$ref":"#/$defs/Exact"}
+              },
+              "required": ["currency","cutoffMs","statementStartMinor","statementEndMinor"]
+            },
+            "balanced": {"type":"boolean"},
+            "clearedLeftMinor": {"$ref":"#/$defs/Exact"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "varianceTotals": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "fee": {"$ref":"#/$defs/Exact"},
+                "fx": {"$ref":"#/$defs/Exact"},
+                "rounding": {"$ref":"#/$defs/Exact"},
+                "write_off": {"$ref":"#/$defs/Exact"},
+                "tax": {"$ref":"#/$defs/Exact"},
+                "other": {"$ref":"#/$defs/Exact"}
+              },
+              "required": ["fee","fx","rounding","write_off","tax","other"]
+            }
+          },
+          "required": ["period","balanced","clearedLeftMinor","currency","inTransit","exceptions","varianceTotals"]
+        },
+        "ClearingGroup": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "variances": {"type":"array","items":{"$ref":"#/$defs/Variance"},"maxItems":16,"minItems":0},
+            "ruleId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}
+          },
+          "required": ["id","leftAllocations","rightAllocations","variances"]
+        },
+        "Event": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"action":{"const":"clear"},"group":{"$ref":"#/$defs/ClearingGroup"}},
+              "required": ["action","group"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"action":{"const":"unmatch"},"clearingId":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}},
+              "required": ["action","clearingId"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"action":{"const":"closePeriod"},"certificate":{"$ref":"#/$defs/Certificate"}},
+              "required": ["action","certificate"]
+            }
+          ]
+        },
+        "Exact": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])"
+        },
+        "Outstanding": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "itemId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "openAmountMinor": {"$ref":"#/$defs/Exact","not":{"const":"0"}}
+          },
+          "required": ["itemId","openAmountMinor"]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "Variance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"type":"string","enum":["fee","fx","rounding","write_off","tax","other"]},
+            "amountMinor": {"$ref":"#/$defs/Exact","not":{"type":"string","enum":["0","-9223372036854775808"]}},
+            "reason": {"type":"string","maxLength":512,"pattern":"\\S"}
+          },
+          "required": ["kind","amountMinor","reason"]
+        }
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.reconcile.impact",
+    "description": "Page the selected item and every item sharing a clearing with it, including historical clearings. Resolve and verify history sources in the host first. Omitted is total minus returned rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "itemId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}
+      },
+      "required": ["source","limit","skip","itemId"],
+      "$defs": {
+        "Allocation": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"itemId":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},"amountMinor":{"$ref":"#/$defs/Exact","not":{"const":"0"}}},
+          "required": ["itemId","amountMinor"]
+        },
+        "Balance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"item":{"$ref":"#/$defs/Item"},"openAmountMinor":{"$ref":"#/$defs/Exact"}},
+          "required": ["item","openAmountMinor"]
+        },
+        "Certificate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "period": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+                "cutoffMs": {"$ref":"#/$defs/Exact"},
+                "statementStartMinor": {"$ref":"#/$defs/Exact"},
+                "statementEndMinor": {"$ref":"#/$defs/Exact"}
+              },
+              "required": ["currency","cutoffMs","statementStartMinor","statementEndMinor"]
+            },
+            "balanced": {"type":"boolean"},
+            "clearedLeftMinor": {"$ref":"#/$defs/Exact"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "varianceTotals": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "fee": {"$ref":"#/$defs/Exact"},
+                "fx": {"$ref":"#/$defs/Exact"},
+                "rounding": {"$ref":"#/$defs/Exact"},
+                "write_off": {"$ref":"#/$defs/Exact"},
+                "tax": {"$ref":"#/$defs/Exact"},
+                "other": {"$ref":"#/$defs/Exact"}
+              },
+              "required": ["fee","fx","rounding","write_off","tax","other"]
+            }
+          },
+          "required": ["period","balanced","clearedLeftMinor","currency","inTransit","exceptions","varianceTotals"]
+        },
+        "ClearingGroup": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "variances": {"type":"array","items":{"$ref":"#/$defs/Variance"},"maxItems":16,"minItems":0},
+            "ruleId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}
+          },
+          "required": ["id","leftAllocations","rightAllocations","variances"]
+        },
+        "Event": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"action":{"const":"clear"},"group":{"$ref":"#/$defs/ClearingGroup"}},
+              "required": ["action","group"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"action":{"const":"unmatch"},"clearingId":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}},
+              "required": ["action","clearingId"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"action":{"const":"closePeriod"},"certificate":{"$ref":"#/$defs/Certificate"}},
+              "required": ["action","certificate"]
+            }
+          ]
+        },
+        "Exact": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])"
+        },
+        "Item": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "side": {"type":"string","enum":["left","right"]},
+            "dateMs": {"$ref":"#/$defs/Exact"},
+            "amountMinor": {"$ref":"#/$defs/Exact","not":{"const":"0"}},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "ref": {"type":"string","maxLength":512},
+            "counterparty": {"type":"string","maxLength":512},
+            "memo": {"type":"string","maxLength":512},
+            "metadata": {
+              "type": "object",
+              "propertyNames": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+              "additionalProperties": {"type":"string","maxLength":512},
+              "maxProperties": 16
+            }
+          },
+          "required": ["id","side","dateMs","amountMinor","currency"]
+        },
+        "Outstanding": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "itemId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "openAmountMinor": {"$ref":"#/$defs/Exact","not":{"const":"0"}}
+          },
+          "required": ["itemId","openAmountMinor"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.reconcile/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "items": {"type":"array","items":{"$ref":"#/$defs/Balance"},"maxItems":4096,"minItems":0},
+            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":4096,"minItems":0}
+          },
+          "required": ["engine","schema","tx","items","events"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"type":"string","enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "Variance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"type":"string","enum":["fee","fx","rounding","write_off","tax","other"]},
+            "amountMinor": {"$ref":"#/$defs/Exact","not":{"type":"string","enum":["0","-9223372036854775808"]}},
+            "reason": {"type":"string","maxLength":512,"pattern":"\\S"}
+          },
+          "required": ["kind","amountMinor","reason"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "rows": {"type":"array","items":{"$ref":"#/$defs/Balance"},"maxItems":256,"minItems":0},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","rows","omitted","total"],
+      "$defs": {
+        "Balance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"item":{"$ref":"#/$defs/Item"},"openAmountMinor":{"$ref":"#/$defs/Exact"}},
+          "required": ["item","openAmountMinor"]
+        },
+        "Exact": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])"
+        },
+        "Item": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "side": {"type":"string","enum":["left","right"]},
+            "dateMs": {"$ref":"#/$defs/Exact"},
+            "amountMinor": {"$ref":"#/$defs/Exact","not":{"const":"0"}},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "ref": {"type":"string","maxLength":512},
+            "counterparty": {"type":"string","maxLength":512},
+            "memo": {"type":"string","maxLength":512},
+            "metadata": {
+              "type": "object",
+              "propertyNames": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+              "additionalProperties": {"type":"string","maxLength":512},
+              "maxProperties": 16
+            }
+          },
+          "required": ["id","side","dateMs","amountMinor","currency"]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.reconcile.preview",
+    "description": "Apply a speculative batch against the source tx. Return its native change set and a paged audit of the resulting state. Resolve and verify history sources in the host first. Omitted is total minus returned rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "ctx": {"$ref":"#/$defs/Context"},
+        "edits": {"type":"array","items":{"$ref":"#/$defs/Edit"},"maxItems":256,"minItems":1}
+      },
+      "required": ["source","limit","skip","ctx","edits"],
+      "$defs": {
+        "Allocation": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"itemId":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},"amountMinor":{"$ref":"#/$defs/Exact","not":{"const":"0"}}},
+          "required": ["itemId","amountMinor"]
+        },
+        "Balance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"item":{"$ref":"#/$defs/Item"},"openAmountMinor":{"$ref":"#/$defs/Exact"}},
+          "required": ["item","openAmountMinor"]
+        },
+        "Certificate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "period": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+                "cutoffMs": {"$ref":"#/$defs/Exact"},
+                "statementStartMinor": {"$ref":"#/$defs/Exact"},
+                "statementEndMinor": {"$ref":"#/$defs/Exact"}
+              },
+              "required": ["currency","cutoffMs","statementStartMinor","statementEndMinor"]
+            },
+            "balanced": {"type":"boolean"},
+            "clearedLeftMinor": {"$ref":"#/$defs/Exact"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "varianceTotals": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "fee": {"$ref":"#/$defs/Exact"},
+                "fx": {"$ref":"#/$defs/Exact"},
+                "rounding": {"$ref":"#/$defs/Exact"},
+                "write_off": {"$ref":"#/$defs/Exact"},
+                "tax": {"$ref":"#/$defs/Exact"},
+                "other": {"$ref":"#/$defs/Exact"}
+              },
+              "required": ["fee","fx","rounding","write_off","tax","other"]
+            }
+          },
+          "required": ["period","balanced","clearedLeftMinor","currency","inTransit","exceptions","varianceTotals"]
+        },
+        "ClearingGroup": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "variances": {"type":"array","items":{"$ref":"#/$defs/Variance"},"maxItems":16,"minItems":0},
+            "ruleId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}
+          },
+          "required": ["id","leftAllocations","rightAllocations","variances"]
+        },
+        "Context": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "clockMs": {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,18})$"},
+            "seed": {"type":"string","pattern":"^(0|[1-9][0-9]{0,18})$"},
+            "timeZone": {"const":"UTC"},
+            "tzVersion": {"const":"2026e"}
+          },
+          "required": ["clockMs","seed","timeZone","tzVersion"]
+        },
+        "Edit": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"addItems"},"items":{"type":"array","items":{"$ref":"#/$defs/Item"},"maxItems":4096,"minItems":1}},
+              "required": ["op","items"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"clear"},"group":{"$ref":"#/$defs/ClearingGroup"}},
+              "required": ["op","group"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"unmatch"},"clearingId":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}},
+              "required": ["op","clearingId"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"autoMatch"},"rules":{"type":"array","items":{"$ref":"#/$defs/Rule"},"maxItems":16,"minItems":1}},
+              "required": ["op","rules"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"op":{"const":"closePeriod"},"period":{"$ref":"#/$defs/Period"}},
+              "required": ["op","period"]
+            }
+          ]
+        },
+        "Event": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"action":{"const":"clear"},"group":{"$ref":"#/$defs/ClearingGroup"}},
+              "required": ["action","group"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"action":{"const":"unmatch"},"clearingId":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}},
+              "required": ["action","clearingId"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"action":{"const":"closePeriod"},"certificate":{"$ref":"#/$defs/Certificate"}},
+              "required": ["action","certificate"]
+            }
+          ]
+        },
+        "Exact": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])"
+        },
+        "Item": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "side": {"type":"string","enum":["left","right"]},
+            "dateMs": {"$ref":"#/$defs/Exact"},
+            "amountMinor": {"$ref":"#/$defs/Exact","not":{"const":"0"}},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "ref": {"type":"string","maxLength":512},
+            "counterparty": {"type":"string","maxLength":512},
+            "memo": {"type":"string","maxLength":512},
+            "metadata": {
+              "type": "object",
+              "propertyNames": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+              "additionalProperties": {"type":"string","maxLength":512},
+              "maxProperties": 16
+            }
+          },
+          "required": ["id","side","dateMs","amountMinor","currency"]
+        },
+        "Outstanding": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "itemId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "openAmountMinor": {"$ref":"#/$defs/Exact","not":{"const":"0"}}
+          },
+          "required": ["itemId","openAmountMinor"]
+        },
+        "Period": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "cutoffMs": {"$ref":"#/$defs/Exact"},
+            "statementStartMinor": {"$ref":"#/$defs/Exact"},
+            "statementEndMinor": {"$ref":"#/$defs/Exact"}
+          },
+          "required": ["cutoffMs","statementStartMinor","statementEndMinor"]
+        },
+        "Rule": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"id":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},"kind":{"const":"exact_ref_amount"}},
+              "required": ["id","kind"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+                "kind": {"const":"tolerance_1_to_1"},
+                "maxDateWindowMs": {"$ref":"#/$defs/Exact","not":{"pattern":"^-"}},
+                "matchCounterparty": {"type":"boolean"},
+                "maxVarianceMinor": {"$ref":"#/$defs/Exact","not":{"pattern":"^-"}},
+                "varianceKind": {"type":"string","enum":["fee","fx","rounding","write_off","tax","other"]}
+              },
+              "required": ["id","kind","maxDateWindowMs"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+                "kind": {"type":"string","enum":["subset_sum_1_to_n","n_to_1"]},
+                "matchCounterparty": {"type":"boolean"},
+                "maxVarianceMinor": {"$ref":"#/$defs/Exact","not":{"pattern":"^-"}},
+                "varianceKind": {"type":"string","enum":["fee","fx","rounding","write_off","tax","other"]},
+                "maxCandidates": {"type":"integer","minimum":2,"maximum":24},
+                "maxGroupSize": {"type":"integer","minimum":2,"maximum":8},
+                "maxSteps": {"type":"integer","minimum":1,"maximum":100000},
+                "maxDateWindowMs": {"$ref":"#/$defs/Exact","not":{"pattern":"^-"}}
+              },
+              "required": ["id","kind"]
+            }
+          ]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.reconcile/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "items": {"type":"array","items":{"$ref":"#/$defs/Balance"},"maxItems":4096,"minItems":0},
+            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":4096,"minItems":0}
+          },
+          "required": ["engine","schema","tx","items","events"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"type":"string","enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "Variance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"type":"string","enum":["fee","fx","rounding","write_off","tax","other"]},
+            "amountMinor": {"$ref":"#/$defs/Exact","not":{"type":"string","enum":["0","-9223372036854775808"]}},
+            "reason": {"type":"string","maxLength":512,"pattern":"\\S"}
+          },
+          "required": ["kind","amountMinor","reason"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"diff":{"$ref":"#/$defs/MutationDiff"},"audit":{"$ref":"#/$defs/Audit"}},
+      "required": ["diff","audit"],
+      "$defs": {
+        "AmbiguousCandidate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "code": {"const":"AmbiguousCandidate"},
+            "ruleId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "competingIds": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},"maxItems":4096,"minItems":3}
+          },
+          "required": ["code","ruleId","competingIds"]
+        },
+        "Audit": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "tx": {"$ref":"#/$defs/Tx"},
+            "rows": {"type":"array","items":{"$ref":"#/$defs/Balance"},"maxItems":256,"minItems":0},
+            "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "total": {"type":"integer","minimum":0,"maximum":9007199254740991},
+            "clean": {"type":"boolean"}
+          },
+          "required": ["tx","rows","omitted","total","clean"]
+        },
+        "Balance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"item":{"$ref":"#/$defs/Item"},"openAmountMinor":{"$ref":"#/$defs/Exact"}},
+          "required": ["item","openAmountMinor"]
+        },
+        "Change": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "element": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "named": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"key":{"type":"string","maxLength":512,"minLength":1},"namespace":{"const":"mayotray.reconcile"}},
+                  "required": ["key","namespace"]
+                }
+              },
+              "required": ["named"]
+            }
+          },
+          "required": ["element"]
+        },
+        "Exact": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])"
+        },
+        "Item": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "side": {"type":"string","enum":["left","right"]},
+            "dateMs": {"$ref":"#/$defs/Exact"},
+            "amountMinor": {"$ref":"#/$defs/Exact","not":{"const":"0"}},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "ref": {"type":"string","maxLength":512},
+            "counterparty": {"type":"string","maxLength":512},
+            "memo": {"type":"string","maxLength":512},
+            "metadata": {
+              "type": "object",
+              "propertyNames": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+              "additionalProperties": {"type":"string","maxLength":512},
+              "maxProperties": 16
+            }
+          },
+          "required": ["id","side","dateMs","amountMinor","currency"]
+        },
+        "MutationDiff": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "v": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "baseTx": {"$ref":"#/$defs/Tx"},
+            "changedInputs": {"type":"array","items":{"$ref":"#/$defs/Change"},"maxItems":12288,"minItems":0},
+            "recomputedDependents": {"type":"array","items":{"$ref":"#/$defs/Change"},"maxItems":12288,"minItems":0},
+            "exceptions": {"type":"array","items":{"$ref":"#/$defs/AmbiguousCandidate"},"maxItems":4096,"minItems":0}
+          },
+          "required": ["v","tx","baseTx","changedInputs","recomputedDependents","exceptions"]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "mode": "inspect"
+  },
+  {
+    "name": "mayotray.reconcile.proposeMatches",
+    "description": "Run the ordered matching rules. Page unique proposed groups followed by unresolved ties. Resolve and verify history sources in the host first. Omitted is total minus returned rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "rules": {"type":"array","items":{"$ref":"#/$defs/Rule"},"maxItems":16,"minItems":1}
+      },
+      "required": ["source","limit","skip","rules"],
+      "$defs": {
+        "Allocation": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"itemId":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},"amountMinor":{"$ref":"#/$defs/Exact","not":{"const":"0"}}},
+          "required": ["itemId","amountMinor"]
+        },
+        "Balance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"item":{"$ref":"#/$defs/Item"},"openAmountMinor":{"$ref":"#/$defs/Exact"}},
+          "required": ["item","openAmountMinor"]
+        },
+        "Certificate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "period": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+                "cutoffMs": {"$ref":"#/$defs/Exact"},
+                "statementStartMinor": {"$ref":"#/$defs/Exact"},
+                "statementEndMinor": {"$ref":"#/$defs/Exact"}
+              },
+              "required": ["currency","cutoffMs","statementStartMinor","statementEndMinor"]
+            },
+            "balanced": {"type":"boolean"},
+            "clearedLeftMinor": {"$ref":"#/$defs/Exact"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "varianceTotals": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "fee": {"$ref":"#/$defs/Exact"},
+                "fx": {"$ref":"#/$defs/Exact"},
+                "rounding": {"$ref":"#/$defs/Exact"},
+                "write_off": {"$ref":"#/$defs/Exact"},
+                "tax": {"$ref":"#/$defs/Exact"},
+                "other": {"$ref":"#/$defs/Exact"}
+              },
+              "required": ["fee","fx","rounding","write_off","tax","other"]
+            }
+          },
+          "required": ["period","balanced","clearedLeftMinor","currency","inTransit","exceptions","varianceTotals"]
+        },
+        "ClearingGroup": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "variances": {"type":"array","items":{"$ref":"#/$defs/Variance"},"maxItems":16,"minItems":0},
+            "ruleId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}
+          },
+          "required": ["id","leftAllocations","rightAllocations","variances"]
+        },
+        "Event": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"action":{"const":"clear"},"group":{"$ref":"#/$defs/ClearingGroup"}},
+              "required": ["action","group"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"action":{"const":"unmatch"},"clearingId":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}},
+              "required": ["action","clearingId"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"action":{"const":"closePeriod"},"certificate":{"$ref":"#/$defs/Certificate"}},
+              "required": ["action","certificate"]
+            }
+          ]
+        },
+        "Exact": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])"
+        },
+        "Item": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "side": {"type":"string","enum":["left","right"]},
+            "dateMs": {"$ref":"#/$defs/Exact"},
+            "amountMinor": {"$ref":"#/$defs/Exact","not":{"const":"0"}},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "ref": {"type":"string","maxLength":512},
+            "counterparty": {"type":"string","maxLength":512},
+            "memo": {"type":"string","maxLength":512},
+            "metadata": {
+              "type": "object",
+              "propertyNames": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+              "additionalProperties": {"type":"string","maxLength":512},
+              "maxProperties": 16
+            }
+          },
+          "required": ["id","side","dateMs","amountMinor","currency"]
+        },
+        "Outstanding": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "itemId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "openAmountMinor": {"$ref":"#/$defs/Exact","not":{"const":"0"}}
+          },
+          "required": ["itemId","openAmountMinor"]
+        },
+        "Rule": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"id":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},"kind":{"const":"exact_ref_amount"}},
+              "required": ["id","kind"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+                "kind": {"const":"tolerance_1_to_1"},
+                "maxDateWindowMs": {"$ref":"#/$defs/Exact","not":{"pattern":"^-"}},
+                "matchCounterparty": {"type":"boolean"},
+                "maxVarianceMinor": {"$ref":"#/$defs/Exact","not":{"pattern":"^-"}},
+                "varianceKind": {"type":"string","enum":["fee","fx","rounding","write_off","tax","other"]}
+              },
+              "required": ["id","kind","maxDateWindowMs"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+                "kind": {"type":"string","enum":["subset_sum_1_to_n","n_to_1"]},
+                "matchCounterparty": {"type":"boolean"},
+                "maxVarianceMinor": {"$ref":"#/$defs/Exact","not":{"pattern":"^-"}},
+                "varianceKind": {"type":"string","enum":["fee","fx","rounding","write_off","tax","other"]},
+                "maxCandidates": {"type":"integer","minimum":2,"maximum":24},
+                "maxGroupSize": {"type":"integer","minimum":2,"maximum":8},
+                "maxSteps": {"type":"integer","minimum":1,"maximum":100000},
+                "maxDateWindowMs": {"$ref":"#/$defs/Exact","not":{"pattern":"^-"}}
+              },
+              "required": ["id","kind"]
+            }
+          ]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.reconcile/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "items": {"type":"array","items":{"$ref":"#/$defs/Balance"},"maxItems":4096,"minItems":0},
+            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":4096,"minItems":0}
+          },
+          "required": ["engine","schema","tx","items","events"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"type":"string","enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "Variance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"type":"string","enum":["fee","fx","rounding","write_off","tax","other"]},
+            "amountMinor": {"$ref":"#/$defs/Exact","not":{"type":"string","enum":["0","-9223372036854775808"]}},
+            "reason": {"type":"string","maxLength":512,"pattern":"\\S"}
+          },
+          "required": ["kind","amountMinor","reason"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "rows": {
+          "type": "array",
+          "items": {"oneOf":[{"$ref":"#/$defs/ClearingGroup"},{"$ref":"#/$defs/AmbiguousCandidate"}]},
+          "maxItems": 256,
+          "minItems": 0
+        },
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","rows","omitted","total"],
+      "$defs": {
+        "Allocation": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"itemId":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},"amountMinor":{"$ref":"#/$defs/Exact","not":{"const":"0"}}},
+          "required": ["itemId","amountMinor"]
+        },
+        "AmbiguousCandidate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "code": {"const":"AmbiguousCandidate"},
+            "ruleId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "competingIds": {"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},"maxItems":4096,"minItems":3}
+          },
+          "required": ["code","ruleId","competingIds"]
+        },
+        "ClearingGroup": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "variances": {"type":"array","items":{"$ref":"#/$defs/Variance"},"maxItems":16,"minItems":0},
+            "ruleId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}
+          },
+          "required": ["id","leftAllocations","rightAllocations","variances"]
+        },
+        "Exact": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])"
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "Variance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"type":"string","enum":["fee","fx","rounding","write_off","tax","other"]},
+            "amountMinor": {"$ref":"#/$defs/Exact","not":{"type":"string","enum":["0","-9223372036854775808"]}},
+            "reason": {"type":"string","maxLength":512,"pattern":"\\S"}
+          },
+          "required": ["kind","amountMinor","reason"]
+        }
+      }
+    },
+    "mode": "read"
+  },
+  {
+    "name": "mayotray.reconcile.certificate",
+    "description": "Preview one statement without closing it. Page in-transit rights and unmatched left exceptions separately. Resolve and verify history sources in the host first. Omitted is total minus returned rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "period": {"$ref":"#/$defs/Period"}
+      },
+      "required": ["source","limit","skip","period"],
+      "$defs": {
+        "Allocation": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"itemId":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},"amountMinor":{"$ref":"#/$defs/Exact","not":{"const":"0"}}},
+          "required": ["itemId","amountMinor"]
+        },
+        "Balance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"item":{"$ref":"#/$defs/Item"},"openAmountMinor":{"$ref":"#/$defs/Exact"}},
+          "required": ["item","openAmountMinor"]
+        },
+        "Certificate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "period": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+                "cutoffMs": {"$ref":"#/$defs/Exact"},
+                "statementStartMinor": {"$ref":"#/$defs/Exact"},
+                "statementEndMinor": {"$ref":"#/$defs/Exact"}
+              },
+              "required": ["currency","cutoffMs","statementStartMinor","statementEndMinor"]
+            },
+            "balanced": {"type":"boolean"},
+            "clearedLeftMinor": {"$ref":"#/$defs/Exact"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "varianceTotals": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "fee": {"$ref":"#/$defs/Exact"},
+                "fx": {"$ref":"#/$defs/Exact"},
+                "rounding": {"$ref":"#/$defs/Exact"},
+                "write_off": {"$ref":"#/$defs/Exact"},
+                "tax": {"$ref":"#/$defs/Exact"},
+                "other": {"$ref":"#/$defs/Exact"}
+              },
+              "required": ["fee","fx","rounding","write_off","tax","other"]
+            }
+          },
+          "required": ["period","balanced","clearedLeftMinor","currency","inTransit","exceptions","varianceTotals"]
+        },
+        "ClearingGroup": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "variances": {"type":"array","items":{"$ref":"#/$defs/Variance"},"maxItems":16,"minItems":0},
+            "ruleId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}
+          },
+          "required": ["id","leftAllocations","rightAllocations","variances"]
+        },
+        "Event": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"action":{"const":"clear"},"group":{"$ref":"#/$defs/ClearingGroup"}},
+              "required": ["action","group"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"action":{"const":"unmatch"},"clearingId":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}},
+              "required": ["action","clearingId"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"action":{"const":"closePeriod"},"certificate":{"$ref":"#/$defs/Certificate"}},
+              "required": ["action","certificate"]
+            }
+          ]
+        },
+        "Exact": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])"
+        },
+        "Item": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "side": {"type":"string","enum":["left","right"]},
+            "dateMs": {"$ref":"#/$defs/Exact"},
+            "amountMinor": {"$ref":"#/$defs/Exact","not":{"const":"0"}},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "ref": {"type":"string","maxLength":512},
+            "counterparty": {"type":"string","maxLength":512},
+            "memo": {"type":"string","maxLength":512},
+            "metadata": {
+              "type": "object",
+              "propertyNames": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+              "additionalProperties": {"type":"string","maxLength":512},
+              "maxProperties": 16
+            }
+          },
+          "required": ["id","side","dateMs","amountMinor","currency"]
+        },
+        "Outstanding": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "itemId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "openAmountMinor": {"$ref":"#/$defs/Exact","not":{"const":"0"}}
+          },
+          "required": ["itemId","openAmountMinor"]
+        },
+        "Period": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "cutoffMs": {"$ref":"#/$defs/Exact"},
+            "statementStartMinor": {"$ref":"#/$defs/Exact"},
+            "statementEndMinor": {"$ref":"#/$defs/Exact"}
+          },
+          "required": ["cutoffMs","statementStartMinor","statementEndMinor"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.reconcile/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "items": {"type":"array","items":{"$ref":"#/$defs/Balance"},"maxItems":4096,"minItems":0},
+            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":4096,"minItems":0}
+          },
+          "required": ["engine","schema","tx","items","events"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"type":"string","enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "Variance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"type":"string","enum":["fee","fx","rounding","write_off","tax","other"]},
+            "amountMinor": {"$ref":"#/$defs/Exact","not":{"type":"string","enum":["0","-9223372036854775808"]}},
+            "reason": {"type":"string","maxLength":512,"pattern":"\\S"}
+          },
+          "required": ["kind","amountMinor","reason"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "certificate": {"$ref":"#/$defs/Certificate"},
+        "inTransitTotal": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "exceptionTotal": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","certificate","inTransitTotal","exceptionTotal"],
+      "$defs": {
+        "Certificate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "period": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+                "cutoffMs": {"$ref":"#/$defs/Exact"},
+                "statementStartMinor": {"$ref":"#/$defs/Exact"},
+                "statementEndMinor": {"$ref":"#/$defs/Exact"}
+              },
+              "required": ["currency","cutoffMs","statementStartMinor","statementEndMinor"]
+            },
+            "balanced": {"type":"boolean"},
+            "clearedLeftMinor": {"$ref":"#/$defs/Exact"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "varianceTotals": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "fee": {"$ref":"#/$defs/Exact"},
+                "fx": {"$ref":"#/$defs/Exact"},
+                "rounding": {"$ref":"#/$defs/Exact"},
+                "write_off": {"$ref":"#/$defs/Exact"},
+                "tax": {"$ref":"#/$defs/Exact"},
+                "other": {"$ref":"#/$defs/Exact"}
+              },
+              "required": ["fee","fx","rounding","write_off","tax","other"]
+            }
+          },
+          "required": ["period","balanced","clearedLeftMinor","currency","inTransit","exceptions","varianceTotals"]
+        },
+        "Exact": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])"
+        },
+        "Outstanding": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "itemId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "openAmountMinor": {"$ref":"#/$defs/Exact","not":{"const":"0"}}
+          },
+          "required": ["itemId","openAmountMinor"]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "mode": "read"
+  },
+  {
+    "name": "mayotray.reconcile.toLedgerPostings",
+    "description": "Page balanced variance templates for currently active clearings, in journal order. Does not post entries. Resolve and verify history sources in the host first. Omitted is total minus returned rows.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {"$ref":"#/$defs/Source"},
+        "limit": {"type":"integer","minimum":1,"maximum":256},
+        "skip": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["source","limit","skip"],
+      "$defs": {
+        "Allocation": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"itemId":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},"amountMinor":{"$ref":"#/$defs/Exact","not":{"const":"0"}}},
+          "required": ["itemId","amountMinor"]
+        },
+        "Balance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"item":{"$ref":"#/$defs/Item"},"openAmountMinor":{"$ref":"#/$defs/Exact"}},
+          "required": ["item","openAmountMinor"]
+        },
+        "Certificate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "period": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+                "cutoffMs": {"$ref":"#/$defs/Exact"},
+                "statementStartMinor": {"$ref":"#/$defs/Exact"},
+                "statementEndMinor": {"$ref":"#/$defs/Exact"}
+              },
+              "required": ["currency","cutoffMs","statementStartMinor","statementEndMinor"]
+            },
+            "balanced": {"type":"boolean"},
+            "clearedLeftMinor": {"$ref":"#/$defs/Exact"},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "inTransit": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "exceptions": {"type":"array","items":{"$ref":"#/$defs/Outstanding"},"maxItems":4096,"minItems":0},
+            "varianceTotals": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "fee": {"$ref":"#/$defs/Exact"},
+                "fx": {"$ref":"#/$defs/Exact"},
+                "rounding": {"$ref":"#/$defs/Exact"},
+                "write_off": {"$ref":"#/$defs/Exact"},
+                "tax": {"$ref":"#/$defs/Exact"},
+                "other": {"$ref":"#/$defs/Exact"}
+              },
+              "required": ["fee","fx","rounding","write_off","tax","other"]
+            }
+          },
+          "required": ["period","balanced","clearedLeftMinor","currency","inTransit","exceptions","varianceTotals"]
+        },
+        "ClearingGroup": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "leftAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "rightAllocations": {"type":"array","items":{"$ref":"#/$defs/Allocation"},"maxItems":64,"minItems":1},
+            "variances": {"type":"array","items":{"$ref":"#/$defs/Variance"},"maxItems":16,"minItems":0},
+            "ruleId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}
+          },
+          "required": ["id","leftAllocations","rightAllocations","variances"]
+        },
+        "Event": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"action":{"const":"clear"},"group":{"$ref":"#/$defs/ClearingGroup"}},
+              "required": ["action","group"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"action":{"const":"unmatch"},"clearingId":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"}},
+              "required": ["action","clearingId"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"action":{"const":"closePeriod"},"certificate":{"$ref":"#/$defs/Certificate"}},
+              "required": ["action","certificate"]
+            }
+          ]
+        },
+        "Exact": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])"
+        },
+        "Item": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "side": {"type":"string","enum":["left","right"]},
+            "dateMs": {"$ref":"#/$defs/Exact"},
+            "amountMinor": {"$ref":"#/$defs/Exact","not":{"const":"0"}},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "ref": {"type":"string","maxLength":512},
+            "counterparty": {"type":"string","maxLength":512},
+            "memo": {"type":"string","maxLength":512},
+            "metadata": {
+              "type": "object",
+              "propertyNames": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+              "additionalProperties": {"type":"string","maxLength":512},
+              "maxProperties": 16
+            }
+          },
+          "required": ["id","side","dateMs","amountMinor","currency"]
+        },
+        "Outstanding": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "itemId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "openAmountMinor": {"$ref":"#/$defs/Exact","not":{"const":"0"}}
+          },
+          "required": ["itemId","openAmountMinor"]
+        },
+        "Snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {"const":"mayotray.reconcile/1"},
+            "schema": {"const":1},
+            "tx": {"$ref":"#/$defs/Tx"},
+            "items": {"type":"array","items":{"$ref":"#/$defs/Balance"},"maxItems":4096,"minItems":0},
+            "events": {"type":"array","items":{"$ref":"#/$defs/Event"},"maxItems":4096,"minItems":0}
+          },
+          "required": ["engine","schema","tx","items","events"]
+        },
+        "Source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"kind":{"const":"snapshot"},"snapshot":{"$ref":"#/$defs/Snapshot"}},
+              "required": ["kind","snapshot"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {"const":"history"},
+                "document": {"type":"string","minLength":1},
+                "at": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {"kind":{"type":"string","enum":["revision","cut","tag"]},"id":{"type":"string","minLength":1}},
+                  "required": ["kind","id"]
+                },
+                "proofRef": {"type":"string","minLength":1,"maxLength":256}
+              },
+              "required": ["kind","document","at","proofRef"]
+            }
+          ]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+        "Variance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"type":"string","enum":["fee","fx","rounding","write_off","tax","other"]},
+            "amountMinor": {"$ref":"#/$defs/Exact","not":{"type":"string","enum":["0","-9223372036854775808"]}},
+            "reason": {"type":"string","maxLength":512,"pattern":"\\S"}
+          },
+          "required": ["kind","amountMinor","reason"]
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tx": {"$ref":"#/$defs/Tx"},
+        "rows": {"type":"array","items":{"$ref":"#/$defs/Posting"},"maxItems":256,"minItems":0},
+        "omitted": {"type":"integer","minimum":0,"maximum":9007199254740991},
+        "total": {"type":"integer","minimum":0,"maximum":9007199254740991}
+      },
+      "required": ["tx","rows","omitted","total"],
+      "$defs": {
+        "Exact": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-7]))))))))))))))))|-(?:[1-9][0-9]{0,17}|(?:[1-8][0-9]{18}|9(?:[0-1][0-9]{17}|2(?:[0-1][0-9]{16}|2(?:[0-2][0-9]{15}|3(?:[0-2][0-9]{14}|3(?:[0-6][0-9]{13}|7(?:[0-1][0-9]{12}|20(?:[0-2][0-9]{10}|3(?:[0-5][0-9]{9}|6(?:[0-7][0-9]{8}|8(?:[0-4][0-9]{7}|5(?:[0-3][0-9]{6}|4(?:[0-6][0-9]{5}|7(?:[0-6][0-9]{4}|7(?:[0-4][0-9]{3}|5(?:[0-7][0-9]{2}|80[0-8]))))))))))))))))))(?![\\s\\S])"
+        },
+        "Line": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "accountId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "amount": {"$ref":"#/$defs/Exact","not":{"pattern":"^(-|0)"}},
+            "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
+            "side": {"type":"string","enum":["debit","credit"]}
+          },
+          "required": ["accountId","amount","currency","side"]
+        },
+        "Posting": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "clearingId": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+            "kind": {"type":"string","enum":["fee","fx","rounding","write_off","tax","other"]},
+            "reason": {"type":"string","maxLength":512},
+            "lines": {"type":"array","items":{"$ref":"#/$defs/Line"},"maxItems":2,"minItems":2}
+          },
+          "required": ["clearingId","kind","reason","lines"]
+        },
+        "Tx": {"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "mode": "export"
+  }
+]
