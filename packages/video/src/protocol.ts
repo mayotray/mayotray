@@ -162,7 +162,7 @@ export function affectedRanges(value: unknown): value is AffectedRange[] {
     BigInt(start.num) * BigInt(end.den) < BigInt(end.num) * BigInt(start.den));
 }
 
-const profile = shape<Profile>({ fps: rate, sampleRate: ratePart, rounding: oneOf("nearest", "floor", "ceil") });
+export const profile = shape<Profile>({ fps: rate, sampleRate: ratePart, rounding: oneOf("nearest", "floor", "ceil") });
 const position = shape<Position>({ exact: fraction, rounded: tick });
 const boundary = shape<Boundary>({ tick, frame: position, sample: position });
 const segment = shape<Segment>({ clip, geometry, start: boundary, end: boundary });
