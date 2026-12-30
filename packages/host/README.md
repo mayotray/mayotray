@@ -14,10 +14,24 @@ pnpm add @mayotray/host
 npm install @mayotray/host
 ```
 
+## Entry points
+
+- `@mayotray/host` provides the browser-safe runtime, durable host, canonical
+  JSON, replay and in-memory storage. `parseCanonical(text, maxBytes)` checks
+  the UTF-8 byte limit (32 MiB by default) before parsing and throws `RangeError`
+  if exceeded. This does not raise the 8 MiB Wasm frame limit.
+- `@mayotray/host/client` shares a committed snapshot and draft across views.
+- `@mayotray/host/sqlite` and `@mayotray/host/sqlite/node` expose the same
+  local storage APIs. Both require `node:sqlite` and are excluded from browser builds.
+- `@mayotray/host/testing` exports `runStorageAdapterSuite` and fixture types
+  for testing an adapter's commit, retry, recovery and history checks.
+- `@mayotray/host/csv` exposes the shared `openCsv` adapter, `CsvRefusal` and
+  CSV types. For a ready-to-use codec, use `@mayotray/table/csv` or
+  `@mayotray/sheet/csv` with that kit's CSV Wasm.
+
 ## Local SQLite (Node 24)
 
-`@mayotray/host/sqlite` uses the built-in `node:sqlite`. Neither the root
-nor `@mayotray/host/client` imports the driver. For example, with the
+Neither the root nor `@mayotray/host/client` imports the driver. With the
 optional `@mayotray/sheet` kit, this opens a document and initializes it
 with a stable request ID. Run it again to reopen the same document.
 
@@ -43,8 +57,12 @@ const { state, revision } = await host.read();
 
 For multiple documents or an existing kit wrapper, use
 `using storage = createSqliteStore({ path: "books.sqlite", busyTimeoutMs: 5000 })`
-and pass `storage` to each host. The path selects the database; `doc` is the
-document ID within it. Finish pending operations and unsubscribe before
+and pass `storage` to each host. Supply a literal filename or `:memory:`;
+`doc` is the document ID within it. SQLite `file:` URIs are rejected with
+`HostError` code `InvalidPath` before opening. Driver errors during open
+or setup produce `SqliteOpenFailed` with the original `cause`. The application
+must still authorize the path, including absolute paths and parent directories.
+Finish pending operations and unsubscribe before
 `close()` or leaving the `using` scope. The store owns its `database` handle;
 reserve it for diagnostics or backup, not writes to the host tables.
 
@@ -117,7 +135,8 @@ leaveForecast();
 ```
 
 The first view reads the baseline and subscribes from that exact revision.
-The last unmount releases the subscription. Use `poll()` for remote commits,
+The last unmount releases the subscription. A remounted view never waits on
+a previous mount's pending read. Use `poll()` for remote commits,
 `refresh()` for an explicit full read and `getSnapshot()` for a detached copy.
 Views share reads, including one in-flight resync. The client compares both
 the read sequence and unsigned transaction number before accepting a result.
@@ -129,7 +148,19 @@ leaves the draft intact. Use `clearDraft()` to discard it, or clear and set a
 reviewed replacement to explicitly rebase. A successful save clears only the
 version submitted, not edits made while it was in flight.
 
+On success, `commitDraft` returns the canonical receipt text from `host.apply`.
+If the write succeeded but refreshing the view failed, it throws a `HostError`
+with code `RefreshFailed` and `details: { committed: true, receipt, cause }`.
+`receipt` is the exact same text; `cause` is the refresh error. Keep the
+receipt and retry `poll()` or `refresh()` when ready. **Do not resubmit the
+edit**: the save is durable even if the displayed snapshot is still stale.
+
 ## Wasm discovery
+
+Pass `loadEngine` or a kit's `wasm` option a `Uint8Array`, `ArrayBuffer` or
+compiled `WebAssembly.Module`. Missing sources, paths and URLs raise
+`HostError` code `InvalidWasmSource`. For a trusted URL, load the bytes first
+with `await (await fetch(url)).arrayBuffer()`.
 
 `loadEngine(module)` probes `{op:"info",v:1}` over the same zero-import Wasm
 transport as `run`. It returns frozen `info` and a `run(request)` method that
@@ -150,12 +181,6 @@ The host remembers large validated reply sizes for up to 32 operation names
 per compiled module, so repeating the same request normally takes one guest
 call. These hints survive idle instance eviction but don't keep modules alive.
 An explicit `initialOutputCapacity` still overrides the first attempt.
-
-To build the standalone Table, Facts, and Calendar modules from the monorepo:
-
-```sh
-pnpm --filter @mayotray/host build:wasm /absolute/path/to/output
-```
 
 ## Idle Wasm cache
 
@@ -183,7 +208,7 @@ limits, save that policy and pass it back to `configureWasmCache`.
 `maxIdleBytes: 0` still keeps the newest guest. Set
 `maxIdleInstances: 0` to clear the cache and disable retention.
 
-Call `engine.dispose?.()` or `disposeWasm(module)` after a burst to drop
+Call `disposeWasm(module)` after a burst to drop
 that module's shared idle instance. The return value indicates whether an
 instance was removed. Existing clients remain valid and instantiate a fresh
 guest on the next call. Compiled modules and build identity are unaffected.
@@ -385,7 +410,8 @@ blood pkg add --path blood/mayotray_brain --name mayotray.brain github:mayotray/
 blood pkg fetch && blood check
 ```
 
-To pin the matching host source tag instead, once `v0.2.1` is available:
+The npm host patch is not a Git tag. Use the released commands above unless
+you have verified a matching source tag for the host version:
 
 ```sh
 blood pkg add --path blood/mayotray_abi --name mayotray.abi github:mayotray/mayotray@v0.2.1

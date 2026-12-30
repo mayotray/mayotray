@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { canonical } from "../src/canonical.js";
 import { createSharedHostClient, type SharedHost } from "../src/client.js";
+import { HostError } from "../src/integrity.js";
 import type { RevisionEvent } from "../src/revisions.js";
 
 const docId = "orders";
@@ -22,6 +23,78 @@ function setup() {
   const client = createSharedHostClient({ docId, host: { read, apply, subscribe } });
   return { client, read, subscribe, apply, unsubscribe, send: (event: RevisionEvent<unknown>) => emit(event) };
 }
+
+it("delivers the latest revision on the first remount poll without waiting for the old read", async () => {
+  const { client, read, send } = setup();
+  read.mockResolvedValueOnce(readAt("4"));
+  const leave = client.subscribeView(vi.fn());
+  await client.poll();
+  const old = Promise.withResolvers<ReturnType<typeof readAt>>();
+  read.mockReturnValueOnce(old.promise).mockResolvedValueOnce(readAt("5"));
+  send(change("5"));
+  expect(read).toHaveBeenCalledTimes(2);
+  leave();
+
+  const seen: string[] = [];
+  const unmount = client.subscribeView(event => {
+    if (event.type !== "error") seen.push(event.latestRevision.tx);
+  });
+  send(change("5"));
+  const poll = client.poll();
+  expect(read).toHaveBeenCalledTimes(3);
+  await poll;
+  expect(seen).toEqual(["4", "5"]);
+  expect(client.getSnapshot()?.latestState).toEqual(["5"]);
+  old.resolve(readAt("5"));
+  await old.promise;
+  expect(seen).toEqual(["4", "5"]);
+  unmount();
+});
+
+it("keeps a remounted read shared when the obsolete read finishes first", async () => {
+  const { client, read, send } = setup();
+  const leave = client.subscribeView(vi.fn());
+  await client.poll();
+  const old = Promise.withResolvers<ReturnType<typeof readAt>>();
+  const current = Promise.withResolvers<ReturnType<typeof readAt>>();
+  read.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+  send(change("1"));
+  leave();
+  const view = vi.fn();
+  const unmount = client.subscribeView(view);
+  send(change("1"));
+  const poll = client.poll();
+  expect(read).toHaveBeenCalledTimes(3);
+  old.resolve(readAt("1"));
+  await old.promise;
+  await Promise.resolve();
+  send(change("1"));
+  expect(read).toHaveBeenCalledTimes(3);
+  current.resolve(readAt("1"));
+  await poll;
+  expect(view).toHaveBeenLastCalledWith(expect.objectContaining({ latestState: ["1"] }));
+  unmount();
+});
+
+it("keeps the exact durable receipt when the post-commit read fails", async () => {
+  const { client, apply, read } = setup();
+  const leave = client.subscribeView(vi.fn());
+  await client.poll();
+  client.setDraft(["edit"]);
+  const receipt = canonical({ ok: true, v: 1, value: { ...revision("1"), counts: { changes: 1 } } });
+  const cause = new Error("offline");
+  apply.mockResolvedValueOnce(receipt);
+  read.mockRejectedValueOnce(cause);
+  const save = client.commitDraft({ requestId: "save" });
+  await expect(save).rejects.toBeInstanceOf(HostError);
+  await expect(save).rejects.toMatchObject({ code: "RefreshFailed", details: { committed: true, receipt, cause } });
+  expect(client.getSnapshot()).toMatchObject({ latestState: ["0"], draft: null });
+  read.mockResolvedValueOnce(readAt("1"));
+  await client.poll();
+  expect(client.getSnapshot()?.latestState).toEqual(["1"]);
+  expect(apply).toHaveBeenCalledOnce();
+  leave();
+});
 
 it("rejects late response sequences and stale snapshots even before the notified revision arrives", async () => {
   const { client, read, send } = setup();

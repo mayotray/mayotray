@@ -75,10 +75,21 @@ function enableWal(database: DatabaseSync, busyTimeoutMs: number) {
 }
 
 export function createSqliteStore({ path, busyTimeoutMs = 5000 }: SqliteStoreOptions): SqliteStore {
-  if (!path || !Number.isInteger(busyTimeoutMs) || busyTimeoutMs < 0 || busyTimeoutMs > 0x7fffffff) {
+  if (typeof path !== "string" || !path || path.startsWith("file:") || path.includes("\0")) {
+    throw new HostError("InvalidPath");
+  }
+  if (!Number.isInteger(busyTimeoutMs) || busyTimeoutMs < 0 || busyTimeoutMs > 0x7fffffff) {
     throw new HostError("InvalidRequest");
   }
-  const database = new DatabaseSync(path);
+  try {
+    return initializeStore(new DatabaseSync(path), path, busyTimeoutMs);
+  } catch (cause) {
+    if (cause instanceof HostError) throw cause;
+    throw new HostError("SqliteOpenFailed", {}, { cause });
+  }
+}
+
+function initializeStore(database: DatabaseSync, path: string, busyTimeoutMs: number): SqliteStore {
   const statements = new Map<string, StatementSync>();
   function sql(query: string) {
     let statement = statements.get(query);
