@@ -28,6 +28,7 @@ const array = (v: unknown, max: number, predicate: (item: unknown) => boolean) =
 const metadata = (v: unknown) => object(v) && Object.keys(v).length <= 16 &&
   Object.entries(v).every(([key, value]) => id(key) && typeof value === "string");
 const statuses = ["open", "in_progress", "done", "cancelled"];
+const maxLists = 256, maxSections = 1024, maxTodos = 8192, maxEdits = 256;
 
 export function list(v: unknown): v is List {
   return fields(v, ["id", "name", "archived"], ["metadata"]) && id(v.id) && text(v.name) &&
@@ -37,11 +38,13 @@ export function section(v: unknown): v is Section {
   return fields(v, ["id", "listId", "name", "rank"]) && id(v.id) && id(v.listId) && text(v.name) && rank(v.rank);
 }
 function recurrence(v: unknown) {
-  return fields(v, ["kind", "interval", "mode"], ["untilMs", "remainingCount"]) &&
-    ["daily", "weekly", "monthly", "interval_ms"].some(kind => kind === v.kind) &&
+  return fields(v, ["kind", "interval", "mode"], ["untilMs", "remainingCount", "anchorDay", "anchorMonth"]) &&
+    ["daily", "weekly", "monthly", "yearly", "interval_ms"].some(kind => kind === v.kind) &&
     exact(v.interval) && BigInt(v.interval) > 0n && (v.mode === "from_due" || v.mode === "from_completion") &&
     (!Object.hasOwn(v, "untilMs") || exact(v.untilMs)) &&
-    (!Object.hasOwn(v, "remainingCount") || count(v.remainingCount, 1_000_000_000));
+    (!Object.hasOwn(v, "remainingCount") || count(v.remainingCount, 1_000_000_000)) &&
+    (!Object.hasOwn(v, "anchorDay") || count(v.anchorDay, 31) && v.anchorDay > 0) &&
+    (!Object.hasOwn(v, "anchorMonth") || count(v.anchorMonth, 12) && v.anchorMonth > 0);
 }
 const ids = ["sectionId", "parentId", "assignee", "recurringFromId"];
 const times = ["dueAtMs", "scheduledAtMs", "completedAtMs"];
@@ -74,17 +77,17 @@ function sorted<T extends { id: string }>(rows: unknown, max: number, valid: (ro
 export function snapshot(v: unknown): v is Snapshot {
   if (!fields(v, ["engine", "schema", "tx", "lists", "sections", "todos"])) return false;
   const { lists, sections, todos, ...header } = v;
-  return meta(header) && sorted(lists, 256, list) && sorted(sections, 1024, section) && sorted(todos, 4096, todo);
+  return meta(header) && sorted(lists, maxLists, list) && sorted(sections, maxSections, section) && sorted(todos, maxTodos, todo);
 }
 export function page(v: unknown): v is Page {
   return fields(v, ["items"], ["nextCursor"]) && array(v.items, 500, todo) &&
     (!Object.hasOwn(v, "nextCursor") || id(v.nextCursor) && Array.isArray(v.items) && v.items.at(-1)?.id === v.nextCursor);
 }
 export function tree(v: unknown): v is Tree {
-  return fields(v, ["nodes"]) && array(v.nodes, 4096, n =>
+  return fields(v, ["nodes"]) && array(v.nodes, maxTodos, n =>
     fields(n, ["todo", "depth", "subtaskTotal", "subtaskDone", "checklistTotal", "checklistDone"]) &&
-    todo(n.todo) && count(n.depth, 32) && count(n.subtaskTotal, 4095) && count(n.subtaskDone, n.subtaskTotal) &&
-    count(n.checklistTotal, 4096 * 128) && count(n.checklistDone, n.checklistTotal));
+    todo(n.todo) && count(n.depth, 32) && count(n.subtaskTotal, maxTodos - 1) && count(n.subtaskDone, n.subtaskTotal) &&
+    count(n.checklistTotal, maxTodos * 128) && count(n.checklistDone, n.checklistTotal));
 }
 function grouped(v: unknown, total: number) {
   if (!object(v)) return false;
@@ -93,7 +96,7 @@ function grouped(v: unknown, total: number) {
 }
 export function summary(v: unknown): v is Summary {
   return fields(v, ["total", "overdue", "byStatus", "byPriority", "byList", "byAssignee"]) &&
-    count(v.total, 4096) && count(v.overdue, v.total) && fields(v.byStatus, statuses) &&
+    count(v.total, maxTodos) && count(v.overdue, v.total) && fields(v.byStatus, statuses) &&
     fields(v.byPriority, ["0", "1", "2", "3", "4"]) && grouped(v.byStatus, v.total) &&
     grouped(v.byPriority, v.total) && grouped(v.byList, v.total) && grouped(v.byAssignee, v.total);
 }
@@ -111,6 +114,6 @@ function changes(v: unknown, pattern: RegExp, max: number) {
 export function diff(v: unknown): v is MutationDiff {
   return fields(v, ["baseTx", "tx", "v", "changedInputs", "recomputedDependents"]) &&
     tx(v.baseTx) && tx(v.tx) && v.v === 1 &&
-    changes(v.changedInputs, /^(list|section|todo)\/[A-Za-z0-9_.-]{1,64}$/, 5632) &&
-    changes(v.recomputedDependents, /^(summary|tree\/[A-Za-z0-9_.-]{1,64})$/, 257);
+    changes(v.changedInputs, /^(list|section|todo)\/[A-Za-z0-9_.-]{1,64}$/, maxLists + maxSections + maxTodos + maxEdits) &&
+    changes(v.recomputedDependents, /^(summary|tree\/[A-Za-z0-9_.-]{1,64})$/, maxLists + 1);
 }

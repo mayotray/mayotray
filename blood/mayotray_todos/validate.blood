@@ -80,6 +80,8 @@ priv fn check_todo(todo: Todo) fails { Refusal, Bound } {
     if todo.recurrence is .Some(rule) {
         if rule.interval.value <= 0 || (rule.mode is .FromDue && todo.due_at_ms.is_none()) ||
             (rule.remaining_count ?? 0) < 0 { fail .InvalidRecurrence }
+        if rule.anchor_day is .Some(day) && (day < 1 || day > 31) { fail .InvalidRecurrence }
+        if rule.anchor_month is .Some(month) && (month < 1 || month > 12) { fail .InvalidRecurrence }
         bound("remainingCount", (rule.remaining_count ?? 0).to_u64(), 1000000000)?
     }
     bound("labels", todo.labels.len(), 32)?
@@ -169,8 +171,6 @@ priv fn snapshot_index(state: Snapshot) -> Index fails { Refusal, Bound, Cycle }
     }
     for i in 0..state.todos.len() {
         if state.todos[i].parent_id.is_some() { let _ = ancestors(state, index, i)? }
-        if state.todos[i].recurring_from_id is .Some(source) && index.todos.lookup(source) is .Some(j) &&
-            state.todos[i].list_id != state.todos[j].list_id { fail .InvalidRecurrence }
     }
     index
 }

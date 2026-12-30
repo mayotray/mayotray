@@ -35,7 +35,13 @@ export function exercise(wasm) {
   if (tree.nodes[0].subtaskTotal !== 2 || summary.byStatus.done !== 2) throw new Error("Incorrect rollup");
   const patch = kit.projectPatch({ before: moved.state, ...changed });
   if (patch.length !== 2 || canonical(restored) !== canonical(completed.state)) throw new Error("Incorrect row projection");
-  return { completed, patch, query, tree, summary };
+  const filed = kit.moveTodo({ ...input(restored), todoId: "report", listId: "private" });
+  if (filed.state.todos.find(t => t.id === "report").completedAtMs !== ctx.clockMs ||
+      filed.state.todos.find(t => t.id === "outline").listId !== "private" ||
+      filed.diff.changedInputs.length !== 3 || query.items[0].recurrence.anchorDay !== 31) {
+    throw new Error("Incorrect subtree move or calendar anchor");
+  }
+  return { completed, filed, patch, query, tree, summary };
 }
 
 export async function publish(wasm) {
