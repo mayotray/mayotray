@@ -37,7 +37,17 @@ priv fn authored_input(state: Snapshot, key: Addr) -> Option<str> {
     .None
 }
 
-priv fn workbook_diff(before: Snapshot, after: Snapshot, touched: Set<Addr>, restoring: bool) -> MutationDiff {
+priv fn stored_format(state: Snapshot, key: Addr) -> str {
+    let index = std.slice.binary_search_by<Format>(state.formats, { f => Ord.cmp(format_key(f), key) }) catch {
+        std.NotFound { .. } => return "General"
+    }
+    state.formats[index].format.clone()
+}
+
+priv fn workbook_diff(
+    before: Snapshot, after: Snapshot, touched: Set<Addr>, restoring: bool,
+    structure: Vec<Structural> = []
+) -> MutationDiff {
     let keys = touched.clone()
     for cell in before.cells { let _ = keys.insert(cell_key(cell)) }
     for cell in after.cells { let _ = keys.insert(cell_key(cell)) }
@@ -61,6 +71,7 @@ priv fn workbook_diff(before: Snapshot, after: Snapshot, touched: Set<Addr>, res
     MutationDiff {
         v: 1, base_tx: before.tx, tx: after.tx, changed_inputs: inputs, recomputed_dependents: dependents,
         sheets_before: before.sheets.clone(), sheets_after: after.sheets.clone(),
-        names_before: before.names.clone(), names_after: after.names.clone()
+        names_before: before.names.clone(), names_after: after.names.clone(),
+        structure: structure.clone()
     }
 }

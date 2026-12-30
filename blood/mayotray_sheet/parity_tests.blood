@@ -1,0 +1,75 @@
+namespace mayotray.sheet
+
+test "Excel display formatting covers General, numbers, currency, dates, fractions and text sections" {
+    assert format_display(.Blank, "General") == ""
+    assert format_display(.Bool(true), "General") == "TRUE"
+    assert format_display(.Bool(false), "General") == "FALSE"
+    assert format_display(.Error("#DIV/0!"), "0.00") == "#DIV/0!"
+    assert format_display(.Number(0.3), "General") == "0.3"
+    assert format_display(.Number(1.0 / 3.0), "General") == "0.333333333"
+    assert format_display(.Number(1234.56789012), "General") == "1234.56789"
+    assert format_display(.Number(123456789012.0), "General") == "1.23457E+11"
+    assert format_display(.Number(2.5), "0") == "3"
+    assert format_display(.Number(0.125), "0.00") == "0.13"
+    assert format_display(.Number(1234.5), "$#,##0.00") == "$1,234.50"
+    assert format_display(.Number(-1234.5), "$#,##0.00;($#,##0.00);\"-\"") == "($1,234.50)"
+    assert format_display(.Number(0.0), "$#,##0.00;($#,##0.00);\"-\"") == "-"
+    assert format_display(.Number(0.125), "0.0%") == "12.5%"
+    assert format_display(.Number(1500000.0), "#,##0,\"K\"") == "1,500K"
+    assert format_display(.Number(46022.0), "yyyy-mm-dd") == "2025-12-31"
+    assert format_display(.Number(0.5), "h:mm AM/PM") == "12:00 PM"
+    assert format_display(.Number(1.5), "[h]:mm:ss") == "36:00:00"
+    assert format_display(.Number(1.25), "# ?/?") == "1 1/4"
+    assert format_display(.Text("Q4"), "\"sales \"@") == "sales Q4"
+}
+
+test "structural row, column, tab, format and scoped-name edits update formulas and display" {
+    let ctx = Ctx { clock_ms: 1700000000000, seed: 1, time_zone: "UTC", tz_version: TZ_VERSION }
+    let s0 = init([], ctx)?
+    let m1 = apply(s0, 0, ctx, [
+        .AddSheet { sheet_id: 2, name: "Data" },
+        .Set { sheet_id: 2, row: 1, col: 1, input: "10" },
+        .Set { sheet_id: 2, row: 2, col: 1, input: "20" },
+        .Set { sheet_id: 2, row: 3, col: 1, input: "=SUM(A1:A2)" },
+        .Set { sheet_id: 1, row: 1, col: 1, input: "=Data!A3" },
+        .SetFormat { sheet_id: 1, row: 1, col: 1, height: 1, width: 1, format: "$#,##0.00" },
+        .DefineName { name: "Tax", scope: .None, formula: "=0.1" },
+        .DefineName { name: "Tax", scope: .Some(2), formula: "=0.2" },
+        .Set { sheet_id: 1, row: 2, col: 1, input: "=Tax*100" },
+        .Set { sheet_id: 2, row: 4, col: 1, input: "=Tax*100" },
+    ])?
+    let r1 = read_ex(m1.state, Addr { sheet_id: 1, row: 1, col: 1 }, 2, 1, ReadOptions { display: true, formats: true })?
+    assert r1.display == .Some([["$30.00"], ["10"]])
+    assert r1.formats == .Some([["$#,##0.00"], ["General"]])
+    let r1_s2 = read_ex(m1.state, Addr { sheet_id: 2, row: 4, col: 1 }, 1, 1, ReadOptions { display: true })?
+    assert r1_s2.display == .Some([["20"]])
+
+    // Insert a row inside Data!A1:A2 -> Data!A3 shifts to A4, SUM(A1:A2) grows to SUM(A1:A3), Sheet1!A1 becomes =Data!A4
+    let m2 = apply(m1.state, 1, ctx, [
+        .InsertRows { sheet_id: 2, at: 2, count: 1 },
+        .Set { sheet_id: 2, row: 2, col: 1, input: "5" },
+    ])?
+    assert m2.diff.structure == [.InsertRows { sheet_id: 2, at: 2, count: 1 }]
+    let r2 = read_ex(m2.state, Addr { sheet_id: 1, row: 1, col: 1 }, 1, 1, ReadOptions { display: true })?
+    assert r2.display == .Some([["$35.00"]])
+
+    // Rename Data -> "Ops Data" -> cross-sheet reference rewrites with quotes and keeps value
+    let m3 = apply(m2.state, 2, ctx, [
+        .RenameSheet { sheet_id: 2, name: "Ops Data" },
+        .MoveSheet { sheet_id: 2, index: 0 },
+    ])?
+    assert m3.state.sheets[0].sheet_id == 2 && m3.state.sheets[0].name == "Ops Data"
+    let r3 = read_ex(m3.state, Addr { sheet_id: 1, row: 1, col: 1 }, 1, 1, ReadOptions { display: true })?
+    assert r3.display == .Some([["$35.00"]])
+
+    // Delete "Ops Data" -> Sheet1!A1 becomes =#REF!A4 and evaluates to #REF!; local name on sheet 2 removed
+    let m4 = apply(m3.state, 3, ctx, [
+        .DeleteSheet { sheet_id: 2 },
+    ])?
+    assert m4.state.sheets.len() == 1
+    assert m4.state.names.len() == 1
+    let r4 = read_ex(m4.state, Addr { sheet_id: 1, row: 1, col: 1 }, 1, 1, ReadOptions { display: true })?
+    assert r4.display == .Some([["#REF!"]])
+    // Refuses deleting the last remaining sheet
+    assert (try apply(m4.state, 4, ctx, [.DeleteSheet { sheet_id: 1 }])) is .Err(.InvalidEdit { edit_index: 0 })
+}

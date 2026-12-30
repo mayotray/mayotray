@@ -14,9 +14,22 @@ export type Value =
   | ["error", CellError]
   | ["number", string];
 
-export type Name = { name: string; formula: string };
+export type Name = { name: string; formula: string; scope?: number };
 export type Sheet = { sheetId: number; name: string };
-export type Edit = ({ op: "addSheet" } & Sheet) | ({ op: "set"; input: string } & Addr);
+export type Format = Addr & { format: string };
+export type Structural =
+  | { op: "insertRows" | "deleteRows" | "insertColumns" | "deleteColumns"; sheetId: number; at: number; count: number }
+  | { op: "deleteSheet"; sheetId: number };
+export type Edit =
+  | ({ op: "addSheet"; index?: number } & Sheet)
+  | { op: "renameSheet"; sheetId: number; name: string }
+  | { op: "deleteSheet"; sheetId: number }
+  | { op: "moveSheet"; sheetId: number; index: number }
+  | ({ op: "set"; input: string } & Addr)
+  | ({ op: "setFormat"; height: number; width: number; format: string } & Addr)
+  | { op: "insertRows" | "deleteRows" | "insertColumns" | "deleteColumns"; sheetId: number; at: number; count: number }
+  | { op: "defineName"; name: string; scope?: number; formula: string }
+  | { op: "deleteName"; name: string; scope?: number };
 export type Cell = Addr & { value: Value } & (
   | { kind: "literal" | "formula"; input: string; anchor: null }
   | { kind: "spill"; input: null; anchor: Addr }
@@ -35,6 +48,7 @@ export type Snapshot = {
   names: Name[];
   cells: Cell[];
   spills: Spill[];
+  formats?: Format[];
 };
 
 export type Change = Addr & { before: Value; after: Value; formulaHash: string | null };
@@ -48,9 +62,10 @@ export type MutationDiff = {
   sheetsAfter: Sheet[];
   namesBefore: Name[];
   namesAfter: Name[];
+  structure?: Structural[];
 };
 
-type Metadata = Omit<Snapshot, "sheets" | "names" | "cells" | "spills">;
+type Metadata = Omit<Snapshot, "sheets" | "names" | "cells" | "spills" | "formats">;
 type Tab = Sheet & { ordinal: number };
 type RowId = Pick<Row, "relation" | "key">;
 
@@ -60,6 +75,7 @@ const fields = {
   name: ["name", "formula"],
   cell: ["sheetId", "row", "col", "kind", "input", "anchor", "value"],
   spill: ["sheetId", "row", "col", "height", "width"],
+  format: ["sheetId", "row", "col", "format"],
 };
 
 function compareUtf8(a: string, b: string): number {
@@ -81,13 +97,16 @@ function compareRows(a: RowId, b: RowId): number {
 function rowKey(relation: string, data: Record<string, unknown>): string {
   if (!Object.hasOwn(fields, relation)) throw new Error("Unknown sheet relation");
   const required = fields[relation as keyof typeof fields];
-  if (Object.keys(data).length !== required.length || !required.every(key => Object.hasOwn(data, key))) {
+  const keys = Object.keys(data);
+  const validName = relation === "name" && keys.length === 3 && required.every(key => Object.hasOwn(data, key)) &&
+    Object.hasOwn(data, "scope");
+  if (!validName && (keys.length !== required.length || !required.every(key => Object.hasOwn(data, key)))) {
     throw new Error("Invalid sheet record fields");
   }
   switch (relation) {
     case "meta": return "[]";
     case "tab": return canonical([data.sheetId]);
-    case "name": return canonical([data.name]);
+    case "name": return Object.hasOwn(data, "scope") ? canonical([data.name, data.scope]) : canonical([data.name]);
     default: return canonical([data.sheetId, data.row, data.col]);
   }
 }
@@ -121,18 +140,28 @@ function indexRows(rows: Row[]): Map<string, Row> {
 }
 
 export function toRows(state: Snapshot): Row[] {
-  const { sheets, names, cells, spills, ...meta } = state;
+  const { sheets, names, cells, spills, formats, ...meta } = state;
   const rows = [
     encodeRow("meta", meta),
     ...sheets.map((sheet, ordinal) => encodeRow("tab", { ...sheet, ordinal })),
     ...names.map(name => encodeRow("name", name)),
     ...cells.map(cell => encodeRow("cell", cell)),
     ...spills.map(spill => encodeRow("spill", spill)),
+    ...(formats ?? []).map(format => encodeRow("format", format)),
   ].sort(compareRows);
   if (rows.some((row, i) => i > 0 && compareRows(rows[i - 1]!, row) === 0)) {
     throw new Error("Duplicate sheet row");
   }
   return rows;
+}
+
+function compareName(a: Name, b: Name): number {
+  const byName = compareUtf8(a.name, b.name);
+  if (byName) return byName;
+  if (a.scope === b.scope) return 0;
+  if (a.scope === undefined) return -1;
+  if (b.scope === undefined) return 1;
+  return a.scope - b.scope;
 }
 
 export function fromRows(rows: Row[]): Snapshot {
@@ -141,6 +170,7 @@ export function fromRows(rows: Row[]): Snapshot {
   const names: Name[] = [];
   const cells: Cell[] = [];
   const spills: Spill[] = [];
+  const formats: Format[] = [];
   for (const row of indexRows(rows).values()) {
     const data = decodeRow(row);
     switch (row.relation) {
@@ -149,6 +179,7 @@ export function fromRows(rows: Row[]): Snapshot {
       case "name": names.push(data as Name); break;
       case "cell": cells.push(data as Cell); break;
       case "spill": spills.push(data as Spill); break;
+      case "format": formats.push(data as Format); break;
     }
   }
   if (!meta || !tabs.length) throw new Error("Incomplete sheet projection");
@@ -159,9 +190,10 @@ export function fromRows(rows: Row[]): Snapshot {
   return {
     ...meta,
     sheets,
-    names: names.sort((a, b) => compareUtf8(a.name, b.name)),
+    names: names.sort(compareName),
     cells: cells.sort(compareAddr),
     spills: spills.sort(compareAddr),
+    ...(formats.length ? { formats: formats.sort(compareAddr) } : {}),
   };
 }
 

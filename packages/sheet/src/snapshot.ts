@@ -46,17 +46,24 @@ function context(value: unknown): boolean {
 }
 
 export function snapshot(value: unknown): value is Snapshot {
-  return fields(value, "schema", "engine", "tx", "calcTx", "ctx", "locale", "dateSystem", "sheets", "names", "cells", "spills") &&
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const extra = Object.hasOwn(value, "formats") ? ["formats"] : [];
+  return fields(value, "schema", "engine", "tx", "calcTx", "ctx", "locale", "dateSystem", "sheets", "names", "cells", "spills", ...extra) &&
     value.schema === 1 && value.engine === "mayotray.sheet/1" && value.locale === "en" && value.dateSystem === "1900" &&
     revision(value.tx) && revision(value.calcTx) && context(value.ctx) &&
     Array.isArray(value.sheets) && value.sheets.length > 0 && value.sheets.every(sheet =>
       fields(sheet, "sheetId", "name") && positive(sheet.sheetId, 0xffffffff) && typeof sheet.name === "string") &&
     Array.isArray(value.names) && value.names.every(name =>
-      fields(name, "name", "formula") && typeof name.name === "string" && typeof name.formula === "string") &&
+      name !== null && typeof name === "object" && !Array.isArray(name) &&
+      fields(name, "name", "formula", ...(Object.hasOwn(name, "scope") ? ["scope"] : [])) &&
+      typeof name.name === "string" && typeof name.formula === "string" &&
+      (!Object.hasOwn(name, "scope") || positive(name.scope, 0xffffffff))) &&
     Array.isArray(value.cells) && value.cells.every(cell =>
       address(cell, "kind", "input", "anchor", "value") && cellValue(cell.value) &&
       (cell.kind === "spill" ? cell.input === null && address(cell.anchor) :
         (cell.kind === "literal" || cell.kind === "formula") && typeof cell.input === "string" && cell.anchor === null)) &&
     Array.isArray(value.spills) && value.spills.every(spill =>
-      address(spill, "height", "width") && positive(spill.height, 1048576) && positive(spill.width, 16384));
+      address(spill, "height", "width") && positive(spill.height, 1048576) && positive(spill.width, 16384)) &&
+    (!Object.hasOwn(value, "formats") || (Array.isArray(value.formats) && value.formats.length > 0 && value.formats.every(fmt =>
+      address(fmt, "format") && typeof fmt.format === "string" && fmt.format.length > 0 && fmt.format.length <= 255)));
 }

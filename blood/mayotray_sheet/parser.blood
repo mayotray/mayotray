@@ -253,6 +253,17 @@ priv fn parse_formula_tokens(tokens: Vec<Lexeme>, catalog: Vec<Sheet>, allow_inv
         }
         if token is .Op("{") {
             parse_array(mut state, tokens, mut at)?
+        } else if token is .Error("#REF!") && at < tokens.len() && tokens[at] is .Word(_) | .Decimal(_) {
+            // Deleted-sheet reference form `#REF!A5` or `#REF!A1:A9` evaluates to `#REF!`.
+            let word = match tokens[at] { .Word(w) | .Decimal(w) => w, _ => "" }
+            if formula_endpoint(word, .Some(1)).is_some() {
+                at += 1
+                if at + 1 < tokens.len() && tokens[at] is .Op(":") && tokens[at + 1] is .Word(_) | .Decimal(_) {
+                    let word2 = match tokens[at + 1] { .Word(w) | .Decimal(w) => w, _ => "" }
+                    if formula_endpoint(word2, .Some(1)).is_some() { at += 2 }
+                }
+            }
+            push_operand(mut state, .Literal(.Error("#REF!")), 0, .None)?
         } else {
             let atom = if token is .Sheet(name) {
                 if at >= tokens.len() { fail .Malformed }

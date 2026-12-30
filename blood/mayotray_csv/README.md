@@ -19,8 +19,8 @@ counts data records. `parse` retains the header in `rows`. A blank record
 represents one empty field. Input and output are UTF-8, at most 1 MiB,
 10,000 records, 256 columns and 32,767 decoded bytes per field. Materialized
 rectangles in `parse` and `emit` are limited to 32,768 fields. Table
-conversions allow 64,000 fields including the header. Native snapshots
-are limited to 2 MiB.
+conversions allow 64,000 fields including the header. Native Table snapshots
+are limited to 2 MiB and Sheet snapshots to 4 MiB.
 
 `dispatch` accepts ABI v1 JSON frames. `info` describes the operations.
 All conversion requests specify `delimiter` (comma, semicolon or tab) and

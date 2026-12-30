@@ -272,7 +272,7 @@ it("checks area, batch and canonical snapshot budgets before dispatch", () => {
   const accepted = apply(4096);
   expect(accepted.state.tx).toBe("1");
   expect(accepted.diff.changedInputs).toStrictEqual([{ ...anchor, before: ["blank"], after: ["blank"], formulaHash: null }]);
-  const oversized = { ...source, names: [{ name: "Rate", formula: "x".repeat(2 * 1024 * 1024) }] };
+  const oversized = { ...source, names: [{ name: "Rate", formula: "x".repeat(4 * 1024 * 1024) }] };
   for (const action of [() => read(101), () => apply(4097), () => kit.validate({ state: oversized })]) {
     expect(action).toThrowError(expect.objectContaining({ code: "LimitExceeded" }));
   }

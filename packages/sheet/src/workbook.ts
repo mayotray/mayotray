@@ -49,7 +49,7 @@ function openWorkbook(wasm: WasmSource, {
     brain,
     storage,
     snapshot: host.read,
-    async read({ at, ...range }: Addr & { height: number; width: number; at?: Tx }) {
+    async read({ at, ...range }: Addr & { height: number; width: number; at?: Tx; display?: boolean; formats?: boolean }) {
       const { state } = await host.read(at === undefined ? {} : { at });
       return kit.read({ ...range, state });
     },

@@ -17,6 +17,7 @@ priv struct SheetWire {
     names: Vec<mayotray.sheet.Name>
     cells: Vec<SheetCell>
     spills: Vec<mayotray.sheet.Spill>
+    @std.Json(omit_empty) formats: Vec<mayotray.sheet.Format> = []
 }
 
 @derive(std.Json)
@@ -36,10 +37,10 @@ priv struct SheetAdmission {}
 
 impl mayotray.sheet.CellEvaluator<u32, u32> for SheetAdmission {
     fn compile_cell(
-        _e: SheetAdmission, input: str, _addr: mayotray.sheet.Addr,
+        _e: SheetAdmission, input: str, addr: mayotray.sheet.Addr,
         sheets: Vec<mayotray.sheet.Sheet>, names: Vec<mayotray.sheet.Name>
     ) -> mayotray.sheet.CellProgram<u32> fails { mayotray.sheet.Refusal } {
-        let source = mayotray.sheet.compile_formula(input, sheets, names, "tier3_full")?
+        let source = mayotray.sheet.compile_formula_on_sheet(input, sheets, names, "tier3_full", addr.sheet_id)?
         mayotray.sheet.CellProgram { kind: source.kind, mentions: [], plan: 0 }
     }
 
@@ -172,7 +173,7 @@ priv fn sheet_snapshot(snapshot: str) -> mayotray.sheet.Snapshot fails { Error }
     let book = mayotray.sheet.Snapshot {
         schema: wire.schema, engine: wire.engine, tx: sheet_revision(wire.tx)?, calc_tx: sheet_revision(wire.calc_tx)?,
         ctx, locale: wire.locale, date_system: wire.date_system, sheets: wire.sheets,
-        names: wire.names, cells, spills: wire.spills
+        names: wire.names, cells, spills: wire.spills, formats: wire.formats
     }
     validate_sheet(book)?
     book
@@ -232,6 +233,11 @@ pub fn export_sheet(snapshot: str, sheet_name: str, partial: bool) -> Grid fails
         if spill.sheet_id == id {
             disclose(mut losses, partial, "Spill", "sheet:$id/R${spill.row}C${spill.col}",
                 "Spill of ${spill.height} rows by ${spill.width} columns flattened")?
+        }
+    }
+    for fmt in book.formats {
+        if fmt.sheet_id == id {
+            disclose(mut losses, partial, "NumberFormat", "sheet:$id/R${fmt.row}C${fmt.col}", "Number format omitted")?
         }
     }
     let rows = Vec.filled<Vec<str>>(height, Vec.filled<str>(width, ""))

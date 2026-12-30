@@ -129,12 +129,31 @@ priv fn collect_name_indices(plan: Plan, mut remaining: Map<str, u64>, mut queue
     }
 }
 
-pub fn compile_formula(input: str, catalog: Vec<Sheet>, names: Vec<Name>, tier: str) -> CompiledPlan fails { Refusal } {
+priv fn resolve_name_indices(names: Vec<Name>, sheet_id: u32) -> Map<str, u64> {
+    let table: Map<str, u64> = []
+    // First register workbook-scoped names, then override with worksheet-scoped names for `sheet_id`.
+    for i in 0..names.len() {
+        if names[i].scope.is_none() {
+            table.insert(std.text.upper(names[i].name), i)
+        }
+    }
+    if sheet_id != 0 {
+        for i in 0..names.len() {
+            if names[i].scope == .Some(sheet_id) {
+                table.insert(std.text.upper(names[i].name), i)
+            }
+        }
+    }
+    table
+}
+
+pub fn compile_formula_on_sheet(
+    input: str, catalog: Vec<Sheet>, names: Vec<Name>, tier: str, sheet_id: u32
+) -> CompiledPlan fails { Refusal } {
     let (plan, kind) = parse_entry(input, catalog, tier, .None, false)?
     let result = CompiledPlan { plan, kind, snap: input.starts_with("="), names: [] }
     if names.is_empty() || !result.plan.nodes.any({ node => node is .Name(_) | .Call { .. } }) { return result }
-    let remaining: Map<str, u64> = []
-    for i in 0..names.len() { remaining.insert(std.text.upper(names[i].name), i) }
+    let remaining = resolve_name_indices(names, sheet_id)
     let queue: Vec<u64> = []
     collect_name_indices(result.plan, mut remaining, mut queue)
     let next: u64 = 0
@@ -155,4 +174,8 @@ pub fn compile_formula(input: str, catalog: Vec<Sheet>, names: Vec<Name>, tier: 
         result.names.insert(std.text.upper(item.name), move definition)
     }
     result
+}
+
+pub fn compile_formula(input: str, catalog: Vec<Sheet>, names: Vec<Name>, tier: str) -> CompiledPlan fails { Refusal } {
+    compile_formula_on_sheet(input, catalog, names, tier, 0)?
 }

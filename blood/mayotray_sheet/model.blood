@@ -3,9 +3,11 @@ namespace mayotray.sheet
 pub const SCHEMA: u32 = 1
 pub const ENGINE: str = "mayotray.sheet/1"
 pub const TZ_VERSION: str = "2026e"
-pub const SNAPSHOT_LIMIT: u64 = 2097152
+pub const SNAPSHOT_LIMIT: u64 = 4194304
 pub const EDIT_LIMIT: u64 = 4096
 pub const READ_LIMIT: u64 = 10000
+pub const FORMAT_AREA_LIMIT: u64 = 10000
+pub const MAX_FORMAT_LEN: u64 = 255
 
 @derive(Copy, Eq, Hash, Show, std.Json)
 @std.Json(deny_unknown_fields, rename_all: "camelCase")
@@ -23,6 +25,7 @@ pub enum Value { Blank, Bool(bool), Text(str), Number(f64), Error(str) }
 pub struct Name {
     pub name: str
     pub formula: str
+    @std.Json(omit_empty) pub scope: Option<u32> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -30,6 +33,15 @@ pub struct Name {
 pub struct Sheet {
     pub sheet_id: u32
     pub name: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Format {
+    pub sheet_id: u32
+    pub row: u32
+    pub col: u32
+    pub format: str
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -68,6 +80,7 @@ pub struct Snapshot {
     pub names: Vec<Name>
     pub cells: Vec<Cell>
     pub spills: Vec<Spill>
+    pub formats: Vec<Format> = []
 }
 
 pub struct Change {
@@ -77,6 +90,15 @@ pub struct Change {
     pub before: Value
     pub after: Value
     pub formula_hash: Option<u64>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Structural {
+    InsertRows { sheet_id: u32, at: u32, count: u32 }
+    DeleteRows { sheet_id: u32, at: u32, count: u32 }
+    InsertColumns { sheet_id: u32, at: u32, count: u32 }
+    DeleteColumns { sheet_id: u32, at: u32, count: u32 }
+    DeleteSheet { sheet_id: u32 }
 }
 
 pub struct MutationDiff {
@@ -89,6 +111,7 @@ pub struct MutationDiff {
     pub sheets_after: Vec<Sheet>
     pub names_before: Vec<Name>
     pub names_after: Vec<Name>
+    pub structure: Vec<Structural> = []
 }
 
 pub struct Mutation { pub state: Snapshot, pub diff: MutationDiff }
@@ -96,8 +119,18 @@ pub struct Mutation { pub state: Snapshot, pub diff: MutationDiff }
 @derive(Eq, Show, std.Json)
 @std.Json(tag: "op", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
 pub enum Edit {
-    AddSheet { sheet_id: u32, name: str }
+    AddSheet { sheet_id: u32, name: str, @std.Json(omit_empty) index: Option<u32> = .None }
+    RenameSheet { sheet_id: u32, name: str }
+    DeleteSheet { sheet_id: u32 }
+    MoveSheet { sheet_id: u32, index: u32 }
     Set { sheet_id: u32, row: u32, col: u32, input: str }
+    SetFormat { sheet_id: u32, row: u32, col: u32, height: u32, width: u32, format: str }
+    InsertRows { sheet_id: u32, at: u32, count: u32 }
+    DeleteRows { sheet_id: u32, at: u32, count: u32 }
+    InsertColumns { sheet_id: u32, at: u32, count: u32 }
+    DeleteColumns { sheet_id: u32, at: u32, count: u32 }
+    DefineName { name: str, @std.Json(omit_empty) scope: Option<u32> = .None, formula: str }
+    DeleteName { name: str, @std.Json(omit_empty) scope: Option<u32> = .None }
 }
 
 @derive(Eq, Show)
