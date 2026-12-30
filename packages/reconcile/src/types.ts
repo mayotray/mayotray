@@ -23,6 +23,7 @@ export type ClearingGroup = {
   rightAllocations: readonly Allocation[];
   variances: readonly Variance[];
   ruleId?: string;
+  sameSideCancellation?: boolean;
 };
 type Tolerance = {
   matchCounterparty?: boolean;
@@ -34,6 +35,7 @@ export type Rule = { id: string } & (
   | (Tolerance & { kind: "tolerance_1_to_1"; maxDateWindowMs: I64 })
   | (Tolerance & {
     kind: "subset_sum_1_to_n" | "n_to_1";
+    allowMixedSign?: boolean;
     maxDateWindowMs?: I64;
     maxGroupSize?: number;
     maxCandidates?: number;

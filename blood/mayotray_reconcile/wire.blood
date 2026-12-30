@@ -122,7 +122,8 @@ priv fn array_limit(key: str, _depth: u64) -> u64 {
 }
 
 priv fn frame_kind(key: str, _depth: u64, kind: std.json.Kind) -> Option<mayotray.abi.FrameError> {
-    if kind is .Null || kind is .Bool && !(key is "balanced" | "matchCounterparty") { return .Some(.InvalidRequest) }
+    if kind is .Null || kind is .Bool && !(key is "balanced" | "matchCounterparty" |
+        "allowMixedSign" | "sameSideCancellation") { return .Some(.InvalidRequest) }
     .None
 }
 
@@ -144,10 +145,16 @@ pub fn dispatch(input: [u8]) -> str {
         std.json.Bad { .. } => return refusal(.InvalidRequest)
         code => return refusal(code)
     }
-    route(move request) catch {
+    let result = route(move request) catch {
         Bound { reason, observed, limit } => refusal(.LimitExceeded, Details {
             reason: .Some(reason.clone()), observed: .Some(observed), limit: .Some(limit)
         })
         code => refusal(code)
     }
+    if result.len() > mayotray.abi.FRAME_LIMIT {
+        return refusal(.LimitExceeded, Details {
+            reason: .Some("responseBytes"), observed: .Some(result.len()), limit: .Some(mayotray.abi.FRAME_LIMIT)
+        })
+    }
+    result
 }

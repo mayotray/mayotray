@@ -27,6 +27,8 @@ const min = -(1n << 63n), max = -min - 1n;
 const exact = { id: "ref", kind: "exact_ref_amount" };
 const date = { id: "date", kind: "tolerance_1_to_1", maxDateWindowMs: "1" };
 const subset = { id: "multiple", kind: "subset_sum_1_to_n" };
+const signed = { ...subset, id: "net", allowMixedSign: true };
+const fee = { ...subset, id: "fee", maxVarianceMinor: "3000", varianceKind: "fee" };
 const propose = (state, ...rules) => kit.proposeMatches({ state, rules });
 const refused = (fn, code, details = {}) => {
   expect(fn).toThrow(expect.objectContaining({ code, details: expect.objectContaining(details) }));
@@ -121,6 +123,164 @@ describe("matching", () => {
     refused(() => propose(state, { ...date, predicate: "ignored" }), "InvalidRequest");
     refused(() => propose(state, { ...date, maxDateWindowMs: "-1" }), "InvalidRule");
     refused(() => propose(state, { ...date, kind: "script" }), "InvalidRule");
+  });
+});
+
+describe("signed remittances", () => {
+  it("nets the full AR wire and its AP mirror before a fee pass, without guessing partial allocations", () => {
+    for (const sign of [1, -1]) {
+      const books = [right(sign * 10000, "A"), right(sign * 8000, "B"), right(-sign * 3000, "CM")];
+      const state = start(left(sign * 15000, "wire"), ...books);
+      expect(propose(state, subset)).toEqual({ proposals: [], exceptions: [] });
+      expect(propose(state, { ...fee, allowMixedSign: false }).proposals[0].variances[0].amountMinor)
+        .toBe(String(sign * 3000));
+      const matched = kit.autoMatch({ ...input(state), rules: [signed, fee] });
+      expect(matched.exceptions).toEqual([]);
+      expect(matched.state.events).toEqual([{ action: "clear", group: {
+        id: "auto-1", ruleId: "net", leftAllocations: [allocation("wire", sign * 15000)],
+        rightAllocations: books.map(i => allocation(i.id, i.amountMinor)), variances: [],
+      } }]);
+      expect(matched.state.items.every(x => x.openAmountMinor === "0")).toBe(true);
+      expect(kit.toLedgerPostings({ state: matched.state })).toEqual([]);
+      expect(kit.certificate({ state: matched.state, period: {
+        cutoffMs: "10", statementStartMinor: "0", statementEndMinor: String(sign * 15000),
+      } })).toMatchObject({ balanced: true, varianceTotals: { fee: "0" }, inTransit: [] });
+      expect(unmatch(matched.state, "auto-1").items).toEqual(state.items);
+      expect(propose(start(left(sign * 12000, "partial"), ...books), signed).proposals).toEqual([]);
+    }
+  });
+
+  it("filters currency, counterparty and dates before bounding the pool and quarantines signed ties", () => {
+    const party = { counterparty: " Acct " };
+    const rule = { ...signed, maxCandidates: 3, maxGroupSize: 2, maxDateWindowMs: "10" };
+    for (const reverse of [false, true]) {
+      const [anchor, other] = reverse ? [right, left] : [left, right];
+      const pass = { ...rule, kind: reverse ? "n_to_1" : rule.kind };
+      const items = [anchor(15000, "wire", party), anchor(18000, "escape", party), other(18000, "A", party),
+        other(-3000, "c1", { counterparty: "acct" }), other(-3000, "foreign", { ...party, currency: "EUR" }),
+        other(-3000, "wrong", { counterparty: "other" }), other(-3000, "unlabelled"),
+        other(-3000, "late", { ...party, dateMs: "12" })];
+      expect(propose(start(...items), pass).proposals).toHaveLength(1);
+      const state = start(...items.reverse(), other(-3000, "c2", party));
+      const exceptions = [{ ruleId: "net", code: "AmbiguousCandidate", competingIds: ["A", "c1", "c2", "wire"] }];
+      expect(propose(state, pass, date)).toEqual({ exceptions, proposals: [] });
+      expect(kit.autoMatch({ ...input(state), rules: [pass, date] }).diff.exceptions).toEqual(exceptions);
+      refused(() => propose(state, { ...pass, maxCandidates: 2 }), "LimitExceeded",
+        { reason: "maxCandidates", observed: 3, limit: 2 });
+      refused(() => propose(state, { ...pass, maxSteps: 2 }), "LimitExceeded",
+        { reason: "maxSteps", observed: 3, limit: 2 });
+    }
+    const state = start(left(1), right(3), right(-2, "cm"));
+    expect(propose(state, { ...signed, matchCounterparty: true }).proposals).toEqual([]);
+    for (const pass of [exact, date]) refused(() => propose(state, { ...pass, allowMixedSign: true }), "InvalidRule");
+    refused(() => propose(state, { ...signed, allowMixedSign: "true" }), "InvalidRequest");
+  });
+
+  it("agrees with exhaustive signed BigInt subsets including reverse deltas and all equal-score members", () => {
+    for (let seed = 1; seed <= 96; seed++) {
+      const reverse = seed % 2 === 0;
+      const [anchor, other] = reverse ? [right, left] : [left, right];
+      const target = BigInt((seed * 23) % 39 - 19 || 1);
+      const amounts = Array.from({ length: 7 }, (_, i) => BigInt((seed * 13 + i * 7) % 31 - 15 || -1));
+      const candidates = [];
+      for (let mask = 1; mask < 128; mask++) {
+        const members = amounts.flatMap((n, i) => mask & (1 << i) ? [allocation(`r${i}`, n)] : []);
+        if (members.length < 2 || members.length > 4) continue;
+        const sum = members.reduce((n, x) => n + BigInt(x.amountMinor), 0n);
+        const delta = reverse ? target - sum : sum - target;
+        const score = delta < 0n ? -delta : delta;
+        if (score <= 2n) candidates.push({ members, delta, score });
+      }
+      const best = candidates.filter(c => !candidates.some(x => x.score < c.score));
+      const state = start(anchor(target, "wire"), ...amounts.map((n, i) => other(n, `r${i}`)).reverse());
+      const rule = { ...signed, kind: reverse ? "n_to_1" : signed.kind, maxGroupSize: 4, maxVarianceMinor: "2" };
+      const { proposals, exceptions } = propose(state, rule);
+      expect(proposals.length).toBe(Number(best.length === 1));
+      expect(exceptions.length).toBe(Number(best.length > 1));
+      if (best.length === 1) {
+        expect(reverse ? proposals[0].leftAllocations : proposals[0].rightAllocations).toEqual(best[0].members);
+        expect(proposals[0].variances.map(x => x.amountMinor)).toEqual(best[0].delta ? [String(best[0].delta)] : []);
+      } else if (best.length) {
+        const ids = new Set(best.flatMap(x => x.members.map(m => m.itemId)));
+        expect(exceptions[0].competingIds).toEqual([...ids, "wire"].sort());
+      }
+    }
+  });
+
+  it("never wraps intermediate signed sums, suffix bounds, distances or penalties", () => {
+    const state = start(left(max), right(max, "a1"), right(1, "b1"), right(-1, "c1"));
+    refused(() => propose(state, signed), "Overflow");
+    const wide = { ...signed, maxVarianceMinor: String(max), maxGroupSize: 2 };
+    expect(propose(start(left(max), right(min), right(1, "c")), wide).proposals).toEqual([]);
+    expect(propose(start(left(1), right(min), right(1, "c")), wide).proposals).toEqual([]);
+    const edge = start(left(-1), right(min), right(max, "c"));
+    expect(kit.autoMatch({ ...input(edge), rules: [signed] }).state.items.every(x => x.openAmountMinor === "0")).toBe(true);
+    for (const n of [min, max]) {
+      const dated = start(left(n, "a", { dateMs: String(n) }), right(n, "b", { dateMs: String(n) }));
+      expect(propose(dated, { ...date, maxDateWindowMs: String(max), maxVarianceMinor: String(max) }).proposals)
+        .toHaveLength(1);
+    }
+  });
+});
+
+describe("same-side cancellations", () => {
+  const bank = [allocation("deposit", 10000), allocation("nsf", -10000)];
+  const net = { id: "net", sameSideCancellation: true, leftAllocations: bank, rightAllocations: [], variances: [] };
+  const cutoff = { statementStartMinor: "0", statementEndMinor: "0", currency: "USD", cutoffMs: "10" };
+
+  it("keeps the invoice open after a dishonored payment; undo restores both legs only before close", () => {
+    const initial = start(left(10000, "deposit"), right(10000, "invoice"));
+    const paid = clear(initial, { id: "paid", leftAllocations: [bank[0]], rightAllocations: [allocation("invoice", 10000)], variances: [] });
+    const returned = kit.apply({ ...input(paid), edits: [
+      { op: "unmatch", clearingId: "paid" }, { op: "addItems", items: [left(-10000, "nsf", { dateMs: "3" })] },
+    ] }).state;
+    expect(propose(returned, date).proposals).toHaveLength(1);
+    const { state, diff } = kit.clear({ ...input(returned), group: net });
+    expect(diff.recomputedDependents.map(x => x.element.named.key)).toEqual(["certificate", "open/deposit", "open/nsf", "proposals"]);
+    expect(state.items.map(x => x.openAmountMinor)).toEqual(["0", "10000", "0"]);
+    expect(propose(state, date).proposals).toEqual([]);
+    expect(kit.toLedgerPostings({ state })).toEqual([]);
+    expect(fromRows(toRows(state))).toEqual(state);
+    expect(unmatch(state, "net").items).toEqual(returned.items);
+    refused(() => kit.closePeriod({ ...input(state), ...cutoff, cutoffMs: "2" }), "CrossPeriod");
+    const closed = kit.closePeriod({ ...input(state), ...cutoff });
+    expect(closed.certificate).toMatchObject({ balanced: true, clearedLeftMinor: "0", exceptions: [],
+      inTransit: [{ itemId: "invoice", openAmountMinor: "10000" }] });
+    refused(() => unmatch(closed.state, "net"), "PeriodClosed");
+    refused(() => clear(closed.state, { ...net, id: "again" }), "PeriodClosed");
+    const forged = structuredClone(closed.state);
+    delete forged.events[2].group.sameSideCancellation;
+    refused(() => kit.validate({ state: forged }), "InvalidAllocation");
+    const settled = kit.closePeriod({ ...input(paid), ...cutoff, statementEndMinor: "10000" });
+    refused(() => unmatch(settled.state, "paid"), "PeriodClosed");
+  });
+
+  it("refuses implicit, unbalanced, cross-currency, fabricated or variance-offset cancellations", () => {
+    const state = start(left(10000, "deposit"), left(-10000, "nsf"), right(10000, "invoice"));
+    const { sameSideCancellation, ...implicit } = net;
+    for (const [group, code] of [
+      [implicit, "InvalidAllocation"], [{ ...net, sameSideCancellation: false }, "InvalidAllocation"],
+      [{ ...net, sameSideCancellation: 1 }, "InvalidRequest"], [{ ...net, leftAllocations: [] }, "InvalidAllocation"],
+      [{ ...net, leftAllocations: [bank[0], allocation("nsf", -9000)] }, "UnbalancedClearing"],
+      [{ ...net, variances: [variance(1), variance(-1)] }, "InvalidVariance"],
+      [{ ...net, leftAllocations: [bank[0]], rightAllocations: [allocation("invoice", 10000)] }, "InvalidAllocation"],
+      [{ ...net, leftAllocations: [bank[0], allocation("invoice", -10000)] }, "WrongSide"],
+    ]) refused(() => clear(state, group), code);
+    refused(() => clear(start(left(10000, "deposit"), left(-10000, "nsf", { currency: "EUR" })), net), "CurrencyMismatch");
+  });
+
+  it("checks right-only cancellations against their own cutoff without locking ordinary transit", () => {
+    const state = start(right(10000, "deposit"), right(-10000, "nsf", { dateMs: "3" }));
+    const group = { ...net, leftAllocations: [], rightAllocations: bank };
+    const cleared = clear(state, group);
+    expect(kit.toLedgerPostings({ state: cleared })).toEqual([]);
+    expect(unmatch(cleared, "net").items).toEqual(state.items);
+    refused(() => kit.certificate({ state: cleared, period: { ...cutoff, cutoffMs: "2" } }), "CrossPeriod");
+    const closed = kit.closePeriod({ ...input(cleared), ...cutoff });
+    expect(closed.certificate.inTransit).toEqual([]);
+    refused(() => unmatch(closed.state, "net"), "PeriodClosed");
+    const transit = kit.closePeriod({ ...input(state), ...cutoff }).state;
+    refused(() => clear(transit, group), "PeriodClosed");
   });
 });
 

@@ -68,7 +68,7 @@ priv fn position(book: Book, id: str) -> u64 fails { Refusal } {
 }
 
 priv fn allocations(state: Snapshot, mut book: Book, entries: Vec<Allocation>, side: Side,
-    currency: str, undo: bool) -> i64 fails { Refusal } {
+    currency: str, undo: bool, cancellation: bool) -> i64 fails { Refusal } {
     let seen: Set<str> = []
     let sum: i64 = 0
     for entry in entries {
@@ -76,7 +76,7 @@ priv fn allocations(state: Snapshot, mut book: Book, entries: Vec<Allocation>, s
         let item = state.items[i].item
         if item.side != side { fail .WrongSide }
         if item.currency != currency { fail .CurrencyMismatch }
-        if side == .Left && locked(book, item) { fail .PeriodClosed }
+        if (side == .Left || cancellation) && locked(book, item) { fail .PeriodClosed }
         if !seen.insert(entry.item_id.clone()) { fail .InvalidAllocation }
         let n = entry.amount_minor.value
         if n == 0 || (n < 0) != (item.amount_minor.value < 0) { fail .InvalidAllocation }
@@ -89,15 +89,25 @@ priv fn allocations(state: Snapshot, mut book: Book, entries: Vec<Allocation>, s
     sum
 }
 
+priv fn period_legs(group: ClearingGroup) -> view Vec<Allocation> {
+    if group.left_allocations.is_empty() { group.right_allocations } else { group.left_allocations }
+}
+
 priv fn settle(state: Snapshot, mut book: Book, group: ClearingGroup, undo: bool) fails { Refusal, Bound } {
     if !valid_id(group.id) || group.rule_id is .Some(id) && !valid_id(id) { fail .InvalidRequest }
-    bound("leftAllocations", group.left_allocations.len(), 64)?
-    bound("rightAllocations", group.right_allocations.len(), 64)?
+    bound("leftAllocations", group.left_allocations.len(), MAX_ALLOCATIONS)?
+    bound("rightAllocations", group.right_allocations.len(), MAX_ALLOCATIONS)?
     bound("variances", group.variances.len(), 16)?
-    if group.left_allocations.is_empty() || group.right_allocations.is_empty() { fail .InvalidAllocation }
-    let currency = state.items[position(book, group.left_allocations[0].item_id)?].item.currency
-    let left = allocations(state, mut book, group.left_allocations, .Left, currency, undo)?
-    let right = allocations(state, mut book, group.right_allocations, .Right, currency, undo)?
+    let cancellation = group.same_side_cancellation ?? false
+    let no_left = group.left_allocations.is_empty()
+    let no_right = group.right_allocations.is_empty()
+    if cancellation {
+        if no_left == no_right || period_legs(group).len() < 2 { fail .InvalidAllocation }
+        if !group.variances.is_empty() { fail .InvalidVariance }
+    } else if no_left || no_right { fail .InvalidAllocation }
+    let currency = state.items[position(book, period_legs(group)[0].item_id)?].item.currency
+    let left = allocations(state, mut book, group.left_allocations, .Left, currency, undo, cancellation)?
+    let right = allocations(state, mut book, group.right_allocations, .Right, currency, undo, cancellation)?
     let delta: i64 = 0
     for variance in group.variances {
         let n = variance.amount_minor.value
@@ -137,6 +147,25 @@ priv fn size(state: Snapshot) fails { Bound } {
     let bytes: u64 = 0
     std.Json.to_json(state, mut empty, mut bytes)
     bound("snapshotBytes", bytes, SNAPSHOT_LIMIT)?
+    let nodes = 6 + 8 * state.items.len()
+    for row in state.items {
+        if row.item.metadata is .Some(meta) { nodes += 1 + meta.len() }
+        if row.item.counterparty.is_some() { nodes += 1 }
+        if row.item.memo.is_some() { nodes += 1 }
+        if row.item.r#ref.is_some() { nodes += 1 }
+    }
+    for event in state.events {
+        match event {
+            .Clear { group } => {
+                nodes += 7 + 3 * (group.left_allocations.len() + group.right_allocations.len()) + 4 * group.variances.len()
+                if group.rule_id.is_some() { nodes += 1 }
+                if group.same_side_cancellation.is_some() { nodes += 1 }
+            }
+            .Unmatch { .. } => nodes += 3
+            .ClosePeriod { certificate } => nodes += 20 + 3 * (certificate.exceptions.len() + certificate.in_transit.len())
+        }
+    }
+    bound("snapshotNodes", nodes, mayotray.abi.MAX_NODES - 16)?
 }
 
 priv fn replay(state: Snapshot) -> Book fails { Refusal, Bound } {

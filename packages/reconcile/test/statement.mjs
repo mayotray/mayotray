@@ -83,7 +83,19 @@ export function exercise(wasm) {
 }
 
 export async function publish(wasm) {
-  const bytes = new TextEncoder().encode(canonical(exercise(wasm)));
+  const kit = createReconcile({ wasm });
+  const row = (side, id, amountMinor) => ({ side, id, amountMinor, dateMs: "1", currency: "USD" });
+  const net = kit.apply({ ...input(kit.init({ ctx }).state), edits: [
+    { op: "addItems", items: [
+      row("left", "deposit", "10000"), row("left", "nsf", "-10000"), row("left", "wire", "15000"),
+      row("right", "A", "10000"), row("right", "B", "8000"), row("right", "CM", "-3000"),
+    ] },
+    { op: "clear", group: { id: "return", leftAllocations: [allocation("deposit", "10000"), allocation("nsf", "-10000")],
+      sameSideCancellation: true, rightAllocations: [], variances: [] } },
+    { op: "autoMatch", rules: [{ id: "net", kind: "subset_sum_1_to_n", allowMixedSign: true }] },
+  ] });
+  check(net.state.items.every(x => x.openAmountMinor === "0") && !kit.toLedgerPostings({ state: net.state }).length, "signed clearing");
+  const bytes = new TextEncoder().encode(canonical({ ...exercise(wasm), net }));
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   return new Uint8Array([...new Uint8Array(digest), ...bytes]);
 }
