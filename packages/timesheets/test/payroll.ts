@@ -143,7 +143,26 @@ export function exercise(wasm: Uint8Array<ArrayBuffer>) {
 }
 
 export async function publish(wasm: Uint8Array<ArrayBuffer>) {
-  const bytes = new TextEncoder().encode(canonical(exercise(wasm)));
+  const kit = createTimesheets({ wasm });
+  const overnight = kit.init({ ctx, policy: {
+    weekStartDay: 1, regularRateBasis: "weighted_average", requireApproval: true,
+    weeklyOt: { thresholdMinutes: 360, multiplierBps: 15000 },
+    mealBreaks: [{ afterMinutes: 301, requiredMinutes: 30, mode: "deduct" },
+      { afterMinutes: 601, requiredMinutes: 60, mode: "deduct" }],
+  } });
+  const shift = { shiftId: "night", workerId: "w", kind: "work" } as const;
+  const midnight = 5 * 86400000;
+  const { state } = kit.apply({ ...overnight, baseTx: "0", ctx, edits: [
+    { op: "recordEntry", entry: { ...shift, id: "am", workDay: 5, costCode: "B", hourlyRateMinor: 3000,
+      startMs: midnight, endMs: midnight + 270 * 60000 } },
+    { op: "recordEntry", entry: { ...shift, id: "pm", workDay: 4, costCode: "A", hourlyRateMinor: 2000,
+      startMs: midnight - 240 * 60000, endMs: midnight } },
+    { op: "approveEntries", actor: "lead", entryIds: ["pm", "am"] },
+    { op: "lockPeriod", actor: "lead", throughDay: 10 },
+  ] });
+  const summary = kit.summarizePeriod({ state: kit.fromRows(kit.toRows(state)) });
+  if (summary.workers[0]?.grossPayMinor !== 22500 || summary.flags[0]?.minutes !== 30) throw Error("Overnight pay mismatch");
+  const bytes = new TextEncoder().encode(canonical({ ...exercise(wasm), overnight: { state, summary, costs: kit.jobCostSummary({ state }) } }));
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   return new Uint8Array([...new Uint8Array(digest), ...bytes]);
 }

@@ -1,46 +1,75 @@
 namespace mayotray.timesheets
 
-priv fn meals(mut book: Book, rule: MealBreak) {
+priv fn group_meals(mut rows: Vec<Punch>, order: Vec<u64>, rules: Vec<MealRule>, tagged: bool) {
     let i: u64 = 0
-    while i < book.order.len() {
-        let first = book.order[i]
-        if book.punches[first].entry.kind != .Work {
+    while i < order.len() {
+        let first = order[i]
+        if rows[first].entry.kind != .Work {
             i += 1
             continue
         }
-        let start = book.punches[first].span.start
+        let start = rows[first].span.start
         let end = start
         let rest: i64 = 0
         let j = i
-        while j < book.order.len() {
-            let row = book.punches[book.order[j]]
+        while j < order.len() {
+            let row = rows[order[j]]
             let gap = row.span.start - end
-            if row.entry.worker_id != book.punches[first].entry.worker_id ||
-                row.entry.work_day != book.punches[first].entry.work_day ||
-                !(row.entry.kind is .Work | .Unpaid) || gap >= rule.required_minutes { break }
+            if row.entry.worker_id != rows[first].entry.worker_id ||
+                !(row.entry.kind is .Work | .Unpaid) ||
+                tagged && row.entry.shift_id != rows[first].entry.shift_id ||
+                !tagged && (row.entry.work_day != rows[first].entry.work_day || gap >= rules[0].required_minutes) { break }
             rest += gap + if row.entry.kind == .Unpaid { row.span.end - row.span.start }
                 else { row.entry.unpaid_break_minutes ?? 0 }
             end = row.span.end
             j += 1
         }
-        if end - start >= rule.after_minutes && rest < rule.required_minutes {
+        for rule in rules {
+            if end - start < rule.after_minutes { break }
+            if rest >= rule.required_minutes { continue }
             let missing = rule.required_minutes - rest
-            book.punches[first].shortfall = missing
-            if rule.mode == .Deduct {
-                let k = j
-                while k > i && missing > 0 {
-                    k -= 1
-                    let index = book.order[k]
-                    if book.punches[index].entry.kind != .Work { continue }
-                    let take = std.num.min(missing, book.punches[index].paid)
-                    book.punches[index].paid -= take
-                    missing -= take
-                }
-            }
+            rest = rule.required_minutes
+            if rule.mode == .Flag { rows[first].missing += missing }
+            else { rows[first].deducted += missing }
+        }
+        let deduct = rows[first].deducted
+        let k = j
+        while k > i && deduct > 0 {
+            k -= 1
+            let index = order[k]
+            if rows[index].entry.kind != .Work { continue }
+            let take = std.num.min(deduct, rows[index].paid)
+            rows[index].paid -= take
+            deduct -= take
         }
         i = j
     }
 }
+
+priv fn meals(mut rows: Vec<Punch>, points: Vec<Point>, rules: Vec<MealRule>) {
+    if rules.is_empty() { return }
+    let days: Vec<u64> = Vec.with_capacity(points.len())
+    let shifts: Vec<u64> = []
+    for point in points {
+        let .Shift { index } = point.action else { continue }
+        if rows[index].entry.shift_id.is_some() { shifts.push(index) } else { days.push(index) }
+    }
+    group_meals(mut rows, days, rules, false)
+    shifts.sort_by { i, j =>
+        let a = rows[i].entry
+        let b = rows[j].entry
+        if a.worker_id != b.worker_id { std.text.cmp(a.worker_id, b.worker_id) }
+        else if a.shift_id != b.shift_id { std.text.cmp(a.shift_id ?? "", b.shift_id ?? "") }
+        else { Ord.cmp(a.start_ms, b.start_ms) }
+    }
+    group_meals(mut rows, shifts, rules, true)
+}
+
+priv fn week_start(day: i64, policy: LaborPolicy) -> i64 {
+    day - ((day + 4 - policy.week_start_day) % 7 + 7) % 7
+}
+
+priv fn weighted(policy: LaborPolicy) -> bool { policy.regular_rate_basis is .Some(.WeightedAverage) }
 
 @derive(Copy)
 priv struct Workweek {
@@ -61,7 +90,7 @@ priv fn classify(mut week: Workweek, policy: LaborPolicy, row: Punch) -> Totals 
     }
     if n == 0 { return Totals {} }
     let day = row.entry.work_day
-    let start = day - ((day + 4 - policy.week_start_day) % 7 + 7) % 7
+    let start = week_start(day, policy)
     if week.start != start { week = Workweek { start } }
     if week.day != day {
         week.day = day
@@ -89,7 +118,7 @@ priv struct Residual {
     burden: i64 = 30000000000000
 }
 
-priv fn value(mut totals: Totals, mut residual: Residual, policy: LaborPolicy, entry: Entry) fails { Refusal } {
+priv fn rate(policy: LaborPolicy, entry: Entry) -> i64 fails { Refusal } {
     let base = entry.hourly_rate_minor ?? (policy.default_hourly_rate_minor ?? 0)
     let factor: i64 = 10000
     if entry.shift_tag is .Some(tag) && policy.shift_differentials is .Some(diffs) {
@@ -100,13 +129,25 @@ priv fn value(mut totals: Totals, mut residual: Residual, policy: LaborPolicy, e
             }
         }
     }
+    base.checked_mul(factor) ?? fail .Overflow
+}
+
+priv fn premium_units(totals: Totals, policy: LaborPolicy) -> i64 {
     let daily = if policy.daily_ot is .Some(r) { r.multiplier_bps } else { 15000 }
     let double = if policy.daily_double_time is .Some(r) { r.multiplier_bps } else { 20000 }
     let weekly = if policy.weekly_ot is .Some(r) { r.multiplier_bps } else { 15000 }
-    let minutes = (totals.regular_min + totals.pto_min) * 10000 + totals.daily_ot_min * daily +
-        totals.double_time_min * double + totals.weekly_ot_min * weekly +
-        totals.holiday_min * (policy.holiday_multiplier_bps ?? 10000)
-    let numerator = (base * factor).checked_mul(minutes) ?? fail .Overflow
+    totals.daily_ot_min * (daily - 10000) + totals.double_time_min * (double - 10000) +
+        totals.weekly_ot_min * (weekly - 10000)
+}
+
+priv fn straight_units(totals: Totals, policy: LaborPolicy) -> i64 {
+    (totals.regular_min + totals.daily_ot_min + totals.double_time_min + totals.weekly_ot_min +
+        totals.pto_min) * 10000 + totals.holiday_min * (policy.holiday_multiplier_bps ?? 10000)
+}
+
+priv fn value(mut totals: Totals, mut residual: Residual, policy: LaborPolicy, entry: Entry) fails { Refusal } {
+    let minutes = straight_units(totals, policy) + premium_units(totals, policy)
+    let numerator = rate(policy, entry)?.checked_mul(minutes) ?? fail .Overflow
     let wage = numerator.checked_add(residual.wages) ?? fail .Overflow
     totals.gross_pay_minor = wage / DENOMINATOR
     residual.wages = wage % DENOMINATOR

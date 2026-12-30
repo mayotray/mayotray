@@ -106,6 +106,9 @@ export function createTimesheets({ wasm }: { wasm: WasmSource }) {
     approveEntry({ actor, entryId, ...input }: MutationInput & { actor: string; entryId: string }) {
       return apply({ ...input, edits: [{ op: "approveEntry", actor, entryId }] });
     },
+    approveEntries({ actor, entryIds, ...input }: MutationInput & { actor: string; entryIds: readonly string[] }) {
+      return apply({ ...input, edits: [{ op: "approveEntries", actor, entryIds }] });
+    },
     lockPeriod({ actor, throughDay, ...input }: MutationInput & { actor: string; throughDay: number }) {
       return apply({ ...input, edits: [{ op: "lockPeriod", actor, throughDay }] });
     },

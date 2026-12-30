@@ -1,5 +1,5 @@
 import { canonical, encodeSortableKey, HostError, parseCanonical, type Row } from "@mayotray/host";
-import { event, metadata } from "./protocol.js";
+import { event, maxEvents, metadata } from "./protocol.js";
 import type { Event, Snapshot } from "./types.js";
 
 const position = (i: number) => encodeSortableKey([{ kind: "int", value: String(i) }]);
@@ -17,7 +17,7 @@ export function fromRows(rows: readonly Row[]): Snapshot {
   for (const { relation, key, body } of [...rows].sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0)) {
     const value = parseCanonical(body);
     if (relation === "meta" && key === "[]" && !meta && metadata(value)) meta = value;
-    else if (relation === "event" && events.length < 4096 && key === position(events.length) && event(value)) events.push(value);
+    else if (relation === "event" && events.length < maxEvents && key === position(events.length) && event(value)) events.push(value);
     else throw new HostError("CorruptHistory");
   }
   if (!meta) throw new HostError("CorruptHistory");

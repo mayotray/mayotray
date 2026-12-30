@@ -17,6 +17,7 @@ export function timesheets(state: Snapshot, args: Options): Report {
   const target = args.target!;
   const ids = new Set(state.events.flatMap(e => "entry" in e && e.entry.workerId === target ? [e.entry.id] : []));
   const trace = state.events.filter(e => "entry" in e ? ids.has(e.entry.id) : "entryId" in e ? ids.has(e.entryId) :
+    "entryIds" in e ? e.entryIds.some(id => ids.has(id)) :
     "workerId" in e && e.workerId === target);
   requireDomain(trace.length, "Unknown worker");
   if (args.verb === "trace") return { ...base, items: trace };

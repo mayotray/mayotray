@@ -42,6 +42,7 @@ priv fn worker(mut result: Reports, policy: LaborPolicy, book: Book, from: u64, 
     let totals = Totals { worker_id: .Some(id.clone()) }
     let week = Workweek {}
     let residual = Residual {}
+    let priced = if weighted(policy) { weekly_pay(book, policy, from, until)? } else { [] }
     let balance = Balance { worker_id: id.clone() }
     let closing = Balance { worker_id: id.clone() }
     let has_entry = false
@@ -58,18 +59,20 @@ priv fn worker(mut result: Reports, policy: LaborPolicy, book: Book, from: u64, 
         }
         let .Shift { index } = point.action else { continue }
         let row = book.punches[index]
-        let part = classify(mut week, policy, row)
+        let part = if priced.is_empty() { classify(mut week, policy, row) } else { priced[i - from].clone() }
         if !included { continue }
         has_entry = true
-        if row.shortfall > 0 && policy.meal_break is .Some(rule) {
-            let code = if rule.mode == .Flag { "MealMissing" } else { "MealDeducted" }
-            result.summary.flags.push(Flag { code, entry_id: row.entry.id.clone(), minutes: row.shortfall, worker_id: id.clone() })
+        if row.missing > 0 {
+            result.summary.flags.push(Flag { code: "MealMissing", entry_id: row.entry.id.clone(), minutes: row.missing, worker_id: id.clone() })
+        }
+        if row.deducted > 0 {
+            result.summary.flags.push(Flag { code: "MealDeducted", entry_id: row.entry.id.clone(), minutes: row.deducted, worker_id: id.clone() })
         }
         if (policy.require_approval ?? false) && !row.approved {
             result.summary.flags.push(Flag { code: "Unapproved", entry_id: row.entry.id.clone(), minutes: row.paid, worker_id: id.clone() })
         }
         if row.entry.kind == .Unpaid { continue }
-        value(mut part, mut residual, policy, row.entry)?
+        if priced.is_empty() { value(mut part, mut residual, policy, row.entry)? }
         accumulate(mut totals, part)?
         let code = row.entry.cost_code
         let job = result.jobs.remove(code) ?? Totals { cost_code: .Some(code.clone()) }
@@ -82,8 +85,8 @@ priv fn worker(mut result: Reports, policy: LaborPolicy, book: Book, from: u64, 
 
 priv fn compute(policy: LaborPolicy, move book: Book, period: Period) -> Reports fails { Refusal } {
     check_period(period)?
-    if policy.meal_break is .Some(rule) { meals(mut book, rule) }
-    for index in book.order {
+    book.points.reserve(book.active.len())
+    for index in book.active.values_view() {
         let entry = book.punches[index].entry
         book.points.push(Point { worker: entry.worker_id.clone(), day: entry.work_day, time: entry.start_ms,
             action: .Shift { index } })
@@ -93,6 +96,7 @@ priv fn compute(policy: LaborPolicy, move book: Book, period: Period) -> Reports
         else if a.day != b.day { Ord.cmp(a.day, b.day) }
         else { Ord.cmp(a.time, b.time) }
     }
+    meals(mut book.punches, book.points, meal_rules(policy))
     let reports = Reports {}
     let i: u64 = 0
     while i < book.points.len() {

@@ -1,0 +1,103 @@
+namespace mayotray.timesheets
+
+@derive(Copy)
+priv struct Amount { whole: i64, remainder: i64 }
+
+priv fn scaled(a: i64, b: i64, denominator: i64) -> Amount fails { Refusal } {
+    let product = a.to_u64().mul_wide(b.to_u64())
+    let (whole, remainder) = std.u64.div_rem_wide(product, denominator.to_u64()) catch { _ => fail .Overflow }
+    if whole > std.i64.MAX.to_u64() { fail .Overflow }
+    Amount { whole: whole.to_i64(), remainder: remainder.to_i64() }
+}
+
+@derive(Copy)
+priv struct Share { index: u64, units: i64, remainder: i64 }
+
+priv struct Distribution {
+    units: i64 = 0
+    remainder: i64 = 0
+    shares: Vec<Share> = []
+}
+
+priv fn floor_share(mut pool: Distribution, index: u64, amount: Amount, scale: i64, denominator: i64) -> i64 {
+    let units = amount.whole % scale
+    if units > 0 || amount.remainder > 0 {
+        pool.shares.push(Share { index, units, remainder: amount.remainder })
+        pool.remainder += amount.remainder
+        pool.units += units + pool.remainder / denominator
+        pool.remainder %= denominator
+    }
+    amount.whole / scale
+}
+
+priv fn distribute(mut parts: Vec<Totals>, move pool: Distribution, denominator: i64, burden: bool) {
+    let cents = if burden { (pool.units + 5000) / 10000 }
+        else { pool.units + if pool.remainder * 2 >= denominator { 1 } else { 0 } }
+    if cents == 0 { return }
+    pool.shares.sort_by { a, b =>
+        if a.units != b.units { Ord.cmp(b.units, a.units) }
+        else if a.remainder != b.remainder { Ord.cmp(b.remainder, a.remainder) }
+        else { Ord.cmp(a.index, b.index) }
+    }
+    for i in 0..cents.to_u64() {
+        let index = pool.shares[i].index
+        if !burden { parts[index].gross_pay_minor += 1 }
+        parts[index].burdened_cost_minor += 1
+    }
+}
+
+priv fn price_week(mut parts: Vec<Totals>, book: Book, policy: LaborPolicy,
+    origin: u64, from: u64, until: u64) fails { Refusal } {
+    let week = Workweek {}
+    let minutes: i64 = 0
+    let earnings: i64 = 0
+    for i in from..until {
+        let .Shift { index } = book.points[i].action else {
+            parts.push(Totals {})
+            continue
+        }
+        let row = book.punches[index]
+        parts.push(classify(mut week, policy, row))
+        if row.entry.kind != .Work { continue }
+        minutes += row.paid
+        let straight = rate(policy, row.entry)?.checked_mul(row.paid) ?? fail .Overflow
+        earnings = earnings.checked_add(straight) ?? fail .Overflow
+    }
+    let weight = std.num.max(minutes, 1)
+    let denominator = DENOMINATOR.checked_mul(weight) ?? fail .Overflow
+    let wages = Distribution {}
+    let burden = Distribution {}
+    for i in from..until {
+        let .Shift { index } = book.points[i].action else { continue }
+        let entry = book.punches[index].entry
+        if entry.kind == .Unpaid { continue }
+        let j = i - origin
+        let base = rate(policy, entry)?.checked_mul(straight_units(parts[j], policy)) ?? fail .Overflow
+        let wage = scaled(base, weight, denominator)?
+        let extra = scaled(earnings, premium_units(parts[j], policy), denominator)?
+        wage.remainder += extra.remainder
+        wage.whole += extra.whole + wage.remainder / denominator
+        wage.remainder %= denominator
+        let bps = entry.burden_bps ?? (policy.default_burden_bps ?? 0)
+        let cost = scaled(wage.remainder, bps, denominator)?
+        cost.whole += wage.whole.checked_mul(bps) ?? fail .Overflow
+        let gross = floor_share(mut wages, j, wage, 1, denominator)
+        parts[j].gross_pay_minor = gross
+        parts[j].burdened_cost_minor = gross + floor_share(mut burden, j, cost, 10000, denominator)
+    }
+    distribute(mut parts, move wages, denominator, false)
+    distribute(mut parts, move burden, denominator, true)
+}
+
+priv fn weekly_pay(book: Book, policy: LaborPolicy, from: u64, until: u64) -> Vec<Totals> fails { Refusal } {
+    let parts: Vec<Totals> = Vec.with_capacity(until - from)
+    let i = from
+    while i < until {
+        let next = week_start(book.points[i].day, policy) + 7
+        let j = i + 1
+        while j < until && book.points[j].day < next { j += 1 }
+        price_week(mut parts, book, policy, from, i, j)?
+        i = j
+    }
+    parts
+}

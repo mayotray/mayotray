@@ -4,6 +4,8 @@ export const ENGINE = "mayotray.timesheets/1";
 export type WasmSource = WebAssembly.Module | BufferSource;
 export type Period = { startDay: number; endDay: number };
 export type Premium = { thresholdMinutes: number; multiplierBps: number };
+export type MealRule = { afterMinutes: number; requiredMinutes: number; mode: "flag" | "deduct" };
+export type RegularRateBasis = "entry_rate" | "weighted_average";
 export type Differential = { shiftTag: string } & (
   | { addBps: number; hourlyAddMinor?: never }
   | { hourlyAddMinor: number; addBps?: never }
@@ -17,7 +19,9 @@ export type LaborPolicy = {
   defaultHourlyRateMinor?: number;
   defaultBurdenBps?: number;
   rounding?: { incrementMinutes: number; mode: "nearest" | "floor" | "ceil" };
-  mealBreak?: { afterMinutes: number; requiredMinutes: number; mode: "flag" | "deduct" };
+  mealBreak?: MealRule;
+  mealBreaks?: readonly MealRule[];
+  regularRateBasis?: RegularRateBasis;
   dailyOt?: Premium;
   dailyDoubleTime?: Premium;
   weeklyOt?: Premium;
@@ -37,6 +41,7 @@ export type Entry = {
   kind: "work" | "pto" | "holiday" | "unpaid";
   hourlyRateMinor?: number;
   burdenBps?: number;
+  shiftId?: string;
   shiftTag?: string;
   unpaidBreakMinutes?: number;
   metadata?: Readonly<Record<string, string>>;
@@ -46,6 +51,7 @@ export type Edit =
   | { op: "amendEntry"; actor: string; entry: Entry; reason: string }
   | { op: "voidEntry"; actor: string; entryId: string; reason: string }
   | { op: "approveEntry"; actor: string; entryId: string }
+  | { op: "approveEntries"; actor: string; entryIds: readonly string[] }
   | { op: "lockPeriod"; actor: string; throughDay: number }
   | { op: "grantPeriod"; workerId: string; period: Period }
   | { op: "rollover"; workerId: string; throughDay: number };
