@@ -271,6 +271,41 @@ export function interchangeSubpaths(pkg) {
     safePath(key) && !key.includes("*") && !/(?:^|\/)(?:node|testing|wasm)(?:\/|$)/.test(key) &&
     !renderers.has(`${pkg.name}${key.slice(1)}`) && hasRuntime(target)).map(([key]) => key);
 }
+
+function codecSubpaths({ name, exports }) {
+  return Object.keys(exports ?? {}).filter(key => key !== "." &&
+    (own(exports, `${key}/tools.json`) || renderers.has(`${name}${key.slice(1)}`)));
+}
+
+const mentions = (text, specifier) => new RegExp(`${specifier}(?![\\w/-])`).test(text);
+
+function checkDocsCatalog(ws, packages) {
+  const published = [...packages.values()].filter(pkg => pkg.path.startsWith("packages/") && pkg.data.private !== true);
+  for (const file of ["README.md", ".agents/skills/mayotray/SKILL.md"]) {
+    const text = ws.read(file) ?? "";
+    for (const { data, dir } of published) {
+      const name = `${sdk}${dir}`;
+      if (!mentions(text, name)) ws.report(file, 0, "docs-catalog-sync", `Public package ${name} is not listed`,
+        `Add ${name} to the package catalog.`);
+      for (const key of codecSubpaths(data)) {
+        const specifier = `${name}${key.slice(1)}`;
+        if (!mentions(text, specifier)) ws.report(file, 0, "docs-catalog-sync", `Public codec ${specifier} is not listed`,
+          `Add ${specifier} to the interchange codec table.`);
+      }
+    }
+    for (const match of text.matchAll(/\b(\d+) public packages\b/g)) {
+      if (Number(match[1]) !== published.length) ws.report(file, match.index, "docs-catalog-sync",
+        `States ${match[1]} public packages, but the workspace has ${published.length}`, "Correct the stated package count.");
+    }
+  }
+  for (const { path, dir } of published) {
+    const file = `${path}/README.md`;
+    const install = new RegExp(`\\b(?:npm (?:install|i)|pnpm add) [^\\n]*${sdk}${dir}(?![\\w/-])`);
+    if (!install.test(ws.read(file) ?? "")) ws.report(file, 0, "docs-catalog-sync", "README has no npm install command",
+      `Add npm install ${sdk}${dir}.`);
+  }
+}
+
 const schemaDialect = "https://json-schema.org/draft/2020-12/schema";
 const schemaMap = ["$defs", "properties", "patternProperties", "dependentSchemas"];
 const schemaArray = ["allOf", "anyOf", "oneOf", "prefixItems"];
@@ -406,6 +441,7 @@ export function checkContracts(ws, packages) {
   const root = jsonDoc(ws, "package.json");
   if (root && record(root.data)) checkManifest(ws, { ...root, path: "." });
   checkReleaseNotices(ws);
+  checkDocsCatalog(ws, packages);
   for (const name of Object.keys(root?.data?.devDependencies ?? {})) {
     if (name.startsWith(sdk)) root.report(["devDependencies", name], "pkg-root-sdk-dependency",
       `Root devDependencies declares ${name}`, "Declare it in the workspace package that uses it.");

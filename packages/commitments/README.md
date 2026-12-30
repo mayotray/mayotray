@@ -4,6 +4,14 @@ A commercial commitments primitive for quotes, blanket orders, goods, services a
 
 One agreement has a counterparty and a currency. Its lines can point in different directions: `inbound` means we receive the resource, `outbound` means we provide it. A trade-in can use both. Only a caller-provided clock and explicit edits enter the zero-import Blood Wasm engine.
 
+## Install
+
+```sh
+pnpm add @mayotray/commitments
+# or
+npm install @mayotray/commitments
+```
+
 ## Inspect a delivery and correct a disputed bill
 
 ```ts

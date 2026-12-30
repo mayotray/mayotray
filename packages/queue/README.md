@@ -2,6 +2,14 @@
 
 Experimental **primitive** for support desks, intake, approvals, triage and review. One deterministic queue routes by skill and available capacity. Its clocks accept integer active intervals, not date rules. No timers, background workers or ambient time.
 
+## Install
+
+```sh
+pnpm add @mayotray/queue
+# or
+npm install @mayotray/queue
+```
+
 ## Assign a case, then wait for the customer
 
 ```ts

@@ -5,6 +5,14 @@ bracket pricing and host-supplied tax tables. The zero-import Blood guest
 selects rules and computes exact amounts. No callbacks, scripts, network
 lookups or ambient clock participate.
 
+## Install
+
+```sh
+pnpm add @mayotray/rates
+# or
+npm install @mayotray/rates
+```
+
 ## Worked example
 
 ```ts

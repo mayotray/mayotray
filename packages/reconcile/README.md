@@ -5,6 +5,14 @@ The same clearing journal works for bank statements and books, payments and
 invoices, card receipts and expenses, or supplier statements and payables.
 There is no domain runtime dependency beyond `@mayotray/host`.
 
+## Install
+
+```sh
+pnpm add @mayotray/reconcile
+# or
+npm install @mayotray/reconcile
+```
+
 ## Worked example
 
 ```ts
