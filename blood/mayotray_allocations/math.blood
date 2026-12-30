@@ -1,0 +1,178 @@
+namespace mayotray.allocations
+
+priv fn wide(n: i64) -> std.bigint.BigInt { std.bigint.BigInt.from_i64(n) }
+
+priv fn quota(amount: i64, weight: i64, total: i64) -> (i64, i64) fails { Refusal } {
+    let product = amount.checked_mul(weight) catch {
+        _ => {
+            let (q, r) = wide(amount).mul(wide(weight)).div_rem(wide(total)) ?? fail .Overflow
+            return (q.to_i64_checked() ?? fail .Overflow, r.abs().to_i64_checked() ?? fail .Overflow)
+        }
+    }
+    let rem = product % total
+    (product / total, if rem < 0 { -rem } else { rem })
+}
+
+priv fn half_up(amount: i64, numerator: i64, denominator: i64) -> i64 fails { Refusal } {
+    let (q, r) = quota(amount, numerator, denominator)?
+    if r >= denominator - r { return q.checked_add(1) ?? fail .Overflow }
+    q
+}
+
+@derive(Copy)
+priv struct Fraction { index: u64, remainder: i64 }
+
+priv fn split(target: i64, weights: Vec<i64>, policy: Policy) -> Vec<i64> fails { Refusal } {
+    let total: i64 = 0
+    for weight in weights {
+        if weight < 0 { fail .InvalidWeight }
+        total = total.checked_add(weight) ?? fail .Overflow
+    }
+    if total == 0 { fail .InvalidWeight }
+    let amounts: Vec<i64> = []
+    let eligible: Vec<Fraction> = []
+    let left = target
+    for i in 0..weights.len() {
+        let (q, remainder) = quota(target, weights[i], total)?
+        amounts.push(q)
+        left = left.checked_sub(q) ?? fail .Overflow
+        if weights[i] > 0 { eligible.push(Fraction { index: i, remainder }) }
+    }
+    if left == 0 { return amounts }
+    if policy == .LargestRemainder {
+        eligible.sort_by { a, b =>
+            if a.remainder == b.remainder { Ord.cmp(a.index, b.index) } else { Ord.cmp(b.remainder, a.remainder) }
+        }
+        let step: i64 = if left > 0 { 1 } else { -1 }
+        for part in eligible {
+            if left == 0 { break }
+            amounts[part.index] = amounts[part.index].checked_add(step) ?? fail .Overflow
+            left -= step
+        }
+        if left != 0 { fail .Overflow }
+    } else {
+        let i = if policy == .FirstPeriod { eligible[0].index } else { eligible[eligible.len() - 1].index }
+        amounts[i] = amounts[i].checked_add(left) ?? fail .Overflow
+    }
+    amounts
+}
+
+priv fn declining(basis: i64, asset: Depreciation, count: u64, policy: Policy) -> Vec<i64> fails { Refusal } {
+    let amounts: Vec<i64> = []
+    let open = basis
+    for i in 0..count {
+        let book = open.checked_add(asset.salvage_minor.value) ?? fail .Overflow
+        let remaining = count - i
+        if remaining == 1 {
+            amounts.push(open)
+            break
+        }
+        if (asset.switch_to_straight_line ?? false) &&
+            wide(book).mul(wide(2 * remaining.to_i64())) <= wide(open).mul(wide(count.to_i64())) {
+            let tail = split(open, Vec.filled<i64>(remaining, 1), policy)?
+            for amount in tail { amounts.push(amount) }
+            break
+        }
+        let amount = std.num.min(open, half_up(book, 2, count.to_i64())?)
+        amounts.push(amount)
+        open -= amount
+    }
+    amounts
+}
+
+priv fn amounts(revision: Revision, remaining: i64) -> Vec<i64> fails { Refusal } {
+    let plan = revision.plan
+    let policy = plan.remainder_policy ?? fail .InvalidPlan
+    let count = revision.periods.len()
+    let weights: Vec<i64> = []
+    let usage = plan.method == .WeightedSplit
+    if plan.depreciation is .Some(asset) {
+        if remaining < 0 { fail .InvalidPlan }
+        match asset.formula {
+            .DoubleDecliningBalance => return declining(remaining, asset, count, policy)?
+            .SumOfYearsDigits => {
+                for i in 0..count { weights.push((count - i).to_i64()) }
+                return split(remaining, weights, policy)?
+            }
+            .UnitsOfProduction => usage = true
+            .StraightLine => ()
+        }
+    }
+    for period in revision.periods {
+        if usage {
+            let weight = period.weight ?? fail .InvalidWeight
+            weights.push(weight.value)
+        } else if plan.method == .ExactDayProration {
+            let start = plan.service_start_ms ?? fail .InvalidPlan
+            let end = plan.service_end_ms ?? fail .InvalidPlan
+            let lo = std.num.max(start.value, period.start_ms.value)
+            let hi = std.num.min(end.value, period.end_ms.value)
+            weights.push(if hi > lo { hi.checked_sub(lo) ?? fail .Overflow } else { 0 })
+        } else {
+            weights.push(1)
+        }
+    }
+    split(remaining, weights, policy)?
+}
+
+priv fn rate_parts(rate: Rate) -> (i64, i64) fails { Refusal } {
+    let (num, den) = if rate.micro_basis_points is .Some(micro) {
+        if rate.numerator.is_some() || rate.denominator.is_some() { fail .InvalidRate }
+        let scale: i64 = 100000000
+        (micro.value, scale)
+    } else {
+        let numerator = rate.numerator ?? fail .InvalidRate
+        let denominator = rate.denominator ?? fail .InvalidRate
+        (numerator.value, denominator.value)
+    }
+    if num < 0 || den <= 0 || num > den { fail .InvalidRate }
+    (num, den)
+}
+
+priv fn payment(principal: i64, num: i64, den: i64, count: u64) -> i64 fails { Refusal } {
+    if num == 0 { return half_up(principal, 1, count.to_i64())? }
+    let growth = wide(den).add(wide(num)).pow(count.to_u32())
+    let top = wide(principal).mul(wide(num)).mul(growth)
+    let bottom = wide(den).mul(growth.sub(wide(den).pow(count.to_u32())))
+    let (whole, fraction) = top.div_rem(bottom) ?? fail .Overflow
+    let q = whole.to_i64_checked() ?? fail .Overflow
+    if fraction.add(fraction) >= bottom { return q.checked_add(1) ?? fail .Overflow }
+    q
+}
+
+priv fn row(period: Period, amount: i64, posted: bool) -> Allocation {
+    Allocation {
+        amount_minor: exact(amount), end_ms: period.end_ms, period_id: period.period_id.clone(),
+        posted, start_ms: period.start_ms, weight: period.weight
+    }
+}
+
+priv fn installments(loan: Loan, principal: i64, periods: Vec<Period>, posted: u64)
+    -> Vec<Allocation> fails { Refusal, Bound } {
+    bound("installments", periods.len(), MAX_INSTALLMENTS)?
+    let (num, den) = rate_parts(loan.rate)?
+    let due = if loan.payment_minor is .Some(specified) {
+        if specified.value <= 0 { fail .InvalidPayment }
+        specified.value
+    } else {
+        payment(principal, num, den, periods.len())?
+    }
+    let balance = principal
+    let rows: Vec<Allocation> = []
+    for i in 0..periods.len() {
+        let interest = half_up(balance, num, den)?
+        let paid = if i + 1 == periods.len() { balance } else {
+            if due < interest { fail .InvalidPayment }
+            std.num.min(balance, due - interest)
+        }
+        let _ = paid.checked_add(interest) ?? fail .Overflow
+        balance -= paid
+        let item = row(periods[i], paid, i < posted)
+        item.principal_minor = .Some(exact(paid))
+        item.interest_minor = .Some(exact(interest))
+        item.ending_balance_minor = .Some(exact(balance))
+        rows.push(move item)
+    }
+    if balance != 0 { fail .InvalidPlan }
+    rows
+}

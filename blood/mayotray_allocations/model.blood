@@ -1,0 +1,204 @@
+namespace mayotray.allocations
+
+pub const ENGINE: str = "mayotray.allocations/1"
+pub const SCHEMA: u32 = 1
+pub const MAX_SCHEDULES: u64 = 256
+pub const MAX_PERIODS: u64 = 4096
+pub const MAX_INSTALLMENTS: u64 = 600
+pub const MAX_REVISIONS: u64 = 64
+pub const MAX_STORED_PERIODS: u64 = 8192
+pub const MAX_EDITS: u64 = 256
+pub const SNAPSHOT_LIMIT: u64 = 2097152
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Refusal {
+    InvalidRequest
+    UnsupportedVersion
+    EngineMismatch
+    InvalidContext
+    InvalidSnapshot
+    Conflict
+    LimitExceeded
+    InvalidId
+    InvalidCurrency
+    DuplicateId
+    UnknownSchedule
+    UnknownPeriod
+    InvalidPeriod
+    InvalidPlan
+    InvalidWeight
+    InvalidRate
+    InvalidPayment
+    PostedPeriod
+    PostingOrder
+    Terminated
+    CatchUpRequired
+    Overflow
+    AppendOnly
+}
+
+@derive(Eq, Show)
+pub struct Bound { pub reason: str, pub observed: u64, pub limit: u64 }
+
+priv fn bound(reason: str, observed: u64, limit: u64) fails { Bound } {
+    if observed > limit { fail Bound { reason: reason.clone(), observed, limit } }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Exact { pub value: i64 }
+
+pub fn exact(value: i64) -> Exact { Exact { value } }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Method { EvenPeriods, ExactDayProration, WeightedSplit, Depreciation, Amortization }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Policy { FirstPeriod, LastPeriod, LargestRemainder }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Formula { StraightLine, DoubleDecliningBalance, SumOfYearsDigits, UnitsOfProduction }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Depreciation {
+    pub cost_minor: Exact
+    pub formula: Formula
+    pub salvage_minor: Exact
+    @std.Json(omit_empty) pub switch_to_straight_line: Option<bool> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Rate {
+    @std.Json(omit_empty) pub denominator: Option<Exact> = .None
+    @std.Json(omit_empty) pub micro_basis_points: Option<Exact> = .None
+    @std.Json(omit_empty) pub numerator: Option<Exact> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Loan {
+    @std.Json(omit_empty) pub payment_minor: Option<Exact> = .None
+    pub principal_minor: Exact
+    pub rate: Rate
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Plan {
+    @std.Json(omit_empty) pub depreciation: Option<Depreciation> = .None
+    @std.Json(omit_empty) pub loan: Option<Loan> = .None
+    pub method: Method
+    @std.Json(omit_empty) pub remainder_policy: Option<Policy> = .None
+    @std.Json(omit_empty) pub service_end_ms: Option<Exact> = .None
+    @std.Json(omit_empty) pub service_start_ms: Option<Exact> = .None
+    @std.Json(omit_empty) pub target_total_minor: Option<Exact> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Period {
+    pub end_ms: Exact
+    pub period_id: str
+    pub start_ms: Exact
+    @std.Json(omit_empty) pub weight: Option<Exact> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Revision {
+    pub periods: Vec<Period>
+    pub plan: Plan
+    pub posted_count: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Termination {
+    @std.Json(omit_empty) pub catch_up_period: Option<Period> = .None
+    pub posted: bool
+    pub target_total_minor: Exact
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct ScheduleRecord {
+    pub currency: str
+    @std.Json(omit_empty) pub metadata: Option<Map<str, str>> = .None
+    pub revisions: Vec<Revision>
+    pub schedule_id: str
+    @std.Json(omit_empty) pub termination: Option<Termination> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Snapshot {
+    pub engine: str
+    pub schedules: Vec<ScheduleRecord>
+    pub schema: u32
+    pub tx: str
+}
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
+pub enum Edit {
+    CreateSchedule { schedule_id: str, currency: str, metadata: Option<Map<str, str>>, periods: Vec<Period>, plan: Plan }
+    MarkPosted { schedule_id: str, period_id: str }
+    ModifySchedule { schedule_id: str, periods: Vec<Period>, plan: Plan }
+    TerminateEarly { schedule_id: str, target_total_minor: Exact, catch_up_period: Option<Period> }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Allocation {
+    pub amount_minor: Exact
+    pub end_ms: Exact
+    @std.Json(omit_empty) pub ending_balance_minor: Option<Exact> = .None
+    @std.Json(omit_empty) pub interest_minor: Option<Exact> = .None
+    pub period_id: str
+    pub posted: bool
+    @std.Json(omit_empty) pub principal_minor: Option<Exact> = .None
+    pub start_ms: Exact
+    @std.Json(omit_empty) pub weight: Option<Exact> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Schedule {
+    pub currency: str
+    pub periods: Vec<Allocation>
+    pub schedule_id: str
+    pub target_total_minor: Exact
+    pub terminated: bool
+}
+
+@derive(std.Json)
+pub struct Line { pub amount: Exact, pub currency: str, pub side: str }
+
+@derive(std.Json)
+pub struct Posting { pub component: str, pub lines: Vec<Line>, pub reversed: bool }
+
+@derive(std.Json)
+pub struct Named { pub key: str, pub r#namespace: str }
+
+@derive(std.Json)
+pub struct Element { pub named: Named }
+
+@derive(std.Json)
+pub struct Change { pub element: Element }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MutationDiff {
+    pub base_tx: str
+    pub changed_inputs: Vec<Change>
+    pub recomputed_dependents: Vec<Change>
+    pub tx: str
+    pub v: u32
+}
+
+@derive(std.Json)
+pub struct Mutation { pub diff: MutationDiff, pub state: Snapshot }

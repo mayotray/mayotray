@@ -9,6 +9,7 @@ const root = resolve(import.meta.dirname, "..");
 const repository = "https://github.com/mayotray/mayotray";
 const semver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*)?$/;
 const catalog = {
+  allocations: ["allocations"],
   brain: ["mayotray_brain"],
   calendar: ["calendar"],
   cloudflare: ["sheet_xlsx"],

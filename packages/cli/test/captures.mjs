@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { crc32 } from "node:zlib";
 import { canonical, compileBuild, MemoryStorage, UseLog } from "@mayotray/host";
+import { allocationsWasmUrl, createAllocations, createDurableAllocations } from "@mayotray/allocations";
+import { brainWasmUrl, createBrain } from "@mayotray/brain";
 import { createWorkbook } from "@mayotray/sheet";
 import { createXlsxCodec, xlsxWasmUrl } from "@mayotray/sheet/xlsx";
 import { calendarEvent, createCalendar, calendarWasmUrl, localDateTime } from "@mayotray/calendar";
@@ -127,6 +129,49 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
   try {
     const suite = { history, records, planning, inventory, measured, emulate, pipeline, policy, slides, sql, video, config, csv }[group];
     if (suite) await suite(run, save, check);
+    if (group === "allocations") {
+      const wasm = load(allocationsWasmUrl);
+      const kit = createAllocations({ wasm });
+      const host = createDurableAllocations({ wasm, store: {
+        brain: createBrain({ wasm: load(brainWasmUrl) }), doc: "service", actor: "cli", storage: new MemoryStorage(),
+        requireBuild: true, sampleContext: () => ctx, authorize: () => true,
+      } });
+      const scheduleId = "contract";
+      const plan = { method: "even_periods", targetTotalMinor: "100", remainderPolicy: "first_period" };
+      const periods = ["one", "two", "three"].map((periodId, i) => ({
+        periodId, startMs: String(i * 86400000), endMs: String((i + 1) * 86400000),
+      }));
+      const post = periodId => ({ op: "markPosted", scheduleId, periodId });
+      await host.create({ requestId: "new" });
+      await host.apply({ requestId: "plan", baseTx: "0", edits: [
+        { op: "createSchedule", scheduleId, currency: "USD", periods, plan }, post("one"),
+      ] });
+      const { state } = await host.snapshot();
+      const file = save("allocations.json", state);
+      const pins = save("allocations.pins", { start: await host.pin("0"), end: await host.pin() });
+      const slice = await host.slice("0");
+      function compare(verb, ...flags) {
+        const report = run([verb, file, "--kind", "allocations", ...flags], "");
+        assert.equal(report.digest, hash(state));
+        assert.deepEqual(run([verb, "-", "--at", state.tx, "--pins", pins, ...flags], slice), report);
+        return report;
+      }
+      assert.deepEqual(compare("inspect").items, [{ scheduleId, currency: "USD", revisions: 1, terminated: false }]);
+      assert.deepEqual(compare("audit").items, []);
+      const trace = compare("trace", "--target", scheduleId, "--skip", "1", "--limit", "1");
+      assert.deepEqual(trace.items, [{ revision: 1, plan, postedCount: 1, period: periods[1] }]);
+      assert.equal(trace.omitted, 2);
+      const open = kit.getSchedule({ state, scheduleId }).periods.filter(period => !period.posted);
+      assert.equal(open.length, 2);
+      assert.deepEqual(compare("impact", "--target", scheduleId).items, open);
+      const edit = post("two");
+      const next = kit.apply({ state, baseTx: state.tx, ctx, edits: [edit] });
+      const result = compare("preview", "--set", canonical(edit));
+      assert.deepEqual(result.diff, next.diff);
+      assert.deepEqual(result.audit, run(["audit", "-"], next.state));
+      run(["audit", "-"], { ...state, schedules: [{}] }, 2);
+      run(["trace", "-", "--target", "missing"], state, 2);
+    }
     if (group === "inputs") {
       check(["inspect", join(dir, "absent")], "", 1, { summary: "I/O ENOENT" });
       check(["inspect", join(dir, "absent")], "", 1, "error: I/O ENOENT\n", true);
@@ -509,4 +554,4 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
 }
 
 export const groups = ["inputs", "sheet", "walk", "ledger", "calendar", "workflow", "doc", "diagram", "graph", "proof",
-  "records", "planning", "inventory", "history", "measured", "emulate", "pipeline", "policy", "slides", "sql", "video", "config", "csv", "pdf"];
+  "allocations", "records", "planning", "inventory", "history", "measured", "emulate", "pipeline", "policy", "slides", "sql", "video", "config", "csv", "pdf"];
