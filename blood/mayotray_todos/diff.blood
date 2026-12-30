@@ -27,22 +27,39 @@ priv struct Stage {
     index: Index
     clock: i64
     inputs: Set<str> = []
-    dependents: Set<str> = []
     rebalanced: u64 = 0
     spawned_bytes: u64 = 0
     next_id: u64 = 0
 }
 
-priv fn mark(mut stage: Stage, key: str, list: str) {
+priv fn mark(mut stage: Stage, key: str) {
     let _ = stage.inputs.insert(key.clone())
-    let _ = stage.dependents.insert("tree/$list")
-    let _ = stage.dependents.insert("summary")
 }
 
 priv fn touch(mut stage: Stage, i: u64) {
     let id = stage.state.todos[i].id.clone()
-    let list = stage.state.todos[i].list_id.clone()
-    mark(mut stage, "todo/$id", list)
+    mark(mut stage, "todo/$id")
+}
+
+@derive(Eq)
+priv struct RowVersion { list: str, body: str }
+
+priv fn row_version(state: Snapshot, index: Index, key: str) -> Option<RowVersion> fails { Refusal } {
+    if key.starts_with("todo/") {
+        let .Some(i) = index.todos.lookup(key[5..key.len()]) else { return .None }
+        let row = state.todos[i].clone()
+        canonicalize(mut row.metadata)?
+        return .Some(RowVersion { list: row.list_id.clone(), body: std.json.encode(row) })
+    }
+    if key.starts_with("list/") {
+        let .Some(i) = index.lists.lookup(key[5..key.len()]) else { return .None }
+        let row = state.lists[i].clone()
+        canonicalize(mut row.metadata)?
+        return .Some(RowVersion { list: row.id.clone(), body: std.json.encode(row) })
+    }
+    let .Some(i) = index.sections.lookup(key[8..key.len()]) else { return .None }
+    let row = state.sections[i]
+    .Some(RowVersion { list: row.list_id.clone(), body: std.json.encode(row) })
 }
 
 priv fn changes(keys: Set<str>) -> Vec<Change> {
@@ -61,17 +78,28 @@ pub fn apply(state: Snapshot, base_tx: u64, clock: i64, edits: Vec<Edit>) -> Mut
     let index = snapshot_index(state)?
     if state.tx != "$base_tx" { fail .Conflict }
     if base_tx == std.u64.MAX { fail .Overflow }
-    let stage = Stage { state: state.clone(), index, clock }
+    let stage = Stage { state: state.clone(), index: index.clone(), clock }
     stage.state.tx = "${base_tx + 1}"
     for edit in edits { stage_edit(mut stage, edit)? }
     stage.state.lists.sort_by { a, b => Ord.cmp(a.id, b.id) }
     stage.state.sections.sort_by { a, b => Ord.cmp(a.id, b.id) }
     stage.state.todos.sort_by { a, b => Ord.cmp(a.id, b.id) }
     normalize(mut stage.state)?
-    validate(stage.state)?
+    let final_index = snapshot_index(stage.state)?
+    let inputs: Set<str> = []
+    let dependents: Set<str> = []
+    for key in stage.inputs.items_view() {
+        let old = row_version(state, index, key)?
+        let next = row_version(stage.state, final_index, key)?
+        if old == next { continue }
+        let _ = inputs.insert(key.clone())
+        if old is .Some(row) { let _ = dependents.insert("tree/${row.list}") }
+        if next is .Some(row) { let _ = dependents.insert("tree/${row.list}") }
+        let _ = dependents.insert("summary")
+    }
     let diff = MutationDiff {
-        base_tx: state.tx.clone(), changed_inputs: changes(stage.inputs),
-        recomputed_dependents: changes(stage.dependents), tx: stage.state.tx.clone(), v: mayotray.abi.VERSION
+        base_tx: state.tx.clone(), changed_inputs: changes(inputs),
+        recomputed_dependents: changes(dependents), tx: stage.state.tx.clone(), v: mayotray.abi.VERSION
     }
     Mutation { state: stage.state, diff }
 }

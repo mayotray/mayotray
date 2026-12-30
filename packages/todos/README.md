@@ -34,6 +34,7 @@ const next = kit.apply({ state, baseTx: state.tx, ctx, edits: [
 ] });
 const { items } = kit.query({ state: next.state, status: "open", label: "monthly" });
 // One new report due 2024-02-29 12:00 UTC ("1709208000000"), figures unchecked.
+// Completing that occurrence produces the next report due 2024-03-31 12:00 UTC.
 const { nodes } = kit.tree({ state: next.state, listId: "field" });
 const counts = kit.summary({ state: next.state, asOfMs: ctx.clockMs });
 ```
@@ -67,15 +68,23 @@ cycles carry the exact closed `path`, and domain limits include
   adjacent anchors, or last without anchors. Positions are within a list and
   section, independent of ancestry. `sectionId` and `parentId` preserve
   membership when omitted; `""` clears either. Ranks are unique per lane,
-  ordered by ASCII, and use base-62 fractional keys. Normal drags change only
-  the moved row. If no midpoint fits in 64 bytes the destination lane is
+  ordered by ASCII, and use base-62 fractional keys. A drop in the current slot
+  preserves its rank. If no midpoint fits in 64 bytes the destination lane is
   re-spaced, preserving order, and its changed rows are included in the diff.
+- `moveTodo` takes a destination `listId` and the same position fields as
+  `reorderTodo`. Across lists, an omitted `parentId` or `sectionId` means root
+  or unsectioned, respectively. Moving to a different list or section brings
+  the whole subtree into the destination lane, retaining its parent links
+  below the moved root. Descendants already in that lane keep their positions
+  unless it needs re-spacing; other descendants append in source section-ID
+  and rank order. IDs, completion stamps and recurrence links are preserved.
 - `addChecklistItem` appends `{ id, text, done }`. Address items by `todoId`
   and `itemId` for `toggleChecklistItem`, `updateChecklistItem` (text),
   `removeChecklistItem` or `reorderChecklistItem` (zero-based final `index`).
 - `setStatus` accepts `open`, `in_progress`, `done`, `cancelled`. Leaving
   `done` clears the completion stamp. Entering `done` emits at most one new
-  occurrence, never another while a successor exists. Its ID is derived from
+  occurrence, never another while a successor exists, even if either todo
+  moves to a different list. Reopening does not retract the successor. Its ID is derived from
   transaction and ordinal, skipping collisions. `recurringFromId` preserves
   provenance even after deletion, reserving the predecessor ID while referenced.
   The new todo retains content, parent, section and schedule lead time, resets
@@ -84,8 +93,15 @@ cycles carry the exact closed `path`, and domain limits include
 Recurrence advances one positive interval from the prior due time (`from_due`,
 requires `dueAtMs`) or the supplied completion clock (`from_completion`).
 `daily` and `weekly` use UTC days, `interval_ms` uses milliseconds, and
-`monthly` clamps the base day to the target month's last day, preserving UTC
-time. `untilMs` is inclusive. `remainingCount` is the number of **future**
+`monthly` and `yearly` use the UTC calendar and preserve the time of day.
+`anchorDay` (1–31) clamps only when the target month is too short; the next
+occurrence keeps the original anchor. `anchorMonth` (1–12) sets the target
+month for `yearly` or a `monthly` interval that is a multiple of 12. New
+calendar rules in `from_due` mode default omitted anchors from `dueAtMs` on
+creation or when replacing the rule. An existing snapshot without anchors
+still uses the base day and month; `from_completion` uses the completion
+date unless explicit anchors override it.
+`untilMs` is inclusive. `remainingCount` is the number of **future**
 occurrences: zero stops; each successor receives one less. No catch-up loop
 runs. Arithmetic overflow refuses the entire batch.
 
@@ -96,7 +112,8 @@ runs. Arithmetic overflow refuses the entire batch.
 `overdueAsOfMs` filters. Use `""` for no section, parent or assignee. Due
 bounds are strict. Overdue means open or in progress with a due time before
 the supplied instant. Archived lists are hidden unless `includeArchived`.
-Order is section rank (unsectioned first), todo rank, ID. Pass `nextCursor`
+Order is list ID, section rank (unsectioned first), section ID, todo rank,
+then todo ID. Pass `nextCursor`
 as `cursor` with the same filters and snapshot; the cursor is the last emitted
 ID. `limit` defaults to 100 and may be 1–500.
 
@@ -109,7 +126,10 @@ additional persisted tables.
 `toRows` and `fromRows` use one row per list, section and todo plus the
 transaction header. `projectPatch({ before, state, diff })` looks up touched
 IDs in sorted snapshots, omitting unchanged rows. Toggling a checkbox or an
-ordinary drag writes only its todo and the transaction header. Link selectors
+ordinary drag writes only its todo and the transaction header. Successful
+batches with no net row changes still advance `tx` and write the header, but
+emit no changed inputs or dependent selectors. A cross-list move reports both
+affected trees. Link selectors
 use namespace `mayotray.todos`: `list/<id>`, `section/<id>`, `todo/<id>`,
 and dependent `tree/<listId>` and `summary`. Resolve `externalRefs` and keep
 observation cursors separately in the host.
@@ -127,12 +147,12 @@ includes these five verbs and the three views as data-only schemas.
 
 IDs, assignees and metadata keys match `[A-Za-z0-9_.-]{1,64}`. IDs are
 unique within each entity kind, and checklist IDs within their todo. Limits:
-256 lists, 1,024 sections, 4,096 todos, depth 32, 128 checklist items, 32
+256 lists, 1,024 sections, 8,192 todos, depth 32, 128 checklist items, 32
 labels and 32 external references per todo, 16 metadata entries, 256 edits
 and 16,384 re-spaced peers per batch. Names, titles, item text and metadata
 values are bounded at 512 UTF-8 bytes, labels at 128, reference IDs at 256,
 notes at 8,192. Priority is 0–4; remaining count is 0–1,000,000,000.
-Snapshots and cumulative spawned rows each have a 2 MiB budget. ABI v1
+Snapshots and cumulative spawned rows each have a 4 MiB budget. ABI v1
 limits frames to 8 MiB and 500,000 nodes.
 
 Blood installation form (use a checkout until a release includes the package;
@@ -143,7 +163,7 @@ blood pkg add --path blood/mayotray_todos --name mayotray.todos github:mayotray/
 ```
 
 After building, `pnpm --filter @mayotray/todos bench` measures warm raw Wasm
-query and reorder calls on 2,000 todos across eight lists. It verifies each
+query and reorder calls on 5,000 todos across 20 lists. It verifies each
 response byte-for-byte and reports median latency after ten warmups, plus
 linear-memory high water.
 

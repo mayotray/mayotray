@@ -96,6 +96,7 @@ export function createTodos({ wasm }: { wasm: WasmSource }) {
     updateTodo: command("updateTodo"),
     deleteTodo: command("deleteTodo"),
     reorderTodo: command("reorderTodo"),
+    moveTodo: command("moveTodo"),
     setStatus: command("setStatus"),
     addChecklistItem: command("addChecklistItem"),
     toggleChecklistItem: command("toggleChecklistItem"),

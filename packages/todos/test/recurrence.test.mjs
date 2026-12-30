@@ -76,6 +76,42 @@ it("agrees with a UTC end-of-month oracle across leap centuries and negative tim
   expect(spawned).toEqual(new Map(dates.map(({ id, target }) => [id, target])));
 });
 
+it("carries the UTC anchors across short months and common years", () => {
+  function series(rule, first, dates, anchors) {
+    const asMs = date => String(Date.parse(`${date}T12:00:00Z`));
+    let state = start(rule, { dueAtMs: asMs(first) });
+    let id = "visit";
+    for (const date of dates) {
+      expect(state.todos.find(t => t.id === id).recurrence).toMatchObject(anchors);
+      state = apply(state, done(id)).state;
+      const successor = state.todos.find(t => t.recurringFromId === id);
+      expect(successor.dueAtMs).toBe(asMs(date));
+      expect(successor.recurrence).toMatchObject(anchors);
+      id = successor.id;
+    }
+  }
+  series(monthly, "2024-01-31", ["2024-02-29", "2024-03-31", "2024-04-30", "2024-05-31"],
+    { anchorDay: 31, anchorMonth: 1 });
+  for (const rule of [{ ...monthly, interval: "12" }, { ...monthly, kind: "yearly" }]) {
+    series(rule, "2024-02-29", ["2025-02-28", "2026-02-28", "2027-02-28", "2028-02-29"],
+      { anchorDay: 29, anchorMonth: 2 });
+  }
+  series({ ...monthly, kind: "yearly", anchorDay: 29, anchorMonth: 2 }, "2024-03-01", ["2025-02-28"],
+    { anchorDay: 29, anchorMonth: 2 });
+});
+
+it("preserves the behavior of unanchored legacy snapshots and completion-based rules", () => {
+  const first = start(monthly);
+  const legacy = { ...first, todos: first.todos.map(t => ({ ...t, recurrence: monthly })) };
+  const feb = next(complete(legacy));
+  const mar = apply(complete(legacy), done(feb.id)).state.todos.find(t => t.recurringFromId === feb.id);
+  expect(mar.dueAtMs).toBe(String(Date.UTC(2024, 2, 29, 12)));
+  const fromCompletion = { ...monthly, mode: "from_completion" };
+  expect(next(complete(start(fromCompletion))).dueAtMs).toBe(String(Date.UTC(2024, 2, 1, 16)));
+  const updated = kit.updateTodo({ ...input(legacy), todoId: "visit", patch: { recurrence: monthly } }).state;
+  expect(updated.todos[0].recurrence).toEqual({ ...monthly, anchorDay: 31, anchorMonth: 1 });
+});
+
 it("refuses invalid series and checked arithmetic overflow atomically", () => {
   for (const kind of ["daily", "weekly", "monthly", "interval_ms"]) {
     const state = start({ ...monthly, kind }, { dueAtMs: "9223372036854775807" });
@@ -87,6 +123,12 @@ it("refuses invalid series and checked arithmetic overflow atomically", () => {
   }
   refused(() => apply(root, list("work"), create("t", { recurrence: monthly })), "InvalidRecurrence");
   refused(() => start({ ...monthly, interval: "9223372036854775808" }), "InvalidRequest");
+  for (const anchor of [{ anchorDay: 0 }, { anchorDay: 32 }, { anchorMonth: 0 }, { anchorMonth: 13 }]) {
+    refused(() => start({ ...monthly, ...anchor }), "InvalidRecurrence");
+  }
+  refused(() => start({ ...monthly, anchorMonth: -1 }), "InvalidRequest");
+  refused(() => complete(start({ ...monthly, kind: "yearly", interval: "9223372036854775807" })), "Overflow");
+  expect(next(complete(start(monthly, { dueAtMs: "-9223372036854775808" }))).dueAtMs).toBe("-9223372034176375808");
   const state = start(monthly, { scheduledAtMs: "9223372036854775807" });
   refused(() => complete(state), "Overflow");
 });

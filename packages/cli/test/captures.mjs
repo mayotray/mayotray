@@ -226,8 +226,10 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
       await host.create({ requestId: "new" });
       await host.apply({ requestId: "tasks", baseTx: "0", edits: [
         { op: "upsertList", list: { id: listId, name: "Inbox" } },
+        { op: "upsertList", list: { id: "project", name: "Project" } },
         create("report"), create("draft", { parentId: "report" }),
-        create("outline", { parentId: "draft", dueAtMs: "9007199254740993" }), create("other"),
+        create("outline", { parentId: "draft", dueAtMs: "9007199254740993" }),
+        create("other", { dueAtMs: "1706702400000", recurrence: { kind: "monthly", mode: "from_due", interval: "1" } }),
       ] });
       const { state } = await host.snapshot();
       const file = save("todos.json", state);
@@ -254,6 +256,12 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
       assert.deepEqual(result.diff, next.diff);
       assert.deepEqual(result.audit, run(["audit", "-"], next.state));
       assert.equal(result.audit.counts.done, 1);
+      const move = { op: "moveTodo", todoId: "report", listId: "project" };
+      const moved = kit.apply({ state, baseTx: state.tx, ctx, edits: [move] });
+      const movePreview = compare("preview", "--set", canonical(move));
+      assert.deepEqual(movePreview.diff, moved.diff);
+      assert.deepEqual(movePreview.audit, run(["audit", "-"], moved.state));
+      assert.equal(moved.diff.changedInputs.length, 3);
       run(["audit", "-"], { ...state, todos: [{}] }, 2);
       run(["trace", "-", "--target", "missing"], state, 2);
     }

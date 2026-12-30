@@ -9,11 +9,13 @@ export type Status = "open" | "in_progress" | "done" | "cancelled";
 export type ChecklistItem = { id: string; text: string; done: boolean };
 export type ExternalRef = { kind: string; id: string };
 export type Recurrence = {
-  kind: "daily" | "weekly" | "monthly" | "interval_ms";
+  kind: "daily" | "weekly" | "monthly" | "yearly" | "interval_ms";
   interval: I64;
   mode: "from_due" | "from_completion";
   untilMs?: I64;
   remainingCount?: number;
+  anchorDay?: number;
+  anchorMonth?: number;
 };
 export type Todo = {
   id: string;
@@ -50,6 +52,7 @@ export type Edit =
   | { op: "updateTodo"; todoId: string; patch: Update }
   | { op: "deleteTodo"; todoId: string; policy: "cascade" | "orphan" }
   | ({ op: "reorderTodo"; todoId: string } & Position)
+  | ({ op: "moveTodo"; todoId: string; listId: string } & Position)
   | { op: "setStatus"; todoId: string; status: Status }
   | { op: "addChecklistItem"; todoId: string; item: ChecklistItem }
   | { op: "toggleChecklistItem"; todoId: string; itemId: string }

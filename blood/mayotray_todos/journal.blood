@@ -21,7 +21,7 @@ priv fn create(mut stage: Stage, draft: Draft) fails { Refusal, Bound, Cycle } {
         checklist: draft.checklist.clone(), assignee: draft.assignee.clone(), notes: draft.notes.clone(),
         parent_id: draft.parent_id.clone(), section_id: draft.section_id.clone(), metadata: draft.metadata.clone(),
         due_at_ms: draft.due_at_ms, scheduled_at_ms: draft.scheduled_at_ms,
-        recurrence: draft.recurrence, external_refs: draft.external_refs.clone()
+        recurrence: anchored(draft.recurrence, draft.due_at_ms), external_refs: draft.external_refs.clone()
     }
     if draft.rank is .Some(rank) {
         for other in stage.state.todos {
@@ -54,7 +54,7 @@ priv fn update(mut row: Todo, patch: Update) fails { Refusal, Bound } {
     if patch.notes.is_some() { row.notes = patch.notes.clone() }
     if patch.due_at_ms.is_some() { row.due_at_ms = patch.due_at_ms }
     if patch.scheduled_at_ms.is_some() { row.scheduled_at_ms = patch.scheduled_at_ms }
-    if patch.recurrence.is_some() { row.recurrence = patch.recurrence }
+    if patch.recurrence.is_some() { row.recurrence = anchored(patch.recurrence, row.due_at_ms) }
     if patch.external_refs.is_some() { row.external_refs = patch.external_refs.clone() }
     if patch.metadata.is_some() { row.metadata = patch.metadata.clone() }
     check_todo(row)?
@@ -90,34 +90,46 @@ priv fn remove_todo(mut stage: Stage, id: str, policy: SubtaskPolicy) fails { Re
 priv fn remove_section(mut stage: Stage, id: str, policy: SectionPolicy) fails { Refusal, Bound } {
     let pos = stage.index.sections.remove(id) ?? fail .UnknownSection
     let section = stage.state.sections.remove(pos) ?? fail .UnknownSection
-    mark(mut stage, "section/$id", section.list_id)
+    mark(mut stage, "section/$id")
     for i in pos..stage.state.sections.len() { stage.index.sections.insert(stage.state.sections[i].id.clone(), i) }
     let moved: Vec<u64> = []
-    let existing: Vec<u64> = []
     for i in 0..stage.state.todos.len() {
-        if stage.state.todos[i].list_id != section.list_id { continue }
-        if stage.state.todos[i].section_id is .Some(key) {
-            if key == id {
-                if policy is .Reject { fail .NonEmptySection }
-                moved.push(i)
-            }
-        } else { existing.push(i) }
+        if stage.state.todos[i].section_id is .Some(key) && key == id {
+            if policy is .Reject { fail .NonEmptySection }
+            moved.push(i)
+        }
     }
+    append_lane(mut stage, section.list_id, .None, move moved)?
+}
+
+priv fn append_lane(mut stage: Stage, list_id: str, section_id: Option<str>, move moved: Vec<u64>) fails { Bound } {
     if moved.is_empty() { return }
     let rows = stage.state.todos
-    moved.sort_by { a, b => Ord.cmp(rows[a].rank, rows[b].rank) }
+    let existing: Vec<u64> = []
+    for i in 0..rows.len() {
+        if rows[i].list_id == list_id && rows[i].section_id == section_id { existing.push(i) }
+    }
+    moved.sort_by { a, b =>
+        if rows[a].section_id != rows[b].section_id {
+            Ord.cmp(rows[a].section_id.clone() ?? "", rows[b].section_id.clone() ?? "")
+        } else { Ord.cmp(rows[a].rank, rows[b].rank) }
+    }
     existing.sort_by { a, b => Ord.cmp(rows[a].rank, rows[b].rank) }
     let last = if existing.is_empty() { "" } else { rows[existing[existing.len() - 1]].rank.clone() }
     for i in moved {
-        stage.state.todos[i].section_id = .None
+        stage.state.todos[i].list_id = list_id.clone()
+        stage.state.todos[i].section_id = section_id.clone()
         if midpoint(last, "") is .Some(next) {
             last = next
         } else {
             stage.rebalanced += existing.len()
             bound("rebalanced", stage.rebalanced, 16384)?
             for j in 0..existing.len() {
-                stage.state.todos[existing[j]].rank = spaced(j + 1)
-                touch(mut stage, existing[j])
+                let key = spaced(j + 1)
+                if stage.state.todos[existing[j]].rank != key {
+                    stage.state.todos[existing[j]].rank = move key
+                    touch(mut stage, existing[j])
+                }
             }
             last = spaced(existing.len() + 1)
         }
@@ -130,6 +142,45 @@ priv fn remove_section(mut stage: Stage, id: str, policy: SectionPolicy) fails {
 priv fn destination(current: Option<str>, input: Option<str>) -> Option<str> {
     let .Some(key) = input else { return current.clone() }
     if key.is_empty() { .None } else { .Some(key.clone()) }
+}
+
+priv fn relocate(mut stage: Stage, todo_id: str, list: Option<str>, section: Option<str>, parent: Option<str>,
+    before: Option<str>, after: Option<str>) fails { Refusal, Bound, Cycle } {
+    let i = stage.index.todos.get(todo_id) ?? fail .UnknownTodo
+    let row = stage.state.todos[i].clone()
+    let list_id = list.clone() ?? row.list_id.clone()
+    if !stage.index.lists.contains(list_id) { fail .UnknownList }
+    let crossing = row.list_id != list_id
+    row.list_id = list_id.clone()
+    row.parent_id = destination(if crossing { .None } else { row.parent_id }, parent)
+    let section_id = destination(if crossing { .None } else { row.section_id }, section)
+    let lane_changed = crossing || row.section_id != section_id
+    row.section_id = section_id.clone()
+    check_section_ref(stage.state, stage.index, list_id, section_id)?
+    row.rank = place(mut stage, row, before, after)?
+    stage.state.todos[i] = move row
+    let _ = ancestors(stage.state, stage.index, i)?
+    touch(mut stage, i)
+    if !lane_changed { return }
+    let children = Vec.filled<Vec<u64>>(stage.state.todos.len(), [])
+    for j in 0..stage.state.todos.len() {
+        if stage.state.todos[j].parent_id is .Some(id) {
+            let p = stage.index.todos.get(id) ?? fail .InvalidParent
+            children[p].push(j)
+        }
+    }
+    let subtree: Vec<u64> = [i]
+    let moved: Vec<u64> = []
+    let at: u64 = 0
+    while at < subtree.len() {
+        for j in children[subtree[at]] {
+            subtree.push(j)
+            let child = stage.state.todos[j]
+            if child.list_id != list_id || child.section_id != section_id { moved.push(j) }
+        }
+        at += 1
+    }
+    append_lane(mut stage, list_id, section_id, move moved)?
 }
 
 priv fn item_index(row: Todo, id: str) -> u64 fails { Refusal } {
@@ -183,12 +234,12 @@ priv fn stage_edit(mut stage: Stage, edit: Edit) fails { Refusal, Bound, Cycle }
                 stage.index.lists.insert(row.id.clone(), stage.state.lists.len())
                 stage.state.lists.push(move row)
             }
-            mark(mut stage, "list/${list.id}", list.id)
+            mark(mut stage, "list/${list.id}")
         }
         .ArchiveList { list_id, archived } => {
             let i = stage.index.lists.get(list_id) ?? fail .UnknownList
             stage.state.lists[i].archived = archived
-            mark(mut stage, "list/$list_id", list_id)
+            mark(mut stage, "list/$list_id")
         }
         .UpsertSection { section } => {
             check_section(section)?
@@ -201,7 +252,7 @@ priv fn stage_edit(mut stage: Stage, edit: Edit) fails { Refusal, Bound, Cycle }
                 stage.index.sections.insert(section.id.clone(), stage.state.sections.len())
                 stage.state.sections.push(section.clone())
             }
-            mark(mut stage, "section/${section.id}", section.list_id)
+            mark(mut stage, "section/${section.id}")
         }
         .DeleteSection { section_id, policy } => remove_section(mut stage, section_id, policy)?
         .CreateTodo { todo } => create(mut stage, todo)?
@@ -211,17 +262,10 @@ priv fn stage_edit(mut stage: Stage, edit: Edit) fails { Refusal, Bound, Cycle }
             touch(mut stage, i)
         }
         .DeleteTodo { todo_id, policy } => remove_todo(mut stage, todo_id, policy)?
-        .ReorderTodo { todo_id, before_id, after_id, section_id, parent_id } => {
-            let i = stage.index.todos.get(todo_id) ?? fail .UnknownTodo
-            let row = stage.state.todos[i].clone()
-            row.parent_id = destination(row.parent_id, parent_id)
-            row.section_id = destination(row.section_id, section_id)
-            check_section_ref(stage.state, stage.index, row.list_id, row.section_id)?
-            row.rank = place(mut stage, row, before_id, after_id)?
-            stage.state.todos[i] = move row
-            let _ = ancestors(stage.state, stage.index, i)?
-            touch(mut stage, i)
-        }
+        .ReorderTodo { todo_id, before_id, after_id, section_id, parent_id } =>
+            relocate(mut stage, todo_id, .None, section_id, parent_id, before_id, after_id)?
+        .MoveTodo { todo_id, list_id, before_id, after_id, section_id, parent_id } =>
+            relocate(mut stage, todo_id, .Some(list_id.clone()), section_id, parent_id, before_id, after_id)?
         .SetStatus { todo_id, status } => {
             let i = stage.index.todos.get(todo_id) ?? fail .UnknownTodo
             if stage.state.todos[i].status == status { return }

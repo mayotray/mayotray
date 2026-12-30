@@ -81,6 +81,11 @@ priv fn place(mut stage: Stage, todo: Todo, before: Option<str>, after: Option<s
             hi = other.rank.clone()
         }
     }
+    if stage.index.todos.lookup(todo.id) is .Some(i) {
+        let previous = stage.state.todos[i]
+        if previous.list_id == todo.list_id && previous.section_id == todo.section_id &&
+            previous.rank > lo && (hi.is_empty() || previous.rank < hi) { return previous.rank.clone() }
+    }
     if midpoint(lo, hi) is .Some(key) { return key }
     stage.rebalanced += peers.len()
     bound("rebalanced", stage.rebalanced, 16384)?

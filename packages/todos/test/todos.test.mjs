@@ -3,6 +3,7 @@ import { canonical, compareRows, compileBuild, HostError, run } from "@mayotray/
 import { createTodos, fromRows, projectPatch, TodosError, toRows } from "@mayotray/todos";
 import { loadTodosWasm } from "@mayotray/todos/node";
 import { create, ctx, done, edits, exercise, externalRef, input, item, list, section } from "./statement.mjs";
+import { richBoard } from "./scale.mjs";
 
 const wasm = compileBuild(loadTodosWasm());
 const kit = createTodos({ wasm });
@@ -97,6 +98,67 @@ it("rolls up descendants and refuses the exact new cycle without committing any 
   const deep = start(...Array.from({ length: 33 }, (_, i) => create(`n${i}`, i ? { parentId: `n${i - 1}` } : {})));
   expect(kit.tree({ state: deep, listId: "work" }).nodes.at(-1).depth).toBe(32);
   refused(() => apply(deep, create("more", { parentId: "n32" })), "LimitExceeded", { reason: "depth", observed: 33, limit: 32 });
+});
+
+it("moves an entire subtree across lists without restamping it or breaking recurrence lineage", () => {
+  const project = { op: "upsertSection", section: { id: "project", listId: "private", name: "Filed", rank: "A" } };
+  const state = apply(board, project, create("filed", { listId: "private", sectionId: "project" }),
+    toggle, done("outline"), done("report")).state;
+  const successor = state.todos.find(todo => todo.recurringFromId === "report");
+  const destination = { listId: "private", sectionId: "project" };
+  const result = kit.moveTodo({ ...input(state), ctx: { ...ctx, clockMs: "1" }, todoId: "report",
+    ...destination, beforeId: "filed" });
+  const find = (s, id) => s.todos.find(t => t.id === id);
+  for (const id of ["report", "draft", "outline"]) {
+    const row = find(result.state, id);
+    expect(row).toEqual({ ...find(state, id), ...destination, rank: row.rank });
+  }
+  expect(ids(result.state, destination)).toEqual(["report", "filed", "draft", "outline"]);
+  expect(find(result.state, successor.id)).toEqual(successor);
+  expect(result.diff.changedInputs.map(c => c.element.named.key)).toEqual(["todo/draft", "todo/outline", "todo/report"]);
+  expect(result.diff.recomputedDependents.map(c => c.element.named.key)).toEqual(["summary", "tree/private", "tree/work"]);
+  expect(projectPatch({ before: state, ...result })).toEqual(fullDiff(state, result.state));
+  expect(fromRows(toRows(result.state))).toEqual(result.state);
+  const reopened = apply(result.state, { op: "setStatus", todoId: "report", status: "open" }, done("report"));
+  expect(reopened.state.todos.filter(t => t.recurringFromId === "report")).toEqual([successor]);
+  const next = kit.moveTodo({ ...input(reopened.state), todoId: successor.id, ...destination });
+  expect(find(next.state, successor.id)).toMatchObject({ ...destination, recurringFromId: "report" });
+
+  expect(kit.moveTodo({ ...input(state), todoId: "draft", listId: "private" }).state.todos.find(t => t.id === "draft"))
+    .not.toHaveProperty("parentId");
+  expect(kit.moveTodo({ ...input(state), todoId: "draft", listId: "private", parentId: "filed" })
+    .state.todos.find(t => t.id === "draft")).toMatchObject({ parentId: "filed" });
+  refused(() => kit.moveTodo({ ...input(state), todoId: "draft", ...destination, parentId: "report" }), "InvalidParent");
+  refused(() => kit.moveTodo({ ...input(state), todoId: "draft", ...destination, beforeId: "report" }), "InvalidPosition");
+  refused(() => kit.moveTodo({ ...input(state), todoId: "draft", listId: "missing" }), "UnknownList");
+  refused(() => kit.moveTodo({ ...input(state), todoId: "draft", listId: "private", sectionId: "review" }), "UnknownSection");
+});
+
+it("keeps section moves coherent and groups tied section and list ranks before paginating", () => {
+  const moved = apply(board, move("report", { sectionId: "" }));
+  expect(kit.tree({ state: moved.state, listId: "work" }).nodes.map(n => [n.todo.id, n.todo.sectionId, n.depth]))
+    .toEqual([["report", undefined, 0], ["draft", undefined, 1], ["outline", undefined, 2]]);
+  expect(moved.diff.changedInputs.map(c => c.element.named.key)).toEqual(["todo/draft", "todo/outline", "todo/report"]);
+  expect(projectPatch({ before: board, ...moved })).toEqual(fullDiff(board, moved.state));
+  const others = apply(board, section("review", "A"), create("later", { sectionId: "backlog" }),
+    { op: "upsertSection", section: { id: "filed", listId: "private", name: "Filed", rank: "A" } },
+    create("p1", { listId: "private", sectionId: "filed" })).state;
+  const first = kit.query({ state: others, limit: 3 });
+  expect(first.items.map(t => t.id)).toEqual(["errand", "p1", "report"]);
+  expect(ids(others, { cursor: first.nextCursor })).toEqual(["later", "draft", "outline"]);
+});
+
+it("advances tx but does not publish dirty selectors for unchanged final rows", () => {
+  const state = apply(board, create("peer", { sectionId: "backlog" })).state;
+  const result = apply(state, list("work"), { op: "archiveList", listId: "work", archived: false },
+    section("backlog", "A"), patch("report", { title: "report", metadata: { z: "last", a: "first" } }),
+    move("report", { beforeId: "peer" }), move("peer", { afterId: "report" }),
+    move("peer", {}), toggle, toggle, { op: "setStatus", todoId: "report", status: "open" });
+  expect(result.state).toEqual({ ...state, tx: "3" });
+  expect(result.diff.changedInputs).toEqual([]);
+  expect(result.diff.recomputedDependents).toEqual([]);
+  expect(projectPatch({ before: state, ...result })).toEqual(fullDiff(state, result.state));
+  expect(projectPatch({ before: state, ...result }).map(row => row.relation)).toEqual(["meta"]);
 });
 
 it("has explicit policies for nonempty sections, orphaning and cascade, with lossless projected deletes", () => {
@@ -197,4 +259,39 @@ it("updates nullable fields explicitly, validates snapshots and gives precise de
   expect(kit.validate({ state: board })).toEqual({ tx: "1" });
   const dates = start(create("old", { dueAtMs: min }), create("new", { dueAtMs: max }));
   expect(ids(dates, { overdueAsOfMs: max })).toEqual(["old"]);
+});
+
+it("accepts 5,000 realistic todos with an exact one-row patch and enforces both raised bounds", { timeout: 30_000 }, () => {
+  const state = richBoard(kit);
+  expect(state.todos.length).toBe(5000);
+  expect(Buffer.byteLength(canonical(state))).toBeGreaterThan(2 * 1024 * 1024);
+  expect(kit.summary({ state, asOfMs: ctx.clockMs }).total).toBe(5000);
+  expect(kit.tree({ state, listId: "board-00" }).nodes.length).toBeGreaterThan(200);
+  const result = apply(state, { op: "toggleChecklistItem", todoId: "task-0000", itemId: "verify" });
+  expect(result.diff.changedInputs.map(c => c.element.named.key)).toEqual(["todo/task-0000"]);
+  expect(projectPatch({ before: state, ...result })).toEqual(fullDiff(state, result.state));
+  expect(projectPatch({ before: state, ...result }).map(row => row.relation)).toEqual(["meta", "todo"]);
+
+  const lists = [{ id: "work", name: "Work", archived: false }, { id: "z", name: "Filed", archived: false }];
+  const todos = Array.from({ length: 8192 }, (_, i) => {
+    const id = `t${String(i).padStart(4, "0")}`;
+    return { id, listId: "work", ...(i ? { parentId: "t0000" } : {}), title: id, rank: id,
+      status: "open", priority: 0, labels: [], checklist: [] };
+  });
+  const full = { ...root, lists, todos };
+  const nodes = kit.tree({ state: full, listId: "work" }).nodes;
+  expect(nodes).toHaveLength(8192);
+  expect(nodes[0].subtaskTotal).toBe(8191);
+  refused(() => apply(full, create("another")), "LimitExceeded", { reason: "todos", observed: 8193, limit: 8192 });
+  refused(() => kit.validate({ state: { ...full, todos: [...todos, { ...todos[0], id: "z" }] } }),
+    "LimitExceeded", { reason: "todos", observed: 8193, limit: 8192 });
+  const moved = kit.moveTodo({ ...input(full), todoId: "t0000", listId: "z" });
+  expect(moved.state.todos.every(t => t.listId === "z")).toBe(true);
+  expect(moved.diff.changedInputs).toHaveLength(8192);
+  expect(projectPatch({ before: full, ...moved })).toEqual(fullDiff(full, moved.state));
+
+  const oversized = { ...full, todos: todos.slice(0, 512).map(t => ({ ...t, notes: "x".repeat(8192) })) };
+  refused(() => kit.validate({ state: oversized }), "LimitExceeded", {
+    reason: "snapshotBytes", observed: Buffer.byteLength(canonical(oversized)), limit: 4 * 1024 * 1024,
+  });
 });

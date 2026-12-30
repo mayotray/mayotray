@@ -46,7 +46,7 @@ priv fn matches(todo: Todo, filter: Query) -> bool {
     true
 }
 
-priv struct Position { at: u64, section: str, rank: str, id: str }
+priv struct Position { at: u64, list: str, section_rank: str, section: str, rank: str, id: str }
 
 priv fn ordered(state: Snapshot, index: Index, filter: Query) -> Vec<Position> fails { Refusal } {
     let rows: Vec<Position> = []
@@ -55,14 +55,17 @@ priv fn ordered(state: Snapshot, index: Index, filter: Query) -> Vec<Position> f
         if !matches(todo, filter) { continue }
         let list = index.lists.get(todo.list_id) ?? fail .UnknownList
         if !filter.include_archived && state.lists[list].archived { continue }
-        let section = if todo.section_id is .Some(id) {
+        let section_rank = if todo.section_id is .Some(id) {
             let pos = index.sections.get(id) ?? fail .UnknownSection
             state.sections[pos].rank.clone()
         } else { "" }
-        rows.push(Position { at: i, section, rank: todo.rank.clone(), id: todo.id.clone() })
+        rows.push(Position { at: i, list: todo.list_id.clone(), section_rank,
+            section: todo.section_id.clone() ?? "", rank: todo.rank.clone(), id: todo.id.clone() })
     }
     rows.sort_by { a, b =>
-        if a.section != b.section { Ord.cmp(a.section, b.section) }
+        if a.list != b.list { Ord.cmp(a.list, b.list) }
+        else if a.section_rank != b.section_rank { Ord.cmp(a.section_rank, b.section_rank) }
+        else if a.section != b.section { Ord.cmp(a.section, b.section) }
         else if a.rank != b.rank { Ord.cmp(a.rank, b.rank) }
         else { Ord.cmp(a.id, b.id) }
     }
