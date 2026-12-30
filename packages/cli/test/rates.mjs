@@ -8,7 +8,7 @@ export function rates(run, save) {
   const ctx = { clockMs: "0", seed: "0", timeZone: "UTC", tzVersion: "2026e" };
   const rule = { id: "part", dimensions: {}, priority: 0, effectiveFromMs: "0", effectiveToMs: "10",
     price: { mode: "flat_unit", unitRateMinor: "100" } };
-  const tax = (id, compoundOn) => ({ id, jurisdiction: id, rateMicroBps: "10000", dimensions: {},
+  const tax = (id, compoundOn) => ({ id, jurisdiction: id, ratePpm: "10000", dimensions: {},
     effectiveFromMs: "0", ...(compoundOn && { compoundOn }) });
   const table = { id: "retail", currency: "USD", rules: [rule],
     taxRules: [tax("state"), tax("county", ["state"]), tax("city", ["county"])] };
@@ -28,6 +28,13 @@ export function rates(run, save) {
   const taxQuery = { ...request, lines: [{ ...line, baseMinor: "500" }] };
   const audit = run(["audit", "-", "--query", canonical({ op: "evaluateTax", ...taxQuery })], state);
   assert.deepEqual(audit.items[1], kit.evaluateTax({ state, ...taxQuery }).lines[0]);
+  const vat = { ...tax("vat"), ratePpm: "200000" };
+  const gross = { ...state, tables: [{ ...table, taxRules: [vat] }] };
+  const credit = { ...request, taxInclusive: true, lines: [{ ...line, baseMinor: "-999" }] };
+  const refund = run(["audit", "-", "--query", canonical({ op: "evaluateTax", ...credit })], gross);
+  assert.equal(refund.items[0].netMinor, "-833");
+  assert.equal(refund.items[0].taxMinor, "-166");
+  assert.deepEqual(refund.items[1], kit.evaluateTax({ state: gross, ...credit }).lines[0]);
   run(["audit", "-", "--query", canonical({ op: "evaluateTax", ...taxQuery, state })], state, 1);
   const quote = { ...request, lines: [{ ...line, qty: "5", qtyScale: "1" }] };
   const query = canonical({ op: "evaluateQuote", ...quote });

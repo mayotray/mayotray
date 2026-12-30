@@ -11,7 +11,7 @@ const dimensions = { zone: "east", item: "storage" };
 const metadata = { z: "last", a: "first" };
 const rate = { id: "usage", effectiveFromMs: "-1", dimensions, metadata, priority: 1,
   price: { mode: "flat_unit", unitRateMinor: "10" } as const };
-const tax = { id: "region", effectiveFromMs: "0", jurisdiction: "state", dimensions, metadata, rateMicroBps: "82500" };
+const tax = { id: "region", effectiveFromMs: "0", jurisdiction: "state", dimensions, metadata, ratePpm: "82500" };
 const table: RateTable = { id: "services", currency: "USD", rules: [rate], taxRules: [tax] };
 const state = kit.append({ ...root, ctx, baseTx: "0", table }).state;
 const line = { id: "a", dimensions, qty: "10", qtyScale: "1" };
@@ -66,20 +66,25 @@ it("rejects unusable brackets, hidden mode parameters and invalid compound refer
   expect(() => add(["region", "region"])).toThrow("InvalidRule");
   expect(() => add(["missing"])).toThrow("MissingDependency");
   expect(() => add(["county"])).toThrow("TaxCycle");
-  expect(() => kit.evaluateQuote({ ...quote, asOfMs: "10", state: add(["region"]).state })).toThrow("MissingDependency");
+  expect(() => add(["region"])).toThrow(expect.objectContaining({ code: "MissingDependency",
+    details: { tableId: "services", ruleId: "county", dependencyId: "region", asOfMs: "10" } }));
+  expect(() => kit.evaluateQuote({ ...quote, asOfMs: "10", state: { ...state, tables: [{ ...table, taxRules: [
+    { ...tax, id: "county", compoundOn: ["region"] }, { ...tax, effectiveToMs: "10" },
+  ] }] } })).toThrow("MissingDependency");
 });
 
 it("refuses malformed decimals, invalid discounts, duplicates and over-budget batches", () => {
-  for (const patch of [{ qty: "1.1" }, { qty: "-1" }, { qty: "01" }, { qtyScale: "0" }, { qty: "9223372036854775808" },
+  expect(kit.evaluateQuote({ ...terms, lines: [{ ...line, qty: "-1" }] }).totalMinor).toBe("-11");
+  for (const patch of [{ qty: "1.1" }, { qty: "-0" }, { qty: "01" }, { qtyScale: "0" }, { qty: "9223372036854775808" },
     { discountMinor: "101" }, { exemptionCertRef: "" }, { exemptionCertRef: "a", exemptionRef: "b" }]) {
     expect(() => kit.evaluateQuote({ ...terms, lines: [{ ...line, ...patch }] })).toThrow(RatesError);
   }
   expect(() => kit.evaluateQuote({ ...terms, lines: [line, line] })).toThrow("InvalidLine");
-  expect(() => kit.evaluateQuote({ ...terms, lines: Array(1025).fill(line) })).toThrow(expect.objectContaining({
-    code: "LimitExceeded", details: { reason: "lines", observed: 1025, limit: 1024 },
+  expect(() => kit.evaluateQuote({ ...terms, lines: Array(4097).fill(line) })).toThrow(expect.objectContaining({
+    code: "LimitExceeded", details: { tableId: "services", reason: "lines", observed: 4097, limit: 4096 },
   }));
   expect(() => kit.evaluateQuote({ ...terms, lines: [{ ...line, exemptionRef: "é".repeat(65) }] })).toThrow(
-    expect.objectContaining({ code: "LimitExceeded", details: { reason: "certBytes", observed: 130, limit: 128 } }));
+    expect.objectContaining({ code: "LimitExceeded", details: { tableId: "services", lineId: "a", reason: "certBytes", observed: 130, limit: 128 } }));
   const frame = { v: 1, op: "evaluateQuote", ...quote };
   expect(JSON.parse(raw(canonical({ ...frame, v: 2 }))).code).toBe("UnsupportedVersion");
   expect(JSON.parse(raw(canonical({ ...frame, lines: [{ ...line, qty: 10 }] }))).code).toBe("InvalidRequest");

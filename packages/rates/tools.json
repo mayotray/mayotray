@@ -129,7 +129,7 @@
             "effectiveToMs": {"$ref":"#/$defs/I64"},
             "dimensions": {"$ref":"#/$defs/Dimensions"},
             "jurisdiction": {"$ref":"#/$defs/Id"},
-            "rateMicroBps": {"$ref":"#/$defs/Amount","description":"Integer rate over 1000000; 82500 means 8.25%."},
+            "ratePpm": {"$ref":"#/$defs/Amount","description":"Parts per million: 1000000 = 100%, 82500 = 8.25%."},
             "compoundOn": {
               "type": "array",
               "items": {"$ref":"#/$defs/Id"},
@@ -139,10 +139,12 @@
               "description": "IDs of other active tax rules in this table."
             },
             "exemptCategories": {"type":"array","items":{"type":"string","minLength":1,"maxLength":256},"maxItems":64,"uniqueItems":true,"description":"Matches the taxCategory dimension."},
+            "taxableBaseCapScope": {"type":"string","enum":["line","unit"],"default":"line","description":"Apply both bounds once per line or once per whole unit."},
+            "taxableBaseFloorMinor": {"$ref":"#/$defs/Amount","description":"Exclude this much of the base below the cap."},
             "taxableBaseCapMinor": {"$ref":"#/$defs/Amount"},
             "metadata": {"$ref":"#/$defs/Dimensions"}
           },
-          "required": ["id","effectiveFromMs","dimensions","jurisdiction","rateMicroBps"]
+          "required": ["id","effectiveFromMs","dimensions","jurisdiction","ratePpm"]
         },
         "RateTable": {
           "type": "object",
@@ -150,8 +152,9 @@
           "properties": {
             "id": {"$ref":"#/$defs/Id"},
             "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
-            "rules": {"type":"array","items":{"$ref":"#/$defs/RateRule"},"minItems":0,"maxItems":1024},
-            "taxRules": {"type":"array","items":{"$ref":"#/$defs/TaxRule"},"minItems":0,"maxItems":64}
+            "selectionPrecedence": {"type":"string","enum":["specificity_first","priority_first"]},
+            "rules": {"type":"array","items":{"$ref":"#/$defs/RateRule"},"minItems":0,"maxItems":4096},
+            "taxRules": {"type":"array","items":{"$ref":"#/$defs/TaxRule"},"minItems":0,"maxItems":512}
           },
           "required": ["id","currency","rules","taxRules"],
           "anyOf": [{"properties":{"rules":{"minItems":1}}},{"properties":{"taxRules":{"minItems":1}}}]
@@ -209,9 +212,9 @@
             "properties": {
               "id": {"$ref":"#/$defs/Id"},
               "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
-              "rules": {"type":"integer","minimum":0,"maximum":1024},
-              "taxRules": {"type":"integer","minimum":0,"maximum":64},
-              "compounds": {"type":"integer","minimum":0,"maximum":4096}
+              "rules": {"type":"integer","minimum":0,"maximum":4096},
+              "taxRules": {"type":"integer","minimum":0,"maximum":512},
+              "compounds": {"type":"integer","minimum":0,"maximum":32768}
             },
             "required": ["id","currency","rules","taxRules","compounds"]
           },
@@ -362,7 +365,7 @@
             "effectiveToMs": {"$ref":"#/$defs/I64"},
             "dimensions": {"$ref":"#/$defs/Dimensions"},
             "jurisdiction": {"$ref":"#/$defs/Id"},
-            "rateMicroBps": {"$ref":"#/$defs/Amount","description":"Integer rate over 1000000; 82500 means 8.25%."},
+            "ratePpm": {"$ref":"#/$defs/Amount","description":"Parts per million: 1000000 = 100%, 82500 = 8.25%."},
             "compoundOn": {
               "type": "array",
               "items": {"$ref":"#/$defs/Id"},
@@ -372,10 +375,12 @@
               "description": "IDs of other active tax rules in this table."
             },
             "exemptCategories": {"type":"array","items":{"type":"string","minLength":1,"maxLength":256},"maxItems":64,"uniqueItems":true,"description":"Matches the taxCategory dimension."},
+            "taxableBaseCapScope": {"type":"string","enum":["line","unit"],"default":"line","description":"Apply both bounds once per line or once per whole unit."},
+            "taxableBaseFloorMinor": {"$ref":"#/$defs/Amount","description":"Exclude this much of the base below the cap."},
             "taxableBaseCapMinor": {"$ref":"#/$defs/Amount"},
             "metadata": {"$ref":"#/$defs/Dimensions"}
           },
-          "required": ["id","effectiveFromMs","dimensions","jurisdiction","rateMicroBps"]
+          "required": ["id","effectiveFromMs","dimensions","jurisdiction","ratePpm"]
         },
         "RateTable": {
           "type": "object",
@@ -383,8 +388,9 @@
           "properties": {
             "id": {"$ref":"#/$defs/Id"},
             "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
-            "rules": {"type":"array","items":{"$ref":"#/$defs/RateRule"},"minItems":0,"maxItems":1024},
-            "taxRules": {"type":"array","items":{"$ref":"#/$defs/TaxRule"},"minItems":0,"maxItems":64}
+            "selectionPrecedence": {"type":"string","enum":["specificity_first","priority_first"]},
+            "rules": {"type":"array","items":{"$ref":"#/$defs/RateRule"},"minItems":0,"maxItems":4096},
+            "taxRules": {"type":"array","items":{"$ref":"#/$defs/TaxRule"},"minItems":0,"maxItems":512}
           },
           "required": ["id","currency","rules","taxRules"],
           "anyOf": [{"properties":{"rules":{"minItems":1}}},{"properties":{"taxRules":{"minItems":1}}}]
@@ -585,7 +591,7 @@
             "effectiveToMs": {"$ref":"#/$defs/I64"},
             "dimensions": {"$ref":"#/$defs/Dimensions"},
             "jurisdiction": {"$ref":"#/$defs/Id"},
-            "rateMicroBps": {"$ref":"#/$defs/Amount","description":"Integer rate over 1000000; 82500 means 8.25%."},
+            "ratePpm": {"$ref":"#/$defs/Amount","description":"Parts per million: 1000000 = 100%, 82500 = 8.25%."},
             "compoundOn": {
               "type": "array",
               "items": {"$ref":"#/$defs/Id"},
@@ -595,10 +601,12 @@
               "description": "IDs of other active tax rules in this table."
             },
             "exemptCategories": {"type":"array","items":{"type":"string","minLength":1,"maxLength":256},"maxItems":64,"uniqueItems":true,"description":"Matches the taxCategory dimension."},
+            "taxableBaseCapScope": {"type":"string","enum":["line","unit"],"default":"line","description":"Apply both bounds once per line or once per whole unit."},
+            "taxableBaseFloorMinor": {"$ref":"#/$defs/Amount","description":"Exclude this much of the base below the cap."},
             "taxableBaseCapMinor": {"$ref":"#/$defs/Amount"},
             "metadata": {"$ref":"#/$defs/Dimensions"}
           },
-          "required": ["id","effectiveFromMs","dimensions","jurisdiction","rateMicroBps"]
+          "required": ["id","effectiveFromMs","dimensions","jurisdiction","ratePpm"]
         },
         "RateTable": {
           "type": "object",
@@ -606,8 +614,9 @@
           "properties": {
             "id": {"$ref":"#/$defs/Id"},
             "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
-            "rules": {"type":"array","items":{"$ref":"#/$defs/RateRule"},"minItems":0,"maxItems":1024},
-            "taxRules": {"type":"array","items":{"$ref":"#/$defs/TaxRule"},"minItems":0,"maxItems":64}
+            "selectionPrecedence": {"type":"string","enum":["specificity_first","priority_first"]},
+            "rules": {"type":"array","items":{"$ref":"#/$defs/RateRule"},"minItems":0,"maxItems":4096},
+            "taxRules": {"type":"array","items":{"$ref":"#/$defs/TaxRule"},"minItems":0,"maxItems":512}
           },
           "required": ["id","currency","rules","taxRules"],
           "anyOf": [{"properties":{"rules":{"minItems":1}}},{"properties":{"taxRules":{"minItems":1}}}]
@@ -779,7 +788,7 @@
             "effectiveToMs": {"$ref":"#/$defs/I64"},
             "dimensions": {"$ref":"#/$defs/Dimensions"},
             "jurisdiction": {"$ref":"#/$defs/Id"},
-            "rateMicroBps": {"$ref":"#/$defs/Amount","description":"Integer rate over 1000000; 82500 means 8.25%."},
+            "ratePpm": {"$ref":"#/$defs/Amount","description":"Parts per million: 1000000 = 100%, 82500 = 8.25%."},
             "compoundOn": {
               "type": "array",
               "items": {"$ref":"#/$defs/Id"},
@@ -789,10 +798,12 @@
               "description": "IDs of other active tax rules in this table."
             },
             "exemptCategories": {"type":"array","items":{"type":"string","minLength":1,"maxLength":256},"maxItems":64,"uniqueItems":true,"description":"Matches the taxCategory dimension."},
+            "taxableBaseCapScope": {"type":"string","enum":["line","unit"],"default":"line","description":"Apply both bounds once per line or once per whole unit."},
+            "taxableBaseFloorMinor": {"$ref":"#/$defs/Amount","description":"Exclude this much of the base below the cap."},
             "taxableBaseCapMinor": {"$ref":"#/$defs/Amount"},
             "metadata": {"$ref":"#/$defs/Dimensions"}
           },
-          "required": ["id","effectiveFromMs","dimensions","jurisdiction","rateMicroBps"]
+          "required": ["id","effectiveFromMs","dimensions","jurisdiction","ratePpm"]
         },
         "VersionRow": {
           "oneOf": [
@@ -945,7 +956,7 @@
             "effectiveToMs": {"$ref":"#/$defs/I64"},
             "dimensions": {"$ref":"#/$defs/Dimensions"},
             "jurisdiction": {"$ref":"#/$defs/Id"},
-            "rateMicroBps": {"$ref":"#/$defs/Amount","description":"Integer rate over 1000000; 82500 means 8.25%."},
+            "ratePpm": {"$ref":"#/$defs/Amount","description":"Parts per million: 1000000 = 100%, 82500 = 8.25%."},
             "compoundOn": {
               "type": "array",
               "items": {"$ref":"#/$defs/Id"},
@@ -955,10 +966,12 @@
               "description": "IDs of other active tax rules in this table."
             },
             "exemptCategories": {"type":"array","items":{"type":"string","minLength":1,"maxLength":256},"maxItems":64,"uniqueItems":true,"description":"Matches the taxCategory dimension."},
+            "taxableBaseCapScope": {"type":"string","enum":["line","unit"],"default":"line","description":"Apply both bounds once per line or once per whole unit."},
+            "taxableBaseFloorMinor": {"$ref":"#/$defs/Amount","description":"Exclude this much of the base below the cap."},
             "taxableBaseCapMinor": {"$ref":"#/$defs/Amount"},
             "metadata": {"$ref":"#/$defs/Dimensions"}
           },
-          "required": ["id","effectiveFromMs","dimensions","jurisdiction","rateMicroBps"]
+          "required": ["id","effectiveFromMs","dimensions","jurisdiction","ratePpm"]
         },
         "RateTable": {
           "type": "object",
@@ -966,8 +979,9 @@
           "properties": {
             "id": {"$ref":"#/$defs/Id"},
             "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
-            "rules": {"type":"array","items":{"$ref":"#/$defs/RateRule"},"minItems":0,"maxItems":1024},
-            "taxRules": {"type":"array","items":{"$ref":"#/$defs/TaxRule"},"minItems":0,"maxItems":64}
+            "selectionPrecedence": {"type":"string","enum":["specificity_first","priority_first"]},
+            "rules": {"type":"array","items":{"$ref":"#/$defs/RateRule"},"minItems":0,"maxItems":4096},
+            "taxRules": {"type":"array","items":{"$ref":"#/$defs/TaxRule"},"minItems":0,"maxItems":512}
           },
           "required": ["id","currency","rules","taxRules"],
           "anyOf": [{"properties":{"rules":{"minItems":1}}},{"properties":{"taxRules":{"minItems":1}}}]
@@ -1173,7 +1187,7 @@
             "effectiveToMs": {"$ref":"#/$defs/I64"},
             "dimensions": {"$ref":"#/$defs/Dimensions"},
             "jurisdiction": {"$ref":"#/$defs/Id"},
-            "rateMicroBps": {"$ref":"#/$defs/Amount","description":"Integer rate over 1000000; 82500 means 8.25%."},
+            "ratePpm": {"$ref":"#/$defs/Amount","description":"Parts per million: 1000000 = 100%, 82500 = 8.25%."},
             "compoundOn": {
               "type": "array",
               "items": {"$ref":"#/$defs/Id"},
@@ -1183,10 +1197,12 @@
               "description": "IDs of other active tax rules in this table."
             },
             "exemptCategories": {"type":"array","items":{"type":"string","minLength":1,"maxLength":256},"maxItems":64,"uniqueItems":true,"description":"Matches the taxCategory dimension."},
+            "taxableBaseCapScope": {"type":"string","enum":["line","unit"],"default":"line","description":"Apply both bounds once per line or once per whole unit."},
+            "taxableBaseFloorMinor": {"$ref":"#/$defs/Amount","description":"Exclude this much of the base below the cap."},
             "taxableBaseCapMinor": {"$ref":"#/$defs/Amount"},
             "metadata": {"$ref":"#/$defs/Dimensions"}
           },
-          "required": ["id","effectiveFromMs","dimensions","jurisdiction","rateMicroBps"]
+          "required": ["id","effectiveFromMs","dimensions","jurisdiction","ratePpm"]
         },
         "RateTable": {
           "type": "object",
@@ -1194,8 +1210,9 @@
           "properties": {
             "id": {"$ref":"#/$defs/Id"},
             "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
-            "rules": {"type":"array","items":{"$ref":"#/$defs/RateRule"},"minItems":0,"maxItems":1024},
-            "taxRules": {"type":"array","items":{"$ref":"#/$defs/TaxRule"},"minItems":0,"maxItems":64}
+            "selectionPrecedence": {"type":"string","enum":["specificity_first","priority_first"]},
+            "rules": {"type":"array","items":{"$ref":"#/$defs/RateRule"},"minItems":0,"maxItems":4096},
+            "taxRules": {"type":"array","items":{"$ref":"#/$defs/TaxRule"},"minItems":0,"maxItems":512}
           },
           "required": ["id","currency","rules","taxRules"],
           "anyOf": [{"properties":{"rules":{"minItems":1}}},{"properties":{"taxRules":{"minItems":1}}}]
@@ -1353,8 +1370,10 @@
         "asOfMs": {"$ref":"#/$defs/I64"},
         "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
         "rounding": {"type":"string","enum":["half_even","half_up","floor","ceil"]},
+        "selectionPrecedence": {"type":"string","enum":["specificity_first","priority_first"]},
+        "taxInclusive": {"type":"boolean","default":false,"description":"Extract parallel, unbounded taxes from the discounted gross amount."},
         "taxRounding": {"type":"string","enum":["per_line","document_aggregate"]},
-        "lines": {"type":"array","items":{"$ref":"#/$defs/QuoteLine"},"minItems":1,"maxItems":1024}
+        "lines": {"type":"array","items":{"$ref":"#/$defs/QuoteLine"},"minItems":1,"maxItems":4096}
       },
       "required": ["source","limit","skip","tableId","asOfMs","currency","rounding","taxRounding","lines"],
       "$defs": {
@@ -1474,7 +1493,7 @@
             "effectiveToMs": {"$ref":"#/$defs/I64"},
             "dimensions": {"$ref":"#/$defs/Dimensions"},
             "jurisdiction": {"$ref":"#/$defs/Id"},
-            "rateMicroBps": {"$ref":"#/$defs/Amount","description":"Integer rate over 1000000; 82500 means 8.25%."},
+            "ratePpm": {"$ref":"#/$defs/Amount","description":"Parts per million: 1000000 = 100%, 82500 = 8.25%."},
             "compoundOn": {
               "type": "array",
               "items": {"$ref":"#/$defs/Id"},
@@ -1484,10 +1503,12 @@
               "description": "IDs of other active tax rules in this table."
             },
             "exemptCategories": {"type":"array","items":{"type":"string","minLength":1,"maxLength":256},"maxItems":64,"uniqueItems":true,"description":"Matches the taxCategory dimension."},
+            "taxableBaseCapScope": {"type":"string","enum":["line","unit"],"default":"line","description":"Apply both bounds once per line or once per whole unit."},
+            "taxableBaseFloorMinor": {"$ref":"#/$defs/Amount","description":"Exclude this much of the base below the cap."},
             "taxableBaseCapMinor": {"$ref":"#/$defs/Amount"},
             "metadata": {"$ref":"#/$defs/Dimensions"}
           },
-          "required": ["id","effectiveFromMs","dimensions","jurisdiction","rateMicroBps"]
+          "required": ["id","effectiveFromMs","dimensions","jurisdiction","ratePpm"]
         },
         "RateTable": {
           "type": "object",
@@ -1495,8 +1516,9 @@
           "properties": {
             "id": {"$ref":"#/$defs/Id"},
             "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
-            "rules": {"type":"array","items":{"$ref":"#/$defs/RateRule"},"minItems":0,"maxItems":1024},
-            "taxRules": {"type":"array","items":{"$ref":"#/$defs/TaxRule"},"minItems":0,"maxItems":64}
+            "selectionPrecedence": {"type":"string","enum":["specificity_first","priority_first"]},
+            "rules": {"type":"array","items":{"$ref":"#/$defs/RateRule"},"minItems":0,"maxItems":4096},
+            "taxRules": {"type":"array","items":{"$ref":"#/$defs/TaxRule"},"minItems":0,"maxItems":512}
           },
           "required": ["id","currency","rules","taxRules"],
           "anyOf": [{"properties":{"rules":{"minItems":1}}},{"properties":{"taxRules":{"minItems":1}}}]
@@ -1544,12 +1566,12 @@
           "properties": {
             "id": {"$ref":"#/$defs/Id"},
             "dimensions": {"$ref":"#/$defs/Dimensions"},
-            "discountMinor": {"$ref":"#/$defs/Amount"},
+            "discountMinor": {"$ref":"#/$defs/I64"},
             "exemptionCertRef": {"type":"string","minLength":1,"maxLength":128},
             "exemptionRef": {"type":"string","minLength":1,"maxLength":128},
-            "qty": {"$ref":"#/$defs/Amount"},
+            "qty": {"$ref":"#/$defs/I64"},
             "qtyScale": {"$ref":"#/$defs/Positive"},
-            "baseMinor": {"$ref":"#/$defs/Amount","description":"Required for percent_bps and min_max_clamp prices."}
+            "baseMinor": {"$ref":"#/$defs/I64","description":"Required for percent_bps and min_max_clamp prices."}
           },
           "required": ["id","dimensions","qty","qtyScale"],
           "not": {"properties":{"exemptionCertRef":true,"exemptionRef":true},"required":["exemptionCertRef","exemptionRef"]}
@@ -1562,23 +1584,24 @@
       "additionalProperties": false,
       "properties": {
         "tx": {"$ref":"#/$defs/Tx"},
-        "subtotalMinor": {"$ref":"#/$defs/Amount"},
-        "discountMinor": {"$ref":"#/$defs/Amount"},
-        "taxMinor": {"$ref":"#/$defs/Amount"},
-        "totalMinor": {"$ref":"#/$defs/Amount"},
+        "netMinor": {"$ref":"#/$defs/I64"},
+        "subtotalMinor": {"$ref":"#/$defs/I64"},
+        "discountMinor": {"$ref":"#/$defs/I64"},
+        "taxMinor": {"$ref":"#/$defs/I64"},
+        "totalMinor": {"$ref":"#/$defs/I64"},
         "lines": {"type":"array","items":{"$ref":"#/$defs/LineResult"},"minItems":0,"maxItems":256},
-        "total": {"type":"integer","minimum":0,"maximum":1024},
-        "omitted": {"type":"integer","minimum":0,"maximum":1024},
+        "total": {"type":"integer","minimum":0,"maximum":4096},
+        "omitted": {"type":"integer","minimum":0,"maximum":4096},
         "jurisdictions": {
           "type": "array",
           "items": {
             "type": "object",
             "additionalProperties": false,
-            "properties": {"jurisdiction":{"$ref":"#/$defs/Id"},"taxMinor":{"$ref":"#/$defs/Amount"}},
+            "properties": {"jurisdiction":{"$ref":"#/$defs/Id"},"taxMinor":{"$ref":"#/$defs/I64"}},
             "required": ["jurisdiction","taxMinor"]
           },
           "minItems": 0,
-          "maxItems": 64
+          "maxItems": 512
         },
         "trace": {
           "type": "object",
@@ -1588,8 +1611,10 @@
             "asOfMs": {"$ref":"#/$defs/I64"},
             "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
             "rounding": {"type":"string","enum":["half_even","half_up","floor","ceil"]},
+            "selectionPrecedence": {"type":"string","enum":["specificity_first","priority_first"]},
+            "taxInclusive": {"const":true},
             "taxRounding": {"type":"string","enum":["per_line","document_aggregate"]},
-            "taxes": {"type":"array","items":{"$ref":"#/$defs/TaxTotal"},"minItems":0,"maxItems":64}
+            "taxes": {"type":"array","items":{"$ref":"#/$defs/TaxTotal"},"minItems":0,"maxItems":512}
           },
           "required": ["tableId","asOfMs","currency","rounding","taxRounding","taxes"]
         }
@@ -1612,9 +1637,9 @@
           "additionalProperties": false,
           "properties": {
             "tier": {"type":"integer","minimum":0,"maximum":31},
-            "qty": {"$ref":"#/$defs/Amount"},
+            "qty": {"$ref":"#/$defs/I64"},
             "unitRateMinor": {"$ref":"#/$defs/Amount"},
-            "remainder": {"$ref":"#/$defs/Amount"}
+            "remainder": {"$ref":"#/$defs/I64"}
           },
           "required": ["tier","qty","unitRateMinor","remainder"]
         },
@@ -1630,8 +1655,8 @@
             "specificity": {"type":"integer","minimum":0,"maximum":16},
             "slices": {"type":"array","items":{"$ref":"#/$defs/Slice"},"minItems":0,"maxItems":32},
             "denominator": {"$ref":"#/$defs/Positive"},
-            "remainder": {"$ref":"#/$defs/Amount"},
-            "roundedMinor": {"$ref":"#/$defs/Amount"}
+            "remainder": {"$ref":"#/$defs/I64"},
+            "roundedMinor": {"$ref":"#/$defs/I64"}
           },
           "required": ["id","effectiveFromMs","mode","priority","specificity","slices","denominator","remainder","roundedMinor"]
         },
@@ -1643,29 +1668,31 @@
             "effectiveFromMs": {"$ref":"#/$defs/I64"},
             "effectiveToMs": {"$ref":"#/$defs/I64"},
             "jurisdiction": {"$ref":"#/$defs/Id"},
-            "rateMicroBps": {"$ref":"#/$defs/Amount","description":"Integer rate over 1000000; 82500 means 8.25%."},
-            "taxableBaseMinor": {"$ref":"#/$defs/Amount"},
-            "compoundedMinor": {"$ref":"#/$defs/Amount"},
-            "remainder": {"$ref":"#/$defs/Amount"},
-            "taxMinor": {"$ref":"#/$defs/Amount"},
+            "denominator": {"$ref":"#/$defs/Positive"},
+            "ratePpm": {"$ref":"#/$defs/Amount","description":"Parts per million: 1000000 = 100%, 82500 = 8.25%."},
+            "taxableBaseMinor": {"$ref":"#/$defs/I64"},
+            "compoundedMinor": {"$ref":"#/$defs/I64"},
+            "remainder": {"$ref":"#/$defs/I64"},
+            "taxMinor": {"$ref":"#/$defs/I64"},
             "exemptionCertRef": {"type":"string","minLength":1,"maxLength":128},
             "exemptCategory": {"type":"string","minLength":1}
           },
-          "required": ["id","effectiveFromMs","jurisdiction","rateMicroBps","taxableBaseMinor","compoundedMinor","remainder","taxMinor"]
+          "required": ["id","effectiveFromMs","jurisdiction","ratePpm","taxableBaseMinor","compoundedMinor","remainder","taxMinor"]
         },
         "LineResult": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
             "id": {"$ref":"#/$defs/Id"},
-            "subtotalMinor": {"$ref":"#/$defs/Amount"},
-            "discountMinor": {"$ref":"#/$defs/Amount"},
-            "taxMinor": {"$ref":"#/$defs/Amount"},
-            "totalMinor": {"$ref":"#/$defs/Amount"},
+            "netMinor": {"$ref":"#/$defs/I64"},
+            "subtotalMinor": {"$ref":"#/$defs/I64"},
+            "discountMinor": {"$ref":"#/$defs/I64"},
+            "taxMinor": {"$ref":"#/$defs/I64"},
+            "totalMinor": {"$ref":"#/$defs/I64"},
             "trace": {
               "type": "object",
               "additionalProperties": false,
-              "properties": {"price":{"$ref":"#/$defs/PriceTrace"},"taxes":{"type":"array","items":{"$ref":"#/$defs/TaxTrace"},"minItems":0,"maxItems":64}},
+              "properties": {"price":{"$ref":"#/$defs/PriceTrace"},"taxes":{"type":"array","items":{"$ref":"#/$defs/TaxTrace"},"minItems":0,"maxItems":512}},
               "required": ["price","taxes"]
             }
           },
@@ -1679,8 +1706,9 @@
             "effectiveFromMs": {"$ref":"#/$defs/I64"},
             "effectiveToMs": {"$ref":"#/$defs/I64"},
             "jurisdiction": {"$ref":"#/$defs/Id"},
-            "remainder": {"$ref":"#/$defs/Amount"},
-            "taxMinor": {"$ref":"#/$defs/Amount"}
+            "denominator": {"$ref":"#/$defs/Positive"},
+            "remainder": {"$ref":"#/$defs/I64"},
+            "taxMinor": {"$ref":"#/$defs/I64"}
           },
           "required": ["id","effectiveFromMs","jurisdiction","remainder","taxMinor"]
         }
@@ -1703,8 +1731,9 @@
         "asOfMs": {"$ref":"#/$defs/I64"},
         "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
         "rounding": {"type":"string","enum":["half_even","half_up","floor","ceil"]},
+        "taxInclusive": {"type":"boolean","default":false,"description":"Extract parallel, unbounded taxes from the discounted gross amount."},
         "taxRounding": {"type":"string","enum":["per_line","document_aggregate"]},
-        "lines": {"type":"array","items":{"$ref":"#/$defs/TaxLine"},"minItems":1,"maxItems":1024}
+        "lines": {"type":"array","items":{"$ref":"#/$defs/TaxLine"},"minItems":1,"maxItems":4096}
       },
       "required": ["source","limit","skip","tableId","asOfMs","currency","rounding","taxRounding","lines"],
       "$defs": {
@@ -1824,7 +1853,7 @@
             "effectiveToMs": {"$ref":"#/$defs/I64"},
             "dimensions": {"$ref":"#/$defs/Dimensions"},
             "jurisdiction": {"$ref":"#/$defs/Id"},
-            "rateMicroBps": {"$ref":"#/$defs/Amount","description":"Integer rate over 1000000; 82500 means 8.25%."},
+            "ratePpm": {"$ref":"#/$defs/Amount","description":"Parts per million: 1000000 = 100%, 82500 = 8.25%."},
             "compoundOn": {
               "type": "array",
               "items": {"$ref":"#/$defs/Id"},
@@ -1834,10 +1863,12 @@
               "description": "IDs of other active tax rules in this table."
             },
             "exemptCategories": {"type":"array","items":{"type":"string","minLength":1,"maxLength":256},"maxItems":64,"uniqueItems":true,"description":"Matches the taxCategory dimension."},
+            "taxableBaseCapScope": {"type":"string","enum":["line","unit"],"default":"line","description":"Apply both bounds once per line or once per whole unit."},
+            "taxableBaseFloorMinor": {"$ref":"#/$defs/Amount","description":"Exclude this much of the base below the cap."},
             "taxableBaseCapMinor": {"$ref":"#/$defs/Amount"},
             "metadata": {"$ref":"#/$defs/Dimensions"}
           },
-          "required": ["id","effectiveFromMs","dimensions","jurisdiction","rateMicroBps"]
+          "required": ["id","effectiveFromMs","dimensions","jurisdiction","ratePpm"]
         },
         "RateTable": {
           "type": "object",
@@ -1845,8 +1876,9 @@
           "properties": {
             "id": {"$ref":"#/$defs/Id"},
             "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
-            "rules": {"type":"array","items":{"$ref":"#/$defs/RateRule"},"minItems":0,"maxItems":1024},
-            "taxRules": {"type":"array","items":{"$ref":"#/$defs/TaxRule"},"minItems":0,"maxItems":64}
+            "selectionPrecedence": {"type":"string","enum":["specificity_first","priority_first"]},
+            "rules": {"type":"array","items":{"$ref":"#/$defs/RateRule"},"minItems":0,"maxItems":4096},
+            "taxRules": {"type":"array","items":{"$ref":"#/$defs/TaxRule"},"minItems":0,"maxItems":512}
           },
           "required": ["id","currency","rules","taxRules"],
           "anyOf": [{"properties":{"rules":{"minItems":1}}},{"properties":{"taxRules":{"minItems":1}}}]
@@ -1894,11 +1926,14 @@
           "properties": {
             "id": {"$ref":"#/$defs/Id"},
             "dimensions": {"$ref":"#/$defs/Dimensions"},
-            "discountMinor": {"$ref":"#/$defs/Amount"},
+            "discountMinor": {"$ref":"#/$defs/I64"},
             "exemptionCertRef": {"type":"string","minLength":1,"maxLength":128},
             "exemptionRef": {"type":"string","minLength":1,"maxLength":128},
-            "baseMinor": {"$ref":"#/$defs/Amount"}
+            "qty": {"$ref":"#/$defs/I64","description":"Required for a taxable per-unit band."},
+            "qtyScale": {"$ref":"#/$defs/Positive","default":"1"},
+            "baseMinor": {"$ref":"#/$defs/I64"}
           },
+          "dependentRequired": {"qtyScale":["qty"]},
           "required": ["id","dimensions","baseMinor"],
           "not": {"properties":{"exemptionCertRef":true,"exemptionRef":true},"required":["exemptionCertRef","exemptionRef"]}
         }
@@ -1910,23 +1945,24 @@
       "additionalProperties": false,
       "properties": {
         "tx": {"$ref":"#/$defs/Tx"},
-        "subtotalMinor": {"$ref":"#/$defs/Amount"},
-        "discountMinor": {"$ref":"#/$defs/Amount"},
-        "taxMinor": {"$ref":"#/$defs/Amount"},
-        "totalMinor": {"$ref":"#/$defs/Amount"},
+        "netMinor": {"$ref":"#/$defs/I64"},
+        "subtotalMinor": {"$ref":"#/$defs/I64"},
+        "discountMinor": {"$ref":"#/$defs/I64"},
+        "taxMinor": {"$ref":"#/$defs/I64"},
+        "totalMinor": {"$ref":"#/$defs/I64"},
         "lines": {"type":"array","items":{"$ref":"#/$defs/LineResult"},"minItems":0,"maxItems":256},
-        "total": {"type":"integer","minimum":0,"maximum":1024},
-        "omitted": {"type":"integer","minimum":0,"maximum":1024},
+        "total": {"type":"integer","minimum":0,"maximum":4096},
+        "omitted": {"type":"integer","minimum":0,"maximum":4096},
         "jurisdictions": {
           "type": "array",
           "items": {
             "type": "object",
             "additionalProperties": false,
-            "properties": {"jurisdiction":{"$ref":"#/$defs/Id"},"taxMinor":{"$ref":"#/$defs/Amount"}},
+            "properties": {"jurisdiction":{"$ref":"#/$defs/Id"},"taxMinor":{"$ref":"#/$defs/I64"}},
             "required": ["jurisdiction","taxMinor"]
           },
           "minItems": 0,
-          "maxItems": 64
+          "maxItems": 512
         },
         "trace": {
           "type": "object",
@@ -1936,8 +1972,9 @@
             "asOfMs": {"$ref":"#/$defs/I64"},
             "currency": {"type":"string","pattern":"^[A-Z]{3}$"},
             "rounding": {"type":"string","enum":["half_even","half_up","floor","ceil"]},
+            "taxInclusive": {"const":true},
             "taxRounding": {"type":"string","enum":["per_line","document_aggregate"]},
-            "taxes": {"type":"array","items":{"$ref":"#/$defs/TaxTotal"},"minItems":0,"maxItems":64}
+            "taxes": {"type":"array","items":{"$ref":"#/$defs/TaxTotal"},"minItems":0,"maxItems":512}
           },
           "required": ["tableId","asOfMs","currency","rounding","taxRounding","taxes"]
         }
@@ -1963,29 +2000,31 @@
             "effectiveFromMs": {"$ref":"#/$defs/I64"},
             "effectiveToMs": {"$ref":"#/$defs/I64"},
             "jurisdiction": {"$ref":"#/$defs/Id"},
-            "rateMicroBps": {"$ref":"#/$defs/Amount","description":"Integer rate over 1000000; 82500 means 8.25%."},
-            "taxableBaseMinor": {"$ref":"#/$defs/Amount"},
-            "compoundedMinor": {"$ref":"#/$defs/Amount"},
-            "remainder": {"$ref":"#/$defs/Amount"},
-            "taxMinor": {"$ref":"#/$defs/Amount"},
+            "denominator": {"$ref":"#/$defs/Positive"},
+            "ratePpm": {"$ref":"#/$defs/Amount","description":"Parts per million: 1000000 = 100%, 82500 = 8.25%."},
+            "taxableBaseMinor": {"$ref":"#/$defs/I64"},
+            "compoundedMinor": {"$ref":"#/$defs/I64"},
+            "remainder": {"$ref":"#/$defs/I64"},
+            "taxMinor": {"$ref":"#/$defs/I64"},
             "exemptionCertRef": {"type":"string","minLength":1,"maxLength":128},
             "exemptCategory": {"type":"string","minLength":1}
           },
-          "required": ["id","effectiveFromMs","jurisdiction","rateMicroBps","taxableBaseMinor","compoundedMinor","remainder","taxMinor"]
+          "required": ["id","effectiveFromMs","jurisdiction","ratePpm","taxableBaseMinor","compoundedMinor","remainder","taxMinor"]
         },
         "LineResult": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
             "id": {"$ref":"#/$defs/Id"},
-            "subtotalMinor": {"$ref":"#/$defs/Amount"},
-            "discountMinor": {"$ref":"#/$defs/Amount"},
-            "taxMinor": {"$ref":"#/$defs/Amount"},
-            "totalMinor": {"$ref":"#/$defs/Amount"},
+            "netMinor": {"$ref":"#/$defs/I64"},
+            "subtotalMinor": {"$ref":"#/$defs/I64"},
+            "discountMinor": {"$ref":"#/$defs/I64"},
+            "taxMinor": {"$ref":"#/$defs/I64"},
+            "totalMinor": {"$ref":"#/$defs/I64"},
             "trace": {
               "type": "object",
               "additionalProperties": false,
-              "properties": {"taxes":{"type":"array","items":{"$ref":"#/$defs/TaxTrace"},"minItems":0,"maxItems":64}},
+              "properties": {"taxes":{"type":"array","items":{"$ref":"#/$defs/TaxTrace"},"minItems":0,"maxItems":512}},
               "required": ["taxes"]
             }
           },
@@ -1999,8 +2038,9 @@
             "effectiveFromMs": {"$ref":"#/$defs/I64"},
             "effectiveToMs": {"$ref":"#/$defs/I64"},
             "jurisdiction": {"$ref":"#/$defs/Id"},
-            "remainder": {"$ref":"#/$defs/Amount"},
-            "taxMinor": {"$ref":"#/$defs/Amount"}
+            "denominator": {"$ref":"#/$defs/Positive"},
+            "remainder": {"$ref":"#/$defs/I64"},
+            "taxMinor": {"$ref":"#/$defs/I64"}
           },
           "required": ["id","effectiveFromMs","jurisdiction","remainder","taxMinor"]
         }

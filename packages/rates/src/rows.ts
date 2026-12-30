@@ -1,6 +1,6 @@
 import { canonical, HostError, parseCanonical, type Row } from "@mayotray/host";
-import { currency, fields, id, metadata, rateRule, snapshot, taxRule } from "./protocol.js";
-import type { RateRule, Snapshot, TaxRule, Version } from "./types.js";
+import { currency, fields, id, metadata, precedence, rateRule, snapshot, taxRule } from "./protocol.js";
+import type { RateRule, RateTable, Snapshot, TaxRule, Version } from "./types.js";
 
 function row(relation: string, key: string[], value: unknown): Row {
   return { relation, key: canonical(key), body: canonical(value) };
@@ -9,8 +9,8 @@ const versionKey = (table: string, rule: Version) => [table, rule.id, rule.effec
 
 export function toRows({ tables, ...meta }: Snapshot): Row[] {
   const rows = [row("meta", [], meta)];
-  for (const { id, currency, rules, taxRules } of tables) {
-    rows.push(row("table", [id], { id, currency }));
+  for (const { id, currency, selectionPrecedence, rules, taxRules } of tables) {
+    rows.push(row("table", [id], { id, currency, ...(selectionPrecedence && { selectionPrecedence }) }));
     for (const r of rules) rows.push(row("rate", versionKey(id, r), r));
     for (const t of taxRules) rows.push(row("tax", versionKey(id, t), t));
   }
@@ -23,7 +23,7 @@ const byVersion = (a: Version, b: Version) => byId(a, b) ||
 
 export function fromRows(rows: readonly Row[]): Snapshot {
   let meta: Omit<Snapshot, "tables"> | undefined;
-  const tables = new Map<string, { id: string; currency: string; rules: RateRule[]; taxRules: TaxRule[] }>();
+  const tables = new Map<string, Omit<RateTable, "rules" | "taxRules"> & { rules: RateRule[]; taxRules: TaxRule[] }>();
   const seen = new Set<string>();
   for (const { relation, key, body } of rows) {
     const identity = canonical([relation, key]);
@@ -32,9 +32,11 @@ export function fromRows(rows: readonly Row[]): Snapshot {
     if (relation === "rate" || relation === "tax") continue;
     const value = parseCanonical(body);
     if (relation === "meta" && key === "[]" && metadata(value)) meta = value;
-    else if (relation === "table" && fields(value, ["id", "currency"]) && id(value.id) &&
-        currency(value.currency) && key === canonical([value.id])) {
-      tables.set(value.id, { id: value.id, currency: value.currency, rules: [], taxRules: [] });
+    else if (relation === "table" && fields(value, ["id", "currency"], ["selectionPrecedence"]) && id(value.id) &&
+        currency(value.currency) && key === canonical([value.id]) &&
+        (value.selectionPrecedence === undefined || precedence(value.selectionPrecedence))) {
+      const { id, currency, selectionPrecedence } = value;
+      tables.set(id, { id, currency, ...(selectionPrecedence && { selectionPrecedence }), rules: [], taxRules: [] });
     } else throw new HostError("CorruptHistory");
   }
   for (const { relation, key, body } of rows) {

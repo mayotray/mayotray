@@ -2,7 +2,7 @@ namespace mayotray.rates
 
 pub const TAX_DENOMINATOR: i64 = 1000000
 
-priv fn tax_order(rules: Vec<TaxRule>, as_of: i64) -> Vec<u64> fails { Refusal } {
+priv fn tax_order(rules: Vec<TaxRule>, as_of: i64, mut at: Details) -> Vec<u64> fails { Refusal } {
     let active: Map<str, u64> = []
     for i in 0..rules.len() {
         let r = rules[i]
@@ -18,10 +18,14 @@ priv fn tax_order(rules: Vec<TaxRule>, as_of: i64) -> Vec<u64> fails { Refusal }
         let i = active.get(id) ?? fail .InvalidRule
         if rules[i].compound_on is .Some(deps) {
             for dep in deps {
-                if active.lookup(dep) is .Some(parent) {
-                    children[parent].push(i)
-                    indegree[i] += 1
+                let .Some(parent) = active.lookup(dep) else {
+                    at.rule_id = .Some(id.clone())
+                    at.dependency_id = .Some(dep.clone())
+                    at.as_of_ms = .Some(exact(as_of))
+                    fail .MissingDependency
                 }
+                children[parent].push(i)
+                indegree[i] += 1
             }
         }
         if indegree[i] == 0 { order.push(i) }
@@ -34,89 +38,229 @@ priv fn tax_order(rules: Vec<TaxRule>, as_of: i64) -> Vec<u64> fails { Refusal }
         }
         cursor += 1
     }
-    if order.len() != active.len() { fail .TaxCycle }
+    if order.len() != active.len() {
+        for i in 0..rules.len() {
+            if indegree[i] > 0 {
+                at.rule_id = .Some(rules[i].id.clone())
+                at.as_of_ms = .Some(exact(as_of))
+                fail .TaxCycle
+            }
+        }
+    }
     order
 }
 
-priv fn compound(rule: TaxRule, prior: Vec<TaxTrace>) -> i64 fails { Refusal } {
+priv fn compound(rule: TaxRule, prior: Vec<TaxTrace>, mut at: Details) -> i64 fails { Refusal } {
     let .Some(deps) = rule.compound_on else { return 0 }
     let sum: i64 = 0
     for dep in deps {
         let part = for tax in prior {
             if tax.id == dep { break tax.tax_minor.value }
-        } else { fail .MissingDependency }
+        } else {
+            at.dependency_id = .Some(dep.clone())
+            fail .MissingDependency
+        }
         sum = sum.checked_add(part) ?? fail .Overflow
     }
     sum
 }
 
-priv fn assessment(rule: TaxRule, line: Line, result: LineResult) -> TaxTrace fails { Refusal } {
-    let cert = if line.exemption_cert_ref.is_some() { line.exemption_cert_ref.clone() } else { line.exemption_ref.clone() }
-    let category: Option<str> = .None
-    if cert.is_none() && rule.exempt_categories is .Some(categories) &&
+priv fn category_exempt(rule: TaxRule, line: Line) -> bool {
+    if rule.exempt_categories is .Some(categories) &&
         line.dimensions.get_view("taxCategory") is .Some(name) && categories.contains(name) {
-        category = .Some(name.to_owned())
+        return true
     }
-    let extra = compound(rule, result.trace.taxes)?
+    false
+}
+
+priv fn index_lines(rules: Vec<TaxRule>, order: Vec<u64>, lines: Vec<Line>) -> Buckets {
+    let groups = Buckets {}
+    let keys: Set<str> = []
+    if order.len() > 16 && lines.len() > 1 {
+        for index in order {
+            for key in rules[index].dimensions.keys_view() { let _ = keys.insert(key.clone()) }
+        }
+    }
+    for i in 0..lines.len() {
+        groups.buckets[0].push(i)
+        if keys.is_empty() { continue }
+        for key in lines[i].dimensions.keys_view() {
+            if keys.contains(key) { add_to_bucket(mut groups, pair(lines[i].dimensions, key), i) }
+        }
+    }
+    groups
+}
+
+priv fn tax_bucket(groups: Buckets, rule: TaxRule) -> Option<u64> {
+    let best: u64 = 0
+    if !groups.anchors.is_empty() {
+        for key in rule.dimensions.keys_view() {
+            let .Some(bucket) = groups.anchors.lookup(pair(rule.dimensions, key)) else { return .None }
+            if groups.buckets[bucket].len() < groups.buckets[best].len() { best = bucket }
+        }
+    }
+    .Some(best)
+}
+
+priv fn inclusive_divisors(rules: Vec<TaxRule>, order: Vec<u64>, lines: Vec<Line>, groups: Buckets,
+    mut at: Details) -> Vec<i64> fails { Refusal, Bound } {
+    let divisors = Vec.filled<i64>(lines.len(), TAX_DENOMINATOR)
+    let count: u64 = 0
+    for index in order {
+        let rule = rules[index]
+        at.rule_id = .Some(rule.id.clone())
+        let .Some(bucket) = tax_bucket(groups, rule) else { continue }
+        for i in groups.buckets[bucket] {
+            let line = lines[i]
+            if !matches(rule.dimensions, line) { continue }
+            at.line_id = .Some(line.id.clone())
+            count += 1
+            bound("taxSlices", count, MAX_SLICES)?
+            if line.exemption_cert_ref.is_some() || line.exemption_ref.is_some() || category_exempt(rule, line) { continue }
+            if rule.compound_on is .Some(deps) && !deps.is_empty() ||
+                rule.taxable_base_cap_minor.is_some() || rule.taxable_base_floor_minor.is_some() { fail .InvalidRule }
+            divisors[i] = divisors[i].checked_add(rule.rate_ppm.value) ?? fail .Overflow
+        }
+    }
+    at.line_id = .None
+    divisors
+}
+
+priv fn band(rule: TaxRule, line: Line, base: i64) -> i64 fails { Refusal } {
+    let units: i64 = 1
+    if rule.taxable_base_cap_scope is .Some(.Unit) {
+        let qty = magnitude((line.qty ?? fail .InvalidLine).value)?
+        let scale = amount(line.qty_scale, 1)
+        if scale <= 0 || qty == 0 || qty % scale != 0 { fail .InvalidLine }
+        units = qty / scale
+    }
+    let floor = amount(rule.taxable_base_floor_minor).checked_mul(units) ?? fail .Overflow
+    let cap = if rule.taxable_base_cap_minor is .Some(c) { c.value.checked_mul(units) ?? fail .Overflow }
+        else { std.i64.MAX }
+    signed(std.num.max(0, std.num.min(magnitude(base)?, cap) - floor), base < 0)
+}
+
+priv fn assessment(rule: TaxRule, line: Line, result: LineResult, denominator: Option<Exact>, mut at: Details) -> TaxTrace fails { Refusal } {
+    let cert = if line.exemption_cert_ref.is_some() { line.exemption_cert_ref.clone() } else { line.exemption_ref.clone() }
+    let category: Option<str> = if cert.is_none() && category_exempt(rule, line) {
+        line.dimensions.lookup("taxCategory")
+    } else { .None }
+    let extra = compound(rule, result.trace.taxes, mut at)?
     let base: i64 = 0
     if cert.is_none() && category.is_none() {
-        let net = result.subtotal_minor.value - result.discount_minor.value
-        base = std.num.min(net.checked_add(extra) ?? fail .Overflow, amount(rule.taxable_base_cap_minor, std.i64.MAX))
+        base = band(rule, line, result.total_minor.value.checked_add(extra) ?? fail .Overflow)?
     }
-    let fraction = product(base, rule.rate_micro_bps.value, TAX_DENOMINATOR)?
+    let fraction = product(magnitude(base)?, rule.rate_ppm.value, amount(denominator, TAX_DENOMINATOR))?
     TaxTrace {
-        compounded_minor: exact(extra), effective_from_ms: rule.effective_from_ms, effective_to_ms: rule.effective_to_ms,
+        compounded_minor: exact(extra), denominator, effective_from_ms: rule.effective_from_ms, effective_to_ms: rule.effective_to_ms,
         exempt_category: category, exemption_cert_ref: cert, id: rule.id.clone(), jurisdiction: rule.jurisdiction.clone(),
-        rate_micro_bps: rule.rate_micro_bps, remainder: exact(fraction.remainder), tax_minor: exact(fraction.whole),
+        rate_ppm: rule.rate_ppm, remainder: exact(signed(fraction.remainder, base < 0)),
+        tax_minor: exact(signed(fraction.whole, base < 0)),
         taxable_base_minor: exact(base)
     }
 }
 
 @derive(Copy)
-priv struct Share { line: u64, slot: u64, remainder: i64 }
+priv struct Share { line: u64, slot: u64, remainder: i64, divisor: i64 }
 
-priv fn allocate(mut quote: Quote, mut shares: Vec<Share>, extra: i64) fails { Refusal } {
+priv fn common_divisor(a: i64, b: i64) -> i64 fails { Refusal } {
+    if a == b { return a }
+    let gcd = loop (x = a, y = b) {
+        if y == 0 { break x }
+        continue(y, x % y)
+    }
+    (a / gcd).checked_mul(b) ?? fail .Overflow
+}
+
+priv fn add_signed(mut sum: Fraction, part: Fraction, divisor: i64) fails { Refusal } {
+    sum.whole = sum.whole.checked_add(part.whole) ?? fail .Overflow
+    let r = part.remainder
+    if r > 0 && sum.remainder >= divisor - r {
+        sum.remainder -= divisor - r
+        sum.whole = sum.whole.checked_add(1) ?? fail .Overflow
+    } else if r < 0 && sum.remainder <= -divisor - r {
+        sum.remainder += divisor + r
+        sum.whole = sum.whole.checked_sub(1) ?? fail .Overflow
+    } else {
+        sum.remainder += r
+    }
+    if sum.whole < 0 && sum.remainder > 0 {
+        sum.whole += 1
+        sum.remainder -= divisor
+    } else if sum.whole > 0 && sum.remainder < 0 {
+        sum.whole -= 1
+        sum.remainder += divisor
+    }
+}
+
+priv fn round_signed(value: Fraction, divisor: i64, mode: Rounding) -> i64 fails { Refusal } {
+    if value.remainder == 0 { return value.whole }
+    if value.remainder > 0 { return round(value, divisor, mode)? }
+    -round(Fraction { whole: magnitude(value.whole)?, remainder: -value.remainder }, divisor, mode)?
+}
+
+priv fn allocate(mut quote: Quote, mut shares: Vec<Share>, extra: i64, divisor: i64) fails { Refusal } {
     if extra == 0 { return }
+    for share in mut shares {
+        share.remainder *= divisor / share.divisor
+        if extra < 0 { share.remainder = -share.remainder }
+    }
     shares.sort_by { a, b =>
         if a.remainder != b.remainder { Ord.cmp(b.remainder, a.remainder) }
         else { std.text.cmp(quote.lines[a.line].id, quote.lines[b.line].id) }
     }
-    if extra < 0 || extra.to_u64() > shares.len() { fail .Overflow }
-    for i in 0..extra.to_u64() {
+    let cents = magnitude(extra)?.to_u64()
+    if cents > shares.len() { fail .Overflow }
+    for i in 0..cents {
         let share = shares[i]
+        if share.remainder <= 0 { fail .Overflow }
         let n = quote.lines[share.line].trace.taxes[share.slot].tax_minor.value
-        quote.lines[share.line].trace.taxes[share.slot].tax_minor = exact(n.checked_add(1) ?? fail .Overflow)
+        quote.lines[share.line].trace.taxes[share.slot].tax_minor = exact(n.checked_add(signed(1, extra < 0)) ?? fail .Overflow)
     }
 }
 
-priv fn apply_tax(mut quote: Quote, rule: TaxRule, input: Evaluation, mut count: u64) fails { Refusal, Bound } {
+priv fn apply_tax(mut quote: Quote, rule: TaxRule, input: Evaluation, candidates: Vec<u64>, divisors: Vec<i64>, mut count: u64,
+    mut at: Details) fails { Refusal, Bound } {
     let shares: Vec<Share> = []
     let sum = Fraction {}
+    let divisor: i64 = if input.tax_inclusive { 1 } else { TAX_DENOMINATOR }
     let total: i64 = 0
-    for i in 0..input.lines.len() {
+    let matched = false
+    at.rule_id = .Some(rule.id.clone())
+    for i in candidates {
         if !matches(rule.dimensions, input.lines[i]) { continue }
+        matched = true
+        at.line_id = .Some(input.lines[i].id.clone())
         count += 1
         bound("taxSlices", count, MAX_SLICES)?
-        let trace = assessment(rule, input.lines[i], quote.lines[i])?
+        let denominator: Option<Exact> = if input.tax_inclusive { .Some(exact(divisors[i])) } else { .None }
+        let trace = assessment(rule, input.lines[i], quote.lines[i], denominator, mut at)?
+        let d = amount(denominator, TAX_DENOMINATOR)
         let part = Fraction { whole: trace.tax_minor.value, remainder: trace.remainder.value }
-        let slot = quote.lines[i].trace.taxes.len()
-        shares.push(Share { line: i, slot, remainder: part.remainder })
         if input.tax_rounding == .PerLine {
-            sum.remainder = (sum.remainder + part.remainder) % TAX_DENOMINATOR
-            trace.tax_minor = exact(round(part, TAX_DENOMINATOR, input.rounding)?)
+            trace.tax_minor = exact(round_signed(part, d, input.rounding)?)
         } else {
-            accumulate(mut sum, part, TAX_DENOMINATOR)?
+            shares.push(Share { line: i, slot: quote.lines[i].trace.taxes.len(), remainder: part.remainder, divisor: d })
         }
+        if divisor != d {
+            let common = common_divisor(divisor, d)?
+            sum.remainder *= common / divisor
+            part.remainder *= common / d
+            divisor = common
+        }
+        add_signed(mut sum, part, divisor)?
         total = total.checked_add(trace.tax_minor.value) ?? fail .Overflow
         quote.lines[i].trace.taxes.push(move trace)
     }
-    if shares.is_empty() { return }
+    if !matched { return }
+    at.line_id = .None
     if input.tax_rounding == .DocumentAggregate {
-        let rounded = round(sum, TAX_DENOMINATOR, input.rounding)?
-        allocate(mut quote, mut shares, rounded - total)?
+        let rounded = round_signed(sum, divisor, input.rounding)?
+        allocate(mut quote, mut shares, rounded.checked_sub(total) ?? fail .Overflow, divisor)?
         total = rounded
     }
     quote.trace.taxes.push(TaxTotal {
+        denominator: if input.tax_inclusive { .Some(exact(divisor)) } else { .None },
         effective_from_ms: rule.effective_from_ms, effective_to_ms: rule.effective_to_ms, id: rule.id.clone(),
         jurisdiction: rule.jurisdiction.clone(), remainder: exact(sum.remainder), tax_minor: exact(total)
     })
@@ -132,8 +276,8 @@ priv fn apply_tax(mut quote: Quote, rule: TaxRule, input: Evaluation, mut count:
 
 priv fn check_line(line: Line) fails { Refusal, Bound } {
     check_map(line.dimensions)?
-    if !valid_id(line.id) || amount(line.base_minor) < 0 || amount(line.discount_minor) < 0 ||
-        line.exemption_ref.is_some() && line.exemption_cert_ref.is_some() { fail .InvalidLine }
+    if !valid_id(line.id) || line.exemption_ref.is_some() && line.exemption_cert_ref.is_some() ||
+        line.qty_scale.is_some() && (line.qty.is_none() || amount(line.qty_scale) <= 0) { fail .InvalidLine }
     for cert in [line.exemption_ref.clone(), line.exemption_cert_ref.clone()] {
         if cert is .Some(text) {
             bound("certBytes", text.len(), 128)?
@@ -142,33 +286,60 @@ priv fn check_line(line: Line) fails { Refusal, Bound } {
     }
 }
 
-priv fn evaluate(table: RateTable, input: Evaluation, pricing: bool) -> Quote fails { Refusal, Bound } {
+priv fn finalize(mut line: LineResult, inclusive: bool) fails { Refusal } {
+    let taxes: i64 = 0
+    for tax in line.trace.taxes {
+        taxes = taxes.checked_add(tax.tax_minor.value) ?? fail .Overflow
+    }
+    line.tax_minor = exact(taxes)
+    if inclusive {
+        let gross = line.total_minor.value
+        let net = gross.checked_sub(taxes) ?? fail .Overflow
+        if net < std.num.min(0, gross) || net > std.num.max(0, gross) { fail .InvalidLine }
+        line.net_minor = .Some(exact(net))
+        line.subtotal_minor = exact(line.subtotal_minor.value.checked_sub(taxes) ?? fail .Overflow)
+        for tax in mut line.trace.taxes {
+            if tax.exempt_category.is_none() && tax.exemption_cert_ref.is_none() {
+                tax.taxable_base_minor = exact(net)
+            }
+        }
+    } else {
+        line.total_minor = exact(line.total_minor.value.checked_add(taxes) ?? fail .Overflow)
+    }
+}
+
+priv fn evaluate(table: RateTable, input: Evaluation, pricing: bool, mut at: Details) -> Quote fails { Refusal, Bound } {
     if table.currency != input.currency { fail .CurrencyMismatch }
+    let policy = if input.selection_precedence.is_some() { input.selection_precedence } else { table.selection_precedence }
     let quote = Quote {
         subtotal_minor: exact(0), discount_minor: exact(0), tax_minor: exact(0), total_minor: exact(0),
         trace: Trace { as_of_ms: input.as_of_ms, currency: input.currency.clone(), rounding: input.rounding,
-            table_id: table.id.clone(), tax_rounding: input.tax_rounding }
+            selection_precedence: if pricing { policy } else { .None }, table_id: table.id.clone(),
+            tax_inclusive: if input.tax_inclusive { .Some(true) } else { .None }, tax_rounding: input.tax_rounding }
     }
-    let active = active_rates(table.rules, input.as_of_ms.value)
+    let index = if pricing { index_prices(table.rules, input.as_of_ms.value, policy ?? .SpecificityFirst, input.lines.len()) }
+        else { PriceIndex { policy: .SpecificityFirst } }
     let slices: u64 = 0
     let seen: Set<str> = []
     for line in input.lines {
+        at.line_id = .Some(line.id.clone())
+        at.rule_id = .None
         check_line(line)?
         if !seen.insert(line.id.clone()) { fail .InvalidLine }
         let trace = LineTrace {}
-        let subtotal = amount(line.base_minor, -1)
+        let subtotal = amount(line.base_minor)
         if pricing {
-            let index = select_rule(table.rules, active, line)?
-            let (price, calculation) = calculate(table.rules[index], line, input.rounding)?
+            let selected = select_rule(table.rules, index, line, mut at)?
+            let (price, calculation) = calculate(table.rules[selected], line, input.rounding)?
             subtotal = price
             slices += calculation.slices.len()
             bound("priceSlices", slices, MAX_SLICES)?
             trace.price = .Some(move calculation)
-        } else if subtotal < 0 || line.qty.is_some() || line.qty_scale.is_some() {
+        } else if line.base_minor.is_none() {
             fail .InvalidLine
         }
         let discount = amount(line.discount_minor)
-        if discount > subtotal { fail .InvalidLine }
+        if discount < std.num.min(0, subtotal) || discount > std.num.max(0, subtotal) { fail .InvalidLine }
         quote.subtotal_minor.value = quote.subtotal_minor.value.checked_add(subtotal) ?? fail .Overflow
         quote.discount_minor.value = quote.discount_minor.value.checked_add(discount) ?? fail .Overflow
         quote.lines.push(LineResult {
@@ -176,40 +347,55 @@ priv fn evaluate(table: RateTable, input: Evaluation, pricing: bool) -> Quote fa
             total_minor: exact(subtotal - discount), trace
         })
     }
+    at.line_id = .None
+    at.rule_id = .None
     let count: u64 = 0
-    for index in tax_order(table.tax_rules, input.as_of_ms.value)? {
-        apply_tax(mut quote, table.tax_rules[index], input, mut count)?
+    let order = tax_order(table.tax_rules, input.as_of_ms.value, mut at)?
+    let groups = index_lines(table.tax_rules, order, input.lines)
+    let divisors: Vec<i64> = if input.tax_inclusive {
+        inclusive_divisors(table.tax_rules, order, input.lines, groups, mut at)?
+    } else { [] }
+    for tax in order {
+        let .Some(bucket) = tax_bucket(groups, table.tax_rules[tax]) else { continue }
+        apply_tax(mut quote, table.tax_rules[tax], input, groups.buckets[bucket], divisors, mut count, mut at)?
     }
+    at.rule_id = .None
     quote.jurisdictions.sort_by { a, b => std.text.cmp(a.jurisdiction, b.jurisdiction) }
     let grand_total: i64 = 0
-    for i in 0..quote.lines.len() {
-        let taxes: i64 = 0
-        for tax in quote.lines[i].trace.taxes {
-            taxes = taxes.checked_add(tax.tax_minor.value) ?? fail .Overflow
-        }
-        let total = quote.lines[i].total_minor.value.checked_add(taxes) ?? fail .Overflow
-        quote.lines[i].tax_minor = exact(taxes)
-        quote.lines[i].total_minor = exact(total)
-        grand_total = grand_total.checked_add(total) ?? fail .Overflow
+    for line in mut quote.lines {
+        at.line_id = .Some(line.id.clone())
+        finalize(mut line, input.tax_inclusive)?
+        grand_total = grand_total.checked_add(line.total_minor.value) ?? fail .Overflow
+    }
+    at.line_id = .None
+    if input.tax_inclusive {
+        quote.net_minor = .Some(exact(grand_total.checked_sub(quote.tax_minor.value) ?? fail .Overflow))
+        quote.subtotal_minor = exact(quote.subtotal_minor.value.checked_sub(quote.tax_minor.value) ?? fail .Overflow)
     }
     quote.total_minor = exact(grand_total)
     quote
 }
 
-priv fn lookup(state: Snapshot, input: Evaluation, pricing: bool) -> Quote fails { Refusal, Bound } {
-    validate(state)?
+priv fn lookup(state: Snapshot, input: Evaluation, pricing: bool, mut at: Details, frame_size: u64) -> Quote fails { Refusal, Bound } {
+    check_header(state, frame_size, mut at)?
+    at.table_id = .Some(input.table_id.clone())
     bound("lines", input.lines.len(), MAX_LINES)?
     if input.lines.is_empty() { fail .InvalidLine }
     for table in state.tables {
-        if table.id == input.table_id { return evaluate(table, input, pricing)? }
+        if table.id == input.table_id {
+            check_table(table, mut at, false)?
+            return evaluate(table, input, pricing, mut at)?
+        }
     }
     fail .UnknownTable
 }
 
 pub fn evaluate_quote(state: Snapshot, input: Evaluation) -> Quote fails { Refusal, Bound } {
-    lookup(state, input, true)?
+    let at = Details {}
+    lookup(state, input, true, mut at, std.u64.MAX)?
 }
 
 pub fn evaluate_tax(state: Snapshot, input: Evaluation) -> Quote fails { Refusal, Bound } {
-    lookup(state, input, false)?
+    let at = Details {}
+    lookup(state, input, false, mut at, std.u64.MAX)?
 }
