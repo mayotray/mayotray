@@ -53,7 +53,8 @@ export async function planning(run, save) {
   }
   {
     const kit = createQueue({ wasm: loadQueueWasm() });
-    const { state } = kit.init({ ctx, calendars: [{ id: "shift", intervals: [{ startMs: 0, endMs: 40 }] }],
+    const { state } = kit.init({ ctx, agents: ["a", "b"].map(id => ({ id, skills: [], maxConcurrent: 1, active: true })),
+      calendars: [{ id: "shift", intervals: [{ startMs: 0, endMs: 40 }] }],
       policies: [{ id: "desk", calendarId: "shift", firstResponseTargetMs: 10, resolutionTargetMs: 30, escalationThresholdsBps: [5000] }],
       items: [{ id: "case", createdAtMs: 0, requiredSkills: [], priority: 1, slaPolicyId: "desk" }] });
     assert.equal(run(["inspect", "-"], state).counts.depth, 1);
@@ -61,6 +62,20 @@ export async function planning(run, save) {
     assert.equal(run(["trace", "-", "--target", "case"], state).items[1].resolution.dueAtMs, 30);
     assert.equal(run(["impact", "-", "--target", "desk"], state).items[0].itemId, "case");
     assert.equal(preview(kit, state, { op: "cancel", itemId: "case", atMs: 5 }, 0).counts.depth, 0);
+    const active = apply(kit, state, { op: "dispatch", atMs: 1, policy: { mode: "fifo" } }).state;
+    const handoff = { op: "reassign", atMs: 6, itemId: "case", agentId: "b" };
+    assert.equal(preview(kit, active, handoff, 0).counts.depth, 0);
+    const moved = apply(kit, active, handoff).state;
+    const trace = run(["trace", "-", "--target", "case"], moved).items;
+    assert.equal(trace[0].agentId, "b");
+    assert.deepEqual(trace[1], kit.sla({ state: moved, itemId: "case", asOfMs: 6 }));
+    const closed = apply(kit, moved, { op: "complete", atMs: 8, itemId: "case" }).state;
+    const tight = { ...closed.policies[0], firstResponseTargetMs: 1, resolutionTargetMs: 1 };
+    const updated = apply(kit, closed, { op: "upsertPolicy", policy: tight }).state;
+    assert.equal(run(["audit", "-"], updated).counts.resolutionBreaches, 0);
+    assert.equal(preview(kit, updated, { op: "reopen", atMs: 41, itemId: "case", resetSla: false }, 2).counts.resolutionBreaches, 1);
+    const empty = apply(kit, state, { op: "upsertCalendar", calendar: { id: "shift", intervals: [] } }).state;
+    assert.equal(run(["trace", "-", "--target", "case"], empty).items[1].resolution.horizonExhausted, true);
   }
   {
     const kit = createSchedule({ wasm: loadScheduleWasm() });

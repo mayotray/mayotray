@@ -1,6 +1,8 @@
 import type { Ctx, EngineInfo, Tx } from "@mayotray/host";
 
 export const ENGINE = "mayotray.queue/1";
+export const ITEM_LIMIT = 4096;
+export const WINDOW_LIMIT = 16384;
 export type WasmSource = WebAssembly.Module | BufferSource;
 export type QueueInfo = EngineInfo & { kit: "mayotray.queue"; schema: 1 };
 export type Agent = {
@@ -39,6 +41,9 @@ export type Entry = {
   assignedAtMs?: number;
   firstResponseAtMs?: number;
   closedAtMs?: number;
+  closedSla?: { firstResponse: ClosedClock; resolution: ClosedClock };
+  reassignedAtMs?: number;
+  slaStartedAtMs?: number;
 };
 export type Snapshot = {
   engine: typeof ENGINE;
@@ -63,7 +68,9 @@ export type Edit =
   | { op: "enqueue"; item: Item }
   | ({ op: "dispatch" } & Dispatch)
   | ({ op: "pauseSla"; reason: string } & Action)
-  | ({ op: "respond" | "resumeSla" | "complete" | "cancel" | "reopen" } & Action);
+  | ({ op: "reassign"; agentId: string } & Action)
+  | ({ op: "reopen"; resetSla?: boolean } & Action)
+  | ({ op: "respond" | "resumeSla" | "complete" | "cancel" } & Action);
 export type Change = {
   element: { named: { namespace: `mayotray.queue.${"agent" | "calendar" | "cursor" | "item" | "policy" | "report"}`; key: string } };
 };
@@ -84,6 +91,11 @@ export type Clock = {
   dueAtMs: number | null;
   breached: boolean;
   escalationBps: number | null;
+  horizonExhausted: boolean;
+};
+export type ClosedClock = Pick<Clock, "elapsedActiveMs" | "remainingActiveMs"> & {
+  dueAtMs?: number;
+  escalationBps?: number;
 };
 export type Sla = { itemId: string; firstResponse: Clock; resolution: Clock };
 export type Attainment = { atRisk: number; attainmentBps: number | null; breached: number; met: number; pending: number };

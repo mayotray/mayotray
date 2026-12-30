@@ -108,3 +108,32 @@ test "raw ABI rejects null, duplicate fields and oversized arrays" {
     let response = run_frame(std.bytes.of_str("{\"op\":\"init\",\"v\":1,\"skills\":$text}"))
     assert response.contains("LimitExceeded") && response.contains("\"observed\":33")
 }
+
+test "closed clocks keep recorded terms and explicitly reopened time excludes the closed span" {
+    let state = fixture()?
+    let policy = state.policies[0].clone()
+    policy.first_response_target_ms = 1
+    policy.resolution_target_ms = 100
+    let done = apply(state, "0", context(), [
+        .Dispatch { policy: .Fifo, at_ms: 2 }, .Complete { item_id: "request", at_ms: 4 },
+        .UpsertPolicy { policy }
+    ])?.state
+    let closed = sla(done, "request", 4)?
+    assert !closed.first_response.breached && closed.first_response.due_at_ms == .Some(6)
+    assert closed.resolution.elapsed_active_ms == 2 && !closed.resolution.horizon_exhausted
+    let reopened = apply(done, "1", context(), [.Reopen { item_id: "request", at_ms: 82, reset_sla: false }])?.state
+    let active = sla(reopened, "request", 87)?
+    assert active.resolution.elapsed_active_ms == 7 && active.first_response.elapsed_active_ms == 2
+    assert active.resolution.horizon_exhausted && active.resolution.due_at_ms.is_none()
+}
+
+test "handoff changes the destination load without losing the original assignment time" {
+    let state = init(context(), [agent("a"), agent("b")], [], [], [ticket("x"), ticket("y", 7)])?
+    let moved = apply(state, "0", context(), [
+        .Dispatch { policy: .RoundRobin, at_ms: 0 },
+        .Reassign { item_id: "x", agent_id: "b", at_ms: 5 }
+    ])?.state
+    assert moved.items[0].assigned_at_ms == .Some(0) && moved.items[0].agent_id == .Some("b")
+    assert moved.cursor == .Some("a") && (try metrics(moved, 4)).is_err()
+    assert dispatch(moved, 7, .RoundRobin)?.assignments[0].agent_id == "a"
+}

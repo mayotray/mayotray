@@ -17,6 +17,7 @@ export async function replay(bytes: Uint8Array<ArrayBuffer>, brainWasm: WebAssem
     { op: "upsertPolicy", policy: { id: "p", calendarId: "day", firstResponseTargetMs: 6,
       resolutionTargetMs: 20, escalationThresholdsBps: [5000, 8000, 10000] } },
     { op: "upsertAgent", agent: { id: "desk", skills: ["billing"], maxConcurrent: 1, active: true } },
+    { op: "upsertAgent", agent: { id: "other", skills: ["billing"], maxConcurrent: 1, active: true } },
     { op: "enqueue", item: { id: "case", createdAtMs: 0, requiredSkills: ["billing"], priority: 1,
       metadata: { region: "west", channel: "web" }, slaPolicyId: "p" } },
   ] });
@@ -24,7 +25,16 @@ export async function replay(bytes: Uint8Array<ArrayBuffer>, brainWasm: WebAssem
     { op: "dispatch", atMs: 1, policy: { mode: "round_robin" } },
     { op: "respond", itemId: "case", atMs: 3 },
     { op: "pauseSla", itemId: "case", atMs: 4, reason: "receipt" },
+    { op: "reassign", itemId: "case", agentId: "other", atMs: 31 },
     { op: "resumeSla", itemId: "case", atMs: 32 },
+  ] });
+  await live.apply({ requestId: "close-and-revise", baseTx: "2", edits: [
+    { op: "complete", itemId: "case", atMs: 40 },
+    { op: "upsertPolicy", policy: { id: "p", calendarId: "day", firstResponseTargetMs: 1,
+      resolutionTargetMs: 200, escalationThresholdsBps: [5000, 8000, 10000] } },
+  ] });
+  await live.apply({ requestId: "reopen", baseTx: "3", edits: [
+    { op: "reopen", itemId: "case", atMs: 50, resetSla: false },
   ] });
   const end = await live.pin();
   const stored = storage.exportBytes();
@@ -33,12 +43,13 @@ export async function replay(bytes: Uint8Array<ArrayBuffer>, brainWasm: WebAssem
   const restored = await open(new MemoryStorage()).reexecute(slice, { start, end });
   const current = await cold.snapshot();
   const plan = await cold.dispatch({ at: "1", policy: { mode: "round_robin" }, atMs: 1 });
-  const sla = await cold.sla({ itemId: "case", asOfMs: 40 });
-  const metrics = await cold.metrics({ asOfMs: 40 });
+  const sla = await cold.sla({ at: "3", itemId: "case", asOfMs: 40 });
+  const metrics = await cold.metrics({ asOfMs: 52 });
   if (restored.grade !== "re-execute" || canonical(restored.state) !== canonical(current.state) ||
       plan.assignments[0]?.agentId !== "desk" || current.state.cursor !== plan.cursor ||
       sla.firstResponse.elapsedActiveMs !== 3 || sla.resolution.dueAtMs !== 48 ||
-      metrics.resolution.atRisk !== 1 || canonical(await cold.pin()) !== canonical(end)) {
+      sla.firstResponse.breached || !metrics.clocks[0]?.resolution.horizonExhausted ||
+      metrics.clocks[0]?.resolution.elapsedActiveMs !== 14 || canonical(await cold.pin()) !== canonical(end)) {
     throw new Error("Queue replay diverged");
   }
   return canonical({ plan, sla, metrics, restored, start, end, stored: new TextDecoder().decode(stored) });

@@ -37,19 +37,19 @@ it("counts only 9–5 windows, skipping a holiday and weekend across two custome
   const base = schedule(windows, hour(23, 15), 2 * h, 10 * h);
   const query = (state: Snapshot, asOfMs: number) => kit.sla({ state, itemId: "case", asOfMs });
   expect(query(base, hour(23, 17)).firstResponse).toEqual({
-    dueAtMs: hour(23, 17), elapsedActiveMs: 2 * h, remainingActiveMs: 0, escalationBps: 10000, breached: true,
+    dueAtMs: hour(23, 17), elapsedActiveMs: 2 * h, remainingActiveMs: 0, escalationBps: 10000, breached: true, horizonExhausted: false,
   });
   const { state: active } = commit(base, route(hour(23, 15)), { op: "respond", itemId: "case", atMs: hour(23, 16) });
   const { state: paused } = kit.pauseSla({ state: active, baseTx: "1", ctx, itemId: "case", atMs: hour(23, 16), reason: "address" });
   const frozen = query(paused, hour(24, 10));
-  expect(frozen.resolution).toMatchObject({ elapsedActiveMs: h, dueAtMs: null, breached: false });
+  expect(frozen.resolution).toMatchObject({ elapsedActiveMs: h, dueAtMs: null, breached: false, horizonExhausted: false });
   expect(frozen.firstResponse).toEqual(query(active, hour(23, 16)).firstResponse);
   const { state: resumed } = kit.resumeSla({ state: paused, baseTx: "2", ctx, itemId: "case", atMs: hour(24, 10) });
   const { state } = commit(resumed,
     { op: "pauseSla", itemId: "case", atMs: hour(24, 14), reason: "receipt" },
     { op: "resumeSla", itemId: "case", atMs: hour(28, 11) });
   expect(query(state, hour(28, 11)).resolution).toEqual({
-    elapsedActiveMs: 5 * h, remainingActiveMs: 5 * h, escalationBps: 5000, dueAtMs: hour(28, 16), breached: false,
+    elapsedActiveMs: 5 * h, remainingActiveMs: 5 * h, escalationBps: 5000, dueAtMs: hour(28, 16), breached: false, horizonExhausted: false,
   });
   expect(query(state, hour(28, 14)).resolution.escalationBps).toBe(8000);
   expect(query(state, hour(29, 11)).resolution).toMatchObject({ elapsedActiveMs: 13 * h, dueAtMs: hour(28, 16), breached: true });
@@ -175,8 +175,8 @@ it("enforces bounded typed failures and exact task inputs before mutation", () =
   refused(() => kit.init({ ctx, items: [item("x", 0, 0.5)] }), "InvalidRequest");
   refused(() => kit.init({ ctx, items: [{ ...item("x"), slaPolicyId: "missing" }] }), "InvalidItem");
   refused(() => kit.init({ ctx, items: [item("x"), item("x")] }), "InvalidSnapshot");
-  expect(refused(() => kit.init({ ctx, items: Array(1025).fill(item("x")) }), "LimitExceeded"))
-    .toEqual({ reason: "items", observed: 1025, limit: 1024 });
+  expect(refused(() => kit.init({ ctx, items: Array(4097).fill(item("x")) }), "LimitExceeded"))
+    .toEqual({ reason: "items", observed: 4097, limit: 4096 });
   expect(refused(() => kit.init({ ctx, agents: [agent("a", 1_000_001)] }), "LimitExceeded"))
     .toEqual({ reason: "maxConcurrent", observed: 1_000_001, limit: 1_000_000 });
   expect(refused(() => kit.init({ ctx, items: [{ ...item("x"), tags: ["a".repeat(97)] }] }), "LimitExceeded"))
@@ -224,6 +224,144 @@ it("canonicalizes raw metadata on every state response and rejects malformed fra
 
 it("matches independent routing, SLA and percentile oracles at 500 cases and 20 agents", () => {
   expect(desk(kit)).toHaveLength(2);
+});
+
+it("freezes both completed clocks at the completion edit while live rows use revised terms", () => {
+  const base = schedule([{ startMs: 0, endMs: 100 }], 0, 10, 20);
+  const updated = { ...base.policies[0]!, firstResponseTargetMs: 1, resolutionTargetMs: 1 };
+  const { state: completed } = commit(base, route(0), { op: "complete", itemId: "case", atMs: 5 });
+  const old = kit.sla({ state: completed, itemId: "case", asOfMs: 5 });
+  expect(old.firstResponse.breached).toBe(false);
+  expect(old.resolution.breached).toBe(false);
+  const { closedSla, ...legacyRow } = completed.items[0]!;
+  expect(closedSla).toBeDefined();
+  for (const state of [completed, { ...completed, items: [legacyRow] }]) {
+    const revised = commit(state, { op: "upsertPolicy", policy: updated },
+      { op: "upsertCalendar", calendar: { id: "active", intervals: [{ startMs: 0, endMs: 4 }] } },
+      { op: "enqueue", item: { ...item("open"), slaPolicyId: "desk" } });
+    const metrics = kit.metrics({ state: fromRows(toRows(revised.state)), asOfMs: 5 });
+    expect(metrics.clocks[0]).toEqual(old);
+    expect(metrics.clocks[1]?.resolution).toMatchObject({ breached: true, dueAtMs: 1 });
+    expect(metrics.resolution).toMatchObject({ breached: 1, met: 1, attainmentBps: 5000 });
+    if (state === completed) expect(revised.diff.changedInputs.map(c => c.element.named.key)).not.toContain("case");
+  }
+  const late = commit(base, route(0), { op: "upsertPolicy", policy: updated }, { op: "complete", itemId: "case", atMs: 5 },
+    { op: "upsertPolicy", policy: base.policies[0]! }).state;
+  expect(kit.sla({ state: late, itemId: "case", asOfMs: 5 }).resolution).toMatchObject({ breached: true, dueAtMs: 1 });
+  refused(() => commit(base, route(0), { op: "upsertPolicy", policy: { ...updated, calendarId: "missing" } },
+    { op: "complete", itemId: "case", atMs: 5 }), "InvalidPolicy");
+});
+
+it("moves assigned or paused work directly, with atomic capacity and skill checks", () => {
+  const base = kit.init({ ctx, agents: [agent("a"), agent("b"), agent("c", 1, ["other"]), agent("d")],
+    items: [item("x"), item("y"), item("z", 100)] }).state;
+  const rr = { mode: "round_robin" } as const;
+  const active = commit(base, route(0, rr), { op: "respond", itemId: "x", atMs: 2 }).state;
+  const move = { op: "reassign", itemId: "x", atMs: 5 } as const;
+  const before = canonical(active);
+  refused(() => commit(active, { op: "complete", itemId: "y", atMs: 4 }, { ...move, agentId: "c" }), "InvalidAgent");
+  refused(() => commit(active, { ...move, agentId: "b" }), "CapacityExceeded");
+  refused(() => commit(active, { ...move, agentId: "a" }), "InvalidTransition");
+  expect(canonical(active)).toBe(before);
+  const { state: moved, diff } = kit.reassign({ state: active, baseTx: active.tx, ctx, itemId: "x", agentId: "d", atMs: 5 });
+  expect(moved.items[0]).toMatchObject({ agentId: "d", status: "assigned", assignedAtMs: 0, firstResponseAtMs: 2, reassignedAtMs: 5 });
+  expect(moved.cursor).toBe("b");
+  expect(diff.changedInputs.map(c => c.element.named.key)).toEqual(["x"]);
+  refused(() => kit.metrics({ state: moved, asOfMs: 4 }), "TimeRegression");
+  expect(kit.metrics({ state: moved, asOfMs: 5 }).agents.map(r => r.activeLoad)).toEqual([0, 1, 0, 1]);
+  const paused = commit(moved, { op: "pauseSla", itemId: "x", atMs: 6, reason: "customer" },
+    { op: "upsertAgent", agent: { ...agent("d"), active: false } },
+    { ...move, atMs: 7, agentId: "a" }).state;
+  expect(paused.items[0]).toMatchObject({ status: "paused", agentId: "a", pauses: [{ startMs: 6 }] });
+  expect(kit.metrics({ state: paused, asOfMs: 7 }).agents.map(r => r.activeLoad)).toEqual([0, 1, 0, 0]);
+  expect(commit(paused, { op: "resumeSla", itemId: "x", atMs: 8 }).state.items[0]).toMatchObject({
+    status: "assigned", agentId: "a", firstResponseAtMs: 2, assignedAtMs: 0, pauses: [{ startMs: 6, endMs: 8 }],
+  });
+});
+
+it("resumes elapsed SLA across close gaps or restarts it without changing FIFO seniority", () => {
+  const windows = [{ startMs: 0, endMs: 10 }, { startMs: 20, endMs: 100 }];
+  const base = schedule(windows, 0, 8, 15);
+  const completed = commit(base, route(0), { op: "respond", itemId: "case", atMs: 4 },
+    { op: "pauseSla", itemId: "case", atMs: 7, reason: "hold" }, { op: "complete", itemId: "case", atMs: 15 }).state;
+  const atMs = 25, itemId = "case";
+  const reopen = { state: completed, ctx, baseTx: completed.tx, itemId, atMs };
+  const { state: resume } = kit.reopen({ ...reopen, resetSla: false });
+  const restart = kit.reopen(reopen).state;
+  const query = (state: Snapshot, asOfMs: number) => kit.sla({ state, itemId, asOfMs });
+  expect(resume.items[0]).toMatchObject({ status: "queued", openedAtMs: 25, item: { createdAtMs: 0 }, firstResponseAtMs: 4 });
+  expect(resume.items[0]?.closedSla).toBeUndefined();
+  expect(query(resume, 29).resolution).toEqual(oracle(windows, 0, 29,
+    [{ startMs: 7, endMs: 15 }, { startMs: 15, endMs: 25 }], 15, tiers));
+  expect(query(resume, 29).firstResponse).toEqual(query(completed, 15).firstResponse);
+  expect(query(restart, 29).resolution).toMatchObject({ elapsedActiveMs: 4, dueAtMs: 40 });
+  expect(kit.reopen({ ...reopen, resetSla: true }).state).toEqual(restart);
+  refused(() => query(resume, 24), "TimeRegression");
+  const twice = commit(resume, route(29), { op: "complete", itemId, atMs: 34 }, { op: "reopen", itemId, atMs: 37, resetSla: false }).state;
+  expect(query(twice, 38).resolution).toMatchObject({ elapsedActiveMs: 17, dueAtMs: 33, breached: true });
+  const cancelled = commit(base, { op: "cancel", itemId, atMs: 3 }, { op: "reopen", itemId, atMs: 6, resetSla: false }).state;
+  expect(query(cancelled, 7).firstResponse).toMatchObject({ elapsedActiveMs: 4, dueAtMs: 21 });
+});
+
+it("distinguishes an exhausted horizon from a paused or reached due and reacts to calendar extension", () => {
+  const base = schedule([{ startMs: 0, endMs: 30 }], 0, 5, 100);
+  const paused = commit(base, route(0), { op: "pauseSla", itemId: "case", atMs: 10, reason: "hold" }).state;
+  const query = (state: Snapshot) => kit.sla({ state, itemId: "case", asOfMs: 1000 });
+  expect(query(paused).resolution).toMatchObject({ dueAtMs: null, horizonExhausted: false, elapsedActiveMs: 10 });
+  expect(query(paused).firstResponse).toMatchObject({ dueAtMs: 5, horizonExhausted: false, breached: true });
+  expect(query(base).resolution).toMatchObject({ dueAtMs: null, horizonExhausted: true, elapsedActiveMs: 30 });
+  expect(query(schedule([], 0, 5, 100)).resolution).toMatchObject({ dueAtMs: null, horizonExhausted: true });
+  const extended = commit(base, { op: "upsertCalendar", calendar: { id: "active", intervals: [{ startMs: 0, endMs: 100 }] } }).state;
+  expect(query(extended).resolution).toMatchObject({ dueAtMs: 100, horizonExhausted: false, breached: true });
+});
+
+it("agrees with a boundary oracle on indexed clocks with random adjacent windows, gaps and pauses", () => {
+  let seed = 41019;
+  const next = (mod: number) => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed % mod;
+  };
+  for (let i = 0; i < 128; i++) {
+    let cursor = -100;
+    const windows = Array.from({ length: next(24) }, (): Interval => {
+      const startMs = cursor + next(10);
+      cursor = startMs + 1 + next(17);
+      return { startMs, endMs: cursor };
+    });
+    const opening = -120 + next(100), stop = opening + 30 + next(250), target = 1 + next(300);
+    let at = opening;
+    const pauses: Interval[] = [];
+    for (let n = 0; n < 4; n++) {
+      const startMs = at + next(12), endMs = startMs + next(22);
+      if (endMs > stop) break;
+      pauses.push({ startMs, endMs });
+      at = endMs;
+    }
+    const initial = schedule(windows, opening, target, target);
+    const edits = pauses.flatMap(({ startMs, endMs }): Edit[] => [
+      { op: "pauseSla", itemId: "case", atMs: startMs, reason: "hold" },
+      { op: "resumeSla", itemId: "case", atMs: endMs },
+    ]);
+    const { state } = commit(initial, route(opening), ...edits);
+    expect(kit.sla({ state, itemId: "case", asOfMs: stop }).resolution).toEqual(oracle(windows, opening, stop, pauses, target, tiers));
+    const { state: paused } = commit(state, { op: "pauseSla", itemId: "case", atMs: stop, reason: "open" });
+    const expected = oracle(windows, opening, stop, [...pauses, { startMs: stop, endMs: Math.max(stop, cursor) }], target, tiers);
+    expected.horizonExhausted &&= windows.every(w => w.endMs <= stop);
+    expect(kit.sla({ state: paused, itemId: "case", asOfMs: stop }).resolution).toEqual(expected);
+  }
+});
+
+it("accepts 4096 items, 16384 windows and 8192 edits and refuses beyond each ceiling", () => {
+  const items = Array.from({ length: 4096 }, (_, i) => item(`case-${i}`));
+  const intervals = Array.from({ length: 16384 }, (_, i) => ({ startMs: i * 2, endMs: i * 2 + 1 }));
+  const { state } = kit.init({ ctx, items, calendars: [{ id: "shift", intervals }] });
+  expect(kit.metrics({ state, asOfMs: 0 }).depth).toBe(items.length);
+  const edit = { op: "upsertAgent", agent: agent("desk") } as const;
+  expect(commit(state, ...Array<Edit>(8192).fill(edit)).state.agents).toEqual([edit.agent]);
+  expect(refused(() => commit(state, ...Array<Edit>(8193).fill(edit)), "LimitExceeded"))
+    .toEqual({ reason: "edits", observed: 8193, limit: 8192 });
+  expect(refused(() => kit.init({ ctx, calendars: [{ id: "one", intervals }, { id: "two", intervals: intervals.slice(0, 1) }] }), "LimitExceeded"))
+    .toEqual({ reason: "intervals", observed: 16385, limit: 16384 });
 });
 
 it("reopens pinned history and re-executes the slice off-store", async () => {
