@@ -242,11 +242,11 @@ test "shared ranges cannot overlap even where no followers are stored" {
 
 test "shared expansion charges both the shifted formula size and the total snapshot budget" {
     let padding = std.text.repeat(" ", MAX_FORMULA - 3)
-    let master = "<c><f t=\"shared\" si=\"0\" ref=\"A1:Z1\">$padding"
+    let master = "<c><f t=\"shared\" si=\"0\" ref=\"A1:AL1\">$padding"
     let follower = "<c><f t=\"shared\" si=\"0\"/></c>"
     let too_wide = fixture("${master}Z1</f></c>$follower", "")?.to_bytes()
     assert (try import_xlsx(too_wide, context())) is .Err(.LimitExceeded)
-    let too_many = fixture("${master}A1</f></c>${std.text.repeat(follower, 17)}", "")?.to_bytes()
+    let too_many = fixture("${master}A1</f></c>${std.text.repeat(follower, 33)}", "")?.to_bytes()
     assert (try import_xlsx(too_many, context())) is .Err(.LimitExceeded)
 }
 
@@ -325,7 +325,7 @@ test "XLSX admission accepts full-tier formulas without evaluating the cache" {
 
 test "import caps the canonical snapshot even when ZIP and XML sizes fit" {
     let text = std.text.repeat("a", 32767)
-    let cells = std.text.repeat("<c t=\"str\"><v>$text</v></c>", 33)
+    let cells = std.text.repeat("<c t=\"str\"><v>$text</v></c>", 65)
     let archive = fixture(cells, "")?
     assert (try import_xlsx(archive.to_bytes(), context())) is .Err(.LimitExceeded)
 }

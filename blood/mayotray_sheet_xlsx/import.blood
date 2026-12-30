@@ -10,6 +10,7 @@ priv struct Workbook {
     paths: Vec<str> = []
     strings: Vec<str> = []
     quoted: Vec<bool> = []
+    formats: Vec<str> = []
     recalculate: bool = false
 }
 
@@ -32,9 +33,31 @@ priv struct SharedFormulas {
 priv fn read_tables(parts: Parts, mut info: Workbook) fails { XlsxError } {
     if parts.styles is .Some(path) {
         let doc = read_part(parts, path, "styleSheet", MAIN)?
+        let custom_fmts: Map<u64, str> = Map.new()
+        if child(doc, 0, "numFmts")? is .Some(nf_node) {
+            for i in children(doc, nf_node, "numFmt") {
+                if attr(doc, i, "numFmtId") is .Some(id_s) && attr(doc, i, "formatCode") is .Some(code) {
+                    if (try unsigned(id_s)) is .Ok(id) && !code.is_empty() && code.len() <= mayotray.sheet.MAX_FORMAT_LEN {
+                        let decoded = decode_string(code)?
+                        custom_fmts.insert(id, move decoded)
+                    }
+                }
+            }
+        }
         if child(doc, 0, "cellXfs")? is .Some(xfs) {
             for i in children(doc, xfs, "xf") {
                 info.quoted.push(flag(doc, i, "quotePrefix", false)?)
+                let fmt = "General"
+                if attr(doc, i, "numFmtId") is .Some(id_s) {
+                    if (try unsigned(id_s)) is .Ok(id) {
+                        if custom_fmts.get_view(id) is .Some(code) {
+                            fmt = code.to_owned()
+                        } else if builtin_num_fmt(id) is .Some(code) {
+                            fmt = code
+                        }
+                    }
+                }
+                info.formats.push(move fmt)
             }
         }
     }
@@ -84,15 +107,30 @@ priv fn read_book(parts: Parts, mut book: mayotray.sheet.Snapshot) -> Workbook f
     }
     if child(doc, 0, "definedNames")? is .Some(names) {
         for i in children(doc, names, "definedName") {
-            if attr(doc, i, "localSheetId").is_some() { continue }
+            let scope: Option<u32> = .None
+            if attr(doc, i, "localSheetId") is .Some(local_s) {
+                let idx = unsigned(local_s)?
+                if idx >= book.sheets.len() { fail .InvalidWorkbook }
+                scope = .Some(book.sheets[idx].sheet_id)
+            }
             if book.names.len() >= MAX_CELLS { fail .LimitExceeded }
             let name = decode_string(required(doc, i, "name")?)?
             if name.len() > 1024 { fail .LimitExceeded }
             let formula = read_formula(doc, i)?
-            book.names.push(mayotray.sheet.Name { name, formula })
+            book.names.push(mayotray.sheet.Name { name, formula, scope })
         }
     }
-    book.names.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    book.names.sort_by { a, b =>
+        let by_name = std.text.cmp(a.name, b.name)
+        if by_name != .Equal { by_name } else {
+            match (a.scope, b.scope) {
+                (.None, .None) => .Equal
+                (.None, .Some(_)) => .Less
+                (.Some(_), .None) => .Greater
+                (.Some(x), .Some(y)) => Ord.cmp(x, y)
+            }
+        }
+    }
     check_catalog(book)?
     read_tables(parts, mut info)?
     info
@@ -234,6 +272,19 @@ priv fn read_cell(doc: Document, i: u64, addr: mayotray.sheet.Addr, info: Workbo
     mut result: Import, mut budget: Budget, mut shared: SharedFormulas) fails { XlsxError } {
     if budget.seen.len() >= MAX_CELLS { fail .LimitExceeded }
     if !budget.seen.insert(addr) { fail .InvalidCell }
+    // Capture non-General cell number format (including formatted blank cells).
+    if attr(doc, i, "s") is .Some(style_s) {
+        if (try unsigned(style_s)) is .Ok(style) && style < info.formats.len() {
+            let code = info.formats[style]
+            if !code.is_empty() && !std.text.eq_ignore_ascii_case(code.trim_view(), "general") &&
+                code.len() <= mayotray.sheet.MAX_FORMAT_LEN {
+                if result.snapshot.formats.len() >= MAX_CELLS { fail .LimitExceeded }
+                result.snapshot.formats.push(mayotray.sheet.Format {
+                    sheet_id: addr.sheet_id, row: addr.row, col: addr.col, format: code.clone()
+                })
+            }
+        }
+    }
     let value = cached_value(doc, i, info)?
     if value is .Text(text) {
         if std.text.char_count(text) > MAX_TEXT { fail .LimitExceeded }
@@ -319,6 +370,7 @@ priv fn restore_spills(mut book: mayotray.sheet.Snapshot) fails { XlsxError } {
     }
     book.cells.sort_by { a, b => Ord.cmp(cell_addr(a), cell_addr(b)) }
     book.spills.sort_by { a, b => Ord.cmp(origin(a), origin(b)) }
+    book.formats.sort_by { a, b => Ord.cmp(fmt_addr(a), fmt_addr(b)) }
 }
 
 pub fn import_xlsx_with_status(bytes: [u8], ctx: mayotray.sheet.Ctx) -> Import fails { XlsxError } {

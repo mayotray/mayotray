@@ -127,10 +127,96 @@ priv fn check_catalog(book: mayotray.sheet.Snapshot) fails { XlsxError } {
     let names: Set<str> = Set.new()
     for item in book.names {
         if item.name.len() > 1024 || item.formula.len() > MAX_FORMULA { fail .LimitExceeded }
-        if item.name.is_empty() || item.formula.is_empty() || !names.insert(std.text.upper(item.name)) {
+        if item.scope is .Some(sid) && !ids.contains(sid) { fail .InvalidWorkbook }
+        let scope_key = match item.scope {
+            .None => ":${std.text.upper(item.name)}"
+            .Some(sid) => "$sid:${std.text.upper(item.name)}"
+        }
+        if item.name.is_empty() || item.formula.is_empty() || !names.insert(move scope_key) {
             fail .InvalidWorkbook
         }
     }
+    if book.formats.len() > MAX_CELLS { fail .LimitExceeded }
+    let seen_fmt: Set<mayotray.sheet.Addr> = Set.new()
+    for f in book.formats {
+        let addr = address(f.sheet_id, f.row, f.col)?
+        if !ids.contains(f.sheet_id) || !seen_fmt.insert(addr) || f.format.is_empty() ||
+            f.format.len() > mayotray.sheet.MAX_FORMAT_LEN { fail .InvalidCell }
+    }
+}
+
+priv fn builtin_num_fmt(id: u64) -> Option<str> {
+    match id {
+        0 => .Some("General")
+        1 => .Some("0")
+        2 => .Some("0.00")
+        3 => .Some("#,##0")
+        4 => .Some("#,##0.00")
+        9 => .Some("0%")
+        10 => .Some("0.00%")
+        11 => .Some("0.00E+00")
+        12 => .Some("# ?/?")
+        13 => .Some("# ??/??")
+        14 => .Some("m/d/yyyy")
+        15 => .Some("d-mmm-yy")
+        16 => .Some("d-mmm")
+        17 => .Some("mmm-yy")
+        18 => .Some("h:mm AM/PM")
+        19 => .Some("h:mm:ss AM/PM")
+        20 => .Some("h:mm")
+        21 => .Some("h:mm:ss")
+        22 => .Some("m/d/yyyy h:mm")
+        37 => .Some("#,##0 ;(#,##0)")
+        38 => .Some("#,##0 ;[Red](#,##0)")
+        39 => .Some("#,##0.00;(#,##0.00)")
+        40 => .Some("#,##0.00;[Red](#,##0.00)")
+        44 => .Some("_($* #,##0.00_);_($* (#,##0.00);_($* \"-\"??_);_(@_)")
+        45 => .Some("mm:ss")
+        46 => .Some("[h]:mm:ss")
+        47 => .Some("mmss.0")
+        48 => .Some("##0.0E+0")
+        49 => .Some("@")
+        _ => .None
+    }
+}
+
+priv fn builtin_num_fmt_id(code: str) -> Option<u64> {
+    match code {
+        "General" => .Some(0)
+        "0" => .Some(1)
+        "0.00" => .Some(2)
+        "#,##0" => .Some(3)
+        "#,##0.00" => .Some(4)
+        "0%" => .Some(9)
+        "0.00%" => .Some(10)
+        "0.00E+00" => .Some(11)
+        "# ?/?" => .Some(12)
+        "# ??/??" => .Some(13)
+        "m/d/yyyy" => .Some(14)
+        "d-mmm-yy" => .Some(15)
+        "d-mmm" => .Some(16)
+        "mmm-yy" => .Some(17)
+        "h:mm AM/PM" => .Some(18)
+        "h:mm:ss AM/PM" => .Some(19)
+        "h:mm" => .Some(20)
+        "h:mm:ss" => .Some(21)
+        "m/d/yyyy h:mm" => .Some(22)
+        "#,##0 ;(#,##0)" => .Some(37)
+        "#,##0 ;[Red](#,##0)" => .Some(38)
+        "#,##0.00;(#,##0.00)" => .Some(39)
+        "#,##0.00;[Red](#,##0.00)" => .Some(40)
+        "_($* #,##0.00_);_($* (#,##0.00);_($* \"-\"??_);_(@_)" => .Some(44)
+        "mm:ss" => .Some(45)
+        "[h]:mm:ss" => .Some(46)
+        "mmss.0" => .Some(47)
+        "##0.0E+0" => .Some(48)
+        "@" => .Some(49)
+        _ => .None
+    }
+}
+
+priv fn fmt_addr(f: mayotray.sheet.Format) -> mayotray.sheet.Addr {
+    mayotray.sheet.Addr { sheet_id: f.sheet_id, row: f.row, col: f.col }
 }
 
 priv fn decimal(value: f64) -> str fails { XlsxError } {

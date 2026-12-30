@@ -11,7 +11,12 @@ export type Info = { abi: 1; engine: "mayotray.sheet/1"; schema: 1; tier: Tier; 
 export interface SheetKit extends Kit<Snapshot, Edit, MutationDiff, Name> {
   info(): Info;
   integrity(input: { state: Snapshot }): { cycles: Addr[][] };
-  read(input: Addr & { state: Snapshot; height: number; width: number }): { tx: Tx; rows: Value[][] };
+  read(input: Addr & { state: Snapshot; height: number; width: number; display?: boolean; formats?: boolean }): {
+    tx: Tx;
+    rows: Value[][];
+    display?: string[][];
+    formats?: string[][];
+  };
 }
 
 export class Refusal extends HostError {
@@ -82,8 +87,33 @@ function sheets(value: unknown): boolean {
 }
 
 function names(value: unknown): boolean {
-  return Array.isArray(value) && value.every(item => fields(item, "name", "formula") &&
-    typeof item.name === "string" && item.name !== "" && typeof item.formula === "string" && item.formula !== "");
+  return Array.isArray(value) && value.every(item =>
+    item !== null && typeof item === "object" && !Array.isArray(item) &&
+    fields(item, "name", "formula", ...(Object.hasOwn(item, "scope") ? ["scope"] : [])) &&
+    typeof item.name === "string" && item.name !== "" && typeof item.formula === "string" && item.formula !== "" &&
+    (!Object.hasOwn(item, "scope") || positive(item.scope, 4294967295)));
+}
+
+function formatsList(value: unknown): boolean {
+  return Array.isArray(value) && value.length > 0 && value.every(item =>
+    address(item, "format") && typeof item.format === "string" && item.format.length > 0 && item.format.length <= 255);
+}
+
+function structural(value: unknown): boolean {
+  return Array.isArray(value) && value.length > 0 && value.every(entry => {
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return false;
+    const op = (entry as Record<string, unknown>).op;
+    if (op === "deleteSheet") return fields(entry, "op", "sheetId") && positive(entry.sheetId, 4294967295);
+    if (op === "insertRows" || op === "deleteRows") {
+      return fields(entry, "op", "sheetId", "at", "count") && positive(entry.sheetId, 4294967295) &&
+        positive(entry.at, 1048576) && positive(entry.count, 1048576);
+    }
+    if (op === "insertColumns" || op === "deleteColumns") {
+      return fields(entry, "op", "sheetId", "at", "count") && positive(entry.sheetId, 4294967295) &&
+        positive(entry.at, 16384) && positive(entry.count, 16384);
+    }
+    return false;
+  });
 }
 
 function cell(value: unknown): boolean {
@@ -94,12 +124,15 @@ function cell(value: unknown): boolean {
 }
 
 function snapshot(value: unknown): value is Snapshot {
-  return fields(value, "schema", "engine", "tx", "calcTx", "ctx", "locale", "dateSystem", "sheets", "names", "cells", "spills") &&
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const extra = Object.hasOwn(value, "formats") ? ["formats"] : [];
+  return fields(value, "schema", "engine", "tx", "calcTx", "ctx", "locale", "dateSystem", "sheets", "names", "cells", "spills", ...extra) &&
     value.schema === 1 && value.engine === "mayotray.sheet/1" && value.locale === "en" && value.dateSystem === "1900" &&
     tx(value.tx) && tx(value.calcTx) && context(value.ctx) && sheets(value.sheets) && names(value.names) &&
     Array.isArray(value.cells) && value.cells.every(cell) &&
     Array.isArray(value.spills) && value.spills.every(spill => address(spill, "height", "width") &&
-      positive(spill.height, 1048576) && positive(spill.width, 16384));
+      positive(spill.height, 1048576) && positive(spill.width, 16384)) &&
+    (!Object.hasOwn(value, "formats") || formatsList(value.formats));
 }
 
 function changes(value: unknown): boolean {
@@ -108,10 +141,13 @@ function changes(value: unknown): boolean {
 }
 
 function diff(value: unknown): value is MutationDiff {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const extra = Object.hasOwn(value, "structure") ? ["structure"] : [];
   return fields(value, "v", "baseTx", "tx", "changedInputs", "recomputedDependents",
-    "sheetsBefore", "sheetsAfter", "namesBefore", "namesAfter") && value.v === 1 && tx(value.baseTx) && tx(value.tx) &&
+    "sheetsBefore", "sheetsAfter", "namesBefore", "namesAfter", ...extra) && value.v === 1 && tx(value.baseTx) && tx(value.tx) &&
     changes(value.changedInputs) && changes(value.recomputedDependents) && sheets(value.sheetsBefore) &&
-    sheets(value.sheetsAfter) && names(value.namesBefore) && names(value.namesAfter);
+    sheets(value.sheetsAfter) && names(value.namesBefore) && names(value.namesAfter) &&
+    (!Object.hasOwn(value, "structure") || structural(value.structure));
 }
 
 function refusal(code: string, details: Record<string, unknown>): boolean {
@@ -207,10 +243,23 @@ export function createSheetKit(source: WasmSource | { wasm: WasmSource }): Sheet
     },
     read(input) {
       const value = call(module, "read", input);
-      check(fields(value, "tx", "rows") && tx(value.tx) && value.tx === input.state.tx &&
+      const wantDisplay = input.display === true;
+      const wantFormats = input.formats === true;
+      const extra = [...(wantDisplay ? ["display"] : []), ...(wantFormats ? ["formats"] : [])];
+      const stringMatrix = (matrix: unknown) =>
+        Array.isArray(matrix) && matrix.length === input.height &&
+        matrix.every(row => Array.isArray(row) && row.length === input.width && row.every(cell => typeof cell === "string"));
+      check(fields(value, "tx", "rows", ...extra) && tx(value.tx) && value.tx === input.state.tx &&
         Array.isArray(value.rows) && value.rows.length === input.height &&
-        value.rows.every(row => Array.isArray(row) && row.length === input.width && row.every(cellValue)));
-      return { tx: value.tx, rows: value.rows };
+        value.rows.every(row => Array.isArray(row) && row.length === input.width && row.every(cellValue)) &&
+        (!wantDisplay || stringMatrix(value.display)) &&
+        (!wantFormats || stringMatrix(value.formats)));
+      return {
+        tx: value.tx,
+        rows: value.rows,
+        ...(wantDisplay ? { display: value.display as string[][] } : {}),
+        ...(wantFormats ? { formats: value.formats as string[][] } : {}),
+      };
     },
     toRows,
     fromRows,

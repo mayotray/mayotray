@@ -75,8 +75,10 @@ Malformed archives, invalid shared groups (including a missing or duplicate
 master, a master outside the top-left corner, or a follower outside `ref`),
 resource-limit failures and unsupported constructs such as the 1904 date
 system are never salvaged. Workbook presentation and embedded artifacts are outside
-this calculation snapshot projection. The guest does not expose an inventory
-of ignored parts or worksheet-scoped defined names to the SDK, so `losses`
+this calculation snapshot projection, while cell number formats (`styles.xml`
+built-in and custom `numFmt` entries) and worksheet-scoped defined names
+(`localSheetId`) round-trip cleanly. The guest does not expose an inventory
+of ignored presentation parts to the SDK, so `losses`
 cannot report them. This boundary is not a lossless workbook archive.
 
 The existing `export(snapshot)` returns an `ArrayBuffer`;
@@ -207,9 +209,14 @@ compatibility. Some registration probes intentionally have invalid arity.
 IronCalc's four `FORECAST.ETS` spellings return `#N/IMPL!`. The bounded
 regex implementation does not cover every native Unicode property or set
 operation. Extreme distribution tails and large shape parameters use
-approximations. The sparse schema does not carry row visibility or formatting;
-large materialized arrays and costly calculations are subject to the engine's
-work and element limits.
+approximations. The sparse schema carries cell number formats (`setFormat`),
+Excel en-US `display` rendering on `read`, structural row/column/tab edits
+(`insertRows`, `deleteRows`, `insertColumns`, `deleteColumns`, `renameSheet`,
+`deleteSheet`, `moveSheet`), and workbook- and worksheet-scoped defined names
+(`defineName`, `deleteName`) within the 4 MiB canonical snapshot budget; it does
+not carry row visibility, fonts, colors, charts, or pivot tables, and large
+materialized arrays and costly calculations are subject to the engine's work
+and element limits.
 
 ## Import and export CSV
 
@@ -234,7 +241,7 @@ Pass `ctx` to pin a Sheet context. Export selects the first tab by default or
 an exact `sheetName`, and writes the rectangle from A1 through the last used
 row and column. Numbers and booleans become decimal text and `TRUE`/`FALSE`;
 CSV carries no type tags. The grid is bounded to 10,000 rows, 256 columns and
-32,768 fields, subject to the 1 MiB CSV and 2 MiB native snapshot limits.
+32,768 fields, subject to the 1 MiB CSV and 4 MiB native snapshot limits.
 Export checks up to 256 tabs and limits defined-name expansion work to 16 MiB
 (total name and definition bytes times the number of definitions and formulas).
 

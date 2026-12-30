@@ -43,9 +43,9 @@ impl CellEvaluator<CompiledPlan, EvalFrame> for Linked {
     fn admits_zone(_e: Linked, name: str) -> bool { installed_zone(name) }
 
     fn compile_cell(
-        e: Linked, input: str, _addr: Addr, sheets: Vec<Sheet>, names: Vec<Name>
+        e: Linked, input: str, addr: Addr, sheets: Vec<Sheet>, names: Vec<Name>
     ) -> CellProgram<CompiledPlan> fails { Refusal } {
-        let plan = compile_formula(input, sheets, names, e.tier)?
+        let plan = compile_formula_on_sheet(input, sheets, names, e.tier, addr.sheet_id)?
         let may_spill = plan.plan.nodes.any({ node =>
             node is .Array { .. } | .Unary { op: "#", .. } | .Name(_) | .Invoke { .. } |
                 .Call { name: "FILTER" | "UNIQUE" | "SORT" | "SEQUENCE" | "RANDARRAY" | "MUNIT" |
@@ -87,9 +87,9 @@ priv struct Stored { tier: str }
 
 impl CellEvaluator<u32, u32> for Stored {
     fn compile_cell(
-        e: Stored, input: str, _addr: Addr, sheets: Vec<Sheet>, names: Vec<Name>
+        e: Stored, input: str, addr: Addr, sheets: Vec<Sheet>, names: Vec<Name>
     ) -> CellProgram<u32> fails { Refusal } {
-        let source = compile_formula(input, sheets, names, e.tier)?
+        let source = compile_formula_on_sheet(input, sheets, names, e.tier, addr.sheet_id)?
         CellProgram { kind: source.kind, mentions: [], plan: 0 }
     }
 
@@ -120,6 +120,12 @@ pub fn apply(state: Snapshot, base_tx: u64, ctx: Ctx, edits: Vec<Edit>) -> Mutat
 
 pub fn read(state: Snapshot, addr: Addr, height: u32, width: u32) -> Vec<Vec<Value>> fails { Refusal } {
     store_read(Linked { tier: TIER }, state, addr, height, width)?
+}
+
+pub fn read_ex(
+    state: Snapshot, addr: Addr, height: u32, width: u32, options: ReadOptions
+) -> ReadWindow fails { Refusal } {
+    store_read_ex(Linked { tier: TIER }, state, addr, height, width, options)?
 }
 
 pub fn integrity(state: Snapshot) -> Vec<Vec<Addr>> fails { Refusal } {
@@ -210,10 +216,22 @@ priv fn json_sheet(s: Sheet) -> JsonSheet {
 }
 
 @derive(std.Json)
-priv struct JsonName { formula: str, name: str }
+priv struct JsonName {
+    formula: str
+    name: str
+    @std.Json(omit_empty) scope: Option<u32> = .None
+}
 
 priv fn json_name(n: Name) -> JsonName {
-    JsonName { formula: n.formula.clone(), name: n.name.clone() }
+    JsonName { formula: n.formula.clone(), name: n.name.clone(), scope: n.scope }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct JsonFormat { col: u32, format: str, row: u32, sheet_id: u32 }
+
+priv fn json_format(f: Format) -> JsonFormat {
+    JsonFormat { col: f.col, format: f.format.clone(), row: f.row, sheet_id: f.sheet_id }
 }
 
 @derive(Copy, std.Json)
@@ -240,6 +258,7 @@ priv struct JsonSnapshot {
     ctx: JsonContext
     date_system: str
     engine: str
+    @std.Json(omit_empty) formats: Option<Vec<JsonFormat>> = .None
     locale: str
     names: Vec<JsonName>
     schema: u32
@@ -262,9 +281,14 @@ priv fn json_snapshot(s: Snapshot) -> JsonSnapshot {
     let spills = s.spills.map { p =>
         JsonSpill { col: p.col, height: p.height, row: p.row, sheet_id: p.sheet_id, width: p.width }
     }
+    let formats: Option<Vec<JsonFormat>> = if s.formats.is_empty() {
+        .None
+    } else {
+        .Some(s.formats.map(json_format))
+    }
     JsonSnapshot {
         calc_tx: "${s.calc_tx}", cells, ctx, date_system: s.date_system.clone(), engine: s.engine.clone(),
-        locale: s.locale.clone(), names: s.names.map(json_name), schema: s.schema,
+        formats, locale: s.locale.clone(), names: s.names.map(json_name), schema: s.schema,
         sheets: s.sheets.map(json_sheet), spills, tx: "${s.tx}"
     }
 }
@@ -296,6 +320,25 @@ priv fn json_change(c: Change) -> JsonChange {
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
+priv struct JsonStructural {
+    @std.Json(omit_empty) at: Option<u32> = .None
+    @std.Json(omit_empty) count: Option<u32> = .None
+    op: str
+    sheet_id: u32
+}
+
+priv fn json_structural(s: Structural) -> JsonStructural {
+    match s {
+        .InsertRows { sheet_id, at, count } => JsonStructural { at: .Some(at), count: .Some(count), op: "insertRows", sheet_id }
+        .DeleteRows { sheet_id, at, count } => JsonStructural { at: .Some(at), count: .Some(count), op: "deleteRows", sheet_id }
+        .InsertColumns { sheet_id, at, count } => JsonStructural { at: .Some(at), count: .Some(count), op: "insertColumns", sheet_id }
+        .DeleteColumns { sheet_id, at, count } => JsonStructural { at: .Some(at), count: .Some(count), op: "deleteColumns", sheet_id }
+        .DeleteSheet { sheet_id } => JsonStructural { op: "deleteSheet", sheet_id }
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
 priv struct JsonDiff {
     base_tx: str
     changed_inputs: Vec<JsonChange>
@@ -304,6 +347,7 @@ priv struct JsonDiff {
     recomputed_dependents: Vec<JsonChange>
     sheets_after: Vec<JsonSheet>
     sheets_before: Vec<JsonSheet>
+    @std.Json(omit_empty) structure: Option<Vec<JsonStructural>> = .None
     tx: str
     v: u32
 }
@@ -313,12 +357,17 @@ pub struct JsonMutation { diff: JsonDiff, state: JsonSnapshot }
 
 pub fn json_mutation(m: Mutation) -> JsonMutation {
     let d = m.diff
+    let structure: Option<Vec<JsonStructural>> = if d.structure.is_empty() {
+        .None
+    } else {
+        .Some(d.structure.map(json_structural))
+    }
     let diff = JsonDiff {
         base_tx: "${d.base_tx}", changed_inputs: d.changed_inputs.map(json_change),
         names_after: d.names_after.map(json_name), names_before: d.names_before.map(json_name),
         recomputed_dependents: d.recomputed_dependents.map(json_change),
         sheets_after: d.sheets_after.map(json_sheet), sheets_before: d.sheets_before.map(json_sheet),
-        tx: "${d.tx}", v: d.v
+        structure, tx: "${d.tx}", v: d.v
     }
     JsonMutation { diff, state: json_snapshot(m.state) }
 }

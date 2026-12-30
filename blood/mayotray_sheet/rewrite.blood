@@ -1,0 +1,439 @@
+namespace mayotray.sheet
+
+// Formula & defined-name reference rewriter for structural edits
+// (insertRows, deleteRows, insertColumns, deleteColumns, renameSheet, deleteSheet).
+// Matches Excel reference adjustment rules (M11 §2.1).
+
+priv fn col_letters(col: u32) -> str {
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let n = col
+    let result = ""
+    while n > 0 {
+        n -= 1
+        let i = (n % 26).to_u64()
+        result = "${letters[i..i + 1]}$result"
+        n = n / 26
+    }
+    result
+}
+
+priv fn sheet_needs_quotes(name: str) -> bool {
+    if name.is_empty() { return true }
+    if std.text.eq_ignore_ascii_case(name, "TRUE") || std.text.eq_ignore_ascii_case(name, "FALSE") {
+        return true
+    }
+    let first = name.byte(0)
+    if !(std.text.is_ascii_alpha(first) || first == '_' || first >= 128) { return true }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 128 && !(std.text.is_ascii_alnum(b) || b == '_' || b == '.') { return true }
+    }
+    // Also quote if it looks like an A1 cell reference (e.g. "A1", "XFD1048576") or R/C.
+    let upper = std.text.ascii_upper_str(name)
+    if upper == "R" || upper == "C" { return true }
+    if formula_endpoint(upper, .Some(1)) is .Some(pt) && pt.addr.row != 0 && pt.addr.col != 0 && pt.valid {
+        return true
+    }
+    false
+}
+
+pub fn format_sheet_prefix(name: str) -> str {
+    if !sheet_needs_quotes(name) { return "$name!" }
+    let escaped = name.replace("'", "''")
+    "'$escaped'!"
+}
+
+@derive(Copy)
+priv struct RefPoint {
+    start: u64
+    split: u64
+    end: u64
+    col: u32
+    row: u32
+    abs_col: bool
+    abs_row: bool
+}
+
+priv fn rw_at_byte(s: str, at: u64, b: u8) -> bool {
+    at < s.len() && s.byte(at) == b
+}
+
+priv fn rw_after_space(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        let ch = std.text.decode_char(s, i)
+        if !std.text.is_whitespace(ch.c) { break }
+        i += ch.len
+    }
+    i
+}
+
+priv fn rw_quoted_end(s: str, start: u64) -> u64 {
+    let quote = s.byte(start)
+    let i = start + 1
+    while i < s.len() {
+        let b = s.byte(i)
+        i += 1
+        if b == quote {
+            if !rw_at_byte(s, i, quote) { break }
+            i += 1
+        }
+    }
+    i
+}
+
+priv fn rw_word_end(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 128 {
+            let ch = std.text.decode_char(s, i)
+            if std.text.is_whitespace(ch.c) { break }
+            i += ch.len
+        } else if std.text.is_ascii_alnum(b) || b is '_' | '.' | '$' | '\\' {
+            i += 1
+        } else { break }
+    }
+    i
+}
+
+priv fn parse_ref_point(s: str, start: u64, end: u64) -> Option<RefPoint> {
+    if start >= end { return .None }
+    let i = start
+    let abs_col = s.byte(i) == '$'
+    if abs_col { i += 1 }
+    let col_start = i
+    let col: u32 = 0
+    while i < end && std.text.is_ascii_alpha(s.byte(i)) {
+        col = col * 26 + (std.text.ascii_upper(s.byte(i)) - 'A').to_u32() + 1
+        if col > LAST_FORMULA_COL { return .None }
+        i += 1
+    }
+    let has_col = i > col_start
+    if abs_col && !has_col {
+        // Could be `$1` (absolute row only).
+        i = start
+        abs_col = false
+    }
+    let split = i
+    let abs_row = i < end && s.byte(i) == '$'
+    if abs_row {
+        i += 1
+        if i == end { return .None }
+    }
+    let row_start = i
+    let row: u32 = 0
+    while i < end {
+        let b = s.byte(i)
+        if !std.text.is_ascii_digit(b) { return .None }
+        row = row * 10 + (b - '0').to_u32()
+        if row > LAST_FORMULA_ROW { return .None }
+        i += 1
+    }
+    let has_row = i > row_start
+    if has_row && row == 0 { return .None }
+    if !has_col && !has_row { return .None }
+    if !has_col { abs_col = false }
+    if !has_row { abs_row = false }
+    .Some(RefPoint { start, split, end, col, row, abs_col, abs_row })
+}
+
+priv fn format_ref_point(col: u32, row: u32, abs_col: bool, abs_row: bool) -> str {
+    let out = ""
+    if col > 0 {
+        if abs_col { out.push("$") }
+        out.push(col_letters(col))
+    }
+    if row > 0 {
+        if abs_row { out.push("$") }
+        std.text.push_u64(mut out, row.to_u64())
+    }
+    out
+}
+
+priv fn unquote_sheet_token(tok: str) -> str {
+    if tok.len() >= 2 && tok.starts_with("'") && tok.ends_with("'") {
+        let inner = tok[1..tok.len() - 1].clone()
+        return inner.replace("''", "'")
+    }
+    tok.clone()
+}
+
+priv fn shift_single_coord(val: u32, at: u32, count: u32, max_val: u32, is_insert: bool) -> Option<u32> {
+    if val == 0 { return .Some(0) }
+    if is_insert {
+        if val >= at {
+            if val.to_u64() + count.to_u64() > max_val.to_u64() { return .None }
+            return .Some(val + count)
+        }
+        return .Some(val)
+    }
+    // Delete [at, at + count - 1]
+    let del_end = at.to_u64() + count.to_u64() - 1
+    if val.to_u64() >= at.to_u64() && val.to_u64() <= del_end { return .None }
+    if val.to_u64() > del_end { return .Some(val - count) }
+    .Some(val)
+}
+
+// Shift an inclusive [lo, hi] range along one axis. Preserves original orientation (lo <= hi or reversed).
+priv fn shift_range_axis(a: u32, b: u32, at: u32, count: u32, max_val: u32, is_insert: bool) -> Option<(u32, u32)> {
+    if a == 0 && b == 0 { return .Some((0, 0)) }
+    let swapped = a > b
+    let lo = if swapped { b } else { a }
+    let hi = if swapped { a } else { b }
+    if is_insert {
+        let new_lo = if at <= lo {
+            if lo.to_u64() + count.to_u64() > max_val.to_u64() { return .None }
+            lo + count
+        } else { lo }
+        let new_hi = if at <= hi {
+            if hi.to_u64() + count.to_u64() > max_val.to_u64() { return .None }
+            hi + count
+        } else { hi }
+        return .Some(if swapped { (new_hi, new_lo) } else { (new_lo, new_hi) })
+    }
+    // Delete [at, at + count - 1]
+    let del_end = at.to_u64() + count.to_u64() - 1
+    if at.to_u64() <= lo.to_u64() && del_end >= hi.to_u64() { return .None }
+    let new_lo = if lo.to_u64() < at.to_u64() {
+        lo
+    } else if lo.to_u64() <= del_end {
+        at
+    } else {
+        lo - count
+    }
+    let new_hi = if hi.to_u64() < at.to_u64() {
+        hi
+    } else if hi.to_u64() <= del_end {
+        at - 1
+    } else {
+        hi - count
+    }
+    if new_lo > new_hi { return .None }
+    .Some(if swapped { (new_hi, new_lo) } else { (new_lo, new_hi) })
+}
+
+priv fn rewrite_axis(
+    formula: str, owner_sheet_id: u32, target_sheet_id: u32, sheets: Vec<Sheet>,
+    at: u32, count: u32, is_insert: bool, is_row: bool
+) -> str {
+    let out = ""
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < formula.len() {
+        let b = formula.byte(i)
+        if b == '"' {
+            i = rw_quoted_end(formula, i)
+            continue
+        }
+        // Check for sheet prefix: either quoted `'Sheet Name'!` or bare `Sheet1!`
+        let sheet_start = i
+        let explicit_sheet: Option<u32> = .None
+        let has_sheet_prefix = false
+        let ref_start = i
+        if b == '\'' {
+            let qend = rw_quoted_end(formula, i)
+            let after = rw_after_space(formula, qend)
+            if rw_at_byte(formula, after, '!') {
+                let name = unquote_sheet_token(formula[sheet_start..qend].clone())
+                explicit_sheet = resolve_sheet(sheets, name)
+                has_sheet_prefix = true
+                ref_start = rw_after_space(formula, after + 1)
+            } else {
+                i = qend
+                continue
+            }
+        } else {
+            let wend = rw_word_end(formula, i)
+            if wend == i {
+                i += std.text.scalar_len(b)
+                continue
+            }
+            let after = rw_after_space(formula, wend)
+            if rw_at_byte(formula, after, '!') {
+                let name = formula[sheet_start..wend]
+                explicit_sheet = resolve_sheet(sheets, name)
+                has_sheet_prefix = true
+                ref_start = rw_after_space(formula, after + 1)
+            } else {
+                ref_start = i
+            }
+        }
+
+        // Parse first endpoint starting at ref_start.
+        let p1_end = rw_word_end(formula, ref_start)
+        let .Some(first) = parse_ref_point(formula, ref_start, p1_end) else {
+            i = if p1_end > ref_start { p1_end } else if has_sheet_prefix { ref_start } else { i + 1 }
+            continue
+        }
+        let next = rw_after_space(formula, p1_end)
+        // Not a cell reference if followed by `(` (function call) or `[` or `!`.
+        if next < formula.len() && formula.byte(next) is '(' | '[' | '!' {
+            i = p1_end
+            continue
+        }
+
+        // Check for spill operator `#` on single cell reference.
+        let is_spill = false
+        let ref_end = p1_end
+        let second: Option<RefPoint> = .None
+        if rw_at_byte(formula, next, '#') {
+            is_spill = true
+            ref_end = next + 1
+        } else if rw_at_byte(formula, next, ':') {
+            let rstart = rw_after_space(formula, next + 1)
+            let rend = rw_word_end(formula, rstart)
+            let after2 = rw_after_space(formula, rend)
+            if !rw_at_byte(formula, after2, '(') && !rw_at_byte(formula, after2, '[') &&
+                parse_ref_point(formula, rstart, rend) is .Some(pt2) &&
+                (first.row == 0) == (pt2.row == 0) && (first.col == 0) == (pt2.col == 0) {
+                second = .Some(pt2)
+                ref_end = rend
+            }
+        }
+
+        // Single bare number (`1`) or bare letters (`SUM`/`TAX`) is not a cell ref without `:`
+        if second.is_none() && (first.row == 0 || first.col == 0) {
+            i = ref_end
+            continue
+        }
+
+        let applies = if has_sheet_prefix {
+            explicit_sheet == .Some(target_sheet_id)
+        } else {
+            owner_sheet_id == target_sheet_id
+        }
+        if !applies {
+            i = ref_end
+            continue
+        }
+
+        // Rewrite only the ref portion (sheet prefix stays in `copied..ref_start`, so Sheet2!A5 -> Sheet2!#REF!).
+        let replacement: Option<str> = .None
+        if second is .Some(pt2) {
+            if is_row {
+                if first.row == 0 {
+                    // Whole-column range A:B unaffected by row insert/delete.
+                    i = ref_end
+                    continue
+                }
+                if shift_range_axis(first.row, pt2.row, at, count, LAST_FORMULA_ROW, is_insert) is .Some((r1, r2)) {
+                    let s1 = format_ref_point(first.col, r1, first.abs_col, first.abs_row)
+                    let s2 = format_ref_point(pt2.col, r2, pt2.abs_col, pt2.abs_row)
+                    replacement = .Some("$s1:$s2")
+                } else {
+                    replacement = .Some("#REF!")
+                }
+            } else {
+                if first.col == 0 {
+                    // Whole-row range 1:5 unaffected by column insert/delete.
+                    i = ref_end
+                    continue
+                }
+                if shift_range_axis(first.col, pt2.col, at, count, LAST_FORMULA_COL, is_insert) is .Some((c1, c2)) {
+                    let s1 = format_ref_point(c1, first.row, first.abs_col, first.abs_row)
+                    let s2 = format_ref_point(c2, pt2.row, pt2.abs_col, pt2.abs_row)
+                    replacement = .Some("$s1:$s2")
+                } else {
+                    replacement = .Some("#REF!")
+                }
+            }
+        } else {
+            if is_row {
+                if shift_single_coord(first.row, at, count, LAST_FORMULA_ROW, is_insert) is .Some(r1) {
+                    let s1 = format_ref_point(first.col, r1, first.abs_col, first.abs_row)
+                    replacement = .Some(if is_spill { "$s1#" } else { move s1 })
+                } else {
+                    replacement = .Some("#REF!")
+                }
+            } else {
+                if shift_single_coord(first.col, at, count, LAST_FORMULA_COL, is_insert) is .Some(c1) {
+                    let s1 = format_ref_point(c1, first.row, first.abs_col, first.abs_row)
+                    replacement = .Some(if is_spill { "$s1#" } else { move s1 })
+                } else {
+                    replacement = .Some("#REF!")
+                }
+            }
+        }
+
+        if replacement is .Some(rep) {
+            out.push(formula[copied..ref_start])
+            out.push(rep)
+            copied = ref_end
+        }
+        i = ref_end
+    }
+    out.push(formula[copied..formula.len()])
+    out
+}
+
+pub fn rewrite_rows(
+    formula: str, owner_sheet_id: u32, target_sheet_id: u32, sheets: Vec<Sheet>,
+    at: u32, count: u32, is_insert: bool
+) -> str {
+    rewrite_axis(formula, owner_sheet_id, target_sheet_id, sheets, at, count, is_insert, true)
+}
+
+pub fn rewrite_cols(
+    formula: str, owner_sheet_id: u32, target_sheet_id: u32, sheets: Vec<Sheet>,
+    at: u32, count: u32, is_insert: bool
+) -> str {
+    rewrite_axis(formula, owner_sheet_id, target_sheet_id, sheets, at, count, is_insert, false)
+}
+
+priv fn rewrite_sheet_prefix_token(formula: str, old_name: str, replacement_prefix: str) -> str {
+    let out = ""
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < formula.len() {
+        let b = formula.byte(i)
+        if b == '"' {
+            i = rw_quoted_end(formula, i)
+            continue
+        }
+        let start = i
+        if b == '\'' {
+            let qend = rw_quoted_end(formula, i)
+            let after = rw_after_space(formula, qend)
+            if rw_at_byte(formula, after, '!') {
+                let name = unquote_sheet_token(formula[start..qend].clone())
+                if std.text.eq_fold(name, old_name) {
+                    out.push(formula[copied..start])
+                    out.push(replacement_prefix)
+                    copied = after + 1
+                }
+                i = after + 1
+            } else {
+                i = qend
+            }
+            continue
+        }
+        let wend = rw_word_end(formula, i)
+        if wend == i {
+            i += std.text.scalar_len(b)
+            continue
+        }
+        let after = rw_after_space(formula, wend)
+        if rw_at_byte(formula, after, '!') {
+            let name = formula[start..wend]
+            if std.text.eq_fold(name, old_name) {
+                out.push(formula[copied..start])
+                out.push(replacement_prefix)
+                copied = after + 1
+            }
+            i = after + 1
+            continue
+        }
+        i = wend
+    }
+    out.push(formula[copied..formula.len()])
+    out
+}
+
+pub fn rewrite_rename_sheet(formula: str, old_name: str, new_name: str) -> str {
+    rewrite_sheet_prefix_token(formula, old_name, format_sheet_prefix(new_name))
+}
+
+pub fn rewrite_delete_sheet(formula: str, deleted_name: str) -> str {
+    rewrite_sheet_prefix_token(formula, deleted_name, "#REF!")
+}

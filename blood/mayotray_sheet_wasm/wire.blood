@@ -17,7 +17,12 @@ priv fn success<T: std.Json>(move value: T) -> str {
 }
 
 @derive(std.Json)
-priv struct ReadResult { rows: Vec<Vec<mayotray.sheet.JsonValue>>, tx: str }
+priv struct ReadResult {
+    @std.Json(omit_empty) display: Option<Vec<Vec<str>>> = .None
+    @std.Json(omit_empty) formats: Option<Vec<Vec<str>>> = .None
+    rows: Vec<Vec<mayotray.sheet.JsonValue>>
+    tx: str
+}
 
 @derive(std.Json)
 priv struct Failure { code: str, details: Details, ok: bool, v: u32 }
@@ -82,6 +87,7 @@ priv struct State {
     names: Vec<mayotray.sheet.Name>
     cells: Vec<WireCell>
     spills: Vec<mayotray.sheet.Spill>
+    @std.Json(omit_empty) formats: Option<Vec<mayotray.sheet.Format>> = .None
 }
 
 priv fn hex(text: str, length: u64) -> bool {
@@ -161,7 +167,8 @@ priv fn snapshot(wire: State) -> mayotray.sheet.Snapshot fails { Invalid, std.js
     mayotray.sheet.Snapshot {
         schema: wire.schema, engine: wire.engine.clone(), tx, calc_tx, ctx,
         locale: wire.locale.clone(), date_system: wire.date_system.clone(),
-        sheets: wire.sheets.clone(), names: wire.names.clone(), cells, spills: wire.spills.clone()
+        sheets: wire.sheets.clone(), names: wire.names.clone(), cells, spills: wire.spills.clone(),
+        formats: wire.formats.clone() ?? []
     }
 }
 
@@ -221,7 +228,11 @@ priv enum Request {
     Init { v: u32, names: Vec<mayotray.sheet.Name>, ctx: mayotray.sheet.JsonContext }
     Validate { v: u32, state: State }
     Integrity { v: u32, state: State }
-    Read { v: u32, state: State, sheet_id: u32, row: u32, col: u32, height: u32, width: u32 }
+    Read {
+        v: u32, state: State, sheet_id: u32, row: u32, col: u32, height: u32, width: u32,
+        @std.Json(omit_empty) display: Option<bool> = .None,
+        @std.Json(omit_empty) formats: Option<bool> = .None
+    }
     Apply { v: u32, state: State, base_tx: str, ctx: mayotray.sheet.JsonContext, edits: Vec<mayotray.sheet.Edit> }
     Transition { v: u32, state: State, base_tx: str, ctx: mayotray.sheet.JsonContext, target: State }
     Fork { v: u32, state: State }
@@ -269,14 +280,16 @@ priv fn route(input: [u8]) -> str fails {
         }
         .Integrity { state, .. } => success(mayotray.sheet.json_integrity(mayotray.sheet.integrity(snapshot(state)?)?))
         .Fork { state, .. } => success(mayotray.sheet.json_state(mayotray.sheet.fork(snapshot(state)?)?))
-        .Read { state, sheet_id, row, col, height, width, .. } => {
+        .Read { state, sheet_id, row, col, height, width, display, formats, .. } => {
             let addr = address(sheet_id, row, col)?
             if height == 0 || width == 0 { fail .Frame }
             if height.to_u64() * width.to_u64() > mayotray.sheet.READ_LIMIT { fail .Limit }
             let book = snapshot(state)?
-            let values = mayotray.sheet.read(book, addr, height, width)?
-            let rows = values.map { row => row.map(mayotray.sheet.json_value) }
-            success(ReadResult { rows, tx: "${book.tx}" })
+            let window = mayotray.sheet.read_ex(book, addr, height, width, mayotray.sheet.ReadOptions {
+                display: display ?? false, formats: formats ?? false
+            })?
+            let rows = window.rows.map { row => row.map(mayotray.sheet.json_value) }
+            success(ReadResult { display: window.display, formats: window.formats, rows, tx: "${book.tx}" })
         }
         .Apply { state, base_tx, ctx, edits, .. } => {
             let base = unsigned(base_tx)?

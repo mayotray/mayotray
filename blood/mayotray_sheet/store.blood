@@ -11,6 +11,29 @@ priv fn cell_key(cell: Cell) -> Addr {
     Addr { sheet_id: cell.sheet_id, row: cell.row, col: cell.col }
 }
 
+priv fn format_key(fmt: Format) -> Addr {
+    Addr { sheet_id: fmt.sheet_id, row: fmt.row, col: fmt.col }
+}
+
+priv fn name_cmp(a: Name, b: Name) -> Ordering {
+    let by_name = std.text.cmp(a.name, b.name)
+    if by_name != .Equal { return by_name }
+    match (a.scope, b.scope) {
+        (.None, .None) => .Equal
+        (.None, .Some(_)) => .Less
+        (.Some(_), .None) => .Greater
+        (.Some(x), .Some(y)) => Ord.cmp(x, y)
+    }
+}
+
+priv fn name_scope_key(name: str, scope: Option<u32>) -> str {
+    let upper = std.text.upper(name)
+    match scope {
+        .None => ":$upper"
+        .Some(sid) => "$sid:$upper"
+    }
+}
+
 priv fn in_grid(addr: Addr, height: u32, width: u32) -> bool {
     addr.sheet_id > 0 && addr.row > 0 && addr.col > 0 && height > 0 && width > 0 &&
         addr.row.to_u64() + height.to_u64() <= 1048577 &&
@@ -25,13 +48,20 @@ priv fn check_book_context(ctx: Ctx, admitted: bool) fails { Refusal } {
 
 priv struct TabIndex { ids: Set<u32>, titles: Set<str> }
 
-priv fn register_tab(mut index: TabIndex, id: u32, title: str) -> bool {
-    if id == 0 || title.is_empty() || title.char_count() > 31 { return false }
+priv fn fold_tab_title(title: str) -> Option<str> {
+    if title.is_empty() || title.char_count() > 31 { return .None }
+    if title.starts_with("'") || title.ends_with("'") { return .None }
     let identity = ""
     for c in title.chars() {
-        if c is '\\' | '/' | '*' | '?' | ':' | '[' | ']' { return false }
+        if c is '\\' | '/' | '*' | '?' | ':' | '[' | ']' { return .None }
         std.text.push_char(mut identity, std.text.fold_char(c))
     }
+    .Some(move identity)
+}
+
+priv fn register_tab(mut index: TabIndex, id: u32, title: str) -> bool {
+    if id == 0 { return false }
+    let .Some(identity) = fold_tab_title(title) else { return false }
     index.ids.insert(id) && index.titles.insert(move identity)
 }
 
@@ -70,13 +100,17 @@ priv fn valid_defined_name(name: str) -> bool {
 }
 
 priv fn check_definitions<E: CellEvaluator<P, S>, P, S>(e: E, sheets: Vec<Sheet>, names: Vec<Name>) fails { Refusal } {
+    let tab_ids: Set<u32> = Set.new()
+    for tab in sheets { let _ = tab_ids.insert(tab.sheet_id) }
     let seen: Set<str> = Set.new()
     for i in 0..names.len() {
         let item = names[i]
+        if item.scope is .Some(sid) && !tab_ids.contains(sid) { fail .InvalidRequest }
         if !valid_defined_name(item.name) || item.formula.trim().is_empty() ||
-            (i > 0 && std.text.cmp(names[i - 1].name, item.name) != .Less) ||
-            !seen.insert(std.text.upper(item.name)) { fail .InvalidRequest }
-        let addr = Addr { sheet_id: sheets[0].sheet_id, row: 1, col: 1 }
+            (i > 0 && name_cmp(names[i - 1], item) != .Less) ||
+            !seen.insert(name_scope_key(item.name, item.scope)) { fail .InvalidRequest }
+        let owner_sheet = item.scope ?? sheets[0].sheet_id
+        let addr = Addr { sheet_id: owner_sheet, row: 1, col: 1 }
         let expression = if item.formula.starts_with("=") { item.formula.clone() } else { "=${item.formula}" }
         let _ = e.compile_cell(expression, addr, sheets, names)?
     }
@@ -86,11 +120,11 @@ pub fn store_init<E: CellEvaluator<P, S>, P, S>(e: E, names: Vec<Name>, ctx: Ctx
     check_book_context(ctx, e.admits_zone(ctx.time_zone))?
     let tabs: Vec<Sheet> = [Sheet { sheet_id: 1, name: "Sheet1" }]
     let definitions = names.clone()
-    definitions.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    definitions.sort_by(name_cmp)
     check_definitions(e, tabs, definitions)?
     let state = Snapshot {
         schema: SCHEMA, engine: ENGINE, tx: 0, calc_tx: 0, ctx: ctx.clone(), locale: "en",
-        date_system: "1900", sheets: tabs, names: definitions, cells: [], spills: []
+        date_system: "1900", sheets: tabs, names: definitions, cells: [], spills: [], formats: []
     }
     let _ = snapshot_size(state)?
     state
@@ -120,10 +154,23 @@ priv fn snapshot_size(state: Snapshot) -> u64 fails { Refusal } {
         if i > 0 { bytes += 1 }
         bytes += r#"{"name":,"formula":}"#.len() + std.json.str_encoded_len(state.names[i].name) +
             std.json.str_encoded_len(state.names[i].formula)
+        if state.names[i].scope is .Some(sid) {
+            bytes += r#","scope":"#.len() + "$sid".len()
+        }
     }
     for i in 0..state.spills.len() {
         if i > 0 { bytes += 1 }
         bytes += std.json.encode(state.spills[i]).len()
+    }
+    if !state.formats.is_empty() {
+        bytes += r#","formats":[]"#.len()
+        for i in 0..state.formats.len() {
+            if i > 0 { bytes += 1 }
+            let f = state.formats[i]
+            bytes += r#"{"col":,"format":,"row":,"sheetId":}"#.len() +
+                "${f.col}${f.row}${f.sheet_id}".len() + std.json.str_encoded_len(f.format)
+            if bytes > SNAPSHOT_LIMIT { fail .LimitExceeded { edit_index: .None } }
+        }
     }
     for i in 0..state.cells.len() {
         if i > 0 { bytes += 1 }
@@ -151,6 +198,19 @@ priv fn check_stored_value(value: Value) fails { Refusal } {
     }
 }
 
+priv fn validate_formats(formats: Vec<Format>, tabs: TabIndex) fails { Refusal } {
+    for i in 0..formats.len() {
+        let fmt = formats[i]
+        let addr = format_key(fmt)
+        if !in_grid(addr, 1, 1) || !tabs.ids.contains(addr.sheet_id) ||
+            (i > 0 && format_key(formats[i - 1]) >= addr) ||
+            fmt.format.is_empty() || fmt.format.len() > MAX_FORMAT_LEN ||
+            is_general_code(fmt.format) {
+            fail .InvalidRequest
+        }
+    }
+}
+
 priv fn open_sources<E: CellEvaluator<P, S>, P, S>(e: E, state: Snapshot) -> Map<Addr, Source<P>> fails { Refusal } {
     if state.schema != SCHEMA { fail .UnsupportedVersion }
     if state.engine != ENGINE { fail .EngineMismatch }
@@ -160,6 +220,7 @@ priv fn open_sources<E: CellEvaluator<P, S>, P, S>(e: E, state: Snapshot) -> Map
     let _ = snapshot_size(state)?
     let tabs = tab_index(state.sheets)?
     check_definitions(e, state.sheets, state.names)?
+    validate_formats(state.formats, tabs)?
     let sources: Map<Addr, Source<P>> = Map.new()
     for i in 0..state.cells.len() {
         let cell = state.cells[i]
@@ -185,24 +246,60 @@ pub fn store_validate<E: CellEvaluator<P, S>, P, S>(e: E, state: Snapshot) -> u6
     state.tx
 }
 
-pub fn store_read<E: CellEvaluator<P, S>, P, S>(
-    e: E, state: Snapshot, addr: Addr, height: u32, width: u32
-) -> Vec<Vec<Value>> fails { Refusal } {
+@derive(Copy)
+pub struct ReadOptions {
+    pub display: bool = false
+    pub formats: bool = false
+}
+
+pub struct ReadWindow {
+    pub rows: Vec<Vec<Value>>
+    pub display: Option<Vec<Vec<str>>> = .None
+    pub formats: Option<Vec<Vec<str>>> = .None
+}
+
+pub fn store_read_ex<E: CellEvaluator<P, S>, P, S>(
+    e: E, state: Snapshot, addr: Addr, height: u32, width: u32, options: ReadOptions
+) -> ReadWindow fails { Refusal } {
+    let want_display = options.display
+    let want_formats = options.formats
     let _ = store_validate(e, state)?
     if !in_grid(addr, height, width) || !state.sheets.any({ tab => tab.sheet_id == addr.sheet_id }) {
         fail .InvalidRequest
     }
     if height.to_u64() * width.to_u64() > READ_LIMIT { fail .LimitExceeded { edit_index: .None } }
     let rows: Vec<Vec<Value>> = []
+    let disp_rows: Vec<Vec<str>> = []
+    let fmt_rows: Vec<Vec<str>> = []
     for r in 0..height {
         let row: Vec<Value> = []
+        let drow: Vec<str> = []
+        let frow: Vec<str> = []
         for c in 0..width {
             let key = Addr { sheet_id: addr.sheet_id, row: addr.row + r, col: addr.col + c }
-            row.push(stored_value(state, key))
+            let val = stored_value(state, key)
+            if want_display || want_formats {
+                let fmt = stored_format(state, key)
+                if want_display { drow.push(format_display(val, fmt)) }
+                if want_formats { frow.push(move fmt) }
+            }
+            row.push(move val)
         }
         rows.push(move row)
+        if want_display { disp_rows.push(move drow) }
+        if want_formats { fmt_rows.push(move frow) }
     }
-    rows
+    ReadWindow {
+        rows,
+        display: if want_display { .Some(move disp_rows) } else { .None },
+        formats: if want_formats { .Some(move fmt_rows) } else { .None },
+    }
+}
+
+pub fn store_read<E: CellEvaluator<P, S>, P, S>(
+    e: E, state: Snapshot, addr: Addr, height: u32, width: u32
+) -> Vec<Vec<Value>> fails { Refusal } {
+    store_read_ex(e, state, addr, height, width, ReadOptions {})?.rows
 }
 
 pub fn store_fork<E: CellEvaluator<P, S>, P, S>(e: E, state: Snapshot) -> Snapshot fails { Refusal } {
@@ -246,19 +343,278 @@ priv fn may_spill<P>(sources: Map<Addr, Source<P>>) -> bool {
 priv struct Batch<P> {
     state: Snapshot
     sources: Map<Addr, Source<P>>
+    formats: Map<Addr, str>
     tabs: TabIndex
     priority: Vec<Addr>
     touched: Set<Addr>
+    structure: Vec<Structural>
+    structural: bool = false
+}
+
+priv fn spill_split_check(spills: Vec<Spill>, sheet_id: u32, at: u32, count: u32, is_insert: bool, is_row: bool) fails { Refusal } {
+    let end = at.to_u64() + count.to_u64() - 1
+    for s in spills {
+        if s.sheet_id != sheet_id { continue }
+        let s_start = (if is_row { s.row } else { s.col }).to_u64()
+        let s_len = (if is_row { s.height } else { s.width }).to_u64()
+        if s_len <= 1 { continue }
+        let s_end = s_start + s_len - 1
+        if is_insert {
+            // Inserting strictly inside a multi-row/col spill splits it.
+            if at.to_u64() > s_start && at.to_u64() <= s_end { fail .InvalidRequest }
+        } else {
+            // Deleting rows/cols overlapping a spill without deleting the entire spill splits it.
+            let overlaps = at.to_u64() <= s_end && end >= s_start
+            let covers_all = at.to_u64() <= s_start && end >= s_end
+            if overlaps && !covers_all { fail .InvalidRequest }
+        }
+    }
+}
+
+priv fn shift_spills(spills: Vec<Spill>, sheet_id: u32, at: u32, count: u32, is_insert: bool, is_row: bool) -> Vec<Spill> {
+    let del_end = at.to_u64() + count.to_u64() - 1
+    let next: Vec<Spill> = []
+    for s in spills {
+        if s.sheet_id != sheet_id {
+            next.push(s)
+            continue
+        }
+        let coord = if is_row { s.row } else { s.col }
+        if is_insert {
+            let shifted = if coord >= at { coord + count } else { coord }
+            if is_row { next.push(Spill { row: shifted, ..s }) } else { next.push(Spill { col: shifted, ..s }) }
+        } else {
+            if coord.to_u64() >= at.to_u64() && coord.to_u64() <= del_end { continue }
+            let shifted = if coord.to_u64() > del_end { coord - count } else { coord }
+            if is_row { next.push(Spill { row: shifted, ..s }) } else { next.push(Spill { col: shifted, ..s }) }
+        }
+    }
+    next
+}
+
+priv fn stage_axis_edit<E: CellEvaluator<P, S>, P, S>(
+    e: E, mut batch: Batch<P>, sheet_id: u32, at: u32, count: u32, is_insert: bool, is_row: bool
+) fails { Refusal } {
+    let max_coord: u32 = if is_row { LAST_FORMULA_ROW } else { LAST_FORMULA_COL }
+    if !batch.tabs.ids.contains(sheet_id) || at == 0 || count == 0 ||
+        at.to_u64() + count.to_u64() - 1 > max_coord.to_u64() {
+        fail .InvalidRequest
+    }
+    spill_split_check(batch.state.spills, sheet_id, at, count, is_insert, is_row)?
+    let del_end = at.to_u64() + count.to_u64() - 1
+    // Guard against dataOffSheet on insert (both cells and non-General formats).
+    if is_insert {
+        for key in batch.sources.keys_view() {
+            if key.sheet_id != sheet_id { continue }
+            let coord = if is_row { key.row } else { key.col }
+            if coord >= at && coord.to_u64() + count.to_u64() > max_coord.to_u64() { fail .InvalidRequest }
+        }
+        for key in batch.formats.keys_view() {
+            if key.sheet_id != sheet_id { continue }
+            let coord = if is_row { key.row } else { key.col }
+            if coord >= at && coord.to_u64() + count.to_u64() > max_coord.to_u64() { fail .InvalidRequest }
+        }
+    }
+    // Shift cells and rewrite all formulas across all sheets.
+    let old_keys = batch.sources.keys()
+    let next_sources: Map<Addr, Source<P>> = Map.new()
+    for key in old_keys {
+        let .Some(source) = batch.sources.remove(key) else { fail .InvalidRequest }
+        let new_key = key
+        if key.sheet_id == sheet_id {
+            let coord = if is_row { key.row } else { key.col }
+            if is_insert {
+                if coord >= at {
+                    if is_row { new_key.row = coord + count } else { new_key.col = coord + count }
+                }
+            } else {
+                if coord.to_u64() >= at.to_u64() && coord.to_u64() <= del_end { continue }
+                if coord.to_u64() > del_end {
+                    if is_row { new_key.row = coord - count } else { new_key.col = coord - count }
+                }
+            }
+        }
+        let next_input = if source.program.kind == .Formula {
+            if is_row {
+                rewrite_rows(source.input, key.sheet_id, sheet_id, batch.state.sheets, at, count, is_insert)
+            } else {
+                rewrite_cols(source.input, key.sheet_id, sheet_id, batch.state.sheets, at, count, is_insert)
+            }
+        } else {
+            source.input.clone()
+        }
+        if next_input.len() > SNAPSHOT_LIMIT { fail .LimitExceeded { edit_index: .None } }
+        next_sources.insert(new_key, Source { input: move next_input, program: source.program })
+    }
+    batch.sources = move next_sources
+    // Shift formats on target sheet.
+    let fmt_keys = batch.formats.keys()
+    let next_formats: Map<Addr, str> = Map.new()
+    for key in fmt_keys {
+        let .Some(code) = batch.formats.remove(key) else { continue }
+        let new_key = key
+        if key.sheet_id == sheet_id {
+            let coord = if is_row { key.row } else { key.col }
+            if is_insert {
+                if coord >= at {
+                    if is_row { new_key.row = coord + count } else { new_key.col = coord + count }
+                }
+            } else {
+                if coord.to_u64() >= at.to_u64() && coord.to_u64() <= del_end { continue }
+                if coord.to_u64() > del_end {
+                    if is_row { new_key.row = coord - count } else { new_key.col = coord - count }
+                }
+            }
+        }
+        next_formats.insert(new_key, move code)
+    }
+    batch.formats = move next_formats
+    // Rewrite defined names.
+    for item in mut batch.state.names {
+        let owner_sheet = item.scope ?? batch.state.sheets[0].sheet_id
+        item.formula = if is_row {
+            rewrite_rows(item.formula, owner_sheet, sheet_id, batch.state.sheets, at, count, is_insert)
+        } else {
+            rewrite_cols(item.formula, owner_sheet, sheet_id, batch.state.sheets, at, count, is_insert)
+        }
+    }
+    batch.state.spills = shift_spills(batch.state.spills, sheet_id, at, count, is_insert, is_row)
+    batch.structure.push(if is_row {
+        if is_insert { .InsertRows { sheet_id, at, count } } else { .DeleteRows { sheet_id, at, count } }
+    } else {
+        if is_insert { .InsertColumns { sheet_id, at, count } } else { .DeleteColumns { sheet_id, at, count } }
+    })
+    batch.structural = true
+    rebind_catalog(e, batch.state, mut batch.sources)?
 }
 
 priv fn stage_edit<E: CellEvaluator<P, S>, P, S>(
     e: E, mut batch: Batch<P>, edit: Edit
 ) fails { Refusal } {
     match edit {
-        .AddSheet { sheet_id, name } => {
+        .AddSheet { sheet_id, name, index } => {
             if !register_tab(mut batch.tabs, sheet_id, name) { fail .InvalidRequest }
-            batch.state.sheets.push(Sheet { sheet_id, name: name.clone() })
+            let tab = Sheet { sheet_id, name: name.clone() }
+            if index is .Some(pos) {
+                if pos.to_u64() > batch.state.sheets.len() { fail .InvalidRequest }
+                let updated: Vec<Sheet> = []
+                for i in 0..batch.state.sheets.len() {
+                    if i == pos.to_u64() { updated.push(tab.clone()) }
+                    updated.push(batch.state.sheets[i].clone())
+                }
+                if pos.to_u64() == batch.state.sheets.len() { updated.push(move tab) }
+                batch.state.sheets = move updated
+            } else {
+                batch.state.sheets.push(move tab)
+            }
             rebind_catalog(e, batch.state, mut batch.sources)?
+        }
+        .RenameSheet { sheet_id, name } => {
+            let .Some(new_fold) = fold_tab_title(name) else { fail .InvalidRequest }
+            let old_name = ""
+            let found = false
+            for tab in batch.state.sheets {
+                if tab.sheet_id == sheet_id {
+                    old_name = tab.name.clone()
+                    found = true
+                } else if fold_tab_title(tab.name) == .Some(new_fold.clone()) {
+                    fail .InvalidRequest
+                }
+            }
+            if !found { fail .InvalidRequest }
+            for tab in mut batch.state.sheets {
+                if tab.sheet_id == sheet_id { tab.name = name.clone() }
+            }
+            batch.tabs = tab_index(batch.state.sheets)?
+            // Rewrite references in all formulas and defined names.
+            let keys = batch.sources.keys()
+            for key in keys {
+                let .Some(source) = batch.sources.remove(key) else { fail .InvalidRequest }
+                let next_input = if source.program.kind == .Formula {
+                    rewrite_rename_sheet(source.input, old_name, name)
+                } else {
+                    source.input.clone()
+                }
+                batch.sources.insert(key, Source { input: move next_input, program: source.program })
+            }
+            for item in mut batch.state.names {
+                item.formula = rewrite_rename_sheet(item.formula, old_name, name)
+            }
+            batch.structural = true
+            rebind_catalog(e, batch.state, mut batch.sources)?
+        }
+        .DeleteSheet { sheet_id } => {
+            if batch.state.sheets.len() <= 1 { fail .InvalidRequest }
+            let deleted_name = ""
+            let kept: Vec<Sheet> = []
+            for tab in batch.state.sheets {
+                if tab.sheet_id == sheet_id {
+                    deleted_name = tab.name.clone()
+                } else {
+                    kept.push(tab.clone())
+                }
+            }
+            if deleted_name.is_empty() { fail .InvalidRequest }
+            batch.state.sheets = move kept
+            batch.tabs = tab_index(batch.state.sheets)?
+            // Remove cells & formats on the deleted sheet; rewrite cross-sheet references to `#REF!`.
+            let keys = batch.sources.keys()
+            let next_sources: Map<Addr, Source<P>> = Map.new()
+            for key in keys {
+                let .Some(source) = batch.sources.remove(key) else { fail .InvalidRequest }
+                if key.sheet_id == sheet_id { continue }
+                let next_input = if source.program.kind == .Formula {
+                    rewrite_delete_sheet(source.input, deleted_name)
+                } else {
+                    source.input.clone()
+                }
+                next_sources.insert(key, Source { input: move next_input, program: source.program })
+            }
+            batch.sources = move next_sources
+            let fmt_keys = batch.formats.keys()
+            for key in fmt_keys {
+                if key.sheet_id == sheet_id { let _ = batch.formats.remove(key) }
+            }
+            let kept_spills: Vec<Spill> = []
+            for s in batch.state.spills {
+                if s.sheet_id != sheet_id { kept_spills.push(s) }
+            }
+            batch.state.spills = move kept_spills
+            // Remove local names scoped to deleted sheet; rewrite remaining names.
+            let kept_names: Vec<Name> = []
+            for item in batch.state.names {
+                if item.scope == .Some(sheet_id) { continue }
+                kept_names.push(Name {
+                    name: item.name.clone(),
+                    formula: rewrite_delete_sheet(item.formula, deleted_name),
+                    scope: item.scope
+                })
+            }
+            batch.state.names = move kept_names
+            batch.structure.push(.DeleteSheet { sheet_id })
+            batch.structural = true
+            rebind_catalog(e, batch.state, mut batch.sources)?
+        }
+        .MoveSheet { sheet_id, index } => {
+            if index.to_u64() >= batch.state.sheets.len() { fail .InvalidRequest }
+            let moved: Option<Sheet> = .None
+            let rest: Vec<Sheet> = []
+            for tab in batch.state.sheets {
+                if tab.sheet_id == sheet_id {
+                    moved = .Some(tab.clone())
+                } else {
+                    rest.push(tab.clone())
+                }
+            }
+            let .Some(target) = moved else { fail .InvalidRequest }
+            let reordered: Vec<Sheet> = []
+            for i in 0..rest.len() {
+                if i == index.to_u64() { reordered.push(target.clone()) }
+                reordered.push(rest[i].clone())
+            }
+            if index.to_u64() == rest.len() { reordered.push(move target) }
+            batch.state.sheets = move reordered
+            batch.structural = true
         }
         .Set { sheet_id, row, col, input } => {
             let key = Addr { sheet_id, row, col }
@@ -273,7 +629,73 @@ priv fn stage_edit<E: CellEvaluator<P, S>, P, S>(
                 batch.sources.insert(key, Source { input: input.clone(), program })
             }
         }
+        .SetFormat { sheet_id, row, col, height, width, format } => {
+            let origin = Addr { sheet_id, row, col }
+            if !batch.tabs.ids.contains(sheet_id) || !in_grid(origin, height, width) { fail .InvalidRequest }
+            if height.to_u64() * width.to_u64() > FORMAT_AREA_LIMIT { fail .LimitExceeded { edit_index: .None } }
+            if format.is_empty() || format.len() > MAX_FORMAT_LEN { fail .InvalidRequest }
+            let clear = is_general_code(format)
+            for r in 0..height {
+                for c in 0..width {
+                    let key = Addr { sheet_id, row: row + r, col: col + c }
+                    if clear {
+                        let _ = batch.formats.remove(key)
+                    } else {
+                        batch.formats.insert(key, format.clone())
+                    }
+                }
+            }
+        }
+        .InsertRows { sheet_id, at, count } => stage_axis_edit(e, mut batch, sheet_id, at, count, true, true)?
+        .DeleteRows { sheet_id, at, count } => stage_axis_edit(e, mut batch, sheet_id, at, count, false, true)?
+        .InsertColumns { sheet_id, at, count } => stage_axis_edit(e, mut batch, sheet_id, at, count, true, false)?
+        .DeleteColumns { sheet_id, at, count } => stage_axis_edit(e, mut batch, sheet_id, at, count, false, false)?
+        .DefineName { name, scope, formula } => {
+            if scope is .Some(sid) && !batch.tabs.ids.contains(sid) { fail .InvalidRequest }
+            if !valid_defined_name(name) || formula.trim().is_empty() { fail .InvalidRequest }
+            let target_key = name_scope_key(name, scope)
+            let next_names: Vec<Name> = []
+            for item in batch.state.names {
+                if name_scope_key(item.name, item.scope) != target_key {
+                    next_names.push(item.clone())
+                }
+            }
+            next_names.push(Name { name: name.clone(), formula: formula.clone(), scope })
+            next_names.sort_by(name_cmp)
+            batch.state.names = move next_names
+            batch.structural = true
+            rebind_catalog(e, batch.state, mut batch.sources)?
+        }
+        .DeleteName { name, scope } => {
+            if scope is .Some(sid) && !batch.tabs.ids.contains(sid) { fail .InvalidRequest }
+            let target_key = name_scope_key(name, scope)
+            let next_names: Vec<Name> = []
+            let removed = false
+            for item in batch.state.names {
+                if name_scope_key(item.name, item.scope) == target_key {
+                    removed = true
+                } else {
+                    next_names.push(item.clone())
+                }
+            }
+            if !removed { fail .InvalidRequest }
+            batch.state.names = move next_names
+            batch.structural = true
+            rebind_catalog(e, batch.state, mut batch.sources)?
+        }
     }
+}
+
+priv fn settled_formats(formats: Map<Addr, str>) -> Vec<Format> {
+    let keys = formats.keys()
+    keys.sort()
+    let out: Vec<Format> = []
+    for key in keys {
+        if formats.get_view(key) is .Some(code) {
+            out.push(Format { sheet_id: key.sheet_id, row: key.row, col: key.col, format: code.to_owned() })
+        }
+    }
+    out
 }
 
 priv fn apply_batch<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S: std.Storable>(
@@ -287,23 +709,28 @@ priv fn apply_batch<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S: std.
     staged.ctx = ctx.clone()
     staged.tx = tx
     staged.calc_tx = tx
+    let format_map: Map<Addr, str> = Map.new()
+    for f in state.formats { format_map.insert(format_key(f), f.format.clone()) }
     let batch = Batch {
-        state: staged, sources, priority: [], tabs: tab_index(state.sheets)?, touched: Set.new()
+        state: staged, sources, formats: format_map, priority: [],
+        tabs: tab_index(state.sheets)?, touched: Set.new(), structure: []
     }
     for i in 0..edits.len() {
         stage_edit(e, mut batch, edits[i]) catch {
             err => fail edit_failure(err, i)
         }
     }
+    batch.state.formats = settled_formats(batch.formats)
     let dirty: Option<Set<Addr>> = .None
-    if old is .Some(index) && state.sheets == batch.state.sheets && !may_spill(batch.sources) &&
+    if !batch.structural && old is .Some(index) && state.sheets == batch.state.sheets &&
+        state.names == batch.state.names && !may_spill(batch.sources) &&
         (try dependencies(batch.sources)) is .Ok(current) {
         dirty = dirty_closure(index, current, batch.touched)
     }
     let work = SHEET_WORK_LIMIT
     recalculate(e, batch.sources, mut batch.state, dirty, mut work, batch.priority)?
     let _ = snapshot_size(batch.state)?
-    let diff = workbook_diff(state, batch.state, batch.touched, false)
+    let diff = workbook_diff(state, batch.state, batch.touched, batch.structural, batch.structure)
     Mutation { state: move batch.state, diff }
 }
 
