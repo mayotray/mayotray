@@ -1,0 +1,87 @@
+namespace mayotray.queue
+
+@derive(Copy)
+priv struct Meter {
+    stop: i64
+    target: i64
+    elapsed: i64 = 0
+    projected: i64 = 0
+    due: Option<i64> = .None
+}
+
+priv fn count(mut meter: Meter, start: i64, end: i64) {
+    if end <= start { return }
+    if start < meter.stop { meter.elapsed += std.num.min(end, meter.stop) - start }
+    if meter.due.is_none() && meter.target > 0 {
+        let remaining = meter.target - meter.projected
+        if end - start >= remaining { meter.due = .Some(start + remaining) }
+        else { meter.projected += end - start }
+    }
+}
+
+priv fn walk(row: Entry, calendar: SlaCalendar, stop: i64, target: i64, stopped: bool) -> Meter {
+    let meter = Meter { stop, target }
+    let i: u64 = 0
+    for w in calendar.intervals {
+        let start = std.num.max(w.start_ms, row.opened_at_ms)
+        if start >= w.end_ms { continue }
+        if start >= stop && (target == 0 || meter.due.is_some()) { break }
+        while i < row.pauses.len() {
+            let pause = row.pauses[i]
+            if pause.start_ms >= w.end_ms || pause.start_ms > stop || stopped && pause.start_ms == stop { break }
+            count(mut meter, start, pause.start_ms)
+            let .Some(end) = pause.end_ms else { return meter }
+            start = std.num.max(start, end)
+            if end >= w.end_ms { break }
+            i += 1
+        }
+        count(mut meter, start, w.end_ms)
+    }
+    meter
+}
+
+priv fn waited(state: Snapshot, row: Entry, stop: i64) -> i64 {
+    if row.item.sla_policy_id is .Some(id) {
+        let p = policy_index(state, id)
+        let c = calendar_index(state, state.policies[p].calendar_id)
+        return walk(row, state.calendars[c], stop, 0, true).elapsed
+    }
+    stop - row.opened_at_ms
+}
+
+priv fn clock(row: Entry, calendar: SlaCalendar, stop: i64, target: i64, tiers: Vec<i64>, stopped: bool) -> Clock {
+    let m = walk(row, calendar, stop, target, stopped)
+    let escalation_bps: Option<i64> = .None
+    for tier in tiers {
+        let threshold = target / 10000 * tier + (target % 10000 * tier + 9999) / 10000
+        if m.elapsed < threshold { break }
+        escalation_bps = .Some(tier)
+    }
+    Clock {
+        breached: m.elapsed >= target, due_at_ms: m.due, elapsed_active_ms: m.elapsed,
+        escalation_bps, remaining_active_ms: std.num.max(0, target - m.elapsed)
+    }
+}
+
+priv fn clocks(state: Snapshot, row: Entry, id: str, at: i64) -> Sla {
+    let policy = state.policies[policy_index(state, id)]
+    let cal = state.calendars[calendar_index(state, policy.calendar_id)]
+    let end = row.closed_at_ms ?? at
+    Sla {
+        first_response: clock(row, cal, row.first_response_at_ms ?? end, policy.first_response_target_ms,
+            policy.escalation_thresholds_bps, row.first_response_at_ms.is_some()),
+        item_id: row.item.id.clone(),
+        resolution: clock(row, cal, end, policy.resolution_target_ms, policy.escalation_thresholds_bps, row.closed_at_ms.is_some())
+    }
+}
+
+pub fn sla(state: Snapshot, item_id: str, as_of_ms: i64) -> Sla fails { QueueError } {
+    let book = prepare(state)?
+    advance(mut book, as_of_ms)?
+    let i = item_index(state, item_id)
+    if i == state.items.len() || state.items[i].item.id != item_id || state.items[i].opened_at_ms > as_of_ms {
+        fail .UnknownItem
+    }
+    let .Some(id) = state.items[i].item.sla_policy_id else { fail .InvalidPolicy }
+    clocks(state, state.items[i], id, as_of_ms)
+}

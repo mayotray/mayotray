@@ -15,6 +15,7 @@ import { createDurableLedger, ledgerWasmUrl } from "@mayotray/ledger";
 import { createDurablePipeline, pipelineWasmUrl } from "@mayotray/pipeline";
 import { createDurablePlan, planWasmUrl } from "@mayotray/plan";
 import { createDurablePolicy, policyWasmUrl } from "@mayotray/policy";
+import { createDurableQueue, queueWasmUrl } from "@mayotray/queue";
 import { createDurableReconcile, reconcileWasmUrl } from "@mayotray/reconcile";
 import { createDurableSchedule, scheduleWasmUrl } from "@mayotray/schedule";
 import { createDurableSearch, searchWasmUrl } from "@mayotray/search";
@@ -34,6 +35,7 @@ import { emulate } from "./emulate.js";
 import { pipeline } from "./pipeline.js";
 import { inventory, plan } from "./planning.js";
 import { policy } from "./policy.js";
+import { queue } from "./queue.js";
 import { reconcile } from "./reconcile.js";
 import { facts, search, table } from "./records.js";
 import { schedule } from "./schedule.js";
@@ -94,6 +96,7 @@ const engines = {
   pipeline: adapter(pipeline, store => createDurablePipeline({ store, wasm: wasm(pipelineWasmUrl) })),
   plan: adapter(plan, (store, { calendar }) => createDurablePlan({ store, calendar, wasm: wasm(planWasmUrl) })),
   policy: adapter(policy, store => createDurablePolicy({ store, wasm: wasm(policyWasmUrl) })),
+  queue: adapter(queue, store => createDurableQueue({ store, wasm: wasm(queueWasmUrl) })),
   reconcile: adapter(reconcile, store => createDurableReconcile({ store, wasm: wasm(reconcileWasmUrl) })),
   schedule: adapter(schedule, store => createDurableSchedule({ store, wasm: wasm(scheduleWasmUrl) })),
   search: adapter(search, store => createDurableSearch({ store, wasm: wasm(searchWasmUrl) })),
@@ -113,8 +116,8 @@ export function kindOf(state: Row) {
 export function primitive(state: Row, args: Options) {
   const kind = kindOf(state);
   requireInput(kind && (!args.kind || args.kind === kind), "Unrecognized input or --kind mismatch");
-  requireInput(args.time === undefined || ["calendar", "workflow"].includes(kind) &&
-    ["audit", "preview", "impact"].includes(args.verb), "Use --time with calendar or workflow audit/impact/preview");
+  requireInput(args.time === undefined || ["calendar", "workflow", "queue"].includes(kind) &&
+    ["audit", "preview", "impact"].includes(args.verb), "Use --time with calendar, workflow or queue audit/impact/preview");
   requireInput(!args.cell || kind === "sheet", "Use --cell only for Sheet trace");
   requireInput(!args.explicitDepth || kind === "sheet" || kind === "graph", "Use --depth with Sheet or Graph");
   requireInput(!args.query || ["table", "inventory", "search"].includes(kind) ||

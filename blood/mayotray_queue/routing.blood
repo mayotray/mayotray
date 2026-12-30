@@ -1,0 +1,80 @@
+namespace mayotray.queue
+
+@derive(Copy)
+priv struct Candidate { pos: u64, score: i64 }
+
+priv fn candidates(state: Snapshot, at: i64, policy: Routing) -> Vec<Candidate> fails { QueueError } {
+    if policy is .PriorityWithAging { aging_step_ms, aging_boost } {
+        if aging_step_ms <= 0 || aging_boost <= 0 { fail .InvalidPolicy }
+    }
+    let result: Vec<Candidate> = []
+    for i in 0..state.items.len() {
+        let row = state.items[i]
+        if row.status != .Queued || row.opened_at_ms > at { continue }
+        let score = match policy {
+            .Priority => row.item.priority
+            .PriorityWithAging { aging_step_ms, aging_boost } => {
+                let steps = waited(state, row, at) / aging_step_ms
+                let boost = steps.checked_mul(aging_boost) ?? fail .Overflow
+                row.item.priority.checked_add(boost) ?? fail .Overflow
+            }
+            _ => 0
+        }
+        result.push(Candidate { pos: i, score })
+    }
+    result.sort_by { a, b =>
+        let left = state.items[a.pos].item.created_at_ms
+        let right = state.items[b.pos].item.created_at_ms
+        if a.score != b.score { Ord.cmp(b.score, a.score) }
+        else if left != right { Ord.cmp(left, right) }
+        else { Ord.cmp(a.pos, b.pos) }
+    }
+    result
+}
+
+priv fn lighter(agents: Vec<Agent>, loads: Vec<u64>, i: u64, best: u64) -> bool {
+    let a = agents[i]
+    let b = agents[best]
+    let left = loads[i] * b.max_concurrent * (b.weight ?? 1)
+    let right = loads[best] * a.max_concurrent * (a.weight ?? 1)
+    left < right || left == right && loads[i] < loads[best]
+}
+
+pub fn dispatch(state: Snapshot, at_ms: i64, policy: Routing) -> DispatchPlan fails { QueueError } {
+    let book = prepare(state)?
+    advance(mut book, at_ms)?
+    let order = candidates(state, at_ms, policy)?
+    let loads: Vec<u64> = []
+    for agent in state.agents { loads.push(book.loads.get(agent.id) ?? 0) }
+    let plan = DispatchPlan { assignments: [], cursor: state.cursor.clone(), unassigned: [] }
+    let start: u64 = 0
+    if policy is .RoundRobin && state.cursor is .Some(last) { start = agent_index(state, last) + 1 }
+    for candidate in order {
+        let item = state.items[candidate.pos].item
+        let best = state.agents.len()
+        let reason = Reason.NoActiveAgents
+        for offset in 0..state.agents.len() {
+            let i = (start + offset) % state.agents.len()
+            let agent = state.agents[i]
+            if !agent.active { continue }
+            if reason == .NoActiveAgents { reason = .NoMatchingSkill }
+            if !matches(agent, item) { continue }
+            reason = .AllAgentsAtCapacity
+            if loads[i] >= agent.max_concurrent { continue }
+            if !(policy is .LeastLoaded) { best = i; break }
+            if best == state.agents.len() || lighter(state.agents, loads, i, best) { best = i }
+        }
+        if best == state.agents.len() {
+            plan.unassigned.push(Unassigned { item_id: item.id.clone(), reason })
+            continue
+        }
+        loads[best] += 1
+        let id = state.agents[best].id
+        plan.assignments.push(Assignment { agent_id: id.clone(), item_id: item.id.clone() })
+        if policy is .RoundRobin {
+            start = best + 1
+            plan.cursor = .Some(id.clone())
+        }
+    }
+    plan
+}

@@ -16,6 +16,7 @@ const domains = {
   pipeline: {},
   plan: { schedule: "read", compare: "read" },
   policy: {},
+  queue: { dispatch: "read", metrics: "read", sla: "read" },
   reconcile: { proposeMatches: "read", certificate: "read", toLedgerPostings: "export" },
   schedule: { solve: "read", whatIfDelay: "read", whatIfOutage: "read" },
   search: { query: "read" },

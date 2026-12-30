@@ -98,6 +98,16 @@ export const durableFixtures = {
       } },
     ],
   },
+  queue: {
+    open: options("createDurableQueue"),
+    edits: () => [
+      { op: "upsertAgent", agent: { id: "triage", active: true, maxConcurrent: 1, skills: ["support"] } },
+      { op: "upsertCalendar", calendar: { id: "day", intervals: [{ startMs: 0, endMs: 100 }] } },
+      { op: "upsertPolicy", policy: { id: "p", calendarId: "day", firstResponseTargetMs: 5,
+        resolutionTargetMs: 20, escalationThresholdsBps: [5000, 10000] } },
+      { op: "enqueue", item: { id: "case", createdAtMs: 0, priority: 1, requiredSkills: ["support"], slaPolicyId: "p" } },
+    ],
+  },
   reconcile: {
     open: options("createDurableReconcile"),
     edits: () => [
