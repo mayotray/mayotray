@@ -4,6 +4,8 @@ import { receiptPruneCutoff } from "./compaction.js";
 import { diffCodec, total } from "./diff.js";
 import { capture } from "./build.js";
 import { createCommit, legacyCommitDigest, pinOf, validMeta, verifyEntry } from "./evidence.js";
+import { notifyCommit, revisionFeed, type RevisionChange } from "./revisions.js";
+import { validRequestId } from "./storage.js";
 import {
   readSeal, reexecuteSlice, restoreSlice, sealSlice,
   type ExecutableSlice, type ResolveKit, type SliceArchive, type SliceBounds,
@@ -286,7 +288,7 @@ export function createDurableHost<S, E, D extends BaseDiff, N>(options: DurableH
 
   async function mutate(raw: Mutation<E, N>) {
     const requestId = raw.input?.requestId;
-    if (typeof requestId !== "string" || !requestId.length || requestId.length > 128 || /[^A-Za-z0-9_-]/.test(requestId)) {
+    if (!validRequestId(requestId)) {
       throw new HostError("InvalidRequest", {
         field: "requestId", expected: "1–128 ASCII letters, digits, underscores or hyphens", actual: requestId ?? null,
       });
@@ -301,7 +303,9 @@ export function createDurableHost<S, E, D extends BaseDiff, N>(options: DurableH
     const settled = job.then(() => {}, () => {});
     pending.set(target, settled);
     try {
-      return await job;
+      const result = await job;
+      notifyCommit(storage, target);
+      return result;
     } finally {
       if (pending.get(target) === settled) pending.delete(target);
     }
@@ -358,7 +362,57 @@ export function createDurableHost<S, E, D extends BaseDiff, N>(options: DurableH
     return structuredClone(result);
   }
 
+  async function changes(tx: Tx, head: Revision, through: Tx, observedFloor?: Tx): Promise<RevisionChange<D>[]> {
+    const floor = await history.checkRead(doc, tx, head.tx, observedFloor);
+    let window;
+    try {
+      window = brain.window({ after: tx, through });
+    } catch (error) {
+      if (codeOf(error) !== "ChangesUnavailable") throw error;
+      throw new HostError("ChangesUnavailable", { headTx: head.tx, reason: "gap" });
+    }
+    if (window.count === 0) return [];
+    const start = await history.recover(doc, window.after, head, floor);
+    let entries: Entry[];
+    try {
+      entries = await history.range(doc, window.after, window.through, start.commit);
+    } catch (error) {
+      if (codeOf(error) === "BelowFloor") throw error;
+      corrupt();
+    }
+    const end = entries.at(-1)?.revision;
+    if (entries.length !== window.count || end?.tx !== through) corrupt();
+    verifyEntries(brain, start.revision, entries, through === head.tx ? head : end);
+    let parent = start.commit;
+    const events: RevisionChange<D>[] = [];
+    for (const entry of entries) {
+      await verifyEntry(doc, entry, parent);
+      parent = entry.commit;
+      let diff: unknown;
+      try {
+        diff = entry.diff === null ? null : parseCanonical(entry.diff);
+      } catch {
+        corrupt();
+      }
+      if (!entry.base || !codec.measure(diff, entry.base.tx, entry.revision.tx)) corrupt();
+      events.push({
+        type: "revision", docId: doc, baseRevision: entry.base, revision: entry.revision,
+        tx: entry.revision.tx, diff: diff as D, ...(parent && { actor: parent.header.txMeta.actor }),
+        ...(entry.receiptId && { receiptId: entry.receiptId }),
+      });
+    }
+    return events;
+  }
+
   return {
+    subscribe: revisionFeed<D>({
+      doc, storage, requireAccess: () => authorize("changesSince"), checkEngine: history.checkEngine, changes,
+      async genesis(head) {
+        const { revision, commit } = await history.recover(doc, "0", head);
+        return { type: "revision", docId: doc, baseRevision: null, revision, tx: "0", diff: null,
+          ...(commit && { actor: commit.header.txMeta.actor }) };
+      },
+    }),
     slice,
     reexecute(slice: ExecutableSlice<S>, bounds: SliceBounds) {
       return reexecuteSlice(slice, bounds, resolveKit);
@@ -385,6 +439,7 @@ export function createDurableHost<S, E, D extends BaseDiff, N>(options: DurableH
       await storage.compact(doc, floor, { revision, rows: kit.toRows(state), header: { base, revision } },
         prefix.end.commitDigest, cutoff === undefined ? undefined : { pruneReceiptsBeforeTx: cutoff });
       history.forget(doc);
+      notifyCommit(storage, doc);
       return prefix.end;
     },
     async pin(at?: Tx) {
@@ -417,41 +472,8 @@ export function createDurableHost<S, E, D extends BaseDiff, N>(options: DurableH
     async changesSince({ tx }: { tx: Tx }): Promise<{ tx: Tx; changes: { tx: Tx; diff: D }[] }> {
       await authorize("changesSince");
       const head = await current();
-      const floor = await history.checkRead(doc, tx, head.tx);
-      let window;
-      try {
-        window = brain.window({ after: tx, through: head.tx });
-      } catch (error) {
-        if (codeOf(error) !== "ChangesUnavailable") throw error;
-        throw new HostError("ChangesUnavailable", { headTx: head.tx, reason: "gap" });
-      }
-      if (window.count === 0) return { tx: head.tx, changes: [] };
-      const start = await history.recover(doc, window.after, head, floor);
-      let entries: Entry[];
-      try {
-        entries = await history.range(doc, window.after, window.through, start.commit);
-      } catch (error) {
-        if (codeOf(error) === "BelowFloor") throw error;
-        corrupt();
-      }
-      if (!Array.isArray(entries) || entries.length !== window.count) corrupt();
-      verifyEntries(brain, start.revision, entries, head);
-      let parent = start.commit;
-      for (const entry of entries) {
-        await verifyEntry(doc, entry, parent);
-        parent = entry.commit;
-      }
-      const changes = entries.map(entry => {
-        let diff: unknown;
-        try {
-          diff = entry.diff === null ? null : parseCanonical(entry.diff);
-        } catch {
-          corrupt();
-        }
-        if (!entry.base || !codec.measure(diff, entry.base.tx, entry.revision.tx)) corrupt();
-        return { tx: entry.revision.tx, diff: diff as D };
-      });
-      const result = { tx: head.tx, changes };
+      const events = await changes(tx, head, head.tx);
+      const result = { tx: head.tx, changes: events.map(({ tx, diff }) => ({ tx, diff: diff! })) };
       if (byteLength(canonical(result)) > responseLimit) {
         throw new HostError("ChangesUnavailable", { headTx: head.tx, reason: "response" });
       }

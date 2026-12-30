@@ -239,9 +239,9 @@ export function createHistory<S>(storage: StorageAdapter, brain: BrainPort, kit:
     return view;
   }
 
-  async function checkRead(doc: Doc, at: Tx, head: Tx): Promise<Tx> {
+  async function checkRead(doc: Doc, at: Tx, head: Tx, observedFloor?: Tx): Promise<Tx> {
     if (!storage.floor) return "0";
-    const floor = await storage.floor(doc);
+    const floor = observedFloor ?? await storage.floor(doc);
     if (!isTx(floor)) corrupt();
     if (floor === "0" && !brain.checkRead) return floor;
     if (!brain.checkRead) throw new HostError("CapabilityNotInstalled");

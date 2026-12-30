@@ -39,7 +39,7 @@ const runtimeFile = /\.[cm]?jsx?$/;
 const declaration = /\.d\.[cm]?ts$/;
 const nodeSubpath = /(?:^|\/)node(?:\/|$)/;
 const infrastructureSubpaths = new Map([
-  ["@mayotray/host", new Set(["./testing"])],
+  ["@mayotray/host", new Set(["./testing", "./sqlite"])],
   ["@mayotray/cloudflare", new Set(["./outbox", "./realtime", "./search"])],
 ]);
 const infrastructureBlood = new Map([
@@ -318,6 +318,30 @@ describe("packed public packages", () => {
 
   afterAll(() => {
     if (staging) rmSync(staging, { force: true, recursive: true });
+  });
+
+  it("opens a packed SQLite host only on Node and keeps it out of the browser entrypoints", async () => {
+    execFileSync(process.execPath, ["--input-type=module", "-e", `
+      import assert from "node:assert/strict";
+      import * as root from "@mayotray/host";
+      import * as client from "@mayotray/host/client";
+      import { createSqliteStore, openSqliteDurableHost } from "@mayotray/host/sqlite";
+      assert.equal(typeof client.createSharedHostClient, "function");
+      assert.equal(typeof openSqliteDurableHost, "function");
+      for (const entry of [root, client]) assert.equal(entry.createSqliteStore, undefined);
+      const path = "book.sqlite";
+      const revision = { tx: "0", engine: "test/1", digest: "a".repeat(64) };
+      const receipt = { requestId: "init", fingerprint: "b".repeat(64), tx: "0", result: "{}" };
+      {
+        using storage = createSqliteStore({ path });
+        const entry = { revision, base: null, operation: "{}", context: "{}", diff: null, patch: [], build: "test", tier: "test" };
+        assert.equal((await storage.commit("book", { entry, receipt, checkpoint: { revision, rows: [] } })).kind, "committed");
+      }
+      using cold = createSqliteStore({ path });
+      assert.deepEqual(await cold.head("book"), revision);
+      assert.deepEqual(await cold.receipt("book", "init"), receipt);
+    `], { cwd: staging });
+    await expect(browserBundle(staging, "@mayotray/host/sqlite")).rejects.toThrow(/@mayotray\/host\/sqlite/);
   });
 
   describe.each(publicPackages)("$manifest.name", pkg => {
