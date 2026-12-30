@@ -1,0 +1,157 @@
+[
+  {
+    "name": "mayotray.table.jsonl.importJsonl",
+    "description": "Resolve bytesRef to UTF-8 NDJSON (.jsonl or .ndjson) and call importJsonl(bytes, options) from @mayotray/table/jsonl. Store the detached snapshot, proposed edits and column schema under snapshotRef, editsRef and columnsRef; do not apply the edits. Page only the losses, after validating the whole input. Partial mode discloses conversion to text; it does not permit malformed JSON, unsafe keys or bound violations.",
+    "mode": "read",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bytesRef", "limit", "skip"],
+      "properties": {
+        "bytesRef": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "tableName": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+        "columns": { "type": "array", "maxItems": 256, "items": { "$ref": "#/$defs/Column" } },
+        "ctx": { "$ref": "#/$defs/Ctx" },
+        "partial": { "type": "boolean", "default": false },
+        "maxBytes": { "type": "integer", "minimum": 1, "maximum": 33554432, "default": 8388608 },
+        "maxLines": { "type": "integer", "minimum": 1, "maximum": 100000, "default": 10000 },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 256 },
+        "skip": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+      },
+      "$defs": {
+        "Column": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "kind"],
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$",
+              "not": { "enum": ["__proto__", "constructor", "prototype"] }
+            },
+            "kind": { "enum": ["text", "int64", "decimal", "bool", "date", "float64"] },
+            "scale": { "type": "integer", "minimum": 0, "maximum": 28 }
+          },
+          "if": { "properties": { "kind": { "not": { "const": "decimal" } } } },
+          "then": { "not": { "required": ["scale"] } }
+        },
+        "Ctx": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["clockMs", "seed", "timeZone", "tzVersion"],
+          "properties": {
+            "clockMs": { "type": "string", "pattern": "^(0|-?[1-9][0-9]{0,18})$", "description": "Signed 64-bit Unix milliseconds." },
+            "seed": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,18})$", "description": "Nonnegative signed 64-bit seed." },
+            "timeZone": { "const": "UTC" },
+            "tzVersion": { "const": "2026e" }
+          }
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["snapshotRef", "editsRef", "columnsRef", "losses", "total", "omitted"],
+      "properties": {
+        "snapshotRef": { "$ref": "#/$defs/Handle" },
+        "editsRef": { "$ref": "#/$defs/Handle" },
+        "columnsRef": { "$ref": "#/$defs/Handle" },
+        "losses": { "type": "array", "maxItems": 256, "items": { "$ref": "#/$defs/Loss" } },
+        "total": { "type": "integer", "minimum": 0, "maximum": 500000 },
+        "omitted": { "type": "integer", "minimum": 0, "maximum": 500000 }
+      },
+      "$defs": {
+        "Handle": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "Loss": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["code", "location", "detail"],
+          "properties": {
+            "code": { "enum": ["NestedValueAsText", "MixedValueAsText"] },
+            "location": { "type": "string", "minLength": 1, "maxLength": 512 },
+            "detail": { "type": "string", "minLength": 1, "maxLength": 1024 }
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "mayotray.table.jsonl.exportJsonl",
+    "description": "Resolve source.ref to a detached Table snapshot or typed table/rows and call exportJsonl(source, options) from @mayotray/table/jsonl. Bare rows need columns. Store the UTF-8 JSONL bytes and column schema under bytesRef and columnsRef, and page the losses. Strict mode refuses dropped table metadata or row identity. Partial mode reports each supported projection.",
+    "mode": "export",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "limit", "skip"],
+      "properties": {
+        "source": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "ref"],
+          "properties": {
+            "kind": { "enum": ["snapshot", "table", "rows"] },
+            "ref": { "type": "string", "minLength": 1, "maxLength": 512 }
+          }
+        },
+        "tableName": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+        "columns": { "type": "array", "maxItems": 256, "items": { "$ref": "#/$defs/Column" } },
+        "partial": { "type": "boolean", "default": false },
+        "maxBytes": { "type": "integer", "minimum": 1, "maximum": 33554432, "default": 8388608 },
+        "maxLines": { "type": "integer", "minimum": 1, "maximum": 100000, "default": 10000 },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 256 },
+        "skip": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+      },
+      "if": {
+        "properties": { "source": { "required": ["kind"], "properties": { "kind": { "const": "rows" } } } }
+      },
+      "then": { "required": ["columns"] },
+      "$defs": {
+        "Column": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "kind"],
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$",
+              "not": { "enum": ["__proto__", "constructor", "prototype"] }
+            },
+            "kind": { "enum": ["text", "int64", "decimal", "bool", "date", "float64"] },
+            "scale": { "type": "integer", "minimum": 0, "maximum": 28 }
+          },
+          "if": { "properties": { "kind": { "not": { "const": "decimal" } } } },
+          "then": { "not": { "required": ["scale"] } }
+        }
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bytesRef", "columnsRef", "losses", "total", "omitted"],
+      "properties": {
+        "bytesRef": { "$ref": "#/$defs/Handle" },
+        "columnsRef": { "$ref": "#/$defs/Handle" },
+        "losses": { "type": "array", "maxItems": 256, "items": { "$ref": "#/$defs/Loss" } },
+        "total": { "type": "integer", "minimum": 0, "maximum": 10767 },
+        "omitted": { "type": "integer", "minimum": 0, "maximum": 10767 }
+      },
+      "$defs": {
+        "Handle": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "Loss": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["code", "location", "detail"],
+          "properties": {
+            "code": { "enum": ["AdditionalTable", "SavedView", "ColumnConstraints", "UnsupportedColumn", "RowIdentity"] },
+            "location": { "type": "string", "minLength": 1, "maxLength": 512 },
+            "detail": { "type": "string", "minLength": 1, "maxLength": 1024 }
+          }
+        }
+      }
+    }
+  }
+]

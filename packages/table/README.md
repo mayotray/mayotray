@@ -208,3 +208,38 @@ From your Blood 0.0.26 project, run:
 blood pkg add --path blood/mayotray_csv --name mayotray.csv github:mayotray/mayotray@v0.2.0
 blood pkg fetch && blood check
 ```
+
+## JSON Lines import and export (opt-in)
+
+Use `@mayotray/table/jsonl` to exchange one table as UTF-8 JSON Lines (`.jsonl` or `.ndjson`). The codec runs without Wasm or platform-specific modules. Use the Table engine to validate, query or apply the results:
+
+```ts
+import { createTable } from "@mayotray/table";
+import { loadTableWasm } from "@mayotray/table/node";
+import { importJsonl, exportJsonl } from "@mayotray/table/jsonl";
+
+const table = createTable(loadTableWasm());
+const source = '{"sku":"007","amount":90071992547409.93,"posted":"2024-02-29"}\n{"sku":"008","amount":1}\n';
+const { snapshot, edits, columns } = importJsonl(source, { tableName: "sales" });
+console.log(table.query({ state: snapshot, table: "sales" }));
+// Row r00001 stores amount as ["int64", "9007199254740993"].
+const { bytes } = exportJsonl(snapshot, { columns });
+console.log(new TextDecoder().decode(bytes));
+// {"amount":90071992547409.93,"posted":"2024-02-29","sku":"007"}
+// {"amount":1.00,"posted":null,"sku":"008"}
+
+// Alternatively, apply the detached edits (createTable and appendRows) to a
+// state that doesn't already contain "sales", or use the snapshot directly.
+const initial = table.init({ ctx: snapshot.ctx }).state;
+table.apply({ state: initial, baseTx: initial.tx, ctx: snapshot.ctx, edits });
+```
+
+- Import takes a string, `Uint8Array` or `ArrayBuffer`. An initial UTF-8 BOM, blank lines, LF and CRLF are accepted. Every nonblank line must be one object; absent keys and `null` both become absent cells. Keys must be unique valid Table column names (`[A-Za-z0-9_-]{1,64}`); `__proto__`, `constructor` and `prototype` are refused at any depth.
+- Without `columns`, import uses the union of all keys in lexical order. Numeric columns use signed 64-bit integers, or exact scaled signed 64-bit minor units with the smallest common scale (0–28). Numeric spelling and the sign of zero are not retained. Boolean columns remain booleans; a string column becomes a date only when all its non-null values are valid `YYYY-MM-DD` dates. All-null columns default to text. Quoted numbers are text unless an explicit numeric schema says otherwise.
+- Supply `{ columns: [{ name: "amount", kind: "decimal", scale: 2 }] }` to fix types and scale. Other kinds are `text`, `int64`, `bool`, `date` and `float64` (the latter accepts a string of exactly 16 lowercase hex digits for its IEEE-754 bits). Decimals and integers may use JSON number tokens or quoted number syntax with explicit numeric columns. Values outside signed 64-bit range or not exactly representable at the requested scale are refused, not rounded. Pass the original UTF-8 through the codec: parsing numeric tokens through JavaScript `Number` first can already lose precision.
+- Export accepts a snapshot, a table, or bare typed rows with `columns`. It selects the named or lexically first table, orders rows by ID, and writes compact objects with a final LF per row. Column order is lexical or the explicit `columns` order. Keep the returned `columns` alongside the data and pass them on reimport; JSONL alone does not carry types for all-null columns, float bits, or fixed decimal scale. Native Table does not store the scale, so pass the original schema back to `exportJsonl` to restore decimal points.
+- Strict mode refuses nested cells, mixed scalar types in an inferred column, and exports that would discard additional tables, saved views, non-default column constraints or row IDs other than the generated sequence `r00001`, `r00002`, etc. It also refuses projecting select labels and reference IDs to plain text. With `partial: true`, review each `{ code, location, detail }` in `losses`. Nested values become compact JSON text in text columns; mixed inferred columns become text with a loss for each non-string value. A supplied text column permits the same disclosed coercions. Other explicit type mismatches, malformed input, duplicate or unsafe keys and resource overruns always throw `TableInterchangeError` (a `HostError` with a `code` and structured `details`).
+
+Import and output default to 8 MiB (`maxBytes` can be 1 byte to 32 MiB) and 10,000 physical lines (`maxLines` can be 1 to 100,000, including blank lines on import). Import also caps JSON nesting at 32, parsed values at 500,000, Table rows at 10,000, columns at 256 and the encoded native snapshot at 2 MiB. Line numbers in diagnostics are one-based. The data-only catalog is `@mayotray/table/jsonl/tools.json`. In the workspace, `pnpm --filter @mayotray/table test:jsonl-parity` checks the offline tarballs and runs the same fixture on Node 24, Bun 1.4 and a browser-targeted bundle.
+
+JSONL is a data projection, not a native backup: keep canonical snapshots for transaction history, identity, saved views and replay. The host still owns schema choice, authorization and publication.
