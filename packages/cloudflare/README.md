@@ -15,10 +15,11 @@ npm install @mayotray/cloudflare @mayotray/host @mayotray/sheet
 `disposeWasm(module)` drops the idle instance of a precompiled kit or Brain
 module from the shared host cache. Call it after a burst, for example in a
 `finally` block after awaiting the last operation. It does not affect storage,
-and other clients of that module reload on demand. Each host cache retains at
-most four idle instances totaling at most 16 MiB of linear memory. This is not
-an isolate memory limit: budget separately for active calls, the JavaScript
-heap and reclamation by the runtime. No eviction timers are required.
+and other clients of that module reload on demand. By default the host keeps
+up to 16 idle instances with a 16 MiB linear-memory budget. The newest guest
+stays warm even if it alone exceeds the budget. This is not an isolate memory
+limit: budget separately for active calls, the JavaScript heap and reclamation
+by the runtime. No eviction timers are required.
 
 ## Optional XLSX codec
 

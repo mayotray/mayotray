@@ -1,4 +1,4 @@
-import { fields, HostError, isDigest, isRevision, isTx } from "./brain.js";
+import { fields, HostError, isDigest, isRevision, isTx, windowLimit } from "./brain.js";
 import { canonical, parseCanonical } from "./canonical.js";
 import { receiptPruneCutoff } from "./compaction.js";
 import { diffCodec, total } from "./diff.js";
@@ -121,6 +121,20 @@ export function createDurableHost<S, E, D extends BaseDiff, N>(options: DurableH
     if (!revision) conflict(null);
     history.checkEngine(revision);
     return revision;
+  }
+
+  async function recoverAt(at?: Tx) {
+    await authorize("read");
+    const head = await current();
+    if (at !== undefined && (!isTx(at) || BigInt(at) > BigInt(head.tx))) invalid();
+    try {
+      return await history.recover(doc, at ?? head.tx, head);
+    } catch (error) {
+      if (at !== undefined || codeOf(error) !== "BelowFloor") throw error;
+      const latest = await current();
+      if (BigInt(latest.tx) <= BigInt(head.tx)) throw error;
+      return history.recover(doc, latest.tx, latest);
+    }
   }
 
   async function resolvedCommit(target: Doc, proposal: Proposal, error: unknown): Promise<JsonText> {
@@ -404,14 +418,57 @@ export function createDurableHost<S, E, D extends BaseDiff, N>(options: DurableH
     return events;
   }
 
+  async function changePage(after: Tx, through?: Tx) {
+    await authorize("changesSince");
+    const head = await current();
+    const tx = through ?? head.tx;
+    if (!isTx(tx) || BigInt(tx) > BigInt(head.tx)) invalid();
+    const events = await changes(after, head, tx);
+    const result = { tx, changes: events.map(({ tx, diff }) => ({ tx, diff: diff! })) };
+    if (byteLength(canonical(result)) > responseLimit) {
+      throw new HostError("ChangesUnavailable", { headTx: head.tx, reason: "response" });
+    }
+    return result;
+  }
+
+  async function compactTo(target: Tx, archive: SliceArchive<S> | undefined, mode: "sealed" | "sealWindows",
+    retention?: CompactOptions) {
+    const cutoff = receiptPruneCutoff(target, retention);
+    await authorize("compact");
+    if (!archive) throw new HostError("ArchiveRequired");
+    if (!storage.compact || !storage.floor) throw new HostError("CapabilityNotInstalled");
+    if (cutoff !== undefined && storage.supportsReceiptPruning !== true) throw new HostError("CapabilityNotInstalled");
+    let floor = await storage.floor(doc);
+    if (!isTx(floor)) corrupt();
+    if (!isTx(target) || BigInt(target) <= BigInt(floor)) invalid();
+    if (mode === "sealWindows") {
+      await authorize("seal");
+      await authorize("read");
+      if (BigInt(target) > BigInt((await current()).tx)) invalid();
+    }
+    for (;;) {
+      const limit = BigInt(floor) + BigInt(windowLimit);
+      const through = mode === "sealWindows" && limit < BigInt(target) ? String(limit) : target;
+      const prefix = await slice(floor, through);
+      const { state, revision } = mode === "sealWindows"
+        ? await sealSlice(archive, prefix, resolveKit)
+        : await readSeal(archive, pinOf(prefix.anchor.commit), prefix.end, kit);
+      const base = prefix.tail.at(-1)!.base;
+      await storage.compact(doc, floor, { revision, rows: kit.toRows(state), header: { base, revision } },
+        prefix.end.commitDigest, cutoff === undefined ? undefined : { pruneReceiptsBeforeTx: cutoff });
+      history.forget(doc);
+      notifyCommit(storage, doc);
+      if (through === target) return prefix.end;
+      floor = through;
+      await authorize("compact");
+      await authorize("seal");
+    }
+  }
+
   return {
     subscribe: revisionFeed<D>({
       doc, storage, requireAccess: () => authorize("changesSince"), checkEngine: history.checkEngine, changes,
-      async genesis(head) {
-        const { revision, commit } = await history.recover(doc, "0", head);
-        return { type: "revision", docId: doc, baseRevision: null, revision, tx: "0", diff: null,
-          ...(commit && { actor: commit.header.txMeta.actor }) };
-      },
+      recover: (tx, head) => history.recover(doc, tx, head),
     }),
     slice,
     reexecute(slice: ExecutableSlice<S>, bounds: SliceBounds) {
@@ -422,30 +479,17 @@ export function createDurableHost<S, E, D extends BaseDiff, N>(options: DurableH
       if (!archive) throw new HostError("ArchiveRequired");
       const floor = await storage.floor?.(doc) ?? "0";
       const prefix = await slice(floor, toTx);
-      const key = await sealSlice(archive, prefix, resolveKit);
+      const { key } = await sealSlice(archive, prefix, resolveKit);
       return { key, start: pinOf(prefix.anchor.commit), end: prefix.end };
     },
-    async compact(newFloor: Tx, archive = options.archive, retention?: CompactOptions) {
-      const cutoff = receiptPruneCutoff(newFloor, retention);
-      await authorize("compact");
-      if (!archive) throw new HostError("ArchiveRequired");
-      if (!storage.compact || !storage.floor) throw new HostError("CapabilityNotInstalled");
-      if (cutoff !== undefined && storage.supportsReceiptPruning !== true) throw new HostError("CapabilityNotInstalled");
-      const floor = await storage.floor(doc);
-      if (!isTx(newFloor) || BigInt(newFloor) <= BigInt(floor)) invalid();
-      const prefix = await slice(floor, newFloor);
-      const { state, revision } = await readSeal(archive, pinOf(prefix.anchor.commit), prefix.end, kit);
-      const base = prefix.tail.at(-1)!.base;
-      await storage.compact(doc, floor, { revision, rows: kit.toRows(state), header: { base, revision } },
-        prefix.end.commitDigest, cutoff === undefined ? undefined : { pruneReceiptsBeforeTx: cutoff });
-      history.forget(doc);
-      notifyCommit(storage, doc);
-      return prefix.end;
+    compact(newFloor: Tx, archive = options.archive, retention?: CompactOptions) {
+      return compactTo(newFloor, archive, "sealed", retention);
+    },
+    sealAndCompactThrough(newFloor: Tx, archive = options.archive) {
+      return compactTo(newFloor, archive, "sealWindows");
     },
     async pin(at?: Tx) {
-      await authorize("read");
-      const head = await current();
-      return pinOf((await history.recover(doc, at ?? head.tx, head)).commit);
+      return pinOf((await recoverAt(at)).commit);
     },
     async branchAt(revision: Revision) {
       const anchor = userCopy(revision);
@@ -461,23 +505,15 @@ export function createDurableHost<S, E, D extends BaseDiff, N>(options: DurableH
       return current();
     },
     async read(input: { at?: Tx } = {}): Promise<{ revision: Revision; state: S }> {
-      const at = input.at;
-      await authorize("read");
-      const revision = await current();
-      if (at !== undefined && (!isTx(at) || BigInt(at) > BigInt(revision.tx))) invalid();
-      const target = at ?? revision.tx;
-      const recovered = await history.recover(doc, target, revision);
+      const recovered = await recoverAt(input.at);
       return { revision: recovered.revision, state: recovered.state };
     },
-    async changesSince({ tx }: { tx: Tx }): Promise<{ tx: Tx; changes: { tx: Tx; diff: D }[] }> {
-      await authorize("changesSince");
-      const head = await current();
-      const events = await changes(tx, head, head.tx);
-      const result = { tx: head.tx, changes: events.map(({ tx, diff }) => ({ tx, diff: diff! })) };
-      if (byteLength(canonical(result)) > responseLimit) {
-        throw new HostError("ChangesUnavailable", { headTx: head.tx, reason: "response" });
-      }
-      return result;
+    async changesSince({ tx }: { tx: Tx }) {
+      return changePage(tx);
+    },
+    async changesRange({ after, through }: { after: Tx; through: Tx }) {
+      if (!isTx(after) || !isTx(through) || BigInt(after) > BigInt(through)) invalid();
+      return changePage(after, through);
     },
     create: (input: Create<N>) => mutate({ method: "create", input }),
     apply: (input: Apply<E>) => mutate({ method: "apply", input }),

@@ -243,6 +243,13 @@ export function createHistory<S>(storage: StorageAdapter, brain: BrainPort, kit:
     if (!storage.floor) return "0";
     const floor = observedFloor ?? await storage.floor(doc);
     if (!isTx(floor)) corrupt();
+    if (BigInt(floor) > BigInt(head)) {
+      const latest = await storage.head(doc);
+      if (!latest) corrupt();
+      checkEngine(latest);
+      if (BigInt(floor) > BigInt(latest.tx)) corrupt();
+      head = latest.tx;
+    }
     if (floor === "0" && !brain.checkRead) return floor;
     if (!brain.checkRead) throw new HostError("CapabilityNotInstalled");
     if (brain.checkRead({ floor, at, head }).tx !== at) corrupt();
