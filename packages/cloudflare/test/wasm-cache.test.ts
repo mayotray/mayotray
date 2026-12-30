@@ -1,12 +1,15 @@
 import { readFileSync } from "node:fs";
-import { buildDigest, compileBuild, createWasmBrainPort, loadEngine } from "@mayotray/host";
+import { buildDigest, compileBuild, configureWasmCache, createWasmBrainPort, loadEngine } from "@mayotray/host";
 import { expect, it } from "vitest";
 import { disposeWasm } from "../src/index.js";
 
 const bytes = readFileSync(new URL(import.meta.resolve("@mayotray/brain/wasm/mayotray_brain.wasm")));
 const info = { op: "info", v: 1 };
 
-it("evicts least recently used modules without invalidating clients or build identity", async () => {
+it("evicts least recently used modules without invalidating clients or build identity", async ({ onTestFinished }) => {
+  const previous = configureWasmCache();
+  onTestFinished(() => { configureWasmCache(previous); });
+  configureWasmCache({ maxIdleInstances: 4 });
   const modules = Array.from({ length: 5 }, () => compileBuild(bytes));
   const clients = modules.slice(0, 4).map(module => loadEngine(module));
   const digest = await buildDigest(modules[0]!);
