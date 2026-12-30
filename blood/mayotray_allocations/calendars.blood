@@ -1,0 +1,160 @@
+namespace mayotray.allocations
+
+priv struct Calendar { text: str }
+
+impl std.Json for Calendar {
+    fn to_json(calendar: Calendar, mut out: [u8], mut at: u64) {
+        let end = at + calendar.text.len()
+        if end <= out.len() {
+            for i in 0..calendar.text.len() { out[at + i] = calendar.text.byte(i) }
+        }
+        at = end
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Calendar fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Calendar fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        std.json.skip_value_at(bytes, mut at, depth)?
+        let text = std.text.from_utf8_slice(bytes[start..at]) catch {
+            _ => fail std.json.Bad { at, expected: "periods", found: .Str }
+        }
+        Calendar { text }
+    }
+
+    fn absent() -> Calendar fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "periods", found: .Missing }
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+priv struct WireRevision { periods: Calendar, plan: Plan, posted_count: u64 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+priv struct WireRecord {
+    currency: str
+    @std.Json(omit_empty) metadata: Option<Map<str, str>> = .None
+    revisions: Vec<WireRevision>
+    schedule_id: str
+    @std.Json(omit_empty) termination: Option<Termination> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireSnapshot {
+    engine: str
+    schedules: Vec<WireRecord>
+    schema: u32
+    tx: str
+}
+
+priv struct Selection {
+    active: Snapshot
+    idle: Vec<WireRecord> = []
+    idle_periods: u64 = 0
+}
+
+priv struct Template { count: u64, canonical: str, method: Method }
+
+priv fn select_one(move state: WireSnapshot, id: str) -> Snapshot fails { Refusal, Bound } {
+    let ids: Set<str> = []
+    let _ = ids.insert(id.clone())
+    select_records(move state, ids)?.active
+}
+
+priv fn calendar_template(raw: str, method: Method, mut cache: Map<str, Template>) -> Template fails { Refusal } {
+    if cache.lookup(raw) is .Some(known) && known.method == method { return known }
+    let parsed = std.json.decode<Vec<Period>>(raw) catch { _ => fail .InvalidRequest }
+    check_periods(Prefix {}, parsed, method)?
+    let template = Template { count: parsed.len(), canonical: std.json.encode(parsed), method }
+    cache.insert(raw.clone(), template.clone())
+    template
+}
+
+priv fn select_records(move state: WireSnapshot, ids: Set<str>) -> Selection fails { Refusal, Bound } {
+    bound("schedules", state.schedules.len(), MAX_SCHEDULES)?
+    let selection = Selection { active: Snapshot { engine: state.engine, schema: state.schema, tx: state.tx, schedules: [] } }
+    let cache: Map<str, Template> = []
+    let previous = ""
+    let active_periods: u64 = 0
+    for record in move state.schedules {
+        check_header(record.schedule_id, record.currency, record.metadata, record.revisions.len())?
+        if record.schedule_id <= previous { fail .InvalidSnapshot }
+        previous = record.schedule_id.clone()
+        if !ids.contains(record.schedule_id) {
+            order_metadata(mut record.metadata)?
+            for i in 0..record.revisions.len() {
+                let prior = if i == 0 { 0 } else { i - 1 }
+                let _ = target(record.revisions[i].plan, record.revisions[prior].plan)?
+                let method = record.revisions[i].plan.method
+                let template = calendar_template(record.revisions[i].periods.text, method, mut cache)?
+                check_counts(method, template.count, record.revisions[i].posted_count)?
+                if i + 1 < record.revisions.len() && record.revisions[i].posted_count == 0 { fail .InvalidSnapshot }
+                selection.idle_periods += template.count
+                record.revisions[i].periods.text = template.canonical
+            }
+            if record.termination is .Some(stop) && stop.catch_up_period.is_some() { selection.idle_periods += 1 }
+            selection.idle.push(move record)
+            continue
+        }
+        let revisions: Vec<Revision> = []
+        for revision in move record.revisions {
+            let periods = std.json.decode<Vec<Period>>(revision.periods.text) catch { _ => fail .InvalidRequest }
+            active_periods += periods.len()
+            revisions.push(Revision { periods, plan: revision.plan, posted_count: revision.posted_count })
+        }
+        if record.termination is .Some(stop) && stop.catch_up_period.is_some() { active_periods += 1 }
+        selection.active.schedules.push(ScheduleRecord {
+            currency: record.currency, metadata: record.metadata, revisions, schedule_id: record.schedule_id,
+            termination: record.termination
+        })
+    }
+    bound("storedPeriods", selection.idle_periods + active_periods, MAX_STORED_PERIODS)?
+    if !selection.idle.is_empty() {
+        let empty: [u8; 0] = []
+        let bytes: u64 = 0
+        std.Json.to_json(selection.active, mut empty, mut bytes)
+        for record in selection.idle {
+            if !selection.active.schedules.is_empty() { bytes += 1 }
+            std.Json.to_json(record, mut empty, mut bytes)
+        }
+        if selection.active.schedules.is_empty() { bytes += selection.idle.len() - 1 }
+        bound("snapshotBytes", bytes, SNAPSHOT_LIMIT)?
+    }
+    selection
+}
+
+@derive(std.Json)
+priv struct WireMutation { diff: MutationDiff, state: WireSnapshot }
+
+priv fn update(move selection: Selection, base_tx: u64, edits: Vec<Edit>) -> str fails { Refusal, Bound } {
+    let result = apply_owned(move selection.active, base_tx, edits)?
+    if selection.idle.is_empty() { return reply(move result) }
+    let state = WireSnapshot {
+        engine: ENGINE, schema: SCHEMA, tx: result.state.tx, schedules: selection.idle
+    }
+    let n = selection.idle_periods
+    for record in move result.state.schedules {
+        n += stored(record)
+        let revisions: Vec<WireRevision> = []
+        for revision in move record.revisions {
+            revisions.push(WireRevision {
+                periods: Calendar { text: std.json.encode(revision.periods) },
+                plan: revision.plan, posted_count: revision.posted_count
+            })
+        }
+        state.schedules.push(WireRecord {
+            currency: record.currency, metadata: record.metadata, revisions, schedule_id: record.schedule_id,
+            termination: record.termination
+        })
+    }
+    bound("schedules", state.schedules.len(), MAX_SCHEDULES)?
+    bound("storedPeriods", n, MAX_STORED_PERIODS)?
+    check_size(state)?
+    state.schedules.sort_by { a, b => std.text.cmp(a.schedule_id, b.schedule_id) }
+    reply(WireMutation { state, diff: result.diff })
+}

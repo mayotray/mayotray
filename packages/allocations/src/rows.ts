@@ -39,7 +39,7 @@ export function fromRows(rows: Row[]): Snapshot {
   const schedules: ScheduleRecord[] = [];
   for (const id of [...headers.keys()].sort()) {
     const { postedCounts, ...header } = headers.get(id)!;
-    stored(Array.isArray(postedCounts) && postedCounts.length <= 64);
+    stored(Array.isArray(postedCounts) && postedCounts.length <= 256);
     const parts = postedCounts.map((postedCount, i) => {
       const key = canonical([id, i]);
       const part = revisions.get(key);

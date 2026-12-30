@@ -203,6 +203,14 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
       const result = compare("preview", "--set", canonical(edit));
       assert.deepEqual(result.diff, next.diff);
       assert.deepEqual(result.audit, run(["audit", "-"], next.state));
+      const calendar = { op: "modifySchedule", scheduleId, effectiveMs: periods[1].startMs,
+        plan: { ...plan, method: "exact_day_proration", weightMode: "period_weight",
+          serviceStartMs: periods[1].startMs, serviceEndMs: periods[2].endMs },
+        periods: periods.slice(1).map((period, i) => ({ ...period, weight: String(i + 1) })) };
+      const forecast = kit.apply({ state, baseTx: state.tx, ctx, edits: [calendar] });
+      const preview = compare("preview", "--set", canonical(calendar));
+      assert.deepEqual(preview.diff, forecast.diff);
+      assert.deepEqual(preview.audit, run(["audit", "-"], forecast.state));
       run(["audit", "-"], { ...state, schedules: [{}] }, 2);
       run(["trace", "-", "--target", "missing"], state, 2);
     }

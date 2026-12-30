@@ -49,7 +49,7 @@ test "half-open windows prorate only covered milliseconds" {
 test "posted rows survive repricing and an explicit cancellation credit" {
     let start = apply(init(), 0, [create(even(100)), .MarkPosted { schedule_id: "a", period_id: "one" }])?.state
     let repriced = apply(start, 1, [.ModifySchedule {
-        schedule_id: "a", plan: even(115), periods: [window("two", 10, 25), window("three", 25, 30)]
+        schedule_id: "a", plan: even(115), periods: [window("two", 10, 25), window("three", 25, 30)], effective_ms: .None
     }])?.state
     let schedule = get_schedule(repriced, "a")?
     assert schedule.periods[0].posted && schedule.periods[0].amount_minor == exact(34)
@@ -57,10 +57,12 @@ test "posted rows survive repricing and an explicit cancellation credit" {
     assert refused(repriced, 2, .MarkPosted { schedule_id: "a", period_id: "one" }) == .PostedPeriod
     assert refused(repriced, 2, .MarkPosted { schedule_id: "a", period_id: "three" }) == .PostingOrder
     assert refused(repriced, 2, .TerminateEarly {
-        schedule_id: "a", target_total_minor: exact(30), catch_up_period: .None
+        schedule_id: "a", target_total_minor: exact(30), catch_up_period: .None,
+        accrued_interest_minor: .None, forgiven_principal_minor: .None
     }) == .CatchUpRequired
     let canceled = apply(repriced, 2, [.TerminateEarly {
-        schedule_id: "a", target_total_minor: exact(30), catch_up_period: .Some(window("credit", 10, 11))
+        schedule_id: "a", target_total_minor: exact(30), catch_up_period: .Some(window("credit", 10, 11)),
+        accrued_interest_minor: .None, forgiven_principal_minor: .None
     }, .MarkPosted { schedule_id: "a", period_id: "credit" }])?.state
     let result = get_schedule(canceled, "a")?
     assert result.periods[0] == schedule.periods[0] && result.periods[1].amount_minor == exact(-4)
@@ -93,13 +95,56 @@ test "rational annuity rounds once and the last period sweeps principal" {
 test "invalid snapshots and overflow refuse without mutating history" {
     let state = apply(init(), 0, [create(even(std.i64.MAX)), .MarkPosted { schedule_id: "a", period_id: "one" }])?.state
     assert refused(state, 1, .ModifySchedule {
-        schedule_id: "a", plan: even(std.i64.MIN), periods: [window("next", 10, 11)]
+        schedule_id: "a", plan: even(std.i64.MIN), periods: [window("next", 10, 11)], effective_ms: .None
     }) == .Overflow
     assert refused(state, 1, .ModifySchedule {
-        schedule_id: "a", plan: even(42), periods: [window("one", 10, 11)]
+        schedule_id: "a", plan: even(42), periods: [window("one", 10, 11)], effective_ms: .None
     }) == .PostedPeriod
     let forged = state.clone()
     forged.schedules[0].revisions[0].posted_count = 4
     assert refused(forged, 1, create(even(3))) == .InvalidSnapshot
     validate(state)?
+}
+
+test "declining balance revisions retain the rate on the new carrying amount" {
+    let years: Vec<Period> = []
+    for i in 0..10 { years.push(window("y$i", i.to_i64(), i.to_i64() + 1)) }
+    let d = Depreciation { cost_minor: exact(10000000), salvage_minor: exact(0), formula: .DoubleDecliningBalance }
+    let plan = Plan { method: .Depreciation, depreciation: .Some(d), remainder_policy: .Some(.LargestRemainder) }
+    let locked = apply(init(), 0, [
+        .CreateSchedule { schedule_id: "a", currency: "USD", metadata: .None, periods: years.clone(), plan: plan.clone() },
+        .MarkPosted { schedule_id: "a", period_id: "y0" }, .MarkPosted { schedule_id: "a", period_id: "y1" }
+    ])?.state
+    let unchanged = apply(locked, 1, [.ModifySchedule {
+        schedule_id: "a", plan: plan.clone(), periods: years.slice(2, 10), effective_ms: .None
+    }])?
+    assert unchanged.diff.recomputed_dependents.is_empty()
+    assert get_schedule(unchanged.state, "a")?.periods[2].amount_minor == exact(1280000)
+    d.cost_minor = exact(8600000)
+    plan.depreciation = .Some(d)
+    let impaired = apply(locked, 1, [.ModifySchedule {
+        schedule_id: "a", plan, periods: years.slice(2, 10), effective_ms: .Some(exact(2))
+    }])?
+    assert get_schedule(impaired.state, "a")?.periods[2].amount_minor == exact(1000000)
+}
+
+test "calendar weights and rational stub interest never round through an intermediate rate" {
+    let plan = Plan {
+        method: .ExactDayProration, service_start_ms: .Some(exact(0)), service_end_ms: .Some(exact(48)),
+        target_total_minor: .Some(exact(100)), remainder_policy: .Some(.LargestRemainder), weight_mode: .Some(.PeriodWeight)
+    }
+    let first = window("a", 0, 23)
+    let next = window("b", 23, 48)
+    first.weight = .Some(exact(1))
+    next.weight = .Some(exact(1))
+    let revision = Revision { plan, periods: [first, next], posted_count: 0 }
+    assert amounts(revision, 100)? == [50, 50]
+    let loan = Loan { principal_minor: exact(1271561), rate: Rate { parts_per_hundred_million: .Some(exact(1000000)) } }
+    let payoff = window("payoff", 0, 10)
+    payoff.period_rate = .Some(Rate { numerator: .Some(exact(10)), denominator: .Some(exact(3100)) })
+    let prefix = Prefix {}
+    terminate(mut prefix, Plan { method: .Amortization, loan: .Some(loan) }, Termination {
+        target_total_minor: exact(1271561), catch_up_period: .Some(payoff), posted: false
+    })?
+    assert prefix.rows[0].interest_minor == .Some(exact(4102))
 }

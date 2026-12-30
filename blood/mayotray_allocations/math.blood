@@ -58,26 +58,38 @@ priv fn split(target: i64, weights: Vec<i64>, policy: Policy) -> Vec<i64> fails 
 }
 
 priv fn declining(basis: i64, asset: Depreciation, count: u64, policy: Policy) -> Vec<i64> fails { Refusal } {
+    let step = asset.periods_per_rate_step ?? 1
+    let life = asset.useful_periods ?? count
+    if step == 0 || life == 0 || life > MAX_PERIODS || life % step != 0 || count % step != 0 { fail .InvalidPlan }
+    let steps = count / step
+    let divisor = (life / step).to_i64()
     let amounts: Vec<i64> = []
     let open = basis
-    for i in 0..count {
+    for i in 0..steps {
         let book = open.checked_add(asset.salvage_minor.value) ?? fail .Overflow
-        let remaining = count - i
-        if remaining == 1 {
+        let remaining = steps - i
+        if remaining == 1 || divisor <= 2 {
             amounts.push(open)
+            for _ in 1..remaining { amounts.push(0) }
             break
         }
         if (asset.switch_to_straight_line ?? false) &&
-            wide(book).mul(wide(2 * remaining.to_i64())) <= wide(open).mul(wide(count.to_i64())) {
+            wide(book).mul(wide(2 * remaining.to_i64())) <= wide(open).mul(wide(divisor)) {
             let tail = split(open, Vec.filled<i64>(remaining, 1), policy)?
             for amount in tail { amounts.push(amount) }
             break
         }
-        let amount = std.num.min(open, half_up(book, 2, count.to_i64())?)
+        let amount = std.num.min(open, half_up(book, 2, divisor)?)
         amounts.push(amount)
         open -= amount
     }
-    amounts
+    if step == 1 { return amounts }
+    let spread: Vec<i64> = []
+    let weights = Vec.filled<i64>(step, 1)
+    for charge in amounts {
+        for amount in split(charge, weights, policy)? { spread.push(amount) }
+    }
+    spread
 }
 
 priv fn amounts(revision: Revision, remaining: i64) -> Vec<i64> fails { Refusal } {
@@ -107,7 +119,13 @@ priv fn amounts(revision: Revision, remaining: i64) -> Vec<i64> fails { Refusal 
             let end = plan.service_end_ms ?? fail .InvalidPlan
             let lo = std.num.max(start.value, period.start_ms.value)
             let hi = std.num.min(end.value, period.end_ms.value)
-            weights.push(if hi > lo { hi.checked_sub(lo) ?? fail .Overflow } else { 0 })
+            if plan.weight_mode == .Some(.PeriodWeight) {
+                let days = period.weight ?? fail .InvalidWeight
+                if hi <= lo && days.value != 0 { fail .InvalidWeight }
+                weights.push(days.value)
+            } else {
+                weights.push(if hi > lo { hi.checked_sub(lo) ?? fail .Overflow } else { 0 })
+            }
         } else {
             weights.push(1)
         }
@@ -116,10 +134,12 @@ priv fn amounts(revision: Revision, remaining: i64) -> Vec<i64> fails { Refusal 
 }
 
 priv fn rate_parts(rate: Rate) -> (i64, i64) fails { Refusal } {
-    let (num, den) = if rate.micro_basis_points is .Some(micro) {
+    if rate.parts_per_hundred_million.is_some() && rate.micro_basis_points.is_some() { fail .InvalidRate }
+    let scaled = if rate.micro_basis_points.is_some() { rate.micro_basis_points } else { rate.parts_per_hundred_million }
+    let (num, den) = if scaled is .Some(parts) {
         if rate.numerator.is_some() || rate.denominator.is_some() { fail .InvalidRate }
         let scale: i64 = 100000000
-        (micro.value, scale)
+        (parts.value, scale)
     } else {
         let numerator = rate.numerator ?? fail .InvalidRate
         let denominator = rate.denominator ?? fail .InvalidRate
@@ -147,6 +167,16 @@ priv fn row(period: Period, amount: i64, posted: bool) -> Allocation {
     }
 }
 
+priv fn loan_row(period: Period, principal: i64, interest: i64, balance: i64, posted: bool)
+    -> Allocation fails { Refusal } {
+    let _ = principal.checked_add(interest) ?? fail .Overflow
+    let item = row(period, principal, posted)
+    item.principal_minor = .Some(exact(principal))
+    item.interest_minor = .Some(exact(interest))
+    item.ending_balance_minor = .Some(exact(balance))
+    item
+}
+
 priv fn installments(loan: Loan, principal: i64, periods: Vec<Period>, posted: u64)
     -> Vec<Allocation> fails { Refusal, Bound } {
     bound("installments", periods.len(), MAX_INSTALLMENTS)?
@@ -160,18 +190,28 @@ priv fn installments(loan: Loan, principal: i64, periods: Vec<Period>, posted: u
     let balance = principal
     let rows: Vec<Allocation> = []
     for i in 0..periods.len() {
-        let interest = half_up(balance, num, den)?
-        let paid = if i + 1 == periods.len() { balance } else {
-            if due < interest { fail .InvalidPayment }
-            std.num.min(balance, due - interest)
+        let p = periods[i]
+        let (a, b) = rate_parts(p.period_rate ?? loan.rate)?
+        let cash = if p.scheduled_payment_minor is .Some(override) {
+            if override.value < 0 { fail .InvalidPayment }
+            override.value
+        } else { due }
+        let interest = half_up(balance, a, b)?
+        let paid = if i + 1 == periods.len() {
+            if loan.fixed_final_payment ?? false {
+                if cash < balance || balance == 0 && cash > 0 ||
+                    loan.payment_minor.is_none() && p.scheduled_payment_minor.is_none() { fail .InvalidPayment }
+                interest = cash - balance
+            } else if p.scheduled_payment_minor.is_some() && cash != (balance.checked_add(interest) ?? fail .Overflow) {
+                fail .InvalidPayment
+            }
+            balance
+        } else {
+            if cash < interest { fail .InvalidPayment }
+            std.num.min(balance, cash - interest)
         }
-        let _ = paid.checked_add(interest) ?? fail .Overflow
         balance -= paid
-        let item = row(periods[i], paid, i < posted)
-        item.principal_minor = .Some(exact(paid))
-        item.interest_minor = .Some(exact(interest))
-        item.ending_balance_minor = .Some(exact(balance))
-        rows.push(move item)
+        rows.push(loan_row(p, paid, interest, balance, i < posted)?)
     }
     if balance != 0 { fail .InvalidPlan }
     rows

@@ -40,7 +40,9 @@
             "periodId": {"$ref":"#/$defs/Id"},
             "startMs": {"$ref":"#/$defs/I64"},
             "endMs": {"$ref":"#/$defs/I64"},
-            "weight": {"$ref":"#/$defs/I64"}
+            "weight": {"$ref":"#/$defs/I64"},
+            "periodRate": {"$ref":"#/$defs/Rate"},
+            "scheduledPaymentMinor": {"$ref":"#/$defs/I64"}
           },
           "required": ["periodId","startMs","endMs"]
         },
@@ -55,7 +57,13 @@
             {
               "type": "object",
               "additionalProperties": false,
-              "properties": {"microBasisPoints":{"$ref":"#/$defs/I64"}},
+              "properties": {"partsPerHundredMillion":{"$ref":"#/$defs/I64","description":"1000000 = 1%, 100000000 = 100%."}},
+              "required": ["partsPerHundredMillion"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"microBasisPoints":{"$ref":"#/$defs/I64","description":"Legacy alias for partsPerHundredMillion (1/100000000)."}},
               "required": ["microBasisPoints"]
             }
           ]
@@ -79,7 +87,9 @@
                 "formula": {"const":"double_declining_balance"},
                 "costMinor": {"$ref":"#/$defs/I64"},
                 "salvageMinor": {"$ref":"#/$defs/I64"},
-                "switchToStraightLine": {"type":"boolean"}
+                "switchToStraightLine": {"type":"boolean"},
+                "usefulPeriods": {"type":"integer","minimum":1,"maximum":4096},
+                "periodsPerRateStep": {"type":"integer","minimum":1,"maximum":4096}
               },
               "required": ["formula","costMinor","salvageMinor"]
             }
@@ -105,7 +115,8 @@
                 "targetTotalMinor": {"$ref":"#/$defs/I64"},
                 "remainderPolicy": {"type":"string","enum":["first_period","last_period","largest_remainder"]},
                 "serviceStartMs": {"$ref":"#/$defs/I64"},
-                "serviceEndMs": {"$ref":"#/$defs/I64"}
+                "serviceEndMs": {"$ref":"#/$defs/I64"},
+                "weightMode": {"type":"string","enum":["ms","period_weight"]}
               },
               "required": ["method","targetTotalMinor","remainderPolicy","serviceStartMs","serviceEndMs"]
             },
@@ -130,6 +141,8 @@
                   "properties": {
                     "principalMinor": {"$ref":"#/$defs/I64"},
                     "paymentMinor": {"$ref":"#/$defs/I64"},
+                    "fixedFinalPayment": {"type":"boolean"},
+                    "remeasurePrincipal": {"type":"boolean"},
                     "rate": {"$ref":"#/$defs/Rate"}
                   },
                   "required": ["principalMinor","rate"]
@@ -144,17 +157,18 @@
           "additionalProperties": false,
           "properties": {
             "plan": {"$ref":"#/$defs/Plan"},
-            "periods": {"type":"array","items":{"$ref":"#/$defs/Period"},"minItems":1,"maxItems":4096},
-            "postedCount": {"type":"integer","minimum":0,"maximum":4096}
+            "periods": {"type":"array","items":{"$ref":"#/$defs/Period"},"minItems":1,"maxItems":8192},
+            "postedCount": {"type":"integer","minimum":0,"maximum":8192}
           },
           "required": ["plan","periods","postedCount"],
+          "allOf": [{"if":{"properties":{"plan":{"properties":{"method":{"const":"weighted_split"}}}}},"else":{"properties":{"periods":{"maxItems":4096}}}}],
           "if": {"properties":{"plan":{"properties":{"method":{"const":"amortization"}}}}},
           "then": {"properties":{"periods":{"maxItems":600},"postedCount":{"maximum":600}}}
         },
         "Termination": {
           "type": "object",
           "additionalProperties": false,
-          "properties": {"targetTotalMinor":{"$ref":"#/$defs/I64"},"catchUpPeriod":{"$ref":"#/$defs/Period"},"posted":{"type":"boolean"}},
+          "properties": {"targetTotalMinor":{"$ref":"#/$defs/I64"},"catchUpPeriod":{"$ref":"#/$defs/Period"},"accruedInterestMinor":{"$ref":"#/$defs/I64"},"forgivenPrincipalMinor":{"$ref":"#/$defs/I64"},"posted":{"type":"boolean"}},
           "required": ["targetTotalMinor","posted"]
         },
         "ScheduleRecord": {
@@ -164,7 +178,7 @@
             "scheduleId": {"$ref":"#/$defs/Id"},
             "currency": {"$ref":"#/$defs/Currency"},
             "metadata": {"$ref":"#/$defs/Metadata"},
-            "revisions": {"type":"array","items":{"$ref":"#/$defs/Revision"},"minItems":1,"maxItems":64},
+            "revisions": {"type":"array","items":{"$ref":"#/$defs/Revision"},"minItems":1,"maxItems":256},
             "termination": {"$ref":"#/$defs/Termination"}
           },
           "required": ["scheduleId","currency","revisions"]
@@ -179,7 +193,7 @@
             "schedules": {"type":"array","items":{"$ref":"#/$defs/ScheduleRecord"},"minItems":0,"maxItems":256}
           },
           "required": ["engine","schema","tx","schedules"],
-          "description": "The engine validates chronology, conservation and the aggregate limit of 8192 periods."
+          "description": "The engine validates chronology, conservation and the aggregate limit of 32768 periods."
         },
         "Source": {
           "oneOf": [
@@ -238,7 +252,7 @@
           "properties": {
             "scheduleId": {"$ref":"#/$defs/Id"},
             "currency": {"$ref":"#/$defs/Currency"},
-            "revisions": {"type":"integer","minimum":1,"maximum":64},
+            "revisions": {"type":"integer","minimum":1,"maximum":256},
             "terminated": {"type":"boolean"}
           },
           "required": ["scheduleId","currency","revisions","terminated"]
@@ -288,7 +302,9 @@
             "periodId": {"$ref":"#/$defs/Id"},
             "startMs": {"$ref":"#/$defs/I64"},
             "endMs": {"$ref":"#/$defs/I64"},
-            "weight": {"$ref":"#/$defs/I64"}
+            "weight": {"$ref":"#/$defs/I64"},
+            "periodRate": {"$ref":"#/$defs/Rate"},
+            "scheduledPaymentMinor": {"$ref":"#/$defs/I64"}
           },
           "required": ["periodId","startMs","endMs"]
         },
@@ -303,7 +319,13 @@
             {
               "type": "object",
               "additionalProperties": false,
-              "properties": {"microBasisPoints":{"$ref":"#/$defs/I64"}},
+              "properties": {"partsPerHundredMillion":{"$ref":"#/$defs/I64","description":"1000000 = 1%, 100000000 = 100%."}},
+              "required": ["partsPerHundredMillion"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"microBasisPoints":{"$ref":"#/$defs/I64","description":"Legacy alias for partsPerHundredMillion (1/100000000)."}},
               "required": ["microBasisPoints"]
             }
           ]
@@ -327,7 +349,9 @@
                 "formula": {"const":"double_declining_balance"},
                 "costMinor": {"$ref":"#/$defs/I64"},
                 "salvageMinor": {"$ref":"#/$defs/I64"},
-                "switchToStraightLine": {"type":"boolean"}
+                "switchToStraightLine": {"type":"boolean"},
+                "usefulPeriods": {"type":"integer","minimum":1,"maximum":4096},
+                "periodsPerRateStep": {"type":"integer","minimum":1,"maximum":4096}
               },
               "required": ["formula","costMinor","salvageMinor"]
             }
@@ -353,7 +377,8 @@
                 "targetTotalMinor": {"$ref":"#/$defs/I64"},
                 "remainderPolicy": {"type":"string","enum":["first_period","last_period","largest_remainder"]},
                 "serviceStartMs": {"$ref":"#/$defs/I64"},
-                "serviceEndMs": {"$ref":"#/$defs/I64"}
+                "serviceEndMs": {"$ref":"#/$defs/I64"},
+                "weightMode": {"type":"string","enum":["ms","period_weight"]}
               },
               "required": ["method","targetTotalMinor","remainderPolicy","serviceStartMs","serviceEndMs"]
             },
@@ -378,6 +403,8 @@
                   "properties": {
                     "principalMinor": {"$ref":"#/$defs/I64"},
                     "paymentMinor": {"$ref":"#/$defs/I64"},
+                    "fixedFinalPayment": {"type":"boolean"},
+                    "remeasurePrincipal": {"type":"boolean"},
                     "rate": {"$ref":"#/$defs/Rate"}
                   },
                   "required": ["principalMinor","rate"]
@@ -392,17 +419,18 @@
           "additionalProperties": false,
           "properties": {
             "plan": {"$ref":"#/$defs/Plan"},
-            "periods": {"type":"array","items":{"$ref":"#/$defs/Period"},"minItems":1,"maxItems":4096},
-            "postedCount": {"type":"integer","minimum":0,"maximum":4096}
+            "periods": {"type":"array","items":{"$ref":"#/$defs/Period"},"minItems":1,"maxItems":8192},
+            "postedCount": {"type":"integer","minimum":0,"maximum":8192}
           },
           "required": ["plan","periods","postedCount"],
+          "allOf": [{"if":{"properties":{"plan":{"properties":{"method":{"const":"weighted_split"}}}}},"else":{"properties":{"periods":{"maxItems":4096}}}}],
           "if": {"properties":{"plan":{"properties":{"method":{"const":"amortization"}}}}},
           "then": {"properties":{"periods":{"maxItems":600},"postedCount":{"maximum":600}}}
         },
         "Termination": {
           "type": "object",
           "additionalProperties": false,
-          "properties": {"targetTotalMinor":{"$ref":"#/$defs/I64"},"catchUpPeriod":{"$ref":"#/$defs/Period"},"posted":{"type":"boolean"}},
+          "properties": {"targetTotalMinor":{"$ref":"#/$defs/I64"},"catchUpPeriod":{"$ref":"#/$defs/Period"},"accruedInterestMinor":{"$ref":"#/$defs/I64"},"forgivenPrincipalMinor":{"$ref":"#/$defs/I64"},"posted":{"type":"boolean"}},
           "required": ["targetTotalMinor","posted"]
         },
         "ScheduleRecord": {
@@ -412,7 +440,7 @@
             "scheduleId": {"$ref":"#/$defs/Id"},
             "currency": {"$ref":"#/$defs/Currency"},
             "metadata": {"$ref":"#/$defs/Metadata"},
-            "revisions": {"type":"array","items":{"$ref":"#/$defs/Revision"},"minItems":1,"maxItems":64},
+            "revisions": {"type":"array","items":{"$ref":"#/$defs/Revision"},"minItems":1,"maxItems":256},
             "termination": {"$ref":"#/$defs/Termination"}
           },
           "required": ["scheduleId","currency","revisions"]
@@ -427,7 +455,7 @@
             "schedules": {"type":"array","items":{"$ref":"#/$defs/ScheduleRecord"},"minItems":0,"maxItems":256}
           },
           "required": ["engine","schema","tx","schedules"],
-          "description": "The engine validates chronology, conservation and the aggregate limit of 8192 periods."
+          "description": "The engine validates chronology, conservation and the aggregate limit of 32768 periods."
         },
         "Source": {
           "oneOf": [
@@ -519,7 +547,9 @@
             "periodId": {"$ref":"#/$defs/Id"},
             "startMs": {"$ref":"#/$defs/I64"},
             "endMs": {"$ref":"#/$defs/I64"},
-            "weight": {"$ref":"#/$defs/I64"}
+            "weight": {"$ref":"#/$defs/I64"},
+            "periodRate": {"$ref":"#/$defs/Rate"},
+            "scheduledPaymentMinor": {"$ref":"#/$defs/I64"}
           },
           "required": ["periodId","startMs","endMs"]
         },
@@ -534,7 +564,13 @@
             {
               "type": "object",
               "additionalProperties": false,
-              "properties": {"microBasisPoints":{"$ref":"#/$defs/I64"}},
+              "properties": {"partsPerHundredMillion":{"$ref":"#/$defs/I64","description":"1000000 = 1%, 100000000 = 100%."}},
+              "required": ["partsPerHundredMillion"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"microBasisPoints":{"$ref":"#/$defs/I64","description":"Legacy alias for partsPerHundredMillion (1/100000000)."}},
               "required": ["microBasisPoints"]
             }
           ]
@@ -558,7 +594,9 @@
                 "formula": {"const":"double_declining_balance"},
                 "costMinor": {"$ref":"#/$defs/I64"},
                 "salvageMinor": {"$ref":"#/$defs/I64"},
-                "switchToStraightLine": {"type":"boolean"}
+                "switchToStraightLine": {"type":"boolean"},
+                "usefulPeriods": {"type":"integer","minimum":1,"maximum":4096},
+                "periodsPerRateStep": {"type":"integer","minimum":1,"maximum":4096}
               },
               "required": ["formula","costMinor","salvageMinor"]
             }
@@ -584,7 +622,8 @@
                 "targetTotalMinor": {"$ref":"#/$defs/I64"},
                 "remainderPolicy": {"type":"string","enum":["first_period","last_period","largest_remainder"]},
                 "serviceStartMs": {"$ref":"#/$defs/I64"},
-                "serviceEndMs": {"$ref":"#/$defs/I64"}
+                "serviceEndMs": {"$ref":"#/$defs/I64"},
+                "weightMode": {"type":"string","enum":["ms","period_weight"]}
               },
               "required": ["method","targetTotalMinor","remainderPolicy","serviceStartMs","serviceEndMs"]
             },
@@ -609,6 +648,8 @@
                   "properties": {
                     "principalMinor": {"$ref":"#/$defs/I64"},
                     "paymentMinor": {"$ref":"#/$defs/I64"},
+                    "fixedFinalPayment": {"type":"boolean"},
+                    "remeasurePrincipal": {"type":"boolean"},
                     "rate": {"$ref":"#/$defs/Rate"}
                   },
                   "required": ["principalMinor","rate"]
@@ -623,17 +664,18 @@
           "additionalProperties": false,
           "properties": {
             "plan": {"$ref":"#/$defs/Plan"},
-            "periods": {"type":"array","items":{"$ref":"#/$defs/Period"},"minItems":1,"maxItems":4096},
-            "postedCount": {"type":"integer","minimum":0,"maximum":4096}
+            "periods": {"type":"array","items":{"$ref":"#/$defs/Period"},"minItems":1,"maxItems":8192},
+            "postedCount": {"type":"integer","minimum":0,"maximum":8192}
           },
           "required": ["plan","periods","postedCount"],
+          "allOf": [{"if":{"properties":{"plan":{"properties":{"method":{"const":"weighted_split"}}}}},"else":{"properties":{"periods":{"maxItems":4096}}}}],
           "if": {"properties":{"plan":{"properties":{"method":{"const":"amortization"}}}}},
           "then": {"properties":{"periods":{"maxItems":600},"postedCount":{"maximum":600}}}
         },
         "Termination": {
           "type": "object",
           "additionalProperties": false,
-          "properties": {"targetTotalMinor":{"$ref":"#/$defs/I64"},"catchUpPeriod":{"$ref":"#/$defs/Period"},"posted":{"type":"boolean"}},
+          "properties": {"targetTotalMinor":{"$ref":"#/$defs/I64"},"catchUpPeriod":{"$ref":"#/$defs/Period"},"accruedInterestMinor":{"$ref":"#/$defs/I64"},"forgivenPrincipalMinor":{"$ref":"#/$defs/I64"},"posted":{"type":"boolean"}},
           "required": ["targetTotalMinor","posted"]
         },
         "ScheduleRecord": {
@@ -643,7 +685,7 @@
             "scheduleId": {"$ref":"#/$defs/Id"},
             "currency": {"$ref":"#/$defs/Currency"},
             "metadata": {"$ref":"#/$defs/Metadata"},
-            "revisions": {"type":"array","items":{"$ref":"#/$defs/Revision"},"minItems":1,"maxItems":64},
+            "revisions": {"type":"array","items":{"$ref":"#/$defs/Revision"},"minItems":1,"maxItems":256},
             "termination": {"$ref":"#/$defs/Termination"}
           },
           "required": ["scheduleId","currency","revisions"]
@@ -658,7 +700,7 @@
             "schedules": {"type":"array","items":{"$ref":"#/$defs/ScheduleRecord"},"minItems":0,"maxItems":256}
           },
           "required": ["engine","schema","tx","schedules"],
-          "description": "The engine validates chronology, conservation and the aggregate limit of 8192 periods."
+          "description": "The engine validates chronology, conservation and the aggregate limit of 32768 periods."
         },
         "Source": {
           "oneOf": [
@@ -698,8 +740,8 @@
       "properties": {
         "tx": {"$ref":"#/$defs/Tx"},
         "rows": {"type":"array","items":{"$ref":"#/$defs/Trace"},"minItems":0,"maxItems":256},
-        "total": {"type":"integer","minimum":0,"maximum":8193},
-        "omitted": {"type":"integer","minimum":0,"maximum":8193}
+        "total": {"type":"integer","minimum":0,"maximum":32769},
+        "omitted": {"type":"integer","minimum":0,"maximum":32769}
       },
       "required": ["tx","rows","total","omitted"],
       "$defs": {
@@ -723,7 +765,9 @@
             "periodId": {"$ref":"#/$defs/Id"},
             "startMs": {"$ref":"#/$defs/I64"},
             "endMs": {"$ref":"#/$defs/I64"},
-            "weight": {"$ref":"#/$defs/I64"}
+            "weight": {"$ref":"#/$defs/I64"},
+            "periodRate": {"$ref":"#/$defs/Rate"},
+            "scheduledPaymentMinor": {"$ref":"#/$defs/I64"}
           },
           "required": ["periodId","startMs","endMs"]
         },
@@ -738,7 +782,13 @@
             {
               "type": "object",
               "additionalProperties": false,
-              "properties": {"microBasisPoints":{"$ref":"#/$defs/I64"}},
+              "properties": {"partsPerHundredMillion":{"$ref":"#/$defs/I64","description":"1000000 = 1%, 100000000 = 100%."}},
+              "required": ["partsPerHundredMillion"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"microBasisPoints":{"$ref":"#/$defs/I64","description":"Legacy alias for partsPerHundredMillion (1/100000000)."}},
               "required": ["microBasisPoints"]
             }
           ]
@@ -762,7 +812,9 @@
                 "formula": {"const":"double_declining_balance"},
                 "costMinor": {"$ref":"#/$defs/I64"},
                 "salvageMinor": {"$ref":"#/$defs/I64"},
-                "switchToStraightLine": {"type":"boolean"}
+                "switchToStraightLine": {"type":"boolean"},
+                "usefulPeriods": {"type":"integer","minimum":1,"maximum":4096},
+                "periodsPerRateStep": {"type":"integer","minimum":1,"maximum":4096}
               },
               "required": ["formula","costMinor","salvageMinor"]
             }
@@ -788,7 +840,8 @@
                 "targetTotalMinor": {"$ref":"#/$defs/I64"},
                 "remainderPolicy": {"type":"string","enum":["first_period","last_period","largest_remainder"]},
                 "serviceStartMs": {"$ref":"#/$defs/I64"},
-                "serviceEndMs": {"$ref":"#/$defs/I64"}
+                "serviceEndMs": {"$ref":"#/$defs/I64"},
+                "weightMode": {"type":"string","enum":["ms","period_weight"]}
               },
               "required": ["method","targetTotalMinor","remainderPolicy","serviceStartMs","serviceEndMs"]
             },
@@ -813,6 +866,8 @@
                   "properties": {
                     "principalMinor": {"$ref":"#/$defs/I64"},
                     "paymentMinor": {"$ref":"#/$defs/I64"},
+                    "fixedFinalPayment": {"type":"boolean"},
+                    "remeasurePrincipal": {"type":"boolean"},
                     "rate": {"$ref":"#/$defs/Rate"}
                   },
                   "required": ["principalMinor","rate"]
@@ -825,7 +880,7 @@
         "Termination": {
           "type": "object",
           "additionalProperties": false,
-          "properties": {"targetTotalMinor":{"$ref":"#/$defs/I64"},"catchUpPeriod":{"$ref":"#/$defs/Period"},"posted":{"type":"boolean"}},
+          "properties": {"targetTotalMinor":{"$ref":"#/$defs/I64"},"catchUpPeriod":{"$ref":"#/$defs/Period"},"accruedInterestMinor":{"$ref":"#/$defs/I64"},"forgivenPrincipalMinor":{"$ref":"#/$defs/I64"},"posted":{"type":"boolean"}},
           "required": ["targetTotalMinor","posted"]
         },
         "Trace": {
@@ -834,12 +889,13 @@
               "type": "object",
               "additionalProperties": false,
               "properties": {
-                "revision": {"type":"integer","minimum":1,"maximum":64},
+                "revision": {"type":"integer","minimum":1,"maximum":256},
                 "plan": {"$ref":"#/$defs/Plan"},
-                "postedCount": {"type":"integer","minimum":0,"maximum":4096},
+                "postedCount": {"type":"integer","minimum":0,"maximum":8192},
                 "period": {"$ref":"#/$defs/Period"}
               },
               "required": ["revision","plan","postedCount","period"],
+              "allOf": [{"if":{"properties":{"plan":{"properties":{"method":{"const":"weighted_split"}}}}},"else":{"properties":{"postedCount":{"maximum":4096}}}}],
               "if": {"properties":{"plan":{"properties":{"method":{"const":"amortization"}}}}},
               "then": {"properties":{"postedCount":{"maximum":600}}}
             },
@@ -897,7 +953,9 @@
             "periodId": {"$ref":"#/$defs/Id"},
             "startMs": {"$ref":"#/$defs/I64"},
             "endMs": {"$ref":"#/$defs/I64"},
-            "weight": {"$ref":"#/$defs/I64"}
+            "weight": {"$ref":"#/$defs/I64"},
+            "periodRate": {"$ref":"#/$defs/Rate"},
+            "scheduledPaymentMinor": {"$ref":"#/$defs/I64"}
           },
           "required": ["periodId","startMs","endMs"]
         },
@@ -912,7 +970,13 @@
             {
               "type": "object",
               "additionalProperties": false,
-              "properties": {"microBasisPoints":{"$ref":"#/$defs/I64"}},
+              "properties": {"partsPerHundredMillion":{"$ref":"#/$defs/I64","description":"1000000 = 1%, 100000000 = 100%."}},
+              "required": ["partsPerHundredMillion"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"microBasisPoints":{"$ref":"#/$defs/I64","description":"Legacy alias for partsPerHundredMillion (1/100000000)."}},
               "required": ["microBasisPoints"]
             }
           ]
@@ -936,7 +1000,9 @@
                 "formula": {"const":"double_declining_balance"},
                 "costMinor": {"$ref":"#/$defs/I64"},
                 "salvageMinor": {"$ref":"#/$defs/I64"},
-                "switchToStraightLine": {"type":"boolean"}
+                "switchToStraightLine": {"type":"boolean"},
+                "usefulPeriods": {"type":"integer","minimum":1,"maximum":4096},
+                "periodsPerRateStep": {"type":"integer","minimum":1,"maximum":4096}
               },
               "required": ["formula","costMinor","salvageMinor"]
             }
@@ -962,7 +1028,8 @@
                 "targetTotalMinor": {"$ref":"#/$defs/I64"},
                 "remainderPolicy": {"type":"string","enum":["first_period","last_period","largest_remainder"]},
                 "serviceStartMs": {"$ref":"#/$defs/I64"},
-                "serviceEndMs": {"$ref":"#/$defs/I64"}
+                "serviceEndMs": {"$ref":"#/$defs/I64"},
+                "weightMode": {"type":"string","enum":["ms","period_weight"]}
               },
               "required": ["method","targetTotalMinor","remainderPolicy","serviceStartMs","serviceEndMs"]
             },
@@ -987,6 +1054,8 @@
                   "properties": {
                     "principalMinor": {"$ref":"#/$defs/I64"},
                     "paymentMinor": {"$ref":"#/$defs/I64"},
+                    "fixedFinalPayment": {"type":"boolean"},
+                    "remeasurePrincipal": {"type":"boolean"},
                     "rate": {"$ref":"#/$defs/Rate"}
                   },
                   "required": ["principalMinor","rate"]
@@ -1001,17 +1070,18 @@
           "additionalProperties": false,
           "properties": {
             "plan": {"$ref":"#/$defs/Plan"},
-            "periods": {"type":"array","items":{"$ref":"#/$defs/Period"},"minItems":1,"maxItems":4096},
-            "postedCount": {"type":"integer","minimum":0,"maximum":4096}
+            "periods": {"type":"array","items":{"$ref":"#/$defs/Period"},"minItems":1,"maxItems":8192},
+            "postedCount": {"type":"integer","minimum":0,"maximum":8192}
           },
           "required": ["plan","periods","postedCount"],
+          "allOf": [{"if":{"properties":{"plan":{"properties":{"method":{"const":"weighted_split"}}}}},"else":{"properties":{"periods":{"maxItems":4096}}}}],
           "if": {"properties":{"plan":{"properties":{"method":{"const":"amortization"}}}}},
           "then": {"properties":{"periods":{"maxItems":600},"postedCount":{"maximum":600}}}
         },
         "Termination": {
           "type": "object",
           "additionalProperties": false,
-          "properties": {"targetTotalMinor":{"$ref":"#/$defs/I64"},"catchUpPeriod":{"$ref":"#/$defs/Period"},"posted":{"type":"boolean"}},
+          "properties": {"targetTotalMinor":{"$ref":"#/$defs/I64"},"catchUpPeriod":{"$ref":"#/$defs/Period"},"accruedInterestMinor":{"$ref":"#/$defs/I64"},"forgivenPrincipalMinor":{"$ref":"#/$defs/I64"},"posted":{"type":"boolean"}},
           "required": ["targetTotalMinor","posted"]
         },
         "ScheduleRecord": {
@@ -1021,7 +1091,7 @@
             "scheduleId": {"$ref":"#/$defs/Id"},
             "currency": {"$ref":"#/$defs/Currency"},
             "metadata": {"$ref":"#/$defs/Metadata"},
-            "revisions": {"type":"array","items":{"$ref":"#/$defs/Revision"},"minItems":1,"maxItems":64},
+            "revisions": {"type":"array","items":{"$ref":"#/$defs/Revision"},"minItems":1,"maxItems":256},
             "termination": {"$ref":"#/$defs/Termination"}
           },
           "required": ["scheduleId","currency","revisions"]
@@ -1036,7 +1106,7 @@
             "schedules": {"type":"array","items":{"$ref":"#/$defs/ScheduleRecord"},"minItems":0,"maxItems":256}
           },
           "required": ["engine","schema","tx","schedules"],
-          "description": "The engine validates chronology, conservation and the aggregate limit of 8192 periods."
+          "description": "The engine validates chronology, conservation and the aggregate limit of 32768 periods."
         },
         "Source": {
           "oneOf": [
@@ -1076,8 +1146,8 @@
       "properties": {
         "tx": {"$ref":"#/$defs/Tx"},
         "rows": {"type":"array","items":{"$ref":"#/$defs/OpenAllocation"},"minItems":0,"maxItems":256},
-        "total": {"type":"integer","minimum":0,"maximum":8192},
-        "omitted": {"type":"integer","minimum":0,"maximum":8192}
+        "total": {"type":"integer","minimum":0,"maximum":32768},
+        "omitted": {"type":"integer","minimum":0,"maximum":32768}
       },
       "required": ["tx","rows","total","omitted"],
       "$defs": {
@@ -1106,7 +1176,8 @@
             "posted": {"const":false},
             "principalMinor": {"$ref":"#/$defs/I64"},
             "interestMinor": {"$ref":"#/$defs/I64"},
-            "endingBalanceMinor": {"$ref":"#/$defs/I64"}
+            "endingBalanceMinor": {"$ref":"#/$defs/I64"},
+            "forgivenPrincipalMinor": {"$ref":"#/$defs/I64"}
           },
           "required": ["periodId","startMs","endMs","amountMinor","posted"],
           "dependentRequired": {
@@ -1173,7 +1244,9 @@
             "periodId": {"$ref":"#/$defs/Id"},
             "startMs": {"$ref":"#/$defs/I64"},
             "endMs": {"$ref":"#/$defs/I64"},
-            "weight": {"$ref":"#/$defs/I64"}
+            "weight": {"$ref":"#/$defs/I64"},
+            "periodRate": {"$ref":"#/$defs/Rate"},
+            "scheduledPaymentMinor": {"$ref":"#/$defs/I64"}
           },
           "required": ["periodId","startMs","endMs"]
         },
@@ -1188,7 +1261,13 @@
             {
               "type": "object",
               "additionalProperties": false,
-              "properties": {"microBasisPoints":{"$ref":"#/$defs/I64"}},
+              "properties": {"partsPerHundredMillion":{"$ref":"#/$defs/I64","description":"1000000 = 1%, 100000000 = 100%."}},
+              "required": ["partsPerHundredMillion"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"microBasisPoints":{"$ref":"#/$defs/I64","description":"Legacy alias for partsPerHundredMillion (1/100000000)."}},
               "required": ["microBasisPoints"]
             }
           ]
@@ -1212,7 +1291,9 @@
                 "formula": {"const":"double_declining_balance"},
                 "costMinor": {"$ref":"#/$defs/I64"},
                 "salvageMinor": {"$ref":"#/$defs/I64"},
-                "switchToStraightLine": {"type":"boolean"}
+                "switchToStraightLine": {"type":"boolean"},
+                "usefulPeriods": {"type":"integer","minimum":1,"maximum":4096},
+                "periodsPerRateStep": {"type":"integer","minimum":1,"maximum":4096}
               },
               "required": ["formula","costMinor","salvageMinor"]
             }
@@ -1238,7 +1319,8 @@
                 "targetTotalMinor": {"$ref":"#/$defs/I64"},
                 "remainderPolicy": {"type":"string","enum":["first_period","last_period","largest_remainder"]},
                 "serviceStartMs": {"$ref":"#/$defs/I64"},
-                "serviceEndMs": {"$ref":"#/$defs/I64"}
+                "serviceEndMs": {"$ref":"#/$defs/I64"},
+                "weightMode": {"type":"string","enum":["ms","period_weight"]}
               },
               "required": ["method","targetTotalMinor","remainderPolicy","serviceStartMs","serviceEndMs"]
             },
@@ -1263,6 +1345,8 @@
                   "properties": {
                     "principalMinor": {"$ref":"#/$defs/I64"},
                     "paymentMinor": {"$ref":"#/$defs/I64"},
+                    "fixedFinalPayment": {"type":"boolean"},
+                    "remeasurePrincipal": {"type":"boolean"},
                     "rate": {"$ref":"#/$defs/Rate"}
                   },
                   "required": ["principalMinor","rate"]
@@ -1277,17 +1361,18 @@
           "additionalProperties": false,
           "properties": {
             "plan": {"$ref":"#/$defs/Plan"},
-            "periods": {"type":"array","items":{"$ref":"#/$defs/Period"},"minItems":1,"maxItems":4096},
-            "postedCount": {"type":"integer","minimum":0,"maximum":4096}
+            "periods": {"type":"array","items":{"$ref":"#/$defs/Period"},"minItems":1,"maxItems":8192},
+            "postedCount": {"type":"integer","minimum":0,"maximum":8192}
           },
           "required": ["plan","periods","postedCount"],
+          "allOf": [{"if":{"properties":{"plan":{"properties":{"method":{"const":"weighted_split"}}}}},"else":{"properties":{"periods":{"maxItems":4096}}}}],
           "if": {"properties":{"plan":{"properties":{"method":{"const":"amortization"}}}}},
           "then": {"properties":{"periods":{"maxItems":600},"postedCount":{"maximum":600}}}
         },
         "Termination": {
           "type": "object",
           "additionalProperties": false,
-          "properties": {"targetTotalMinor":{"$ref":"#/$defs/I64"},"catchUpPeriod":{"$ref":"#/$defs/Period"},"posted":{"type":"boolean"}},
+          "properties": {"targetTotalMinor":{"$ref":"#/$defs/I64"},"catchUpPeriod":{"$ref":"#/$defs/Period"},"accruedInterestMinor":{"$ref":"#/$defs/I64"},"forgivenPrincipalMinor":{"$ref":"#/$defs/I64"},"posted":{"type":"boolean"}},
           "required": ["targetTotalMinor","posted"]
         },
         "ScheduleRecord": {
@@ -1297,7 +1382,7 @@
             "scheduleId": {"$ref":"#/$defs/Id"},
             "currency": {"$ref":"#/$defs/Currency"},
             "metadata": {"$ref":"#/$defs/Metadata"},
-            "revisions": {"type":"array","items":{"$ref":"#/$defs/Revision"},"minItems":1,"maxItems":64},
+            "revisions": {"type":"array","items":{"$ref":"#/$defs/Revision"},"minItems":1,"maxItems":256},
             "termination": {"$ref":"#/$defs/Termination"}
           },
           "required": ["scheduleId","currency","revisions"]
@@ -1312,7 +1397,7 @@
             "schedules": {"type":"array","items":{"$ref":"#/$defs/ScheduleRecord"},"minItems":0,"maxItems":256}
           },
           "required": ["engine","schema","tx","schedules"],
-          "description": "The engine validates chronology, conservation and the aggregate limit of 8192 periods."
+          "description": "The engine validates chronology, conservation and the aggregate limit of 32768 periods."
         },
         "Source": {
           "oneOf": [
@@ -1354,9 +1439,10 @@
                 "currency": {"$ref":"#/$defs/Currency"},
                 "metadata": {"$ref":"#/$defs/Metadata"},
                 "plan": {"$ref":"#/$defs/Plan"},
-                "periods": {"type":"array","items":{"$ref":"#/$defs/Period"},"minItems":1,"maxItems":4096}
+                "periods": {"type":"array","items":{"$ref":"#/$defs/Period"},"minItems":1,"maxItems":8192}
               },
               "required": ["op","scheduleId","currency","plan","periods"],
+              "allOf": [{"if":{"properties":{"plan":{"properties":{"method":{"const":"weighted_split"}}}}},"else":{"properties":{"periods":{"maxItems":4096}}}}],
               "if": {"properties":{"plan":{"properties":{"method":{"const":"amortization"}}}}},
               "then": {"properties":{"periods":{"maxItems":600}}}
             },
@@ -1371,11 +1457,13 @@
               "additionalProperties": false,
               "properties": {
                 "op": {"const":"modifySchedule"},
+                "effectiveMs": {"$ref":"#/$defs/I64"},
                 "scheduleId": {"$ref":"#/$defs/Id"},
                 "plan": {"$ref":"#/$defs/Plan"},
-                "periods": {"type":"array","items":{"$ref":"#/$defs/Period"},"minItems":1,"maxItems":4096}
+                "periods": {"type":"array","items":{"$ref":"#/$defs/Period"},"minItems":1,"maxItems":8192}
               },
               "required": ["op","scheduleId","plan","periods"],
+              "allOf": [{"if":{"properties":{"plan":{"properties":{"method":{"const":"weighted_split"}}}}},"else":{"properties":{"periods":{"maxItems":4096}}}}],
               "if": {"properties":{"plan":{"properties":{"method":{"const":"amortization"}}}}},
               "then": {"properties":{"periods":{"maxItems":600}}}
             },
@@ -1386,7 +1474,9 @@
                 "op": {"const":"terminateEarly"},
                 "scheduleId": {"$ref":"#/$defs/Id"},
                 "targetTotalMinor": {"$ref":"#/$defs/I64"},
-                "catchUpPeriod": {"$ref":"#/$defs/Period"}
+                "catchUpPeriod": {"$ref":"#/$defs/Period"},
+                "accruedInterestMinor": {"$ref":"#/$defs/I64"},
+                "forgivenPrincipalMinor": {"$ref":"#/$defs/I64"}
               },
               "required": ["op","scheduleId","targetTotalMinor"]
             }
@@ -1435,7 +1525,7 @@
             "baseTx": {"$ref":"#/$defs/Tx"},
             "tx": {"$ref":"#/$defs/Tx"},
             "changedInputs": {"type":"array","items":{"$ref":"#/$defs/Change"},"minItems":1,"maxItems":256},
-            "recomputedDependents": {"type":"array","items":{"$ref":"#/$defs/Change"},"minItems":0,"maxItems":16384}
+            "recomputedDependents": {"type":"array","items":{"$ref":"#/$defs/Change"},"minItems":0,"maxItems":65536}
           },
           "required": ["v","baseTx","tx","changedInputs","recomputedDependents"]
         },
@@ -1491,7 +1581,9 @@
             "periodId": {"$ref":"#/$defs/Id"},
             "startMs": {"$ref":"#/$defs/I64"},
             "endMs": {"$ref":"#/$defs/I64"},
-            "weight": {"$ref":"#/$defs/I64"}
+            "weight": {"$ref":"#/$defs/I64"},
+            "periodRate": {"$ref":"#/$defs/Rate"},
+            "scheduledPaymentMinor": {"$ref":"#/$defs/I64"}
           },
           "required": ["periodId","startMs","endMs"]
         },
@@ -1506,7 +1598,13 @@
             {
               "type": "object",
               "additionalProperties": false,
-              "properties": {"microBasisPoints":{"$ref":"#/$defs/I64"}},
+              "properties": {"partsPerHundredMillion":{"$ref":"#/$defs/I64","description":"1000000 = 1%, 100000000 = 100%."}},
+              "required": ["partsPerHundredMillion"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"microBasisPoints":{"$ref":"#/$defs/I64","description":"Legacy alias for partsPerHundredMillion (1/100000000)."}},
               "required": ["microBasisPoints"]
             }
           ]
@@ -1530,7 +1628,9 @@
                 "formula": {"const":"double_declining_balance"},
                 "costMinor": {"$ref":"#/$defs/I64"},
                 "salvageMinor": {"$ref":"#/$defs/I64"},
-                "switchToStraightLine": {"type":"boolean"}
+                "switchToStraightLine": {"type":"boolean"},
+                "usefulPeriods": {"type":"integer","minimum":1,"maximum":4096},
+                "periodsPerRateStep": {"type":"integer","minimum":1,"maximum":4096}
               },
               "required": ["formula","costMinor","salvageMinor"]
             }
@@ -1556,7 +1656,8 @@
                 "targetTotalMinor": {"$ref":"#/$defs/I64"},
                 "remainderPolicy": {"type":"string","enum":["first_period","last_period","largest_remainder"]},
                 "serviceStartMs": {"$ref":"#/$defs/I64"},
-                "serviceEndMs": {"$ref":"#/$defs/I64"}
+                "serviceEndMs": {"$ref":"#/$defs/I64"},
+                "weightMode": {"type":"string","enum":["ms","period_weight"]}
               },
               "required": ["method","targetTotalMinor","remainderPolicy","serviceStartMs","serviceEndMs"]
             },
@@ -1581,6 +1682,8 @@
                   "properties": {
                     "principalMinor": {"$ref":"#/$defs/I64"},
                     "paymentMinor": {"$ref":"#/$defs/I64"},
+                    "fixedFinalPayment": {"type":"boolean"},
+                    "remeasurePrincipal": {"type":"boolean"},
                     "rate": {"$ref":"#/$defs/Rate"}
                   },
                   "required": ["principalMinor","rate"]
@@ -1595,17 +1698,18 @@
           "additionalProperties": false,
           "properties": {
             "plan": {"$ref":"#/$defs/Plan"},
-            "periods": {"type":"array","items":{"$ref":"#/$defs/Period"},"minItems":1,"maxItems":4096},
-            "postedCount": {"type":"integer","minimum":0,"maximum":4096}
+            "periods": {"type":"array","items":{"$ref":"#/$defs/Period"},"minItems":1,"maxItems":8192},
+            "postedCount": {"type":"integer","minimum":0,"maximum":8192}
           },
           "required": ["plan","periods","postedCount"],
+          "allOf": [{"if":{"properties":{"plan":{"properties":{"method":{"const":"weighted_split"}}}}},"else":{"properties":{"periods":{"maxItems":4096}}}}],
           "if": {"properties":{"plan":{"properties":{"method":{"const":"amortization"}}}}},
           "then": {"properties":{"periods":{"maxItems":600},"postedCount":{"maximum":600}}}
         },
         "Termination": {
           "type": "object",
           "additionalProperties": false,
-          "properties": {"targetTotalMinor":{"$ref":"#/$defs/I64"},"catchUpPeriod":{"$ref":"#/$defs/Period"},"posted":{"type":"boolean"}},
+          "properties": {"targetTotalMinor":{"$ref":"#/$defs/I64"},"catchUpPeriod":{"$ref":"#/$defs/Period"},"accruedInterestMinor":{"$ref":"#/$defs/I64"},"forgivenPrincipalMinor":{"$ref":"#/$defs/I64"},"posted":{"type":"boolean"}},
           "required": ["targetTotalMinor","posted"]
         },
         "ScheduleRecord": {
@@ -1615,7 +1719,7 @@
             "scheduleId": {"$ref":"#/$defs/Id"},
             "currency": {"$ref":"#/$defs/Currency"},
             "metadata": {"$ref":"#/$defs/Metadata"},
-            "revisions": {"type":"array","items":{"$ref":"#/$defs/Revision"},"minItems":1,"maxItems":64},
+            "revisions": {"type":"array","items":{"$ref":"#/$defs/Revision"},"minItems":1,"maxItems":256},
             "termination": {"$ref":"#/$defs/Termination"}
           },
           "required": ["scheduleId","currency","revisions"]
@@ -1630,7 +1734,7 @@
             "schedules": {"type":"array","items":{"$ref":"#/$defs/ScheduleRecord"},"minItems":0,"maxItems":256}
           },
           "required": ["engine","schema","tx","schedules"],
-          "description": "The engine validates chronology, conservation and the aggregate limit of 8192 periods."
+          "description": "The engine validates chronology, conservation and the aggregate limit of 32768 periods."
         },
         "Source": {
           "oneOf": [
@@ -1670,8 +1774,8 @@
       "properties": {
         "tx": {"$ref":"#/$defs/Tx"},
         "schedule": {"$ref":"#/$defs/Schedule"},
-        "total": {"type":"integer","minimum":0,"maximum":8192},
-        "omitted": {"type":"integer","minimum":0,"maximum":8192}
+        "total": {"type":"integer","minimum":0,"maximum":32768},
+        "omitted": {"type":"integer","minimum":0,"maximum":32768}
       },
       "required": ["tx","schedule","total","omitted"],
       "$defs": {
@@ -1701,7 +1805,8 @@
             "posted": {"type":"boolean"},
             "principalMinor": {"$ref":"#/$defs/I64"},
             "interestMinor": {"$ref":"#/$defs/I64"},
-            "endingBalanceMinor": {"$ref":"#/$defs/I64"}
+            "endingBalanceMinor": {"$ref":"#/$defs/I64"},
+            "forgivenPrincipalMinor": {"$ref":"#/$defs/I64"}
           },
           "required": ["periodId","startMs","endMs","amountMinor","posted"],
           "dependentRequired": {
@@ -1769,7 +1874,9 @@
             "periodId": {"$ref":"#/$defs/Id"},
             "startMs": {"$ref":"#/$defs/I64"},
             "endMs": {"$ref":"#/$defs/I64"},
-            "weight": {"$ref":"#/$defs/I64"}
+            "weight": {"$ref":"#/$defs/I64"},
+            "periodRate": {"$ref":"#/$defs/Rate"},
+            "scheduledPaymentMinor": {"$ref":"#/$defs/I64"}
           },
           "required": ["periodId","startMs","endMs"]
         },
@@ -1784,7 +1891,13 @@
             {
               "type": "object",
               "additionalProperties": false,
-              "properties": {"microBasisPoints":{"$ref":"#/$defs/I64"}},
+              "properties": {"partsPerHundredMillion":{"$ref":"#/$defs/I64","description":"1000000 = 1%, 100000000 = 100%."}},
+              "required": ["partsPerHundredMillion"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {"microBasisPoints":{"$ref":"#/$defs/I64","description":"Legacy alias for partsPerHundredMillion (1/100000000)."}},
               "required": ["microBasisPoints"]
             }
           ]
@@ -1808,7 +1921,9 @@
                 "formula": {"const":"double_declining_balance"},
                 "costMinor": {"$ref":"#/$defs/I64"},
                 "salvageMinor": {"$ref":"#/$defs/I64"},
-                "switchToStraightLine": {"type":"boolean"}
+                "switchToStraightLine": {"type":"boolean"},
+                "usefulPeriods": {"type":"integer","minimum":1,"maximum":4096},
+                "periodsPerRateStep": {"type":"integer","minimum":1,"maximum":4096}
               },
               "required": ["formula","costMinor","salvageMinor"]
             }
@@ -1834,7 +1949,8 @@
                 "targetTotalMinor": {"$ref":"#/$defs/I64"},
                 "remainderPolicy": {"type":"string","enum":["first_period","last_period","largest_remainder"]},
                 "serviceStartMs": {"$ref":"#/$defs/I64"},
-                "serviceEndMs": {"$ref":"#/$defs/I64"}
+                "serviceEndMs": {"$ref":"#/$defs/I64"},
+                "weightMode": {"type":"string","enum":["ms","period_weight"]}
               },
               "required": ["method","targetTotalMinor","remainderPolicy","serviceStartMs","serviceEndMs"]
             },
@@ -1859,6 +1975,8 @@
                   "properties": {
                     "principalMinor": {"$ref":"#/$defs/I64"},
                     "paymentMinor": {"$ref":"#/$defs/I64"},
+                    "fixedFinalPayment": {"type":"boolean"},
+                    "remeasurePrincipal": {"type":"boolean"},
                     "rate": {"$ref":"#/$defs/Rate"}
                   },
                   "required": ["principalMinor","rate"]
@@ -1873,17 +1991,18 @@
           "additionalProperties": false,
           "properties": {
             "plan": {"$ref":"#/$defs/Plan"},
-            "periods": {"type":"array","items":{"$ref":"#/$defs/Period"},"minItems":1,"maxItems":4096},
-            "postedCount": {"type":"integer","minimum":0,"maximum":4096}
+            "periods": {"type":"array","items":{"$ref":"#/$defs/Period"},"minItems":1,"maxItems":8192},
+            "postedCount": {"type":"integer","minimum":0,"maximum":8192}
           },
           "required": ["plan","periods","postedCount"],
+          "allOf": [{"if":{"properties":{"plan":{"properties":{"method":{"const":"weighted_split"}}}}},"else":{"properties":{"periods":{"maxItems":4096}}}}],
           "if": {"properties":{"plan":{"properties":{"method":{"const":"amortization"}}}}},
           "then": {"properties":{"periods":{"maxItems":600},"postedCount":{"maximum":600}}}
         },
         "Termination": {
           "type": "object",
           "additionalProperties": false,
-          "properties": {"targetTotalMinor":{"$ref":"#/$defs/I64"},"catchUpPeriod":{"$ref":"#/$defs/Period"},"posted":{"type":"boolean"}},
+          "properties": {"targetTotalMinor":{"$ref":"#/$defs/I64"},"catchUpPeriod":{"$ref":"#/$defs/Period"},"accruedInterestMinor":{"$ref":"#/$defs/I64"},"forgivenPrincipalMinor":{"$ref":"#/$defs/I64"},"posted":{"type":"boolean"}},
           "required": ["targetTotalMinor","posted"]
         },
         "ScheduleRecord": {
@@ -1893,7 +2012,7 @@
             "scheduleId": {"$ref":"#/$defs/Id"},
             "currency": {"$ref":"#/$defs/Currency"},
             "metadata": {"$ref":"#/$defs/Metadata"},
-            "revisions": {"type":"array","items":{"$ref":"#/$defs/Revision"},"minItems":1,"maxItems":64},
+            "revisions": {"type":"array","items":{"$ref":"#/$defs/Revision"},"minItems":1,"maxItems":256},
             "termination": {"$ref":"#/$defs/Termination"}
           },
           "required": ["scheduleId","currency","revisions"]
@@ -1908,7 +2027,7 @@
             "schedules": {"type":"array","items":{"$ref":"#/$defs/ScheduleRecord"},"minItems":0,"maxItems":256}
           },
           "required": ["engine","schema","tx","schedules"],
-          "description": "The engine validates chronology, conservation and the aggregate limit of 8192 periods."
+          "description": "The engine validates chronology, conservation and the aggregate limit of 32768 periods."
         },
         "Source": {
           "oneOf": [
@@ -1947,9 +2066,9 @@
       "additionalProperties": false,
       "properties": {
         "tx": {"$ref":"#/$defs/Tx"},
-        "rows": {"type":"array","items":{"$ref":"#/$defs/Posting"},"minItems":0,"maxItems":2},
-        "total": {"type":"integer","minimum":0,"maximum":2},
-        "omitted": {"type":"integer","minimum":0,"maximum":2}
+        "rows": {"type":"array","items":{"$ref":"#/$defs/Posting"},"minItems":0,"maxItems":3},
+        "total": {"type":"integer","minimum":0,"maximum":3},
+        "omitted": {"type":"integer","minimum":0,"maximum":3}
       },
       "required": ["tx","rows","total","omitted"],
       "$defs": {
@@ -1980,7 +2099,7 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "component": {"type":"string","enum":["allocation","principal","interest"]},
+            "component": {"type":"string","enum":["allocation","principal","interest","forgiveness"]},
             "lines": {
               "type": "array",
               "items": {"$ref":"#/$defs/Line"},

@@ -22,56 +22,58 @@ priv fn limits(state: Snapshot) fails { Bound } {
     let n: u64 = 0
     for record in state.schedules { n += stored(record) }
     bound("storedPeriods", n, MAX_STORED_PERIODS)?
+    check_size(state)?
+}
+
+priv fn check_size<T: std.Json>(state: T) fails { Bound } {
     let empty: [u8; 0] = []
     let bytes: u64 = 0
     std.Json.to_json(state, mut empty, mut bytes)
     bound("snapshotBytes", bytes, SNAPSHOT_LIMIT)?
 }
 
-priv fn replay(state: Snapshot) -> Vec<Schedule> fails { Refusal, Bound } {
+priv fn check_snapshot(state: Snapshot) fails { Refusal, Bound } {
     if state.engine != ENGINE { fail .EngineMismatch }
     if state.schema != SCHEMA { fail .UnsupportedVersion }
     let _ = unsigned(state.tx)?
     limits(state)?
-    let result: Vec<Schedule> = []
     for i in 0..state.schedules.len() {
         if i > 0 && state.schedules[i - 1].schedule_id >= state.schedules[i].schedule_id { fail .InvalidSnapshot }
-        result.push(project(state.schedules[i])?)
+        let record = state.schedules[i]
+        check_header(record.schedule_id, record.currency, record.metadata, record.revisions.len())?
+        for revision in record.revisions {
+            check_counts(revision.plan.method, revision.periods.len(), revision.posted_count)?
+        }
     }
-    result
 }
 
 pub fn validate(state: Snapshot) fails { Refusal, Bound } {
-    let _ = replay(state)?
+    check_snapshot(state)?
+    for record in state.schedules { let _ = project(record)? }
 }
 
 pub fn get_schedule(state: Snapshot, schedule_id: str) -> Schedule fails { Refusal, Bound } {
-    let schedules = replay(state)?
-    for schedule in move schedules {
-        if schedule.schedule_id == schedule_id { return schedule }
-    }
-    fail .UnknownSchedule
+    check_snapshot(state)?
+    project(state.schedules[find(state, schedule_id)?])?
 }
 
-priv fn order_metadata(mut state: Snapshot) fails { Refusal } {
-    for record in mut state.schedules {
-        let .Some(metadata) = record.metadata else { continue }
-        if metadata.len() < 2 { continue }
-        let keys = metadata.keys()
-        keys.sort()
-        let ordered: Map<str, str> = []
-        for key in keys {
-            let value = metadata.get(key) ?? fail .InvalidSnapshot
-            ordered.insert(key.clone(), move value)
-        }
-        record.metadata = .Some(move ordered)
+priv fn order_metadata(mut fields: Option<Map<str, str>>) fails { Refusal } {
+    let .Some(metadata) = fields else { return }
+    if metadata.len() < 2 { return }
+    let keys = metadata.keys()
+    keys.sort()
+    let ordered: Map<str, str> = []
+    for key in keys {
+        let value = metadata.get(key) ?? fail .InvalidSnapshot
+        ordered.insert(key.clone(), move value)
     }
+    fields = .Some(move ordered)
 }
 
 pub fn fork(state: Snapshot) -> Snapshot fails { Refusal, Bound } {
     validate(state)?
     let branch = state.clone()
-    order_metadata(mut branch)?
+    for record in mut branch.schedules { order_metadata(mut record.metadata)? }
     branch.tx = "0"
     branch
 }
@@ -108,9 +110,50 @@ priv fn post(mut record: ScheduleRecord, mut schedule: Schedule, id: str) fails 
 
 priv struct Stage {
     state: Snapshot
-    schedules: Vec<Schedule>
-    touched: Set<str> = []
+    schedules: Vec<Schedule> = []
+    positions: Map<str, u64> = []
     work: u64 = 0
+}
+
+priv fn identical_tail(revision: Revision, plan: Plan, periods: Vec<Period>) -> bool {
+    if revision.plan != plan || periods.len() != revision.periods.len() - revision.posted_count { return false }
+    for i in 0..periods.len() {
+        if periods[i] != revision.periods[revision.posted_count + i] { return false }
+    }
+    !periods.is_empty()
+}
+
+priv fn revise(mut record: ScheduleRecord, plan: Plan, periods: Vec<Period>, effective: Option<Exact>) fails { Refusal } {
+    if record.termination.is_some() { fail .Terminated }
+    if periods.is_empty() { fail .InvalidPeriod }
+    let last = record.revisions.len() - 1
+    let current = record.revisions[last]
+    let open = current.posted_count
+    if effective is .Some(at) && (periods[0].start_ms != at ||
+        open < current.periods.len() && current.periods[open].start_ms != at) { fail .InvalidPeriod }
+    if open < current.periods.len() && current.plan.method == .ExactDayProration && plan.method == .ExactDayProration {
+        let start = current.plan.service_start_ms ?? fail .InvalidPlan
+        let next = plan.service_start_ms ?? fail .InvalidPlan
+        let earned_from = std.num.max(start.value, current.periods[open].start_ms.value)
+        if std.num.max(next.value, periods[0].start_ms.value) > earned_from { fail .InvalidPeriod }
+    }
+    let terms = plan.clone()
+    if terms.depreciation is .Some(d) && d.formula == .DoubleDecliningBalance && d.useful_periods.is_none() {
+        let life = record.revisions[0].periods.len()
+        for revision in record.revisions {
+            if revision.plan.depreciation is .Some(old) && old.useful_periods is .Some(explicit) { life = explicit }
+        }
+        let asset = d
+        asset.useful_periods = .Some(life)
+        terms.depreciation = .Some(asset)
+    }
+    if identical_tail(current, plan, periods) || identical_tail(current, terms, periods) { return }
+    let revision = Revision { periods: periods.clone(), plan: terms, posted_count: 0 }
+    if open == 0 {
+        record.revisions[last] = move revision
+    } else {
+        record.revisions.push(move revision)
+    }
 }
 
 priv fn stage_edit(mut stage: Stage, edit: Edit) fails { Refusal, Bound } {
@@ -129,27 +172,21 @@ priv fn stage_edit(mut stage: Stage, edit: Edit) fails { Refusal, Bound } {
         }
         .MarkPosted { schedule_id, period_id } => {
             let i = find(stage.state, schedule_id)?
-            post(mut stage.state.schedules[i], mut stage.schedules[i], period_id)?
-            let _ = stage.touched.insert(schedule_id.clone())
+            let slot = stage.positions.get(schedule_id) ?? fail .UnknownSchedule
+            post(mut stage.state.schedules[i], mut stage.schedules[slot], period_id)?
             return
         }
-        .ModifySchedule { schedule_id, periods, plan } => {
+        .ModifySchedule { schedule_id, periods, plan, effective_ms } => {
             let i = find(stage.state, schedule_id)?
-            if stage.state.schedules[i].termination.is_some() { fail .Terminated }
-            let last = stage.state.schedules[i].revisions.len() - 1
-            let revision = Revision { periods: periods.clone(), plan: plan.clone(), posted_count: 0 }
-            if stage.state.schedules[i].revisions[last].posted_count == 0 {
-                stage.state.schedules[i].revisions[last] = move revision
-            } else {
-                stage.state.schedules[i].revisions.push(move revision)
-            }
+            revise(mut stage.state.schedules[i], plan, periods, effective_ms)?
             i
         }
-        .TerminateEarly { schedule_id, target_total_minor, catch_up_period } => {
+        .TerminateEarly { schedule_id, target_total_minor, catch_up_period, accrued_interest_minor, forgiven_principal_minor } => {
             let i = find(stage.state, schedule_id)?
             if stage.state.schedules[i].termination.is_some() { fail .Terminated }
             stage.state.schedules[i].termination = .Some(Termination {
-                target_total_minor, catch_up_period: catch_up_period.clone(), posted: false
+                target_total_minor, catch_up_period: catch_up_period.clone(), posted: false,
+                accrued_interest_minor, forgiven_principal_minor
             })
             i
         }
@@ -158,11 +195,11 @@ priv fn stage_edit(mut stage: Stage, edit: Edit) fails { Refusal, Bound } {
     stage.work += stored(record)
     bound("projectedPeriods", stage.work, 32768)?
     let next = project(record)?
-    let _ = stage.touched.insert(record.schedule_id.clone())
-    if index == stage.schedules.len() {
-        stage.schedules.push(move next)
+    if stage.positions.lookup(record.schedule_id) is .Some(slot) {
+        stage.schedules[slot] = move next
     } else {
-        stage.schedules[index] = move next
+        stage.positions.insert(record.schedule_id.clone(), stage.schedules.len())
+        stage.schedules.push(move next)
     }
 }
 
@@ -181,7 +218,6 @@ priv fn differences(before: Vec<Schedule>, stage: Stage) -> MutationDiff {
     let dependents: Set<str> = []
     for i in 0..stage.schedules.len() {
         let next = stage.schedules[i]
-        if !stage.touched.contains(next.schedule_id) { continue }
         let _ = inputs.insert("schedule/${next.schedule_id}")
         let positions: Map<str, u64> = []
         if i < before.len() {
@@ -200,16 +236,41 @@ priv fn differences(before: Vec<Schedule>, stage: Stage) -> MutationDiff {
 }
 
 pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Mutation fails { Refusal, Bound } {
+    apply_owned(state.clone(), base_tx, edits)?
+}
+
+priv fn targets(edits: Vec<Edit>) -> Set<str> {
+    let touched: Set<str> = []
+    for edit in edits {
+        match edit {
+            .CreateSchedule { schedule_id, .. } | .MarkPosted { schedule_id, .. } |
+                .ModifySchedule { schedule_id, .. } | .TerminateEarly { schedule_id, .. } => {
+                let _ = touched.insert(schedule_id.clone())
+            }
+        }
+    }
+    touched
+}
+
+priv fn apply_owned(move state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Mutation fails { Refusal, Bound } {
     bound("edits", edits.len(), MAX_EDITS)?
     if edits.is_empty() { fail .InvalidRequest }
-    let before = replay(state)?
+    check_snapshot(state)?
     if state.tx != "$base_tx" { fail .Conflict }
     if base_tx == std.u64.MAX { fail .Overflow }
-    let stage = Stage { state: state.clone(), schedules: before.clone() }
+    let touched = targets(edits)
+    let stage = Stage { state }
+    let before: Vec<Schedule> = []
+    for record in stage.state.schedules {
+        if !touched.contains(record.schedule_id) { continue }
+        stage.positions.insert(record.schedule_id.clone(), before.len())
+        before.push(project(record)?)
+    }
+    stage.schedules = before.clone()
     for edit in edits { stage_edit(mut stage, edit)? }
     let diff = differences(before, stage)
     stage.state.schedules.sort_by { a, b => std.text.cmp(a.schedule_id, b.schedule_id) }
-    order_metadata(mut stage.state)?
+    for record in mut stage.state.schedules { order_metadata(mut record.metadata)? }
     stage.state.tx = "${base_tx + 1}"
     diff.tx = stage.state.tx.clone()
     limits(stage.state)?

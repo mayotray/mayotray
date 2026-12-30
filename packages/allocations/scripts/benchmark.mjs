@@ -2,17 +2,15 @@ import assert from "node:assert/strict";
 import { canonical } from "@mayotray/host";
 import { createAllocations } from "@mayotray/allocations";
 import { loadAllocationsWasm } from "@mayotray/allocations/node";
-import { ctx, examples, exercise, input } from "../test/statement.mjs";
+import { ctx, examples, exercise, input, months } from "../test/statement.mjs";
 
 const bytes = loadAllocationsWasm();
 exercise(bytes);
 const module = await WebAssembly.compile(bytes);
 const kit = createAllocations({ wasm: module });
-for (const example of examples) {
-  const { scheduleId } = example;
-  const { state } = kit.createSchedule({ ...input(kit.init({ ctx }).state), ...example });
-  const request = Buffer.from(canonical({ v: 1, op: "getSchedule", state, scheduleId }));
-  const expected = Buffer.from(canonical({ ok: true, v: 1, value: kit.getSchedule({ state, scheduleId }) }));
+async function measure(scheduleId, periods, op, fields) {
+  const request = Buffer.from(canonical({ v: 1, op, ...fields }));
+  const expected = Buffer.from(canonical({ ok: true, v: 1, value: kit[op](fields) }));
   const { exports: guest } = await WebAssembly.instantiate(module);
   guest.__wasm_call_ctors();
   const { memory, blood_alloc, blood_free, mayotray_run } = guest;
@@ -32,7 +30,24 @@ for (const example of examples) {
   samples.sort((a, b) => a - b);
   blood_free(src, request.length);
   blood_free(dst, expected.length);
-  console.log({ scheduleId, periods: example.periods.length, operation: "getSchedule", samples: samples.length,
+  console.log({ scheduleId, periods, operation: op, samples: samples.length,
     p50Ns: samples[15], initialBytes, highWaterBytes: memory.buffer.byteLength,
     inputBytes: request.length, outputBytes: expected.length, wasmBytes: bytes.length });
 }
+
+const empty = kit.init({ ctx }).state;
+for (const example of examples) {
+  const { scheduleId } = example;
+  const { state } = kit.createSchedule({ ...input(empty), ...example });
+  await measure(scheduleId, example.periods.length, "getSchedule", { state, scheduleId });
+}
+
+const periods = months(32);
+const edits = Array.from({ length: 256 }, (_, i) => ({
+  op: "createSchedule", currency: "USD", scheduleId: `sub-${String(i).padStart(3, "0")}`, periods,
+  plan: { ...examples[0].plan, serviceEndMs: periods.at(-1).endMs, targetTotalMinor: String(3600000 + i * 101) },
+}));
+const { state } = kit.apply({ ...input(empty), edits });
+const scheduleId = "sub-100";
+await measure(scheduleId, 8192, "getSchedule", { state, scheduleId });
+await measure(scheduleId, 8192, "apply", { ...input(state), edits: [{ op: "markPosted", scheduleId, periodId: "m1" }] });
