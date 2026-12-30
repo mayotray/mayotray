@@ -24,7 +24,11 @@ try {
     copyFileSync(join(root, "test", file), join(cwd, file));
   }
   const bin = join(cwd, "node_modules/.bin/mayotray");
-  assert.match(execFileSync(bin, ["--help"], { cwd, encoding: "utf8" }), /mayotray VERB/);
+  const help = execFileSync(bin, ["--help"], { cwd, encoding: "utf8" });
+  assert.match(help, /mayotray VERB/);
+  assert.match(help, /skill\s+.*--skill/);
+  assert.deepEqual(execFileSync(bin, ["--skill"], { cwd }),
+    readFileSync(join(root, "../../.agents/skills/mayotray/SKILL.md")));
   const { groups, capture } = await import(pathToFileURL(join(cwd, "captures.mjs")).href);
   const runtimes = [process.execPath, bun];
   const standalone = ["emulate", "pipeline"];
