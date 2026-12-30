@@ -729,6 +729,16 @@
           "maxLength": 20,
           "description": "Canonical signed 64-bit decimal string."
         },
+        "MetadataEditScalar": {
+          "oneOf": [{"type":"string"},{"type":"boolean"},{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}]
+        },
+        "MetadataEditValue": {
+          "oneOf": [
+            {"$ref":"#/$defs/MetadataEditScalar"},
+            {"type":"array","maxItems":256,"items":{"$ref":"#/$defs/MetadataEditScalar"}},
+            {"type":"object","additionalProperties":{"$ref":"#/$defs/MetadataEditValue"},"propertyNames":{"pattern":"^[\\x20-\\x7E]+$"}}
+          ]
+        },
         "Edit": {
           "oneOf": [
             {
@@ -743,7 +753,7 @@
               "properties": {
                 "op": {"const":"setFrontmatterKey"},
                 "key": {"type":"string","minLength":1},
-                "value": {"$ref":"#/$defs/MetaValue"}
+                "value": {"$ref":"#/$defs/MetadataEditValue"}
               },
               "required": ["op","key","value"]
             },

@@ -48,9 +48,14 @@ it("round-trips BOM, nulls, exact decimal lexemes and nested metadata through AB
   expect(kit.renderMarkdown(formatted)).toBe(formatted);
   expect(kit.extract(formatted).frontmatter).toEqual(expected);
   expect(kit.fromRows(kit.toRows(state))).toEqual(state);
-  const edited = apply(state, { op: "setFrontmatterKey", key: "título", value: [null, { "": [["名", "Lin"]] }] }).state;
-  expect(kit.extract(kit.renderMarkdown({ state: edited })).frontmatter[""]).toEqual([["título", [null, { "": [["名", "Lin"]] }]]]);
+  const edited = apply(state, { op: "setFrontmatterKey", key: "título", value: { person: "Lin" } }).state;
+  expect(kit.extract(kit.renderMarkdown({ state: edited })).frontmatter[""]).toEqual([["título", { person: "Lin" }]]);
   expect(kit.validate({ state: edited })).toEqual({ tx: "2" });
+  for (const value of [null, [[1]], [{ nested: 1 }], { "": [["名", "Lin"]] }]) {
+    expect(() => apply(state, { op: "setFrontmatterKey", key: "título", value })).toThrowError(
+      expect.objectContaining({ code: "InvalidRequest" }),
+    );
+  }
   expect(JSON.parse(raw('{"op":"parse","source":null,"v":1}')).code).toBe("InvalidRequest");
   expect(JSON.parse(raw(JSON.stringify({ op: "apply", v: 1, state, ctx, baseTx: state.tx,
     edits: [{ op: "toggleTask", taskIndex: 0, checked: null }] }))).code).toBe("InvalidRequest");
@@ -137,7 +142,7 @@ it("keeps tags on real text boundaries and distinguishes internal Markdown links
   const state = load("[relative](./a.md)");
   const legacy = { ...state, links: [{ ...state.links[0], kind: "external" }] };
   expect(kit.validate({ state: legacy })).toEqual({ tx: legacy.tx });
-  expect(apply(legacy, { op: "setFrontmatterKey", key: "draft", value: null }).state.links).toEqual(state.links);
+  expect(apply(legacy, { op: "setFrontmatterKey", key: "draft", value: false }).state.links).toEqual(state.links);
 });
 
 it("does not pass raw HTML, decoded entities or attribute-breaking values to the HTML parser", () => {

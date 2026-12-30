@@ -163,7 +163,7 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
       const result = compare("preview", "--set", canonical(edit));
       assert.deepEqual(result.diff, next.diff);
       assert.deepEqual(result.audit, run(["audit", "-"], next.state));
-      const metadata = { op: "setFrontmatterKey", key: "título", value: [{ "": [["名", "Ada"]], draft: null }] };
+      const metadata = { op: "setFrontmatterKey", key: "título", value: { reviewer: "Ada" } };
       const updated = host.kit.apply({ state, ctx, baseTx: state.tx, edits: [metadata] });
       assert.deepEqual(compare("preview", "--set", canonical(metadata)).audit, run(["audit", "-"], updated.state));
       run(["audit", "-"], { ...state, tasks: [] }, 2);

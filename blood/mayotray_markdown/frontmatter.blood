@@ -346,11 +346,28 @@ priv fn canonical_header(frontmatter: Frontmatter) -> Frontmatter fails { Refusa
     ordered
 }
 
+priv fn editable_scalar(value: MetaValue) -> bool { value is .Text(_) | .Integer(_) | .Bool(_) }
+
+priv fn check_metadata_edit(value: MetaValue, depth: u64) fails { Refusal, Bound } {
+    if value is .Object(nested) {
+        bound("frontmatterDepth", depth, HEADER_DEPTH)?
+        for key in nested.fields.keys_view() {
+            if wide_key(key) { fail .InvalidRequest }
+            let .Some(item) = nested.fields.get_view(key) else { fail .InvalidFrontmatter }
+            check_metadata_edit(item, depth + 1)?
+        }
+    } else if value is .List(items) {
+        for item in items { if !editable_scalar(item) { fail .InvalidRequest } }
+    } else if !editable_scalar(value) { fail .InvalidRequest }
+}
+
 priv fn edit_key(mut frontmatter: Frontmatter, key: str, value: Option<MetaValue>) fails { Refusal, Bound } {
     check_header_key(key)?
     let next = frontmatter.clone()
-    if value is .Some(item) { next.fields.insert(key.clone(), item.clone()) }
-    else { let _ = next.fields.remove(key) }
+    if value is .Some(item) {
+        check_metadata_edit(item, 2)?
+        next.fields.insert(key.clone(), item.clone())
+    } else { let _ = next.fields.remove(key) }
     frontmatter = canonical_header(next)?
 }
 

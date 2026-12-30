@@ -79,7 +79,7 @@ instructions. Each ABI projection accepts exactly one of `source` and `state`.
   property as sorted `[key, value]` pairs at each map level. For example,
   `title: Draft` and `título: Borrador` produce
   `{"":[["título","Borrador"]],"title":"Draft"}`. Use the real UTF-8 key for a
-  top-level metadata edit; use the same pair representation in nested edit values.
+  top-level metadata edit, or pass YAML to `setMarkdown` for richer values.
 - Formatting is deliberately conservative: recursively sort metadata, consistently
   emit YAML, normalize body line endings to LF, replace NUL and terminate a nonempty
   body with a newline. Preserve authored punctuation, whitespace, references, fence
@@ -95,7 +95,7 @@ commits once. An error leaves the caller's state unchanged. Use `MarkdownError`
 | Edit | Semantics |
 | --- | --- |
 | `setMarkdown { source }` | Replace body and metadata. |
-| `setFrontmatterKey { key, value }`, `deleteFrontmatterKey { key }` | Update one top-level key. Missing-key deletion is a no-op. |
+| `setFrontmatterKey { key, value }`, `deleteFrontmatterKey { key }` | Update one top-level key. Set values accept strings, booleans, safe integers, flat scalar lists and nested ASCII-keyed maps. Missing-key deletion is a no-op. |
 | `toggleTask { taskIndex, checked? }` | Change one checkbox byte, including nested tasks, or preserve it when already in the requested state. |
 | `replaceSection { slug, markdown }` | Replace a top-level heading **and** its content and deeper subheadings, stopping before the next peer or ancestor. Include the new heading in the replacement. |
 | `appendToSection { slug, markdown }` | Insert after that entire subtree; close an unfinished trailing code fence or HTML comment first. |
