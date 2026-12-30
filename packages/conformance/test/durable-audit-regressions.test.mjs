@@ -25,6 +25,7 @@ const loadSdk = {
   graph: () => Promise.all([import("@mayotray/graph"), import("@mayotray/graph/node")]),
   inventory: () => Promise.all([import("@mayotray/inventory"), import("@mayotray/inventory/node")]),
   ledger: () => Promise.all([import("@mayotray/ledger"), import("@mayotray/ledger/node")]),
+  markdown: () => Promise.all([import("@mayotray/markdown"), import("@mayotray/markdown/node")]),
   pipeline: () => Promise.all([import("@mayotray/pipeline"), import("@mayotray/pipeline/node")]),
   plan: () => Promise.all([import("@mayotray/plan"), import("@mayotray/plan/node")]),
   policy: () => Promise.all([import("@mayotray/policy"), import("@mayotray/policy/node")]),

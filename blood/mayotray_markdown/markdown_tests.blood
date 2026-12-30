@@ -1,0 +1,72 @@
+namespace mayotray.markdown
+
+test "one source map covers heading slugs, mixed line endings and UTF-8" {
+    let prefix = "---\ntitle: 一\n---\n"
+    let tree = parse("${prefix}# Intro!\r\n\r\nIntro\r\n---\r\n# Intro-1\n# Intro")?
+    assert tree.blocks.len() == 4
+    assert tree.blocks[0].start_byte == prefix.len()
+    assert tree.blocks[0].start_line == 4
+    assert tree.blocks[1].start_line == 6 && tree.blocks[1].end_line == 7
+    assert tree.source[tree.blocks[1].start_byte..tree.blocks[1].end_byte] == "Intro\r\n---"
+    assert tree.blocks[0].slug == .Some("intro")
+    assert tree.blocks[1].slug == .Some("intro-1")
+    assert tree.blocks[2].slug == .Some("intro-1-1")
+    assert tree.blocks[3].slug == .Some("intro-2")
+}
+
+test "nested tasks, code and table cells share document-wide extraction" {
+    let source = "# Work #title\n\n> - [X] check [[Page#Totals|sum]]\n>   - [ ] `#code` #later\n\n"
+    let table = "Name | State\n:-- | --:\n[ref] | ~~old~~\n\n[ref]: /target\n\n    not #tag\n"
+    let out = extract("$source$table")?
+    assert out.tags == ["later"]
+    assert out.tasks.len() == 2
+    assert out.tasks[0].text == "check sum"
+    assert out.tasks[0].checked && !out.tasks[1].checked
+    assert out.tasks[1].section_slug == .Some("work-title")
+    assert out.links[0].target == "Page" && out.links[0].heading == .Some("Totals")
+    assert out.links[1].target == "/target"
+    assert out.code_blocks[0].content == "not #tag\n"
+}
+
+test "structural edits resolve against each intermediate tree, never mutate the input" {
+    let source = "# One\n\n## Sub\n\n- [x] done\n\n# Two\n\nkeep\n"
+    let state = apply(init(), 0, [.SetMarkdown { source: source.clone() }])?.state
+    let next = apply(state, 1, [
+        .AppendToSection { slug: "one", markdown: "- [ ] added" }
+        .ToggleTask { task_index: 1 }
+        .ReplaceSection { slug: "sub", markdown: "## New\n\nupdated" }
+        .SetFrontmatterKey { key: "visible", value: .Bool(true) }
+    ])?
+    assert next.state.markdown == "# One\n\n## New\n\nupdated\n\n# Two\n\nkeep\n"
+    assert next.state.sections[1].slug == "new" && next.state.tasks.is_empty()
+    assert next.diff.changed_inputs.len() == 2 && next.diff.recomputed_dependents.len() == 2
+    assert state.markdown == source && state.tx == "1"
+    let refused: Option<Mutation> = try apply(state, 1, [.DeleteBlock { block_index: 0 }, .ToggleTask { task_index: 99 }])
+    assert refused.is_none() && state.markdown == source
+    assert transition(next.state, 2, state)?.state.tx == "3"
+}
+
+test "task editing uses the checkbox before the paragraph, not a link definition or quoted box" {
+    let source = "- [x]: /url\n  [ ] Verify `[X]` and [x]\n- [X]\n"
+    let result = apply(init(), 0, [
+        .SetMarkdown { source }
+        .ToggleTask { task_index: 0 }
+        .ToggleTask { task_index: 1 }
+    ])?
+    assert result.state.markdown == "- [x]: /url\n  [x] Verify `[X]` and [x]\n- [ ]\n"
+}
+
+test "unsafe destinations cannot escape into HTML even through entity decoding" {
+    let source = "[a](javascript&#58;alert(1)) ![b](data:text/html,bad) <script>bad</script>"
+    assert render_html(source)? == "<p>a b &lt;script&gt;bad&lt;/script&gt;</p>\n"
+    assert render_html("[ok](/café \"a &amp; b\")")? == "<p><a href=\"/caf%C3%A9\" title=\"a &amp; b\">ok</a></p>\n"
+}
+
+test "structured nesting and input refusals precede any partial reply" {
+    let long = std.text.join(Vec.filled<str>(10000, ">"), "")
+    let response = dispatch("{\"op\":\"parse\",\"source\":\"$long\",\"v\":1}")
+    assert response == r#"{"code":"LimitExceeded","details":{"limit":32,"observed":10000,"reason":"blockDepth"},"ok":false,"v":1}"#
+    let over = std.text.join(Vec.filled<str>(27, long.clone()), "")
+    let refused: Option<Ast> = try parse(over)
+    assert refused.is_none()
+}

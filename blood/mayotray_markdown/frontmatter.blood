@@ -1,0 +1,298 @@
+namespace mayotray.markdown
+
+priv const HEADER_BYTES: u64 = 65536
+priv const HEADER_DEPTH: u64 = 8
+priv const HEADER_KEYS: u64 = 128
+priv const HEADER_KEY_BYTES: u64 = 128
+priv const HEADER_ITEMS: u64 = 256
+priv const HEADER_NODES: u64 = 4096
+priv const HEADER_INTEGER: i64 = 9007199254740991
+
+@derive(Eq)
+pub struct Frontmatter { pub fields: Map<str, MetaValue> }
+
+@derive(Eq)
+pub enum MetaValue {
+    Text(str)
+    Integer(i64)
+    Bool(bool)
+    List(Vec<MetaValue>)
+    Object(Frontmatter)
+}
+
+priv struct Header { frontmatter: Frontmatter, offset: u64 }
+
+@derive(Copy)
+priv struct HeaderBudget { bytes: u64 = 0, nodes: u64 = 2 }
+
+priv fn empty_header() -> Frontmatter { Frontmatter { fields: [] } }
+
+priv fn check_header_key(key: str) fails { Refusal, Bound } {
+    bound("frontmatterKeyBytes", key.len(), HEADER_KEY_BYTES)?
+    if key.trim().is_empty() { fail .InvalidFrontmatter }
+    for i in 0..key.len() {
+        if key.byte(i) < 32 || key.byte(i) > 126 { fail .InvalidFrontmatter }
+    }
+}
+
+priv fn header_scalar(value: MetaValue, mut budget: HeaderBudget) -> MetaValue fails { Refusal, Bound } {
+    match value {
+        .Text(text) => {
+            budget.bytes += text.len()
+            bound("frontmatterBytes", budget.bytes, HEADER_BYTES)?
+            .Text(text.clone())
+        }
+        .Integer(n) => {
+            if n < -HEADER_INTEGER || n > HEADER_INTEGER { fail .InvalidFrontmatter }
+            .Integer(n)
+        }
+        .Bool(b) => .Bool(b)
+        _ => fail .InvalidFrontmatter
+    }
+}
+
+priv fn order_header(frontmatter: Frontmatter, depth: u64, mut budget: HeaderBudget) -> Frontmatter fails { Refusal, Bound } {
+    bound("frontmatterDepth", depth, HEADER_DEPTH)?
+    bound("frontmatterKeys", frontmatter.fields.len(), HEADER_KEYS)?
+    budget.nodes += 2 * frontmatter.fields.len()
+    bound("frontmatterNodes", budget.nodes, HEADER_NODES)?
+    let keys = frontmatter.fields.keys()
+    keys.sort()
+    let result = empty_header()
+    for key in move keys {
+        check_header_key(key)?
+        budget.bytes += key.len()
+        bound("frontmatterBytes", budget.bytes, HEADER_BYTES)?
+        let .Some(value) = frontmatter.fields.get_view(key) else { fail .InvalidFrontmatter }
+        let ordered: MetaValue = match value {
+            .Object(nested) => .Object(order_header(nested, depth + 1, mut budget)?)
+            .List(items) => {
+                bound("frontmatterItems", items.len(), HEADER_ITEMS)?
+                budget.nodes += items.len()
+                bound("frontmatterNodes", budget.nodes, HEADER_NODES)?
+                let list: Vec<MetaValue> = []
+                for item in items { list.push(header_scalar(item, mut budget)?) }
+                .List(list)
+            }
+            _ => header_scalar(value, mut budget)?
+        }
+        result.fields.insert(move key, move ordered)
+    }
+    result
+}
+
+priv fn ordered_header(frontmatter: Frontmatter) -> Frontmatter fails { Refusal, Bound } {
+    let budget = HeaderBudget {}
+    order_header(frontmatter, 1, mut budget)?
+}
+
+priv fn bad_meta(at: u64) -> std.json.Bad {
+    std.json.Bad { at, expected: "frontmatter", found: .Other }
+}
+
+priv fn json_meta(mut p: std.json.Pull, depth: u64, mut nodes: u64) -> MetaValue fails { std.json.Bad } {
+    nodes += 1
+    if nodes > HEADER_NODES { fail bad_meta(p.offset()) }
+    match p.peek_kind()? {
+        .Object => {
+            if depth >= HEADER_DEPTH { fail bad_meta(p.offset()) }
+            let header = empty_header()
+            p.enter_object()?
+            while p.next_field_key()? is .Some(raw) {
+                if raw.len() > HEADER_KEY_BYTES * 6 || header.fields.len() >= HEADER_KEYS { fail bad_meta(p.offset()) }
+                let key = std.json.key_str(raw)?
+                if header.fields.contains(key) { fail bad_meta(p.offset()) }
+                let value = json_meta(mut p, depth + 1, mut nodes)?
+                header.fields.insert(move key, move value)
+            }
+            .Object(header)
+        }
+        .Array => {
+            let items: Vec<MetaValue> = []
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(kind) {
+                if items.len() >= HEADER_ITEMS || kind is .Array | .Object { fail bad_meta(p.offset()) }
+                items.push(json_meta(mut p, depth, mut nodes)?)
+            }
+            .List(items)
+        }
+        .Str => {
+            let text = p.read_str()?
+            if text.len() > HEADER_BYTES { fail bad_meta(p.offset()) }
+            .Text(text)
+        }
+        .Number => {
+            let raw = p.read_raw()?
+            let n = std.json.Cursor.new(raw).as_i64()?
+            if n < -HEADER_INTEGER || n > HEADER_INTEGER || n == 0 && raw[0] == '-' { fail bad_meta(p.offset()) }
+            .Integer(n)
+        }
+        .Bool => .Bool(p.read_bool()?)
+        .Null => fail bad_meta(p.offset())
+    }
+}
+
+impl std.Json for MetaValue {
+    fn to_json(value: MetaValue, mut out: [u8], mut at: u64) {
+        match value {
+            .Text(text) => std.Json.to_json(text, mut out, mut at)
+            .Integer(n) => std.Json.to_json(n, mut out, mut at)
+            .Bool(b) => std.Json.to_json(b, mut out, mut at)
+            .List(items) => std.Json.to_json(items, mut out, mut at)
+            .Object(header) => std.Json.to_json(header, mut out, mut at)
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> MetaValue fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> MetaValue fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        std.json.skip_value_at(bytes, mut at, depth)?
+        if at - start > HEADER_BYTES * 6 { fail bad_meta(start) }
+        let p = std.json.Pull.with_surrogates(bytes[start..at], .Reject)
+        let nodes: u64 = 0
+        let value = json_meta(mut p, 0, mut nodes)?
+        match move value {
+            .Object(header) => .Object(ordered_header(header) catch { _ => fail bad_meta(start) })
+            other => other
+        }
+    }
+
+    fn absent() -> MetaValue fails { std.json.Bad } { fail bad_meta(0) }
+}
+
+impl std.Json for Frontmatter {
+    fn to_json(header: Frontmatter, mut out: [u8], mut at: u64) {
+        std.Json.to_json(header.fields, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Frontmatter fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Frontmatter fails { std.json.Bad } {
+        let value: MetaValue = std.Json.from_json_at(bytes, mut at, depth)?
+        let .Object(header) = move value else { fail bad_meta(at) }
+        header
+    }
+
+    fn absent() -> Frontmatter fails { std.json.Bad } { fail bad_meta(0) }
+}
+
+priv fn yaml_header(text: str) -> yaml.Doc fails { Refusal, Bound } {
+    let options = yaml.Options {
+        max_input_bytes: HEADER_BYTES * 6, max_decoded_bytes: HEADER_BYTES,
+        max_nodes: HEADER_NODES, max_depth: HEADER_DEPTH + 2, max_alias_expansions: 0
+    }
+    yaml.parse_with(text, options) catch {
+        yaml.Error { kind: .DepthLimit, .. } =>
+            fail Bound { reason: "frontmatterDepth", observed: HEADER_DEPTH + 1, limit: HEADER_DEPTH }
+        yaml.Error { kind: .NodeLimit, .. } =>
+            fail Bound { reason: "frontmatterNodes", observed: HEADER_NODES + 1, limit: HEADER_NODES }
+        yaml.Error { kind: .DecodedLimit, .. } | yaml.Error { kind: .InputTooLarge, .. } =>
+            fail Bound { reason: "frontmatterBytes", observed: HEADER_BYTES + 1, limit: HEADER_BYTES }
+        _ => fail .InvalidFrontmatter
+    }
+}
+
+priv fn radix_integer(text: str) -> bool {
+    if text.len() < 3 || !(text.starts_with("0x") || text.starts_with("0o")) { return false }
+    for i in 2..text.len() {
+        let .Some(digit) = std.enc.hex_nibble(text.byte(i)) else { return false }
+        if text.byte(1) == 'o' && digit >= 8 { return false }
+    }
+    true
+}
+
+priv fn yaml_meta(doc: yaml.Doc, id: yaml.NodeId) -> MetaValue fails { Refusal, Bound } {
+    if doc.anchor(id).is_some() || doc.tag(id).is_some() { fail .InvalidFrontmatter }
+    match doc.kind(id) {
+        .Map => {
+            bound("frontmatterKeys", doc.pair_count(id), HEADER_KEYS)?
+            let header = empty_header()
+            let next = doc.first_child(id)
+            while next is .Some(k) {
+                let .Text(key) = yaml_meta(doc, k)? else { fail .InvalidFrontmatter }
+                check_header_key(key)?
+                if header.fields.contains(key) { fail .InvalidFrontmatter }
+                let .Some(v) = doc.next_child(id, k) else { fail .InvalidFrontmatter }
+                header.fields.insert(move key, yaml_meta(doc, v)?)
+                next = doc.next_child(id, v)
+            }
+            .Object(header)
+        }
+        .Seq => {
+            bound("frontmatterItems", doc.child_count(id), HEADER_ITEMS)?
+            let items: Vec<MetaValue> = []
+            let next = doc.first_child(id)
+            while next is .Some(item) {
+                if doc.kind(item) != .Scalar { fail .InvalidFrontmatter }
+                items.push(yaml_meta(doc, item)?)
+                next = doc.next_child(id, item)
+            }
+            .List(items)
+        }
+        .Scalar => {
+            if doc.is_null(id) { fail .InvalidFrontmatter }
+            if doc.as_bool(id) is .Some(b) { return .Bool(b) }
+            if doc.as_i64(id) is .Some(n) { return .Integer(n) }
+            if doc.as_f64(id).is_some() { fail .InvalidFrontmatter }
+            let text = doc.as_str(id) ?? fail .InvalidFrontmatter
+            if doc.scalar_style(id) == .Plain && radix_integer(text) { fail .InvalidFrontmatter }
+            .Text(text)
+        }
+        _ => fail .InvalidFrontmatter
+    }
+}
+
+priv fn header_body(ordered: Frontmatter) -> str fails { Refusal, Bound } {
+    if ordered.fields.is_empty() { return "" }
+    let body = yaml.emit(yaml_header(std.json.encode(ordered))?)
+    bound("frontmatterBytes", body.len(), HEADER_BYTES)?
+    "---\n${body}---\n"
+}
+
+priv fn header_text(frontmatter: Frontmatter) -> str fails { Refusal, Bound } {
+    header_body(ordered_header(frontmatter)?)?
+}
+
+priv fn canonical_header(frontmatter: Frontmatter) -> Frontmatter fails { Refusal, Bound } {
+    let ordered = ordered_header(frontmatter)?
+    let _ = header_body(ordered)?
+    ordered
+}
+
+priv fn edit_key(mut frontmatter: Frontmatter, key: str, value: Option<MetaValue>) fails { Refusal, Bound } {
+    check_header_key(key)?
+    let next = frontmatter.clone()
+    if value is .Some(item) { next.fields.insert(key.clone(), item.clone()) }
+    else { let _ = next.fields.remove(key) }
+    frontmatter = canonical_header(next)?
+}
+
+priv fn read_header(source: str) -> Header fails { Refusal, Bound } {
+    let none = Header { frontmatter: empty_header(), offset: 0 }
+    let start: u64 = if source.starts_with("---\n") { 4 }
+        else if source.starts_with("---\r\n") { 5 }
+        else { return none }
+    let at = start
+    while at < source.len() {
+        let end = source.find_from("\n", at) ?? source.len()
+        let next = if end < source.len() { end + 1 } else { end }
+        let line = source[at..next]
+        if line == "---\n" || line == "---\r\n" || line == "---" {
+            let text = source[start..at]
+            if !text.contains(":") && !text.trim().starts_with("{") { return none }
+            bound("frontmatterBytes", text.len(), HEADER_BYTES)?
+            let doc = yaml_header(text)?
+            let .Some(root) = doc.root_id() else { return none }
+            if doc.kind(root) == .Scalar { return none }
+            let .Object(header) = yaml_meta(doc, root)? else { fail .InvalidFrontmatter }
+            return Header { frontmatter: canonical_header(header)?, offset: next }
+        }
+        at = next
+    }
+    none
+}

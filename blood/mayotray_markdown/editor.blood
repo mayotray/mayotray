@@ -1,0 +1,220 @@
+namespace mayotray.markdown
+
+priv fn normalized(text: str) -> str {
+    let body = text.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "�")
+    if !body.is_empty() && !body.ends_with("\n") { body.push("\n") }
+    body
+}
+
+priv fn format(frontmatter: Frontmatter, body: str) -> str fails { Refusal, Bound } {
+    let out = header_text(frontmatter)?
+    if out.is_empty() && body.starts_with("---\n") && body.contains("\n---\n") { out.push("\n") }
+    out.push(body)
+    bound("sourceBytes", out.len(), MAX_SOURCE)?
+    out
+}
+
+pub fn render_markdown(source: str) -> str fails { Refusal, Bound } {
+    bound("sourceBytes", source.len(), MAX_SOURCE)?
+    let header = read_header(source)?
+    let body = normalized(source[header.offset..source.len()].clone())
+    let _ = body_blocks(body)?
+    format(header.frontmatter, body)?
+}
+
+pub fn init() -> Snapshot {
+    Snapshot {
+        engine: ENGINE, schema: SCHEMA, tx: "0", frontmatter: empty_header(),
+        markdown: "", links: [], sections: [], tasks: []
+    }
+}
+
+priv fn unsigned(text: str) -> u64 fails { Refusal } {
+    let value = std.num.parse_u64(text) ?? fail .InvalidRequest
+    if "$value" != text { fail .InvalidRequest }
+    value
+}
+
+priv fn snapshot_size(state: Snapshot) fails { Bound } {
+    let empty: [u8; 0] = []
+    let bytes: u64 = 0
+    std.Json.to_json(state, mut empty, mut bytes)
+    bound("snapshotBytes", bytes, 2097152)?
+}
+
+priv fn restore(state: Snapshot) -> Ast fails { Refusal, Bound } {
+    if state.engine != ENGINE { fail .EngineMismatch }
+    if state.schema != SCHEMA { fail .UnsupportedVersion }
+    let _ = unsigned(state.tx)?
+    snapshot_size(state)?
+    bound("sourceBytes", state.markdown.len(), MAX_SOURCE)?
+    if normalized(state.markdown) != state.markdown { fail .InvalidSnapshot }
+    let frontmatter = canonical_header(state.frontmatter)?
+    let source = format(frontmatter, state.markdown)?
+    let tree = Ast { frontmatter, blocks: body_blocks(source, source.len() - state.markdown.len())?, source }
+    let view = project(tree)?
+    if view.links != state.links || view.toc != state.sections || view.tasks != state.tasks { fail .InvalidSnapshot }
+    tree
+}
+
+pub fn validate(state: Snapshot) fails { Refusal, Bound } {
+    let _ = restore(state)?
+}
+
+pub fn fork(state: Snapshot) -> Snapshot fails { Refusal, Bound } {
+    let tree = restore(state)?
+    let branch = state.clone()
+    branch.frontmatter = tree.frontmatter
+    branch.tx = "0"
+    branch
+}
+
+priv fn toggle(body: str, blocks: Vec<Block>, index: u64, checked: Option<bool>) -> str fails { Refusal } {
+    for node in blocks {
+        if node.task_index != .Some(index) { continue }
+        let current = node.checked ?? fail .UnknownTask
+        let next = checked ?? !current
+        if current == next { return body.clone() }
+        let end = node.end_byte
+        if blocks.get_view(node.block_index + 1) is .Some(child) && child.parent == .Some(node.block_index) {
+            end = child.start_byte
+        }
+        if end > body.len() { fail .InvalidEdit }
+        while end > node.start_byte && body.byte(end - 1) != ']' { end -= 1 }
+        if end < node.start_byte + 3 || body.byte(end - 3) != '[' ||
+            !(body.byte(end - 2) is ' ' | 'x' | 'X') { fail .UnknownTask }
+        let text = body[0..end - 2].clone()
+        text.push(if next { "x" } else { " " })
+        text.push(body[end - 1..body.len()])
+        return text
+    }
+    fail .UnknownTask
+}
+
+priv fn splice(body: str, start: u64, end: u64, replacement: str) -> str fails { Refusal, Bound } {
+    if start > end || end > body.len() || !body.is_char_boundary(start) || !body.is_char_boundary(end) { fail .InvalidEdit }
+    bound("sourceBytes", replacement.len(), MAX_SOURCE)?
+    let out = body[0..start].clone()
+    if !replacement.is_empty() {
+        if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
+        if !out.is_empty() && !out.ends_with("\n\n") { out.push("\n") }
+        out.push(normalized(replacement))
+        if end < body.len() && !out.ends_with("\n\n") && body.byte(end) != '\n' { out.push("\n") }
+    }
+    out.push(body[end..body.len()])
+    bound("sourceBytes", out.len(), MAX_SOURCE)?
+    out
+}
+
+priv fn line_start(body: str, at: u64) -> u64 {
+    let start = at
+    while start > 0 && body.byte(start - 1) != '\n' { start -= 1 }
+    start
+}
+
+priv fn section_edit(body: str, blocks: Vec<Block>, id: str, markdown: str, append: bool) -> str fails { Refusal, Bound } {
+    for heading in blocks {
+        let .Some(name) = heading.slug else { continue }
+        if name != id { continue }
+        if heading.parent.is_some() { fail .InvalidEdit }
+        let end = body.len()
+        for i in heading.block_index + 1..blocks.len() {
+            if blocks[i].parent.is_none() && (blocks[i].depth ?? 7) <= (heading.depth ?? 1) {
+                end = line_start(body, blocks[i].start_byte)
+                break
+            }
+        }
+        let start = if append { end } else { line_start(body, heading.start_byte) }
+        return splice(body, start, end, markdown)?
+    }
+    fail .UnknownSection
+}
+
+priv fn block_edit(body: str, blocks: Vec<Block>, index: u64, markdown: str, insert: bool) -> str fails { Refusal, Bound } {
+    if insert && index == blocks.len() { return splice(body, body.len(), body.len(), markdown)? }
+    let .Some(node) = blocks.get_view(index) else { fail .UnknownBlock }
+    if node.parent.is_some() { fail .InvalidEdit }
+    let start = line_start(body, node.start_byte)
+    let end = node.end_byte
+    while end < body.len() && body.byte(end) != '\n' { end += 1 }
+    if end < body.len() { end += 1 }
+    splice(body, start, if insert { start } else { end }, markdown)?
+}
+
+priv fn edit_body(body: str, blocks: Vec<Block>, edit: Edit) -> str fails { Refusal, Bound } {
+    match edit {
+        .ToggleTask { task_index, checked } => toggle(body, blocks, task_index, checked)?
+        .ReplaceSection { slug, markdown } => section_edit(body, blocks, slug, markdown, false)?
+        .AppendToSection { slug, markdown } => section_edit(body, blocks, slug, markdown, true)?
+        .InsertBlock { block_index, markdown } => block_edit(body, blocks, block_index, markdown, true)?
+        .ReplaceBlock { block_index, markdown } => block_edit(body, blocks, block_index, markdown, false)?
+        .DeleteBlock { block_index } => block_edit(body, blocks, block_index, "", false)?
+        _ => fail .InvalidEdit
+    }
+}
+
+priv fn change(key: str) -> Change {
+    Change { element: Element { named: Named { key: key.clone() } } }
+}
+
+priv fn commit(before: Snapshot, move state: Snapshot) -> Mutation fails { Bound } {
+    snapshot_size(state)?
+    let inputs: Vec<Change> = []
+    let dependents: Vec<Change> = []
+    if before.markdown != state.markdown { inputs.push(change("document")) }
+    if std.json.encode(before.frontmatter) != std.json.encode(state.frontmatter) { inputs.push(change("frontmatter")) }
+    if before.links != state.links { dependents.push(change("links")) }
+    if before.sections != state.sections { dependents.push(change("sections")) }
+    if before.tasks != state.tasks { dependents.push(change("tasks")) }
+    let diff = MutationDiff {
+        base_tx: before.tx.clone(), tx: state.tx.clone(), changed_inputs: inputs, recomputed_dependents: dependents
+    }
+    Mutation { diff, state }
+}
+
+priv fn next_tx(state: Snapshot, base_tx: u64) -> str fails { Refusal, Bound } {
+    validate(state)?
+    if unsigned(state.tx)? != base_tx { fail .Conflict }
+    if base_tx == std.u64.MAX { fail .Overflow }
+    "${base_tx + 1}"
+}
+
+pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Mutation fails { Refusal, Bound } {
+    let tx = next_tx(state, base_tx)?
+    bound("edits", edits.len(), MAX_EDITS)?
+    let body = state.markdown.clone()
+    let frontmatter = canonical_header(state.frontmatter)?
+    let work: u64 = 0
+    for edit in edits {
+        match edit {
+            .SetMarkdown { source } => {
+                bound("sourceBytes", source.len(), MAX_SOURCE)?
+                let header = read_header(source)?
+                frontmatter = header.frontmatter
+                body = normalized(source[header.offset..source.len()].clone())
+            }
+            .SetFrontmatterKey { key, value } => edit_key(mut frontmatter, key, .Some(value.clone()))?
+            .DeleteFrontmatterKey { key } => edit_key(mut frontmatter, key, .None)?
+            _ => {
+                work += body.len()
+                bound("editBytes", work, 2097152)?
+                let blocks = body_blocks(body)?
+                body = edit_body(body, blocks, edit)?
+            }
+        }
+    }
+    let sorted = canonical_header(frontmatter)?
+    let source = format(sorted, body)?
+    let view = project(Ast { frontmatter: sorted, blocks: body_blocks(body)?, source })?
+    commit(state, Snapshot {
+        engine: ENGINE, schema: SCHEMA, tx, markdown: body, frontmatter: view.frontmatter,
+        sections: view.toc, links: view.links, tasks: view.tasks
+    })?
+}
+
+pub fn transition(state: Snapshot, base_tx: u64, target: Snapshot) -> Mutation fails { Refusal, Bound } {
+    let tx = next_tx(state, base_tx)?
+    let next = fork(target)?
+    next.tx = move tx
+    commit(state, move next)?
+}

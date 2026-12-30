@@ -1,0 +1,234 @@
+namespace mayotray.markdown
+
+priv struct Builder {
+    blocks: Vec<Block> = []
+    budget: Budget = Budget {}
+    lines: Vec<u64> = [0]
+    offset: u64
+    path: Vec<u64> = []
+    slugs: Map<str, u64> = Map.new()
+    tasks: u64 = 0
+}
+
+priv fn slug(mut slugs: Map<str, u64>, text: str) -> str {
+    let base = ""
+    let lower = std.text.lower(text)
+    let i: u64 = 0
+    while i < lower.len() {
+        let scalar = std.text.decode_char(lower, i)
+        if std.text.is_alphanumeric(scalar.c) || scalar.c == '-' || scalar.c == '_' {
+            base.push(lower[i..i + scalar.len])
+        } else if scalar.c == ' ' || scalar.c == '\t' || scalar.c == '\n' {
+            base.push("-")
+        }
+        i += scalar.len
+    }
+    if base.is_empty() { base = "section" }
+    let candidate = base.clone()
+    let n = slugs.lookup(base) ?? 0
+    while slugs.contains(candidate) {
+        n += 1
+        candidate = "$base-$n"
+    }
+    slugs.insert(move base, n)
+    if n > 0 { slugs.insert(candidate.clone(), 0) }
+    candidate
+}
+
+priv fn line_number(lines: Vec<u64>, offset: u64) -> u64 {
+    let left: u64 = 0
+    let right = lines.len()
+    while left < right {
+        let mid = left + (right - left) / 2
+        if lines[mid] <= offset { left = mid + 1 } else { right = mid }
+    }
+    left
+}
+
+priv fn block_at(b: Builder, kind: str, span: md.Span) -> Block fails { Bound } {
+    bound("blocks", b.blocks.len() + 1, MAX_BLOCKS)?
+    let start = span.start + b.offset
+    let end = span.end + b.offset
+    Block {
+        block_index: b.blocks.len(), kind: kind.clone(),
+        parent: if b.path.is_empty() { .None } else { .Some(b.path[b.path.len() - 1]) },
+        start_byte: start, end_byte: end, start_line: line_number(b.lines, start),
+        end_line: line_number(b.lines, if end > start { end - 1 } else { start })
+    }
+}
+
+priv fn open_block(mut b: Builder, move node: Block) fails { Bound } {
+    bound("blockDepth", b.path.len() + 1, MAX_DEPTH)?
+    b.path.push(node.block_index)
+    b.blocks.push(move node)
+}
+
+priv fn close_block(mut b: Builder, end: u64) {
+    let index = b.path.pop() ?? return
+    let last = std.num.max(end + b.offset, b.blocks[index].start_byte)
+    b.blocks[index].end_byte = last
+    b.blocks[index].end_line = line_number(b.lines, if last > 0 { last - 1 } else { 0 })
+}
+
+priv fn list_item(mut b: Builder, span: md.Span, kind: md.ListKind, position: md.ItemPosition, task: md.TaskState) fails { Bound } {
+    if position is .First { fit } {
+        let list = block_at(b, "list", span)?
+        list.ordered = .Some(kind is .Ordered { .. })
+        if kind is .Ordered { start } { list.start = .Some(start) }
+        list.tight = .Some(fit is .Tight)
+        open_block(mut b, move list)?
+    }
+    let item = block_at(b, "listItem", span)?
+    if !(task is .None) {
+        item.checked = .Some(task is .Checked)
+        item.task_index = .Some(b.tasks)
+        b.tasks += 1
+    }
+    open_block(mut b, move item)?
+}
+
+priv fn pipe_table(mut b: Builder, mut parser: md.Inlines, batch: md.Batch, span: md.Span,
+    table: [u8], layout: md.TableLayout) fails { Bound } {
+    let node = block_at(b, "table", span)?
+    let aligns: Vec<str> = []
+    let cells: Vec<Cell> = []
+    let count = layout.end - layout.start
+    b.budget.cells += count
+    bound("tableCells", b.budget.cells, MAX_CELLS)?
+    for i in layout.start..layout.end {
+        let col = batch.columns[i]
+        aligns.push(match col.align { .None => "none", .Left => "left", .Right => "right", .Center => "center" })
+        cells.push(inline_content(mut parser, mut b.budget, col.cell.slice(table), true, true)?)
+    }
+    let rows: Vec<Vec<Cell>> = [move cells]
+    let spans: Vec<md.Span> = []
+    let at = layout.body
+    while at < table.len() {
+        b.budget.cells += count
+        bound("tableCells", b.budget.cells, MAX_CELLS)?
+        let end = std.bytes.find_byte(table, at, table.len(), '\n')
+        let row = table[at..end]
+        md.split_table_row(row, mut spans)
+        let values: Vec<Cell> = []
+        for j in 0..count {
+            if j < spans.len() {
+                values.push(inline_content(mut parser, mut b.budget, spans[j].slice(row), true, true)?)
+            } else { values.push(Cell {}) }
+        }
+        rows.push(move values)
+        at = end + 1
+    }
+    node.alignments = .Some(move aligns)
+    node.rows = .Some(move rows)
+    b.blocks.push(move node)
+}
+
+priv fn language(info: str) -> str {
+    let lang = ""
+    let at: u64 = 0
+    let start: u64 = 0
+    while at < info.len() && info.byte(at) > ' ' {
+        if info.byte(at) == '\\' && at + 1 < info.len() && info.byte(at + 1) > ' ' &&
+            info.byte(at + 1) < 127 && !std.text.is_ascii_alnum(info.byte(at + 1)) {
+            lang.push(html.decode_entities(info[start..at].clone()))
+            lang.push(info[at + 1..at + 2])
+            at += 2
+            start = at
+        } else { at += 1 }
+    }
+    lang.push(html.decode_entities(info[start..at].clone()))
+    lang
+}
+
+priv fn paragraph(mut b: Builder, batch: md.Batch, mut parser: md.Inlines, i: u64, text: md.Span) fails { Bound } {
+    let node = block_at(b, "paragraph", batch.sources[i])?
+    let raw = text.slice(batch.text)
+    if i > 0 && batch.events[i - 1] is .Item { task: .None, .. } && node.parent is .Some(parent) &&
+        raw.len() == 3 && raw[0] == '[' && raw[1] is ' ' | 'x' | 'X' && raw[2] == ']' {
+        b.blocks[parent].task_index = .Some(b.tasks)
+        b.blocks[parent].checked = .Some(raw[1] != ' ')
+        b.tasks += 1
+        return
+    }
+    let content = inline_content(mut parser, mut b.budget, raw, true)?
+    node.tight = .Some(md.is_tight_para(batch.events, i))
+    node.text = .Some(content.text)
+    node.inlines = .Some(content.inlines)
+    b.blocks.push(move node)
+}
+
+priv fn read_batch(mut b: Builder, batch: md.Batch, mut parser: md.Inlines) fails { Bound } {
+    for i in 0..batch.events.len() {
+        let span = batch.sources[i]
+        match batch.events[i] {
+            .Heading { level, text } => {
+                let node = block_at(b, "heading", span)?
+                let content = inline_content(mut parser, mut b.budget, text.slice(batch.text), false)?
+                node.depth = .Some(level)
+                let id = slug(mut b.slugs, content.text)
+                bound("slugBytes", id.len(), 1024)?
+                node.slug = .Some(id)
+                node.text = .Some(content.text)
+                node.inlines = .Some(content.inlines)
+                b.blocks.push(move node)
+            }
+            .Para { text, .. } => paragraph(mut b, batch, mut parser, i, text)?
+            .Rule => {
+                let node = block_at(b, "thematicBreak", span)?
+                b.blocks.push(move node)
+            }
+            .Code { info, text } => {
+                let node = block_at(b, "code", span)?
+                let meta = std.text.from_utf8_lossy(info.slice(batch.text)).trim()
+                node.language = .Some(language(meta))
+                node.info = .Some(move meta)
+                node.text = .Some(std.text.from_utf8_lossy(text.slice(batch.text)))
+                b.blocks.push(move node)
+            }
+            .Raw { text } => {
+                let node = block_at(b, "html", span)?
+                node.text = .Some(std.text.from_utf8_lossy(text.slice(batch.text)))
+                b.blocks.push(move node)
+            }
+            .Quote { count } => {
+                bound("blockDepth", b.path.len() + count, MAX_DEPTH)?
+                for _ in 0..count {
+                    let node = block_at(b, "blockquote", span)?
+                    open_block(mut b, move node)?
+                }
+            }
+            .EndQuote { count } => for _ in 0..count { close_block(mut b, span.end) }
+            .Item { kind, position, task } => list_item(mut b, span, kind, position, task)?
+            .EndItem => close_block(mut b, span.end)
+            .EndList { count, .. } => for _ in 0..count {
+                close_block(mut b, span.end)
+                close_block(mut b, span.end)
+            }
+            .Table { text, layout } => pipe_table(mut b, mut parser, batch, span, text.slice(batch.text), layout)?
+        }
+    }
+}
+
+priv fn body_blocks(source: str, offset: u64 = 0) -> Vec<Block> fails { Bound } {
+    bound("sourceBytes", source.len(), MAX_SOURCE)?
+    let b = Builder { offset }
+    for i in 0..source.len() {
+        if source.byte(i) == '\n' || source.byte(i) == '\r' && (i + 1 == source.len() || source.byte(i + 1) != '\n') {
+            b.lines.push(i + 1)
+        }
+    }
+    let failure: Option<Bound> = .None
+    md.parse_events(source[offset..source.len()], .Gfm) { batch, mut parser =>
+        if failure.is_none() {
+            read_batch(mut b, batch, mut parser) catch { reason => failure = .Some(reason) }
+        }
+    }
+    if failure is .Some(reason) { fail reason }
+    b.blocks
+}
+
+pub fn parse(source: str) -> Ast fails { Refusal, Bound } {
+    bound("sourceBytes", source.len(), MAX_SOURCE)?
+    let header = read_header(source)?
+    Ast { blocks: body_blocks(source, header.offset)?, frontmatter: header.frontmatter, source: source.clone() }
+}

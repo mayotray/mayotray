@@ -63,6 +63,10 @@ export const durableFixtures = {
     open: options("createDurableLedger"),
     edits: () => [{ op: "createAccount", id: "cash", kind: "asset", currency: "USD" }],
   },
+  markdown: {
+    open: options("createDurableMarkdown"),
+    edits: () => [{ op: "setMarkdown", source: "---\ntitle: Report\n---\n# Plan\n\n## Review\n\n- [ ] Check [[Totals]]\n" }],
+  },
   pipeline: {
     wasm: "mayotray_pipeline.wasm",
     open: options("createDurablePipeline"),

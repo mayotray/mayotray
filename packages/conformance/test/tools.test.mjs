@@ -13,6 +13,7 @@ const domains = {
   graph: { shortestPath: "read" },
   inventory: { stock: "read", explode: "read", checkReorders: "read" },
   ledger: { trialBalance: "read", accountLedger: "read" },
+  markdown: { parse: "read", ast: "read", extract: "read", renderHtml: "export", renderMarkdown: "export" },
   pipeline: {},
   plan: { schedule: "read", compare: "read" },
   policy: {},
@@ -119,6 +120,20 @@ it("constrains PDF layout dimensions, content and source tags", () => {
     expect(validate({ document: { kind: "layout", blocks: [], snapshot: {} } })).toBe(false);
     expect(validate({ document: { kind: "doc", snapshot: { engine: "mayotray.sheet/1" } } })).toBe(false);
   }
+});
+
+it("keeps Markdown metadata recursive but arrays scalar and edit tags exclusive", () => {
+  const preview = parse(new URL("markdown/tools.json", packages)).find(tool => tool.name === "mayotray.markdown.preview");
+  const validate = compile(preview.inputSchema, preview.name);
+  const [{ input }] = fixtures.get(preview.name)();
+  const accepts = edit => validate({ ...input, edits: [edit] });
+  const set = value => ({ op: "setFrontmatterKey", key: "review", value });
+  expect(accepts(set({ team: { members: ["a", "b"], count: 2 }, approved: true }))).toBe(true);
+  for (const value of [null, 1.5, Number.MAX_SAFE_INTEGER + 1, [[1]], [{ nested: 1 }]]) {
+    expect(accepts(set(value))).toBe(false);
+  }
+  expect(accepts({ op: "toggleTask", taskIndex: 0, checked: "false" })).toBe(false);
+  expect(accepts({ op: "deleteBlock", blockIndex: 0, markdown: "extra" })).toBe(false);
 });
 
 it("keeps policy references, tagged values and approval edits strict below the request envelope", () => {

@@ -1,0 +1,120 @@
+namespace mayotray.markdown
+
+test "frontmatter uses exact leading delimiters and original UTF-8 offsets" {
+    for source in [
+        "---", "---\n", "---\r\n", "---\nA heading\n---\n", " ---\na: 1\n---",
+        "--- \na: 1\n---", "---\na: 1\n--- ", "before\n---\na: 1\n---", "---\na: 1\n...",
+        "---\nRead https://example.org\n---\n", "---\n# Notes: a heading\n---\n"
+    ] {
+        let header = read_header(source)?
+        assert header.offset == 0
+        assert header.frontmatter == empty_header()
+    }
+    let prefix = "---\r\ntitle: café\r\n---\r\n"
+    let header = read_header("${prefix}# Body\r\n")?
+    assert header.offset == prefix.len()
+    assert std.json.encode(header.frontmatter) == r#"{"title":"café"}"#
+    let final = "---\nkey: end\n---"
+    assert read_header(final)?.offset == final.len()
+    assert header_text(empty_header())? == ""
+}
+
+test "frontmatter preserves scalar types, nested maps, empty containers and flat lists" {
+    let source = "---\nz: []\na:\n  y: {}\n  b: [one, true, 7, 'false', -3]\nzero: 0\n---\ntext"
+    let fm = read_header(source)?.frontmatter
+    let wire = r#"{"a":{"b":["one",true,7,"false",-3],"y":{}},"z":[],"zero":0}"#
+    assert std.json.encode(fm) == wire
+    let text = header_text(fm)?
+    assert text == "---\na:\n  b:\n    - one\n    - true\n    - 7\n    - \"false\"\n    - -3\n  y: {}\nz: []\nzero: 0\n---\n"
+    let reread = read_header(text)?
+    assert reread.frontmatter == fm
+    assert reread.offset == text.len()
+    assert header_text(reread.frontmatter)? == text
+}
+
+test "frontmatter JSON normalizes keys recursively and escapes ambiguous YAML text" {
+    let wire = r##"{"z":"---","a":{"z":-9007199254740991,"a":9007199254740991},"str":["true","7","null","a: b","#tag","line\n---\n","📝","\u0000"]}"##
+    let fm = std.json.decode<Frontmatter>(wire)?
+    assert std.json.encode(fm) == r##"{"a":{"a":9007199254740991,"z":-9007199254740991},"str":["true","7","null","a: b","#tag","line\n---\n","📝","\u0000"],"z":"---"}"##
+    let text = header_text(fm)?
+    assert read_header(text)?.frontmatter == fm
+    assert header_text(read_header(text)?.frontmatter)? == text
+}
+
+test "metadata consumes one value at a time inside a JSON container" {
+    let values = std.json.decode<Vec<MetaValue>>(r#"[true,-12,"text",[1,false],{"z":1,"a":"b"},false]"#)?
+    assert std.json.encode(values) == r#"[true,-12,"text",[1,false],{"a":"b","z":1},false]"#
+}
+
+test "frontmatter keeps radix-like text distinct from YAML integers" {
+    let fm = read_header("---\nx: [0o10, 0x10, 0x, 0o8, 0xwater, '0xFFFF']\n---")?.frontmatter
+    assert std.json.encode(fm) == r#"{"x":[8,16,"0x","0o8","0xwater","0xFFFF"]}"#
+    assert read_header(header_text(fm)?)?.frontmatter == fm
+}
+
+test "frontmatter edits sort updates and reject invalid replacements atomically" {
+    let fm = empty_header()
+    edit_key(mut fm, "z", .Some(.Bool(true)))?
+    edit_key(mut fm, "a", .Some(std.json.decode<MetaValue>(r#"{"z":"v","b":2}"#)?))?
+    edit_key(mut fm, "z", .Some(.Integer(-1)))?
+    edit_key(mut fm, "missing", .None)?
+    let before = fm.clone()
+    assert std.json.encode(fm) == r#"{"a":{"b":2,"z":"v"},"z":-1}"#
+    for key in ["", " ", "é", "a\nb"] {
+        let rejected: Option<()> = try edit_key(mut fm, key, .Some(.Integer(2)))
+        assert rejected.is_none()
+    }
+    let rejected: Option<()> = try edit_key(mut fm, "a", .Some(.List([.List([])])))
+    assert rejected.is_none()
+    assert fm == before
+    edit_key(mut fm, "a", .None)?
+    assert header_text(fm)? == "---\nz: -1\n---\n"
+    edit_key(mut fm, "z", .None)?
+    assert fm == empty_header()
+}
+
+test "frontmatter refuses nonportable YAML without coercion or alias expansion" {
+    for text in [
+        "key: null", "key:", "key: 0.25", "key: 2e5", "key: .inf", "key: .NaN",
+        "key: -9007199254740992", "key: 9007199254740992", "key: 18446744073709551616",
+        "key: 0xFFFFFFFFFFFFFFFF", "key: 0o7777777777777777777777",
+        "key: [1, null]", "key: [[1]]", "key: [{a: 1}]", "key: [1", "key: !!str 1",
+        "key: &a [1]\nother: *a", "key: *missing", "key: &a {next: *a}", "k: {é: 1}",
+        "key: 1\nkey: 2", "key: {a: 1, 'a': 2}", "é: true", "- name: item"
+    ] {
+        let result: Option<Header> = try read_header("---\n$text\n---\n")
+        assert result.is_none()
+    }
+}
+
+test "frontmatter rejects malformed raw metadata and duplicate decoded keys" {
+    for text in [
+        "null", "[]", "false", r#"{"x":null}"#, r#"{"x":-0}"#, r#"{"x":1.0}"#,
+        r#"{"x":9007199254740992}"#, r#"{"x":[{}]}"#, r#"{"x":[[false]]}"#,
+        r#"{"x":{"a":1,"\u0061":2}}"#, r#"{"x":{"é":true}}"#, r#"{"x":"\ud800"}"#
+    ] {
+        assert (try std.json.decode<Frontmatter>(text)).is_err()
+    }
+}
+
+test "frontmatter bounds key count, key length, array length, depth and bytes" {
+    let keys: str = ""
+    let key: str = ""
+    for i in 0..HEADER_KEYS { keys.push("key$i: true\n") }
+    for _ in 0..HEADER_KEY_BYTES { key.push("a") }
+    assert read_header("---\n${keys}---")?.frontmatter.fields.len() == HEADER_KEYS
+    assert read_header("---\n$key: 1\n---")?.frontmatter.fields.contains(key)
+    let items = Vec.filled<str>(HEADER_ITEMS, "true")
+    let list = std.text.join(items, ",")
+    assert read_header("---\nx: [$list]\n---")?.frontmatter.fields.contains("x")
+    let deep: str = "{}"
+    for _ in 1..HEADER_DEPTH { deep = "{\"k\":$deep}" }
+    assert read_header("---\n$deep\n---")?.frontmatter.fields.contains("k")
+    let long = std.text.join(Vec.filled<str>(512, key.clone()), "")
+    for body in ["${keys}x: true", "${key}a: 1", "x: [$list,true]", "k: $deep", "k: $long"] {
+        let rejected: Option<Header> = try read_header("---\n$body\n---")
+        assert rejected.is_none()
+    }
+    assert (try std.json.decode<Frontmatter>("{\"k\":$deep}")).is_err()
+    assert (try std.json.decode<Frontmatter>("{\"k\":[$list,true]}")).is_err()
+}
