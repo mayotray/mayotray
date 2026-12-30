@@ -1,0 +1,215 @@
+namespace mayotray.queue
+
+priv fn bound(reason: str, observed: u64, limit: u64) fails { QueueError } {
+    if observed > limit { fail .LimitExceeded { reason: reason.clone(), observed, limit } }
+}
+
+priv fn key(id: str) -> bool {
+    if id.is_empty() || id.len() > 96 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !(std.text.is_ascii_upper(c) || std.text.is_ascii_lower(c) || c >= '0' && c <= '9' || c is '-' | '_' | '.') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn labels(values: Vec<str>) fails { QueueError } {
+    bound("labels", values.len(), 32)?
+    for i in 0..values.len() {
+        bound("labelBytes", values[i].len(), 96)?
+        if values[i].is_empty() || i > 0 && values[i - 1] >= values[i] { fail .InvalidSnapshot }
+    }
+}
+
+priv fn time(ms: i64) fails { QueueError } {
+    if ms < -SAFE || ms > SAFE { fail .InvalidRequest }
+    bound("absoluteMs", (if ms < 0 { -ms } else { ms }).to_u64(), TIME_LIMIT.to_u64())?
+}
+
+priv fn transaction(text: str) -> u64 fails { QueueError } {
+    let n = std.num.parse_u64(text) ?? fail .InvalidRequest
+    if "$n" != text { fail .InvalidRequest }
+    n
+}
+
+priv fn agent_index(state: Snapshot, id: str) -> u64 {
+    std.slice.partition_point<Agent>(state.agents) { row => row.id < id }
+}
+
+priv fn item_index(state: Snapshot, id: str) -> u64 {
+    std.slice.partition_point<Entry>(state.items) { row => row.item.id < id }
+}
+
+priv fn policy_index(state: Snapshot, id: str) -> u64 {
+    std.slice.partition_point<SlaPolicy>(state.policies) { row => row.id < id }
+}
+
+priv fn calendar_index(state: Snapshot, id: str) -> u64 {
+    std.slice.partition_point<SlaCalendar>(state.calendars) { row => row.id < id }
+}
+
+priv fn matches(agent: Agent, item: Item) -> bool {
+    for skill in item.required_skills {
+        if !agent.skills.contains(skill) { return false }
+    }
+    true
+}
+
+priv fn check_config(state: Snapshot) fails { QueueError } {
+    bound("agents", state.agents.len(), AGENT_LIMIT)?
+    bound("calendars", state.calendars.len(), 64)?
+    bound("policies", state.policies.len(), 128)?
+    for i in 0..state.agents.len() {
+        let a = state.agents[i]
+        if !key(a.id) || a.max_concurrent == 0 || (a.weight ?? 1) == 0 { fail .InvalidAgent }
+        if i > 0 && state.agents[i - 1].id >= a.id { fail .InvalidSnapshot }
+        bound("maxConcurrent", a.max_concurrent, 1000000)?
+        bound("weight", a.weight ?? 1, 1000000)?
+        labels(a.skills)?
+    }
+    if state.cursor is .Some(id) {
+        let i = agent_index(state, id)
+        if i == state.agents.len() || state.agents[i].id != id { fail .InvalidSnapshot }
+    }
+    let windows: u64 = 0
+    for i in 0..state.calendars.len() {
+        let cal = state.calendars[i]
+        if !key(cal.id) || i > 0 && state.calendars[i - 1].id >= cal.id { fail .InvalidCalendar }
+        windows += cal.intervals.len()
+        bound("intervals", windows, WINDOW_LIMIT)?
+        for j in 0..cal.intervals.len() {
+            let w = cal.intervals[j]
+            time(w.start_ms)?
+            time(w.end_ms)?
+            if w.start_ms >= w.end_ms || j > 0 && cal.intervals[j - 1].end_ms > w.start_ms { fail .InvalidCalendar }
+        }
+    }
+    for i in 0..state.policies.len() {
+        let p = state.policies[i]
+        let c = calendar_index(state, p.calendar_id)
+        if !key(p.id) || i > 0 && state.policies[i - 1].id >= p.id || c == state.calendars.len() ||
+            state.calendars[c].id != p.calendar_id || p.first_response_target_ms <= 0 || p.resolution_target_ms <= 0 {
+            fail .InvalidPolicy
+        }
+        time(p.first_response_target_ms)?
+        time(p.resolution_target_ms)?
+        bound("escalationThresholdsBps", p.escalation_thresholds_bps.len(), 32)?
+        let last: i64 = 0
+        for tier in p.escalation_thresholds_bps {
+            if tier <= last || tier > 10000 { fail .InvalidPolicy }
+            last = tier
+        }
+    }
+}
+
+priv fn check_item(state: Snapshot, item: Item) fails { QueueError } {
+    if !key(item.id) || item.priority < -SAFE || item.priority > SAFE { fail .InvalidItem }
+    time(item.created_at_ms)?
+    labels(item.required_skills)?
+    if item.tags is .Some(tags) { labels(tags)? }
+    if item.sla_policy_id is .Some(id) {
+        let p = policy_index(state, id)
+        if p == state.policies.len() || state.policies[p].id != id { fail .InvalidItem }
+    }
+    if item.metadata is .Some(meta) {
+        bound("metadata", meta.len(), 16)?
+        for name in meta.keys_view() {
+            if !key(name) { fail .InvalidItem }
+            if meta.get_view(name) is .Some(value) { bound("metadataValueBytes", value.len(), 512)? }
+        }
+    }
+}
+
+priv struct Book {
+    loads: Map<str, u64> = []
+    latest: i64
+}
+
+priv fn advance(mut book: Book, at: i64) fails { QueueError } {
+    time(at)?
+    if at < book.latest { fail .TimeRegression }
+    book.latest = at
+}
+
+priv fn claim(state: Snapshot, mut book: Book, item: Item, id: str) fails { QueueError } {
+    let i = agent_index(state, id)
+    if i == state.agents.len() || state.agents[i].id != id || !state.agents[i].active ||
+        !matches(state.agents[i], item) { fail .InvalidAgent }
+    let load = book.loads.get(id) ?? 0
+    if load >= state.agents[i].max_concurrent { fail .CapacityExceeded }
+    book.loads.insert(id.clone(), load + 1)
+}
+
+priv fn check_entry(state: Snapshot, mut book: Book, row: Entry) fails { QueueError } {
+    check_item(state, row.item)?
+    time(row.opened_at_ms)?
+    let assigned = row.agent_id.is_some()
+    let terminal = row.status is .Completed | .Cancelled
+    if row.opened_at_ms < row.item.created_at_ms || assigned != row.assigned_at_ms.is_some() ||
+        terminal != row.closed_at_ms.is_some() || row.status is .Queued && assigned ||
+        !assigned && (!(row.status is .Queued | .Cancelled) || !row.pauses.is_empty() || row.first_response_at_ms.is_some()) ||
+        row.status is .Completed && row.first_response_at_ms.is_none() { fail .InvalidSnapshot }
+    if row.agent_id is .Some(id) {
+        let i = agent_index(state, id)
+        if i == state.agents.len() || state.agents[i].id != id { fail .InvalidAgent }
+        if row.status is .Assigned { claim(state, mut book, row.item, id)? }
+    }
+    let start = row.assigned_at_ms ?? row.opened_at_ms
+    let stop = row.closed_at_ms ?? TIME_LIMIT
+    time(start)?
+    time(stop)?
+    if start < row.opened_at_ms || stop < start { fail .InvalidSnapshot }
+    let latest = start
+    if row.first_response_at_ms is .Some(t) {
+        if t < start || t > stop { fail .InvalidSnapshot }
+        latest = t
+    }
+    let previous = start
+    let open = false
+    bound("pauses", row.pauses.len(), 64)?
+    for pause in row.pauses {
+        let end = pause.end_ms ?? stop
+        if open || pause.reason.trim().is_empty() || pause.start_ms < previous || end < pause.start_ms || end > stop ||
+            row.first_response_at_ms is .Some(t) && t > pause.start_ms && t < end { fail .InvalidSnapshot }
+        bound("reasonBytes", pause.reason.len(), 512)?
+        previous = end
+        open = pause.end_ms.is_none()
+        latest = std.num.max(latest, pause.end_ms ?? pause.start_ms)
+    }
+    if open != (row.status is .Paused) { fail .InvalidSnapshot }
+    if row.status != .Queued || row.opened_at_ms > row.item.created_at_ms {
+        book.latest = std.num.max(book.latest, row.closed_at_ms ?? latest)
+    }
+}
+
+priv fn prepare(state: Snapshot) -> Book fails { QueueError } {
+    if state.schema != SCHEMA || state.engine != ENGINE { fail .EngineMismatch }
+    let _ = transaction(state.tx) catch { _ => fail .InvalidSnapshot }
+    let _ = transaction(state.ctx.seed) catch { _ => fail .InvalidContext }
+    let clock = std.num.parse_i64(state.ctx.clock_ms) ?? fail .InvalidContext
+    if "$clock" != state.ctx.clock_ms || state.ctx.time_zone.is_empty() || state.ctx.tz_version.is_empty() {
+        fail .InvalidContext
+    }
+    bound("zoneBytes", state.ctx.time_zone.len(), 128)?
+    bound("versionBytes", state.ctx.tz_version.len(), 128)?
+    bound("items", state.items.len(), ITEM_LIMIT)?
+    check_config(state)?
+    let book = Book { latest: -TIME_LIMIT }
+    let pauses: u64 = 0
+    for i in 0..state.items.len() {
+        let row = state.items[i]
+        if i > 0 && state.items[i - 1].item.id >= row.item.id { fail .InvalidSnapshot }
+        pauses += row.pauses.len()
+        bound("totalPauses", pauses, 8192)?
+        check_entry(state, mut book, row)?
+    }
+    let empty: [u8; 0] = []
+    let bytes: u64 = 0
+    std.Json.to_json(state, mut empty, mut bytes)
+    bound("snapshotBytes", bytes, 2097152)?
+    book
+}
+
+pub fn validate(state: Snapshot) fails { QueueError } { let _ = prepare(state)? }

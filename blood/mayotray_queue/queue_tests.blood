@@ -1,0 +1,110 @@
+namespace mayotray.queue
+
+priv fn context() -> Context {
+    Context { clock_ms: "0", seed: "1", time_zone: "UTC", tz_version: "2026e" }
+}
+
+priv fn agent(id: str) -> Agent {
+    Agent { id: id.clone(), skills: ["review", "intake"], max_concurrent: 1, active: true }
+}
+
+priv fn ticket(id: str, start: i64 = 0) -> Item {
+    Item { id: id.clone(), priority: 0, created_at_ms: start, required_skills: ["review"] }
+}
+
+priv fn fixture() -> Snapshot fails { QueueError } {
+    let item = ticket("request", 2)
+    item.sla_policy_id = .Some("target")
+    init(context(), [agent("a")], [SlaCalendar { id: "day", intervals: [
+        Interval { start_ms: 1, end_ms: 10 }, Interval { start_ms: 80, end_ms: 91 }, Interval { start_ms: 95, end_ms: 100 }
+    ] }], [SlaPolicy {
+        id: "target", calendar_id: "day", first_response_target_ms: 4, resolution_target_ms: 10,
+        escalation_thresholds_bps: [5000, 8000, 10000]
+    }], [item])?
+}
+
+test "clocks stop independently and retain the original breach instant across gaps" {
+    let state = fixture()?
+    let before = sla(state, "request", 35)?
+    assert before.first_response.breached && before.first_response.due_at_ms == .Some(6)
+    assert before.resolution.elapsed_active_ms == 8 && before.resolution.escalation_bps == .Some(8000)
+    assert before.resolution.due_at_ms == .Some(82)
+    let next = apply(state, "0", context(), [
+        .Dispatch { policy: .Fifo, at_ms: 3 }, .Respond { item_id: "request", at_ms: 4 },
+        .PauseSla { item_id: "request", at_ms: 4, reason: "customer" }
+    ])?.state
+    let paused = sla(next, "request", 81)?
+    assert paused.resolution.elapsed_active_ms == 2 && paused.resolution.due_at_ms.is_none()
+    assert paused.first_response.due_at_ms == .Some(6)
+    let done = apply(next, "1", context(), [
+        .ResumeSla { item_id: "request", at_ms: 81 }, .PauseSla { item_id: "request", at_ms: 84, reason: "review" },
+        .ResumeSla { item_id: "request", at_ms: 88 }, .Complete { item_id: "request", at_ms: 97 }
+    ])?.state
+    let result = metrics(done, 105)?
+    assert result.clocks[0].resolution.due_at_ms == .Some(97) && result.resolution.breached == 1
+    assert result.first_response.met == 1 && result.resolution_ms.p95 == .Some(10)
+}
+
+test "a pause frees capacity but a contended resume cannot overbook" {
+    let state = init(context(), [agent("a")], [], [], [ticket("x"), ticket("y")])?
+    let next = apply(state, "0", context(), [
+        .Dispatch { at_ms: 0, policy: .Fifo }, .PauseSla { item_id: "x", at_ms: 1, reason: "review" },
+        .Dispatch { at_ms: 2, policy: .Fifo }
+    ])?.state
+    let retry = Edit.ResumeSla { item_id: "x", at_ms: 4 }
+    assert (try apply(next, "1", context(), [retry.clone()])).is_err()
+    let done = apply(next, "1", context(), [
+        .Cancel { item_id: "y", at_ms: 3 }, retry, .Complete { item_id: "x", at_ms: 8 },
+        .Reopen { item_id: "y", at_ms: 9 }
+    ])?.state
+    assert metrics(done, 10)?.depth == 1 && metrics(done, 10)?.resolution_ms.p50 == .Some(5)
+    assert (try metrics(done, 8)).is_err()
+    assert (try apply(done, "1", context(), [])).is_err()
+}
+
+test "skill intersection, ordering, active time aging and checked boost" {
+    let urgent = ticket("urgent", 55)
+    urgent.priority = 5
+    let missing = ticket("missing")
+    missing.required_skills.push("extra")
+    let state = init(context(), [agent("a")], [], [], [urgent, missing, ticket("old")])?
+    assert dispatch(state, 60, .Priority)?.assignments[0].item_id == "urgent"
+    let policy = Routing.PriorityWithAging { aging_step_ms: 10, aging_boost: 1 }
+    let plan = dispatch(state, 60, policy)?
+    assert plan.assignments[0].item_id == "old"
+    assert plan.unassigned[0].reason == .NoMatchingSkill && plan.unassigned[1].reason == .AllAgentsAtCapacity
+    assert (try dispatch(state, TIME_LIMIT, .PriorityWithAging { aging_step_ms: 1, aging_boost: SAFE })).is_err()
+    state.agents[0].active = false
+    assert dispatch(state, 60, .Fifo)?.unassigned[0].reason == .NoActiveAgents
+}
+
+test "round robin rotates across commits, forks and transitions" {
+    let state = init(context(), [agent("b"), agent("a")], [], [], [ticket("x"), ticket("y", 1)])?
+    let next = apply(state, "0", context(), [
+        .Dispatch { policy: .RoundRobin, at_ms: 0 }, .Complete { item_id: "x", at_ms: 1 }
+    ])?.state
+    assert dispatch(fork(next)?, 1, .RoundRobin)?.assignments[0].agent_id == "b"
+    assert dispatch(next, 1, .LeastLoaded)?.assignments[0].agent_id == "a"
+    let reset = transition(next, "1", context(), state)?
+    assert reset.state.cursor.is_none() && reset.diff.changed_inputs.len() == 2
+}
+
+test "invalid snapshots cannot enter the dispatch loop" {
+    let state = fixture()?
+    state.calendars[0].intervals[1].start_ms = 9
+    assert (try dispatch(state, 50, .Fifo)).is_err()
+    state.calendars[0].intervals[1].start_ms = 10
+    state.policies[0].resolution_target_ms = TIME_LIMIT
+    assert sla(state, "request", TIME_LIMIT)?.resolution.due_at_ms.is_none()
+    state.items[0].agent_id = .Some("a")
+    assert (try validate(state)).is_err()
+}
+
+test "raw ABI rejects null, duplicate fields and oversized arrays" {
+    let bad = r#"{"v":1,"op":"init","ctx":null}"#
+    assert run_frame(std.bytes.of_str(bad)).contains("InvalidRequest")
+    assert run_frame(std.bytes.of_str(r#"{"op":"info","v":1,"v":1}"#)).contains("InvalidRequest")
+    let text = std.json.encode(Vec.filled<i64>(33, 0))
+    let response = run_frame(std.bytes.of_str("{\"op\":\"init\",\"v\":1,\"skills\":$text}"))
+    assert response.contains("LimitExceeded") && response.contains("\"observed\":33")
+}

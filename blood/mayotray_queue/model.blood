@@ -1,0 +1,175 @@
+namespace mayotray.queue
+
+pub const ENGINE: str = "mayotray.queue/1"
+pub const SCHEMA: u32 = 1
+pub const ITEM_LIMIT: u64 = 1024
+pub const AGENT_LIMIT: u64 = 128
+pub const WINDOW_LIMIT: u64 = 4096
+pub const EDIT_LIMIT: u64 = 2048
+pub const TIME_LIMIT: i64 = 4000000000000000
+priv const SAFE: i64 = 9007199254740991
+
+@derive(Eq, Show)
+pub enum QueueError {
+    InvalidRequest
+    UnsupportedVersion
+    InvalidContext
+    EngineMismatch
+    InvalidSnapshot
+    InvalidAgent
+    InvalidCalendar
+    InvalidPolicy
+    InvalidItem
+    InvalidTransition
+    UnknownItem
+    TimeRegression
+    CapacityExceeded
+    Conflict { head_tx: str }
+    LimitExceeded { reason: str, observed: u64, limit: u64 }
+    Overflow
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Context { pub clock_ms: str, pub seed: str, pub time_zone: str, pub tz_version: str }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Agent {
+    pub active: bool
+    pub id: str
+    pub max_concurrent: u64
+    pub skills: Vec<str>
+    @std.Json(omit_empty) pub weight: Option<u64> = .None
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Interval { pub end_ms: i64, pub start_ms: i64 }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SlaCalendar { pub id: str, pub intervals: Vec<Interval> }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct SlaPolicy {
+    pub calendar_id: str
+    pub escalation_thresholds_bps: Vec<i64>
+    pub first_response_target_ms: i64
+    pub id: str
+    pub resolution_target_ms: i64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Item {
+    pub created_at_ms: i64
+    pub id: str
+    @std.Json(omit_empty) pub metadata: Option<Map<str, str>> = .None
+    pub priority: i64
+    pub required_skills: Vec<str>
+    @std.Json(omit_empty) pub sla_policy_id: Option<str> = .None
+    @std.Json(omit_empty) pub tags: Option<Vec<str>> = .None
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Status { Queued, Assigned, Paused, Completed, Cancelled }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Pause {
+    @std.Json(omit_empty) pub end_ms: Option<i64> = .None
+    pub reason: str
+    pub start_ms: i64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Entry {
+    @std.Json(omit_empty) pub agent_id: Option<str> = .None
+    @std.Json(omit_empty) pub assigned_at_ms: Option<i64> = .None
+    @std.Json(omit_empty) pub closed_at_ms: Option<i64> = .None
+    @std.Json(omit_empty) pub first_response_at_ms: Option<i64> = .None
+    pub item: Item
+    pub opened_at_ms: i64
+    pub pauses: Vec<Pause>
+    pub status: Status
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Snapshot {
+    pub agents: Vec<Agent>
+    pub calendars: Vec<SlaCalendar>
+    pub ctx: Context
+    @std.Json(omit_empty) pub cursor: Option<str> = .None
+    pub engine: str
+    pub items: Vec<Entry>
+    pub policies: Vec<SlaPolicy>
+    pub schema: u32
+    pub tx: str
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields, tag: "mode", rename_all: "snake_case", rename_all_fields: "camelCase")
+pub enum Routing {
+    Fifo
+    Priority
+    PriorityWithAging { aging_step_ms: i64, aging_boost: i64 }
+    RoundRobin
+    LeastLoaded
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, tag: "op", rename_all: "camelCase", rename_all_fields: "camelCase")
+pub enum Edit {
+    UpsertAgent { agent: Agent }
+    UpsertCalendar { calendar: SlaCalendar }
+    UpsertPolicy { policy: SlaPolicy }
+    Enqueue { item: Item }
+    Dispatch { at_ms: i64, policy: Routing }
+    Respond { item_id: str, at_ms: i64 }
+    PauseSla { item_id: str, at_ms: i64, reason: str }
+    ResumeSla { item_id: str, at_ms: i64 }
+    Complete { item_id: str, at_ms: i64 }
+    Cancel { item_id: str, at_ms: i64 }
+    Reopen { item_id: str, at_ms: i64 }
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Assignment { pub agent_id: str, pub item_id: str }
+
+@derive(Copy, Eq, std.Json)
+pub enum Reason { NoMatchingSkill, AllAgentsAtCapacity, NoActiveAgents }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Unassigned { pub item_id: str, pub reason: Reason }
+
+@derive(Eq, std.Json)
+pub struct DispatchPlan {
+    pub assignments: Vec<Assignment>
+    pub cursor: Option<str>
+    pub unassigned: Vec<Unassigned>
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Clock {
+    pub breached: bool
+    pub due_at_ms: Option<i64>
+    pub elapsed_active_ms: i64
+    pub escalation_bps: Option<i64>
+    pub remaining_active_ms: i64
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Sla {
+    pub first_response: Clock
+    pub item_id: str
+    pub resolution: Clock
+}

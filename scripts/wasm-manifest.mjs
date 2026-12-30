@@ -26,6 +26,7 @@ const catalog = {
   pipeline: ["mayotray_pipeline"],
   plan: ["plan"],
   policy: ["mayotray_policy"],
+  queue: ["queue"],
   reconcile: ["reconcile"],
   schedule: ["schedule"],
   search: ["mayotray_search"],
