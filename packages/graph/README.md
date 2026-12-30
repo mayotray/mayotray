@@ -96,6 +96,72 @@ If those edges should form a DAG, put `{ op: "setConstraint", constraint: { kind
 - A node or edge property has a `key` and a tagged value (`text`, `int`, `bool`, or `null`). `int` means a JavaScript safe integer, not arbitrary i64 or a float. A weight is an integer from `0` to `2_147_483_647`; an omitted or `null` weight costs one, while zero stays zero.
 - Diffs retain before/after records for nodes, edges, and constraints, plus Link-compatible selectors in `changedInputs` and `recomputedDependents` (for example, `{ element: { named: { namespace: "mayotray.graph.node", key: "memo" } } }`). The latter conservatively includes downstream nodes affected in the before or after graph. It does not certify any external effect.
 
+## Graph interchange: DOT and JGF
+
+`@mayotray/graph/dot` and `@mayotray/graph/jgf` are text codecs with no runtime
+dependencies, Wasm, or I/O. Pass a snapshot or its `{ nodes, edges }` to
+`exportDot` or `exportJgf`. `importDot` and `importJgf` take text and return
+`{ directed, nodes, edges }`. These are graph records, not a revision: graph
+constraints, revision IDs, context, and history do not cross either format.
+
+```js
+import { exportDot, importDot } from "@mayotray/graph/dot";
+import { exportJgf, importJgf } from "@mayotray/graph/jgf";
+
+const dot = exportDot(state); // A directed graph from the Wasm snapshot.
+const jgf = exportJgf(importDot(dot));
+const { directed, nodes, edges } = importJgf(jgf);
+if (!directed) throw new Error("The Wasm graph requires directed edges");
+
+const fresh = graph.init({ ctx }).state;
+const { state: restored } = graph.apply({
+  state: fresh, baseTx: fresh.tx, ctx,
+  edits: [
+    ...nodes.map(node => ({ op: "addNode", node })),
+    ...edges.map(edge => ({ op: "addEdge", edge })),
+  ],
+});
+```
+
+For more than 4,096 edits, apply smaller batches with nodes before edges.
+Import is a structural check; Wasm still validates its snapshot and any
+constraints you set. Both codecs keep parallel edges, loops, isolated nodes,
+text, booleans, nulls, safe integer properties, and exact integer weights.
+Records are returned and written in UTF-8 ID order. Missing edge IDs are
+assigned `edge:1`, `edge:2`, and so on in input order, skipping explicit IDs.
+Undirected documents can be converted between formats without inventing a
+direction; they are not directly loadable into the directed Wasm graph.
+
+- **DOT:** Supports a single flat `digraph` (`->`) or `graph` (`--`), optional
+  name, implicit nodes, edge chains, node and edge defaults, and `//`, `/* … */`
+  and `#` comments. Ordinary attributes import as text properties; `kind`,
+  edge `id`, and edge `weight` are structural. Graph attributes are ignored.
+  Exports use quoted IDs, visible text `label`s, and a `mayotray_properties`
+  attribute for the exact typed values. Arbitrary property names are not
+  emitted as active renderer attributes. Backslashes in structural IDs and
+  kinds use reversible aliases with `mayotray_id` / `mayotray_kind`, rather
+  than depending on renderer-specific backslash interpretation. Subgraphs,
+  ports, HTML strings, and repeated strict edges are refused.
+- **JGF v2:** Supports a single `graph` with a node map and edge array. The
+  edge `source`, `target`, `id`, and `relation` are structural; `metadata.kind`
+  is the node kind and `metadata.weight` is the edge weight. A text `label`
+  is promoted to the standard label field. Other properties go in
+  `metadata.properties`; flat scalar node or edge metadata is also accepted
+  on import. Graph-level `id`, `label`, `type`, and `metadata` are not retained.
+  Collections, hyperedges, mixed directions, and non-scalar node or edge
+  properties are refused. Numbers must be canonical safe decimal integers
+  (no fractions or exponents).
+
+Both subpaths export the same `GraphInterchangeError`, with code
+`InvalidSyntax`, `InvalidGraph`, `UnsupportedFeature`, or `LimitExceeded`.
+Syntax errors include a zero-based UTF-16 offset. Limits include 8 MiB
+UTF-8 text, 2 MiB of graph records, 1,024 nodes, 4,096 edges, 32 properties
+per record, and 4,096 UTF-8 bytes per text property. Parsers also cap JSON
+depth and value count and DOT token count and quoted string length. Treat all
+imported content as data; the codecs do not execute attributes or render files.
+After a workspace build, verify the packed subpaths from the repository root
+with Node 24 and Bun 1.4: `node --experimental-vm-modules packages/graph/scripts/verify-packed.mjs`.
+
 ## Durable Brain history
 
 Use `createDurableGraph({ wasm, store })` to commit sparse rows with a Brain port and public `@mayotray/host` storage adapter. Supply `store: { doc, actor, brain, storage, authorize, sampleContext, build? }`. `brain` is a `BrainPort` (for example, `createWasmBrainPort` over your reviewed Brain-capable Wasm), and `storage` is a `StorageAdapter`. `MemoryStorage` is useful for local checks; use a durable adapter for durability across process loss. The host owns authorization, persistence, and receipt replay; none of them run in the graph guest.
