@@ -43,7 +43,7 @@ export function publicExport(exports, key) {
   return pattern !== undefined && [...exportLeaves(exports[pattern])].some(({ target }) => safePath(target));
 }
 
-const hasRuntime = value => [...exportLeaves(value)].some(({ target }) => safePath(target) && runtime.test(target));
+export const hasRuntime = value => [...exportLeaves(value)].some(({ target }) => safePath(target) && runtime.test(target));
 
 function jsonErrorOffset(text, message) {
   const position = /at position (\d+)/.exec(message)?.[1];
@@ -164,9 +164,10 @@ function checkManifest(ws, pkg) {
       report(path, "pkg-exports", "Invalid export target", "Use a package-relative string, null, or a non-empty conditional export.");
       return;
     }
-    if (own(entry, "import") && ![...exportLeaves(entry.default)].some(({ target }) => safePath(target))) {
-      report([...path, "import"], "pkg-export-default", `${path[1]} has an import condition without a default fallback`,
-        "Provide a sibling default condition for require() and other runtimes.");
+    if (record(entry) && (!own(entry, "default") || own(entry, "import") &&
+        ![...exportLeaves(entry.default)].some(({ target }) => safePath(target)))) {
+      report(path, "pkg-export-default", `${path[1]} has a conditional export without a default fallback`,
+        "Provide a sibling default condition, explicitly null for Node-only exports.");
     }
     let hasTypes = inheritedTypes;
     for (const [condition, target] of Object.entries(entry)) {
@@ -262,9 +263,14 @@ function cliRegistry(ws) {
 
 const descriptorKeys = ["name", "description", "inputSchema", "outputSchema", "mode"];
 const toolModes = new Set(["read", "inspect", "mutate", "export"]);
-const requiredCodecCatalogs = {
-  calendar: ["ics"], doc: ["docx"], pipeline: ["n8n"], sheet: ["csv", "xlsx"], slides: ["pptx"], table: ["csv"],
-};
+const renderers = new Set(["@mayotray/diagram/codecs", "@mayotray/video/ffmpeg"]);
+
+export function interchangeSubpaths(pkg) {
+  if (pkg.kind !== "primitive" && pkg.kind !== "composed") return [];
+  return Object.entries(pkg.exports ?? {}).filter(([key, target]) =>
+    safePath(key) && !key.includes("*") && !/(?:^|\/)(?:node|testing|wasm)(?:\/|$)/.test(key) &&
+    !renderers.has(`${pkg.name}${key.slice(1)}`) && hasRuntime(target)).map(([key]) => key);
+}
 const schemaDialect = "https://json-schema.org/draft/2020-12/schema";
 const schemaMap = ["$defs", "properties", "patternProperties", "dependentSchemas"];
 const schemaArray = ["allOf", "anyOf", "oneOf", "prefixItems"];
@@ -288,11 +294,21 @@ function checkDtos(schema, path, report) {
 function checkTools(ws, pkg, required) {
   const published = Object.keys(pkg.data.exports ?? {}).filter(key => safePath(key) && !key.includes("*"));
   const codecTools = published.filter(key => key !== "./tools.json" && key.endsWith("/tools.json")).map(key => key.slice(2));
+  const files = Array.isArray(pkg.data.files) ? pkg.data.files : [];
+  const interchange = interchangeSubpaths(pkg.data);
+  for (const key of interchange) {
+    const catalog = `${key}/tools.json`;
+    if (pkg.data.exports[catalog] !== catalog) {
+      pkg.report(["exports", key], "interchange-catalog-sync", `${key} is missing its companion ${catalog} export`,
+        `Set exports[${JSON.stringify(catalog)}] to ${JSON.stringify(catalog)} and publish the catalog.`);
+    }
+  }
   const relativePaths = new Set([
     ...codecTools,
+    ...interchange.map(key => `${key.slice(2)}/tools.json`),
+    ...files.filter(file => typeof file === "string" && /^[\w-]+\/tools\.json$/.test(file)),
     ...ws.files(pkg.path, file => file.endsWith("/tools.json")).map(file => file.slice(pkg.path.length + 1))
       .filter(file => !/^(?:test|src|scripts)\//.test(file)),
-    ...(requiredCodecCatalogs[pkg.dir] ?? []).map(codec => `${codec}/tools.json`),
   ]);
   if (published.includes("./tools.json")) relativePaths.add("tools.json");
   if (required) relativePaths.add("tools.json");
@@ -368,8 +384,8 @@ function checkTools(ws, pkg, required) {
 const workflow = ".github/workflows/ci.yml";
 const packedCommand = /^(?:[A-Z_]\w*=(?:"[^"]*"|'[^']*'|\S+)\s+)*pnpm\s+--filter\s+(["']?)(@mayotray\/[\w-]+)\1(?:\s+--fail-if-no-match)?\s+(?:run\s+)?(test:packed(?::[\w-]+)*)(?:\s+#.*)?$/;
 
-function packedCiCommands(source) {
-  const commands = new Set();
+function ciCommands(source) {
+  const commands = [];
   let runIndent;
   for (const line of source.split(/\r?\n/)) {
     const text = line.trimStart();
@@ -380,8 +396,7 @@ function packedCiCommands(source) {
     if (run && /^[|>][-+]?$/.test(run[2].trim())) {
       runIndent = indent + (run[1]?.length ?? 0);
     } else if (run || runIndent !== undefined) {
-      const match = packedCommand.exec((run?.[2] ?? text).trimEnd());
-      if (match) commands.add(`${match[2]} ${match[3]}`);
+      commands.push((run?.[2] ?? text).trimEnd());
     }
   }
   return commands;
@@ -398,7 +413,21 @@ export function checkContracts(ws, packages) {
   const registry = cliRegistry(ws);
   const license = mitTerms(ws.read("LICENSE"));
   const bloodDirs = ws.dirs("blood");
-  const packedCommands = packedCiCommands(ws.read(workflow) ?? "");
+  const commands = ciCommands(ws.read(workflow) ?? "");
+  const packedCommands = new Set(commands.map(line => packedCommand.exec(line)).filter(Boolean)
+    .map(match => `${match[2]} ${match[3]}`));
+  if (root?.data?.scripts?.build && ws.read(workflow) !== undefined) {
+    const build = commands.findIndex(line => /^pnpm build(?: &&|$)/.test(line));
+    const manifest = commands.indexOf("pnpm wasm:manifest");
+    for (const [command, file] of [["verify:consumer-dts", "verify-consumer-dts"], ["verify:eager-v8", "verify-eager-v8"]]) {
+      const verify = commands.indexOf(`pnpm ${command}`);
+      if (root.data.scripts[command] !== `node scripts/${file}.mjs` || !ws.read(`scripts/${file}.mjs`) ||
+          build < 0 || verify <= build || command === "verify:eager-v8" && (manifest <= build || verify <= manifest)) {
+        ws.report(workflow, 0, "post-build-ci", `Missing or misplaced pnpm ${command}`,
+          "Run the consumer and eager Wasm verifiers after pnpm build, with the manifest generated before eager compilation.");
+      }
+    }
+  }
   const primitives = new Set(
     [...packages.values()].filter(pkg => pkg.data.private !== true && pkg.data.kind === "primitive" && pkg.path.startsWith("packages/") &&
       ws.read(`blood/mayotray_${pkg.dir}/package.blood`) !== undefined).map(pkg => `mayotray.${pkg.dir}`),
@@ -419,6 +448,22 @@ export function checkContracts(ws, packages) {
     }
     if (data.name !== `${sdk}${dir}`) report(["name"], "pkg-name", `Expected package name ${sdk}${dir}`, `Set name to "${sdk}${dir}".`);
     const nonempty = value => typeof value === "string" && value.trim().length !== 0;
+    if (!nonempty(data.description)) {
+      report(["description"], "pkg-description", "Public package has no description", "Add a non-empty package description.");
+    }
+    const shipsWasm = [...exportLeaves(data.exports)].some(({ target }) => typeof target === "string" && target.endsWith(".wasm")) ||
+      Array.isArray(data.files) && data.files.some(file => typeof file === "string" && file.endsWith(".wasm"));
+    if (shipsWasm) {
+      const source = dir === "sheet" ? "blood/mayotray_sheet/NOTICE" : `${path}/NOTICE`;
+      if (!nonempty(ws.read(source)) || !Array.isArray(data.files) || !data.files.includes("NOTICE")) {
+        report(["files"], "wasm-notice-complete", `Missing or unpublished ${source}`,
+          "Include a non-empty NOTICE and list NOTICE in package.json files.");
+      }
+      if (dir === "sheet" && (!nonempty(ws.read(`${path}/NOTICE-blood`)) || !Array.isArray(data.files) ||
+          !data.files.includes("NOTICE-blood"))) {
+        report(["files"], "wasm-notice-complete", "Missing Sheet runtime attribution", "Ship the supplemental NOTICE-blood.");
+      }
+    }
     if (!nonempty(data.repository) && !nonempty(data.repository?.url)) {
       report(["repository"], "pkg-public-contract", "Public package has no repository URL", "Declare repository with a URL.");
     }
@@ -505,4 +550,5 @@ export function checkContracts(ws, packages) {
     }
     checkTools(ws, pkg, domain || dir === "host");
   }
+  return Object.values(root?.data?.scripts ?? {}).join("\n");
 }

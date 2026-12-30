@@ -1,4 +1,4 @@
-import { EngineError } from "@mayotray/host";
+import { EngineError, isPortableTzVersion } from "@mayotray/host";
 import type {
   Change, Edge, EdgeConstraint, GraphContext, GraphSelector, Lineage, MutationDiff, Node, Path, Property,
   PropertyValue, Snapshot, Tx, Visit, WeightedPath,
@@ -28,7 +28,7 @@ export function tx(value: unknown): value is Tx {
 
 export function context(value: unknown): value is GraphContext {
   return fields(value, "clockMs", "seed", "timeZone", "tzVersion") &&
-    value.timeZone === "UTC" && value.tzVersion === "2026e" &&
+    value.timeZone === "UTC" && isPortableTzVersion(value.tzVersion) &&
     decimal(value.clockMs, -maxI64 - 1n, maxI64) && decimal(value.seed, 0n, maxI64);
 }
 

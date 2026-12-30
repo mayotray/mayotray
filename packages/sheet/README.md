@@ -164,7 +164,8 @@ Pass `resolveKit` when replay spans builds, and `archive` to configure
 
 The default host samples UTC, an integer millisecond clock and a seed. A caller
 can pass an explicit `ctx` or install `sampleContext`. Tier 3 additionally
-accepts named zones and fixed offsets with `tzVersion: "2026e"`. `NOW()` and
+accepts named zones and fixed offsets with `tzVersion` of `2026e` or `2026f`.
+Both labels use the embedded 2026e rules reported by `info()`. `NOW()` and
 `TODAY()` use the context zone unless given a zone argument. The module embeds
 deduplicated [TZif data](https://github.com/mayotray/mayotray/blob/main/blood/mayotray_sheet/zone-data/README.md) and
 resolves offsets through the public `mayotray.calendar` API. Unknown context zones

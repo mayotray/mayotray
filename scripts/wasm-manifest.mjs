@@ -147,7 +147,7 @@ export function buildManifest({ commit, baseUrl, release = false, allowPartial =
 
 export function stageAssets(manifest, destination) {
   mkdirSync(destination, { recursive: true });
-  const notices = new Map([["LICENSE", "LICENSE"]]);
+  const notices = new Map([["LICENSE", "LICENSE"], ["NOTICE-runtime", "blood/NOTICE-runtime"]]);
   if (manifest.artifacts.some(({ mayotray }) => ["@mayotray/sheet", "@mayotray/cloudflare"].includes(mayotray.package))) {
     notices.set("NOTICE-sheet", "blood/mayotray_sheet/NOTICE");
     notices.set("NOTICE-sheet-zone-data", "blood/mayotray_sheet/zone-data/NOTICE");

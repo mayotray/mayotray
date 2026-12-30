@@ -88,8 +88,8 @@ export function checkFast(root = workspaceRoot) {
   const ws = createWorkspace(root);
   const packages = readPackages(ws);
   checkBlood(ws);
-  checkContracts(ws, packages);
-  checkCorrectness(ws, checkScripts(ws, packages));
+  const rootScripts = checkContracts(ws, packages);
+  checkCorrectness(ws, checkScripts(ws, packages, rootScripts));
   const uniq = new Map(ws.diagnostics.map(item => [formatDiagnostic(item), item]));
   return [...uniq.values()].sort((a, b) =>
     compare(a.path, b.path) || a.line - b.line || compare(a.rule, b.rule) || compare(a.message, b.message));

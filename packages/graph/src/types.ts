@@ -1,9 +1,9 @@
-import type { Ctx, Tx } from "@mayotray/host";
+import type { Ctx, PortableTzVersion, Tx } from "@mayotray/host";
 
 export type { Ctx, Tx } from "@mayotray/host";
 
 export type WasmSource = WebAssembly.Module | BufferSource;
-export type GraphContext = Ctx & { timeZone: "UTC"; tzVersion: "2026e" };
+export type GraphContext = Ctx & { timeZone: "UTC"; tzVersion: PortableTzVersion };
 
 export type PropertyValue =
   | { kind: "text"; value: string }

@@ -45,13 +45,19 @@ export function date(value: string): string {
 
 export type CurrencyOptions = { scales?: Readonly<Record<string, number>> };
 
-const zero = new Set("BIF CLP DJF GNF ISK JPY KMF KRW PYG RWF UGX UYI VND VUV XAF XOF XPF".split(" "));
-const three = new Set("BHD IQD JOD KWD LYD OMR TND".split(" "));
+const exponents = new Map<string, number>();
+for (const [scale, codes] of [
+  [0, "BIF CLP DJF GNF ISK JPY KMF KRW PYG RWF UGX UYI VND VUV XAF XOF XPF"],
+  [3, "BHD IQD JOD KWD LYD OMR TND"],
+  [4, "CLF UYW"],
+] as const) {
+  for (const code of codes.split(" ")) exponents.set(code, scale);
+}
 
 export function scale(currency: string, options: CurrencyOptions, declared?: string): number {
   check(typeof currency === "string" && /^[A-Z]{3}$/.test(currency), "InvalidAccount", "currency code");
   const digits = options?.scales && Object.hasOwn(options.scales, currency) ? options.scales[currency]! :
-    zero.has(currency) ? 0 : three.has(currency) ? 3 : currency === "CLF" || currency === "UYW" ? 4 : 2;
+    exponents.get(currency) ?? 2;
   check(Number.isInteger(digits) && digits >= 0 && digits <= 18, "InvalidAmount", "currency scale must be 0–18");
   check(declared === undefined || declared === String(digits), "InvalidAmount", "currency scale mismatch");
   return digits;

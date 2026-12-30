@@ -96,6 +96,12 @@ export interface BrainPort {
 }
 
 export type Ctx = { clockMs: string; seed: string; timeZone: string; tzVersion: string };
+export type PortableTzVersion = "2026e" | "2026f";
+
+export function isPortableTzVersion(value: unknown): value is PortableTzVersion {
+  return value === "2026e" || value === "2026f";
+}
+
 export type BaseDiff = { v: 1; baseTx: Tx; tx: Tx };
 export type JournalDiff = BaseDiff & {
   changedInputs: readonly unknown[];

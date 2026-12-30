@@ -1,4 +1,4 @@
-import { canonical, EngineError } from "@mayotray/host";
+import { canonical, EngineError, isPortableTzVersion } from "@mayotray/host";
 import { label } from "./labels.js";
 import type {
   Change, DiagramContext, DiagramDiff, DiagramState, Edge, Group, Node, Point, Rect, Tx,
@@ -28,7 +28,7 @@ export function tx(value: unknown): value is Tx {
 
 function context(value: unknown): value is DiagramContext {
   return fields(value, "clockMs", "seed", "timeZone", "tzVersion") &&
-    value.timeZone === "UTC" && value.tzVersion === "2026e" &&
+    value.timeZone === "UTC" && isPortableTzVersion(value.tzVersion) &&
     decimal(value.clockMs, -maxI64 - 1n, maxI64) && decimal(value.seed, 0n, maxI64);
 }
 

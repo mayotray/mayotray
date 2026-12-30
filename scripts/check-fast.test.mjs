@@ -27,7 +27,7 @@ The host owns persistence.
 `;
 const blood = name => `// SPDX-License-Identifier: MIT\nPackage {\n    name: "${name}"\n    caps: []\n}\n`;
 const exportsAt = name => ({ types: `./dist/${name}.d.ts`, default: `./dist/${name}.js` });
-const publicMetadata = { repository: "https://github.com/mayotray/mayotray", engines: { node: ">=24" } };
+const publicMetadata = { description: "Test SDK", repository: "https://github.com/mayotray/mayotray", engines: { node: ">=24" } };
 const fixed = () => ({ type: "object", properties: { x: { type: "integer" } }, additionalProperties: false });
 const tools = () => [{ name: "mayotray.calc.inspect", description: "Inspect the snapshot.", inputSchema: fixed(),
   outputSchema: fixed(), mode: "inspect" }];
@@ -223,6 +223,7 @@ export const inlineSafe = createDurableHost({ kit: { validateDiff: () => true } 
 
   it("rejects copy-pasted Wasm builders but accepts wrappers over the shared builders", () => {
     const f = fixture();
+    f.update(manifest, data => { data.scripts = { build: "node scripts/build-wasm.mjs && node scripts/build-csv-wasm.mjs" }; });
     const builder = `${calc}/scripts/build-wasm.mjs`;
     const lines = path => f.check().filter(hit => hit.rule === "wasm-shared-builder" && hit.path === path).map(hit => hit.line);
     const wrapper = `import { buildWasm } from "../../../scripts/build-wasm-shared.mjs";
@@ -562,6 +563,127 @@ export const invalid: number = "@ts-nocheck";
 });
 
 describe("package and interface completeness", () => {
+  it("requires a description and an explicit default even for Node-only exports", () => {
+    const f = fixture();
+    f.update(manifest, data => {
+      data.description = "  ";
+      data.exports["./node"] = { types: "./dist/node.d.ts", node: "./dist/node.js" };
+    });
+    hasRule(f, "pkg-description", manifest);
+    hasRule(f, "pkg-export-default", manifest);
+    f.update(manifest, data => {
+      data.description = "A calculator";
+      data.exports["./node"].default = null;
+    });
+    expect(f.check()).toEqual([]);
+  });
+
+  it("locks both consumer gates after build and the manifest before eager V8", () => {
+    const f = fixture();
+    const workflow = ".github/workflows/ci.yml";
+    f.write("package.json", readFileSync(join(workspaceRoot, "package.json"), "utf8"));
+    for (const name of ["consumer-dts", "eager-v8"]) f.write(`scripts/verify-${name}.mjs`, "export const verify = true;");
+    f.write(workflow, "- run: pnpm verify:eager-v8\n- run: pnpm build\n- run: pnpm wasm:manifest\n# - run: pnpm verify:consumer-dts\n");
+    expect(f.check().filter(hit => hit.rule === "post-build-ci")).toHaveLength(2);
+    f.write(workflow, "- run: pnpm build\n- run: pnpm verify:consumer-dts\n- run: pnpm wasm:manifest\n- run: pnpm verify:eager-v8\n");
+    expect(f.check()).toEqual([]);
+  });
+
+  it("scans published root JS, directory and glob entries as SDK source", () => {
+    const f = fixture();
+    f.update(manifest, data => { data.files = ["tools.json", "entry.js", "assets", "lib/*.mjs"]; });
+    for (const file of ["entry.js", "assets/sub/index.cjs", "lib/main.mjs", "unpublished.js"]) {
+      f.write(`${calc}/${file}`, file.endsWith(".cjs") ? "module.exports = process.version;\n" : "export const version = process.version;\n");
+    }
+    expect(f.check().filter(hit => hit.rule === "js-browser-node").map(hit => hit.path))
+      .toEqual([`${calc}/assets/sub/index.cjs`, `${calc}/entry.js`, `${calc}/lib/main.mjs`]);
+  });
+
+  it("traces scripts from root and package commands, including helpers but not dead cycles", () => {
+    const f = fixture();
+    f.write("package.json", { ...publicMetadata, license: "MIT", scripts: { verify: `node ${calc}/scripts/root.mjs` } });
+    f.write(`${calc}/scripts/root.mjs`, 'import "./helper.mjs";');
+    f.write(`${calc}/scripts/helper.mjs`, "export const ok = true;");
+    f.write(`${calc}/scripts/verify.mjs`, 'import "./other.mjs";');
+    f.write(`${calc}/scripts/other.mjs`, 'import "./verify.mjs";');
+    expect(f.check().filter(hit => hit.rule === "pkg-orphan-scripts").map(hit => hit.path))
+      .toEqual([`${calc}/scripts/other.mjs`, `${calc}/scripts/verify.mjs`]);
+    f.update(manifest, data => { data.scripts = { verify: "node scripts/verify.mjs" }; });
+    expect(f.check()).toEqual([]);
+  });
+
+  it("requires both the Wasm notice and its files entry", () => {
+    const f = fixture();
+    f.update(manifest, data => {
+      data.exports["./wasm/*.wasm"] = { types: "./dist/index.d.ts", default: "./dist/wasm/*.wasm" };
+      data.files = ["dist", "tools.json", "NOTICE"];
+    });
+    hasRule(f, "wasm-notice-complete", manifest);
+    f.write(`${calc}/NOTICE`, "Third-party terms");
+    f.update(manifest, data => { data.files.pop(); });
+    hasRule(f, "wasm-notice-complete", manifest);
+    f.update(manifest, data => { data.files.push("NOTICE"); });
+    expect(f.check().some(hit => hit.rule === "wasm-notice-complete")).toBe(false);
+  });
+
+  it("finds a new interchange export without a catalog or files entry", () => {
+    const f = fixture();
+    f.write(`${calc}/src/example.ts`, "export const importExample = value => value;");
+    f.update(manifest, data => { data.exports["./example"] = exportsAt("example"); });
+    hasRule(f, "interchange-catalog-sync", manifest);
+    hasRule(f, "tools-missing", `${calc}/example/tools.json`);
+    f.write(`${calc}/example/tools.json`, tools().map(tool => ({ ...tool, name: "mayotray.calc.example.importExample" })));
+    f.update(manifest, data => { data.exports["./example/tools.json"] = "./example/tools.json"; });
+    expect(f.check()).toEqual([]);
+  });
+
+  it("requires a preceding file: refusal for the exact SQLite constructor argument", () => {
+    const f = fixture();
+    const file = "packages/host/src/sqlite.ts";
+    f.write("packages/host/package.json", { name: "@mayotray/host", private: true, license: "MIT" });
+    const guard = 'if (path.startsWith("file:")) throw new Error("InvalidPath");';
+    const open = "return new DatabaseSync(path);";
+    for (const invalid of [`/* ${guard} */ ${open}`, `${open} ${guard}`, `${guard.replace("path", "other")} ${open}`,
+      `if (ok) { ${guard} } ${open}`]) {
+      f.write(file, `export function store(path, other, ok) { ${invalid} }`);
+      hasRule(f, "sqlite-uri-guard", file);
+    }
+    f.write(file, `export function store(path) { ${guard} ${open} }`);
+    expect(f.check()).toEqual([]);
+  });
+
+  it("checks each code point in its own function before use, including short circuits", () => {
+    const f = fixture();
+    f.write(source, `export function read(n, m) {
+  check(n <= 0x10ffff && String.fromCodePoint(n));
+  String.fromCodePoint(n, m);
+  return () => String.fromCodePoint(n);
+}
+export function other(n) {
+  String.fromCodePoint(n);
+  if (n > 0x10ffff) throw new Error();
+  return String.fromCodePoint(n);
+}`);
+    expect(f.check().filter(hit => hit.rule === "xml-codepoint-guard").map(hit => hit.line)).toEqual([3, 4, 7]);
+  });
+
+  it("compares ISO 4217 exceptions and default minor units across both interchange tables", () => {
+    const f = fixture();
+    const ledger = "packages/ledger/src/interchange.ts";
+    const reconcile = "packages/reconcile/src/statement.ts";
+    for (const dir of ["ledger", "reconcile"]) {
+      f.write(`packages/${dir}/package.json`, { private: true, license: "MIT" });
+    }
+    for (const file of [ledger, reconcile]) f.write(file, readFileSync(join(workspaceRoot, file), "utf8"));
+    const original = f.read(ledger);
+    const errors = () => f.check().filter(hit => hit.rule === "iso4217-currency-parity");
+    expect(errors()).toEqual([]);
+    for (const [before, after, currency] of [[" UYI", "", "UYI"], ["KWD", "USD", "KWD"], ["UYW", "EUR", "EUR"]]) {
+      f.write(ledger, original.replace(before, after));
+      expect(errors().some(hit => hit.message.includes(currency))).toBe(true);
+    }
+  });
+
   it.each(["package.json", "examples/demo/package.json", "packages/stress-tear/package.json"])(
     "checks MIT and typed Wasm even in private %s", file => {
       const f = fixture();
@@ -592,6 +714,7 @@ describe("package and interface completeness", () => {
     const script = "scripts/wasm-manifest.mjs";
     const source = `${calc}/NOTICE`;
     f.write("package.json", readFileSync(join(workspaceRoot, "package.json"), "utf8"));
+    f.write("blood/NOTICE-runtime", "Runtime terms\n");
     f.write(source, "Original terms\n");
     f.write(`${calc}/NOTICE-data`, "Data terms\n");
     f.write("packages/extra/NOTICE", "Other terms\n");
@@ -650,7 +773,7 @@ export function stageAssets(manifest, directory) {
   it.each(["sheet", "table"])("requires %s to expose the shared CSV engine, loader and catalog", dir => {
     const f = fixture();
     const path = `packages/${dir}/package.json`;
-    f.write(path, { name: `@mayotray/${dir}`, license: "MIT", kind: "primitive", exports: {
+    f.write(path, { name: `@mayotray/${dir}`, license: "MIT", kind: "primitive", files: ["csv/tools.json"], exports: {
       ".": exportsAt("index"), "./node": exportsAt("node"),
     } });
     f.write("blood/mayotray_csv/package.blood", blood("mayotray.csv"));
@@ -670,8 +793,10 @@ export function stageAssets(manifest, directory) {
     const f = fixture();
     f.remove(descriptor);
     f.write("packages/host/package.json", { name: "@mayotray/host", license: "MIT", exports: { ".": exportsAt("index") } });
-    f.write("packages/calendar/package.json", { name: "@mayotray/calendar", license: "MIT", kind: "primitive" });
-    f.write("packages/sheet/package.json", { name: "@mayotray/sheet", license: "MIT", kind: "primitive" });
+    f.write("packages/calendar/package.json", { name: "@mayotray/calendar", license: "MIT", kind: "primitive",
+      exports: { "./ics": exportsAt("ics") } });
+    f.write("packages/sheet/package.json", { name: "@mayotray/sheet", license: "MIT", kind: "primitive",
+      exports: { "./xlsx": exportsAt("xlsx"), "./csv": exportsAt("csv") } });
     const missing = f.check().filter(item => item.rule === "tools-missing").map(item => item.path);
     expect(missing).toEqual(["packages/calc/tools.json", "packages/calendar/ics/tools.json", "packages/calendar/tools.json",
       "packages/host/tools.json", "packages/sheet/csv/tools.json", "packages/sheet/tools.json", "packages/sheet/xlsx/tools.json"]);
@@ -681,7 +806,8 @@ export function stageAssets(manifest, directory) {
 describe("tool descriptor validation", () => {
   it("requires the Word catalog even if both the file and its export disappear", () => {
     const f = fixture();
-    f.write("packages/doc/package.json", { name: "@mayotray/doc", license: "MIT", kind: "primitive" });
+    f.write("packages/doc/package.json", { name: "@mayotray/doc", license: "MIT", kind: "primitive",
+      exports: { "./docx": exportsAt("docx") } });
     hasRule(f, "tools-missing", "packages/doc/docx/tools.json");
   });
 
@@ -690,7 +816,7 @@ describe("tool descriptor validation", () => {
     const pkg = `packages/${dir}/package.json`;
     const catalog = `packages/${dir}/${codec}/tools.json`;
     const subpath = `./${codec}/tools.json`;
-    f.write(pkg, { name: `@mayotray/${dir}`, license: "MIT", kind: "primitive", exports: {} });
+    f.write(pkg, { name: `@mayotray/${dir}`, license: "MIT", kind: "primitive", exports: { [`./${codec}`]: exportsAt(codec) } });
     hasRule(f, "tools-missing", catalog);
     f.write(catalog, tools().map(tool => ({ ...tool, name: `mayotray.${dir}.${codec}.inspect` })));
     hasRule(f, "tools-export", pkg);

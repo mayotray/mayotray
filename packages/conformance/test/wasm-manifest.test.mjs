@@ -160,6 +160,9 @@ describe("mayotray Wasm artifact manifest", () => {
   it("stages the original third-party notices and license alongside Wasm", () => {
     for (const [asset, source] of Object.entries({
       LICENSE: "LICENSE",
+      "NOTICE-runtime": "blood/NOTICE-runtime",
+      "NOTICE-calendar": "packages/calendar/NOTICE",
+      "NOTICE-sheet-blood": "packages/sheet/NOTICE-blood",
       "NOTICE-pdf": "packages/pdf/NOTICE",
       "NOTICE-sheet": "blood/mayotray_sheet/NOTICE",
       "NOTICE-sheet-zone-data": "blood/mayotray_sheet/zone-data/NOTICE",

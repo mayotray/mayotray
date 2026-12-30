@@ -1,3 +1,4 @@
+import { isPortableTzVersion } from "@mayotray/host";
 import type { Addr, Snapshot } from "./codec.js";
 
 const cellErrors = new Set([
@@ -42,7 +43,7 @@ function context(value: unknown): boolean {
       typeof value.clockMs !== "string" || !/^(0|-?[1-9][0-9]{0,18})$/.test(value.clockMs)) return false;
   const clock = BigInt(value.clockMs);
   return BigInt.asIntN(64, clock) === clock && revision(value.seed) && BigInt(value.seed) < (1n << 63n) &&
-    typeof value.timeZone === "string" && timeZone.test(value.timeZone) && value.tzVersion === "2026e";
+    typeof value.timeZone === "string" && timeZone.test(value.timeZone) && isPortableTzVersion(value.tzVersion);
 }
 
 export function snapshot(value: unknown): value is Snapshot {

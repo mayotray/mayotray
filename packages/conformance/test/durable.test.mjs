@@ -37,6 +37,27 @@ it("classifies every public Wasm SDK, with no missing or stale durable fixtures"
   ]));
 });
 
+for (const tzVersion of ["2026e", "2026f"]) {
+  const shared = Object.freeze({ ...ctx, tzVersion });
+  it.each(Object.entries(durableFixtures))(`%s round-trips the shared ${tzVersion} context`, async (kit, fixture) => {
+    const sdk = await import(`${scope}${kit}`);
+    const wasm = compileBuild(wasmBytes(kit, fixture.wasm ?? `${kit}.wasm`));
+    const storage = new MemoryStorage();
+    const doc = `ctx/${kit}`;
+    const live = fixture.open(sdk, wasm, {
+      storage, doc, actor: "runner", build: "ctx",
+      brain: createBrain({ wasm: wasmBytes("brain", "mayotray_brain.wasm") }),
+      sampleContext: () => shared, authorize: () => true,
+    });
+    expect(parseCanonical(await live.create({ requestId: "create", ...fixture.init?.(sdk) }))).toMatchObject({ ok: true });
+    const applied = await live.apply({ requestId: "edit", baseTx: "0", edits: fixture.edits(sdk) });
+    expect(parseCanonical(applied)).toMatchObject({ ok: true, value: { tx: "1" } });
+    expect((await storage.range(doc, "0", "1"))[0].context).toBe(canonical(shared));
+    const { state } = await live.snapshot();
+    if (Object.hasOwn(state, "ctx")) expect(state.ctx).toEqual(shared);
+  });
+}
+
 it.each(Object.entries(durableFixtures))("%s commits measured builds and reexecutes a detached slice", async (kit, fixture) => {
   const sdk = await import(`${scope}${kit}`);
   const bytes = wasmBytes(kit, fixture.wasm ?? `${kit}.wasm`);

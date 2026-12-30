@@ -1,4 +1,4 @@
-import { canonical, createWasmBrainPort, EngineError, HostError, loadEngine, resolveBuild, run } from "@mayotray/host";
+import { canonical, createWasmBrainPort, EngineError, HostError, isPortableTzVersion, loadEngine, resolveBuild, run } from "@mayotray/host";
 import type { BrainPort, Ctx, Kit, Tx } from "@mayotray/host";
 import { fromRows, toRows } from "./codec.js";
 import type { Addr, CellError, Edit, MutationDiff, Name, Snapshot, Value } from "./codec.js";
@@ -51,7 +51,7 @@ function context(value: unknown): value is Ctx {
   const clock = BigInt(value.clockMs);
   return BigInt.asIntN(64, clock) === clock && tx(value.seed) && BigInt(value.seed) < (1n << 63n) &&
     typeof value.timeZone === "string" && timeZone.test(value.timeZone) &&
-    value.tzVersion === "2026e";
+    isPortableTzVersion(value.tzVersion);
 }
 
 function positive(value: unknown, max: number): boolean {

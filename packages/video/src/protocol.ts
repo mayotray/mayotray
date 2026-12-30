@@ -1,4 +1,4 @@
-import { canonical, EngineError } from "@mayotray/host";
+import { canonical, EngineError, isPortableTzVersion } from "@mayotray/host";
 import { ENGINE, SCHEMA, TICKS_PER_SECOND } from "./types.js";
 import type {
   AffectedRange, Asset, Boundary, Change, Clip, Curve, Edit, Fraction, Geometry, Keyframe, Marker, MutationDiff,
@@ -53,7 +53,7 @@ function decimal(min: bigint, max: bigint): Guard<string> {
 export const tx: Guard<Tx> = decimal(0n, 0xffffffffffffffffn);
 const context = shape<VideoContext>({
   clockMs: decimal(-0x8000000000000000n, 0x7fffffffffffffffn), seed: decimal(0n, 0x7fffffffffffffffn),
-  timeZone: oneOf("UTC"), tzVersion: oneOf("2026e"),
+  timeZone: oneOf("UTC"), tzVersion: isPortableTzVersion,
 });
 
 function reduced(a: bigint, b: bigint): boolean {

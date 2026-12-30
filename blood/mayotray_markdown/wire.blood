@@ -14,7 +14,8 @@ priv struct Context { clock_ms: str, seed: str, time_zone: str, tz_version: str 
 priv fn check_context(ctx: Context) fails { Refusal } {
     let clock = std.num.parse_i64(ctx.clock_ms) catch { _ => fail .InvalidContext }
     let seed = unsigned(ctx.seed) catch { _ => fail .InvalidContext }
-    if "$clock" != ctx.clock_ms || seed > std.i64.MAX.to_u64() || ctx.time_zone != "UTC" || ctx.tz_version != "2026e" {
+    if "$clock" != ctx.clock_ms || seed > std.i64.MAX.to_u64() || ctx.time_zone != "UTC" ||
+        !mayotray.abi.portable_tz_version(ctx.tz_version) {
         fail .InvalidContext
     }
 }
