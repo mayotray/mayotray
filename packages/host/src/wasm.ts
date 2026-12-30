@@ -12,6 +12,7 @@ const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const encoder = new TextEncoder();
 
 export type RunOptions = { initialOutputCapacity?: number; entrypoint?: Entrypoint };
+export type WasmCachePolicy = Readonly<{ maxIdleInstances: number; maxIdleBytes: number }>;
 export type EngineReply =
   | { v: 1; ok: true; value: unknown }
   | { v: 1; ok: false; code: string; details: Record<string, unknown> };
@@ -19,8 +20,34 @@ type ReplyFrame = { bytes: Uint8Array; reply: EngineReply; entrypoint: Entrypoin
 type IdleSlot = { instance: WeakMap<WebAssembly.Module, Guest>; bytes: number };
 const idle: IdleSlot[] = [];
 const running = new WeakSet<WebAssembly.Module>();
-const maxIdleInstances = 4;
-const maxIdleBytes = 16 * 1024 * 1024;
+let cachePolicy: WasmCachePolicy = Object.freeze({ maxIdleInstances: 4, maxIdleBytes: 16 * 1024 * 1024 });
+
+function trimIdle() {
+  const { maxIdleInstances, maxIdleBytes } = cachePolicy;
+  let total = 0;
+  for (const slot of idle) total += slot.bytes;
+  while (idle.length > maxIdleInstances || (idle.length > 1 && total > maxIdleBytes)) {
+    total -= idle.shift()!.bytes;
+  }
+}
+
+export function configureWasmCache(options?: Partial<WasmCachePolicy>): WasmCachePolicy {
+  if (options === undefined) return cachePolicy;
+  const prototype = record(options) ? Object.getPrototypeOf(options) : undefined;
+  if (prototype !== Object.prototype && prototype !== null) throw new TypeError("Expected a Wasm cache policy object");
+  const next = { ...cachePolicy };
+  for (const key of Reflect.ownKeys(options)) {
+    if (key !== "maxIdleInstances" && key !== "maxIdleBytes") throw new TypeError(`Unknown Wasm cache option: ${String(key)}`);
+    const field = Object.getOwnPropertyDescriptor(options, key);
+    if (!field?.enumerable || !Object.hasOwn(field, "value") || !Number.isSafeInteger(field.value) || field.value < 0) {
+      throw new RangeError(`${key} must be a nonnegative safe integer`);
+    }
+    next[key] = field.value;
+  }
+  cachePolicy = Object.freeze(next);
+  trimIdle();
+  return cachePolicy;
+}
 
 export function disposeWasm(module: WebAssembly.Module): boolean {
   const index = idle.findIndex(slot => slot.instance.has(module));
@@ -30,12 +57,10 @@ export function disposeWasm(module: WebAssembly.Module): boolean {
 }
 
 function retain(module: WebAssembly.Module, guest: Guest, slot: IdleSlot | undefined) {
+  if (cachePolicy.maxIdleInstances === 0) return;
   const bytes = guest.memory.buffer.byteLength;
-  if (bytes > maxIdleBytes) return;
-  let total = bytes;
-  for (const other of idle) total += other.bytes;
-  while (idle.length >= maxIdleInstances || total > maxIdleBytes) total -= idle.shift()!.bytes;
   idle.push({ instance: slot?.instance ?? new WeakMap([[module, guest]]), bytes });
+  trimIdle();
 }
 
 export function checkEngineExports(module: WebAssembly.Module, entrypoint: Entrypoint): void {
