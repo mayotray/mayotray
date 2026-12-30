@@ -18,7 +18,9 @@ priv fn check_header(id: str, currency: str, metadata: Option<Map<str, str>>, re
     }
     if metadata is .Some(meta) {
         bound("metadata", meta.len(), 16)?
-        for key in meta.keys_view() {
+        let keys = meta.keys()
+        keys.sort()
+        for key in keys {
             if !valid_id(key) { fail .InvalidId }
             if meta.get_view(key) is .Some(value) { bound("metadataValueBytes", value.len(), 512)? }
         }

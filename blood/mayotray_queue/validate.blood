@@ -115,7 +115,9 @@ priv fn check_item(state: Snapshot, item: Item) fails { QueueError } {
     }
     if item.metadata is .Some(meta) {
         bound("metadata", meta.len(), 16)?
-        for name in meta.keys_view() {
+        let keys = meta.keys()
+        keys.sort()
+        for name in keys {
             if !key(name) { fail .InvalidItem }
             if meta.get_view(name) is .Some(value) { bound("metadataValueBytes", value.len(), 512)? }
         }
@@ -198,6 +200,14 @@ priv fn check_entry(state: Snapshot, mut book: Book, row: Entry) fails { QueueEr
         if row.status != .Completed || row.item.sla_policy_id.is_none() { fail .InvalidSnapshot }
         check_closed(pair.first_response, origin, row.first_response_at_ms ?? stop)?
         check_closed(pair.resolution, origin, stop)?
+    }
+    if row.sla_carry is .Some(carry) {
+        let .Some(response) = row.first_response_at_ms else { fail .InvalidSnapshot }
+        if !resumed || row.status == .Completed || carry.through_ms < response || carry.through_ms > row.opened_at_ms {
+            fail .InvalidSnapshot
+        }
+        check_closed(carry.first_response, origin, response)?
+        check_closed(carry.resolution, origin, carry.through_ms)?
     }
     let previous = origin
     let open = false

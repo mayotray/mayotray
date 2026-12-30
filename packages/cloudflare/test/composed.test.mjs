@@ -213,12 +213,9 @@ it("composes the frozen outbox, FTS5 and hibernating patches in one disk-backed 
     expect(await call("search", { query: '"malaga central"' })).toHaveLength(2);
     expect(await call("search", { query: "cafe" })).toEqual([]);
 
-    const [stale] = await call("pending");
-    await call("target-edit", { command: command("race", "3", set(4, "'Race")) });
-    const blocked = await call("drain");
-    expect(blocked).toMatchObject({ acknowledged: 0, blocked: { delivery: stale, head: { tx: "4" } } });
-    expect(await call("receipt", { which: target, id: stale.requestId })).toBeNull();
-    expect(await call("pending")).toEqual([stale]);
+    const [secondDelivery] = await call("pending");
+    const secondReceipt = (await call("deliver", { delivery: secondDelivery })).receipt;
+    expect(await call("pending")).toEqual([secondDelivery]);
     b.close();
 
     await call("edit", { command: command("remove-title", "2", set(1, ""), set(2, "")), options: { skipLink: true } });
@@ -232,19 +229,26 @@ it("composes the frozen outbox, FTS5 and hibernating patches in one disk-backed 
     expect(await call("gap")).toEqual([gap]);
     const gapReceipt = (await call("deliver", { delivery: gap })).receipt;
     expect(await call("gap")).toEqual([gap]);
+    expect(await call("ack", { receipt: gapReceipt })).toMatchObject({ code: "OutOfOrderDelivery" });
+    expect(await call("pending")).toEqual([secondDelivery, gap]);
+    expect(await call("ack", { receipt: secondReceipt })).toBe("acknowledged");
     expect(await call("ack", { receipt: gapReceipt })).toBe("acknowledged");
     expect(await call("lag")).toEqual([]);
 
     await call("edit", { command: command("old-card", "3", set(1, "'Old card")) });
     const fourth = await a.next();
-    const [, old] = await call("pending");
+    const [old] = await call("pending");
     const oldReceipt = (await call("deliver", { delivery: old })).receipt;
     await call("edit", { command: command("new-card", "4", set(1, "'New card")) });
     const fifth = await a.next();
-    const [, , current] = await call("pending");
+    const [, current] = await call("pending");
     const currentReceipt = (await call("deliver", { delivery: current })).receipt;
+    expect(await call("ack", { receipt: currentReceipt })).toMatchObject({ code: "OutOfOrderDelivery" });
+    expect(await call("cursor")).toMatchObject([{ lastApplied: { sourceRev: third.revision, targetTx: "5" } }]);
+    expect(await call("pending")).toEqual([old, current]);
+    expect(await call("ack", { receipt: oldReceipt })).toBe("acknowledged");
     expect(await call("ack", { receipt: currentReceipt })).toBe("acknowledged");
-    expect(await call("ack", { receipt: oldReceipt })).toMatchObject({ code: "RegressiveDelivery" });
+    expect(await call("ack", { receipt: oldReceipt })).toBe("duplicate");
     const cursor = await call("cursor");
     expect(cursor).toMatchObject([{ lastApplied: { sourceRev: fifth.revision, targetTx: "7" } }]);
 
@@ -252,8 +256,14 @@ it("composes the frozen outbox, FTS5 and hibernating patches in one disk-backed 
     const sixth = await a.next();
     expect(sixth).toMatchObject({ type: "patch", tx: "6" });
     expect(await call("cursor")).toEqual(cursor);
-    expect(await call("pending")).toEqual([stale, old]);
+    expect(await call("pending")).toEqual([]);
     expect(await call("lag")).toMatchObject([{ lag: "1", lastApplied: cursor[0].lastApplied }]);
+    const [stale] = await call("gap");
+    await call("target-edit", { command: command("race", "7", set(4, "'Race")) });
+    const blocked = await call("drain");
+    expect(blocked).toMatchObject({ acknowledged: 0, blocked: { delivery: stale, head: { tx: "8" } } });
+    expect(await call("receipt", { which: target, id: stale.requestId })).toBeNull();
+    expect(await call("pending")).toEqual([stale]);
     const final = await call("state");
     expect(await call("search", { query: '"cafe du nord"' })).toEqual(phrase);
     expect(await call("search", { query: '"new card"' })).toEqual([]);
@@ -285,7 +295,7 @@ it("composes the frozen outbox, FTS5 and hibernating patches in one disk-backed 
     expect(await server.call("export")).toEqual({ ...exported, rendered: false });
     expect(await server.call("state")).toEqual(final);
     expect(await server.call("image")).toEqual(cold);
-    expect(await server.call("pending")).toEqual([stale, old]);
+    expect(await server.call("pending")).toEqual([stale]);
   } finally {
     sockets.forEach(socket => socket.close());
     await server?.stop();

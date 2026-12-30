@@ -23,7 +23,9 @@ priv fn check_text(value: str, max: u64 = 512) fails { Refusal, Bound } {
 priv fn check_metadata(input: Option<Map<str, str>>) fails { Refusal, Bound } {
     let .Some(map) = input else { return }
     bound("metadata", map.len(), 16)?
-    for key in map.keys_view() {
+    let keys = map.keys()
+    keys.sort()
+    for key in keys {
         check_id(key)?
         if map.get_view(key) is .Some(value) { bound("metadataValueBytes", value.len(), 512)? }
     }

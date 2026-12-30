@@ -39,7 +39,9 @@ priv fn changes(keys: Set<str>) -> Vec<Change> {
 
 priv fn check_map(values: Map<str, str>) fails { Refusal, Bound } {
     bound("mapEntries", values.len(), 16)?
-    for key in values.keys_view() {
+    let keys = values.keys()
+    keys.sort()
+    for key in keys {
         if !valid_id(key) { fail .InvalidRequest }
         if values.get_view(key) is .Some(text) { bound("valueBytes", text.len(), 256)? }
     }

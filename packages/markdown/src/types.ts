@@ -5,10 +5,11 @@ export type MarkdownOptions = { wasm: WasmSource };
 type Scalar = string | number | boolean;
 export type MetaValue = Scalar | null | readonly MetaValue[] | Frontmatter;
 type MetadataEditValue = Scalar | readonly Scalar[] | { readonly [key: string]: MetadataEditValue };
-export interface Frontmatter {
+export type Frontmatter = {
   readonly [key: string]: MetaValue;
+} & {
   readonly ""?: readonly (readonly [string, MetaValue])[];
-}
+};
 
 export type Section = { depth: number; text: string; slug: string; blockIndex: number };
 export type Task = { taskIndex: number; checked: boolean; text: string; sectionSlug?: string };

@@ -60,7 +60,7 @@ function map(v: unknown) {
 
 export function entry(v: unknown): v is Entry {
   if (!fields(v, ["item", "status", "openedAtMs", "pauses"],
-    ["agentId", "assignedAtMs", "firstResponseAtMs", "closedAtMs", "closedSla", "reassignedAtMs", "slaStartedAtMs"]) ||
+    ["agentId", "assignedAtMs", "firstResponseAtMs", "closedAtMs", "closedSla", "reassignedAtMs", "slaCarry", "slaStartedAtMs"]) ||
       !ms(v.openedAtMs) || !Array.isArray(v.pauses) || v.pauses.length > 64 ||
       !v.pauses.every(p => fields(p, ["startMs", "reason"], ["endMs"]) && ms(p.startMs) && typeof p.reason === "string" &&
         (p.endMs === undefined || ms(p.endMs) && p.endMs >= p.startMs))) return false;
@@ -72,6 +72,10 @@ export function entry(v: unknown): v is Entry {
     [v.assignedAtMs, v.firstResponseAtMs, v.closedAtMs, v.reassignedAtMs, v.slaStartedAtMs].every(t => t === undefined || ms(t)) &&
     (v.closedSla === undefined || v.status === "completed" && item.slaPolicyId !== undefined &&
       fields(v.closedSla, ["firstResponse", "resolution"]) && closedClock(v.closedSla.firstResponse) && closedClock(v.closedSla.resolution)) &&
+    (v.slaCarry === undefined || v.status !== "completed" && item.slaPolicyId !== undefined && ms(v.slaStartedAtMs) &&
+      fields(v.slaCarry, ["firstResponse", "resolution", "throughMs"]) && ms(v.slaCarry.throughMs) &&
+      ms(v.firstResponseAtMs) && v.firstResponseAtMs <= v.slaCarry.throughMs && v.slaCarry.throughMs <= v.openedAtMs &&
+      closedClock(v.slaCarry.firstResponse) && closedClock(v.slaCarry.resolution)) &&
     (v.assignedAtMs === undefined) === (v.agentId === undefined) &&
     (v.closedAtMs !== undefined) === (v.status === "completed" || v.status === "cancelled") &&
     ["queued", "assigned", "paused", "completed", "cancelled"].some(s => s === v.status);

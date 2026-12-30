@@ -55,7 +55,7 @@ priv fn cursor_position(cursors: Vec<LinkCursor>, id: str) -> u64 {
     lo
 }
 
-priv fn validate_shape(registry: LinkRegistry) fails { LinkRefusal } {
+priv fn validate_shape(registry: LinkRegistry) -> Map<str, Revision> fails { LinkRefusal } {
     if registry.schema != SCHEMA { fail .UnsupportedVersion }
     if registry.links.len() > LINK_LIMIT || registry.cursors.len() > LINK_LIMIT {
         fail .LimitExceeded
@@ -67,6 +67,7 @@ priv fn validate_shape(registry: LinkRegistry) fails { LinkRefusal } {
             link.target.element != canonical_element(link.target.element) ||
             i > 0 && registry.links[i - 1].id >= link.id { fail .InvalidRegistry }
     }
+    let pins: Map<str, Revision> = Map.new()
     let link_index: u64 = 0
     for i in 0..registry.cursors.len() {
         let cursor = registry.cursors[i]
@@ -78,19 +79,26 @@ priv fn validate_shape(registry: LinkRegistry) fails { LinkRefusal } {
             cursor.last_applied.is_none() && cursor.observed_through.is_none() && cursor.retry.is_none() {
             fail .InvalidRegistry
         }
-        if cursor.last_applied is .Some(last) && !valid_applied(last) { fail .InvalidRegistry }
+        let link = registry.links[link_index]
+        if cursor.last_applied is .Some(last) {
+            if !valid_applied(last) { fail .InvalidRegistry }
+            remember_pin(mut pins, link.source.doc, last.source_rev)?
+            if last.target_rev is .Some(target) { remember_pin(mut pins, link.target.doc, target)? }
+        }
         if cursor.observed_through is .Some(observed) {
             if !valid_revision(observed) { fail .InvalidRegistry }
-            if cursor.last_applied is .Some(last) && (observed.tx < last.source_rev.tx ||
-                observed.tx == last.source_rev.tx && observed != last.source_rev) { fail .InvalidRegistry }
+            remember_pin(mut pins, link.source.doc, observed)?
+            if cursor.last_applied is .Some(last) && observed.tx < last.source_rev.tx { fail .InvalidRegistry }
         }
         if cursor.retry is .Some(retry) {
             if !valid_revision(retry.source_rev) || !valid_reason(retry.reason) ||
                 retry.attempts == 0 || retry.attempts > MAX_RETRIES ||
                 retry.attempts == MAX_RETRIES && !retry.dead_letter { fail .InvalidRegistry }
+            remember_pin(mut pins, link.source.doc, retry.source_rev)?
             if coverage(cursor) is .Some(tx) && tx >= retry.source_rev.tx { fail .InvalidRegistry }
         }
     }
+    pins
 }
 
 priv fn feeds(upstream: LinkSpec, downstream: LinkSpec) -> bool {
@@ -214,10 +222,15 @@ priv fn CycleIndex.extend(mut index: CycleIndex, links: Vec<LinkSpec>) fails { L
 }
 
 pub fn validate_registry(registry: LinkRegistry, dependencies: Vec<Dependency> = []) fails { LinkRefusal } {
-    validate_shape(registry)?
+    let _ = validated_pins(registry, dependencies)?
+}
+
+priv fn validated_pins(registry: LinkRegistry, dependencies: Vec<Dependency> = []) -> Map<str, Revision> fails { LinkRefusal } {
+    let pins = validate_shape(registry)?
     let index = CycleIndex {}
     index.extend(registry.links)?
     check_dependencies(registry.links, dependencies, mut index)?
+    pins
 }
 
 priv fn check_dependencies(links: Vec<LinkSpec>, dependencies: Vec<Dependency>, mut index: CycleIndex)
@@ -261,7 +274,7 @@ pub struct RegistryBuilder {
 }
 
 pub fn RegistryBuilder.new(registry: LinkRegistry) -> RegistryBuilder fails { LinkRefusal } {
-    validate_shape(registry)?
+    let _ = validate_shape(registry)?
     let index = CycleIndex {}
     index.extend(registry.links)?
     RegistryBuilder { state: registry.clone(), original: registry.links.len(), ids: Set.new(), index }
