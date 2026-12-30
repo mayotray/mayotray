@@ -1,5 +1,6 @@
 import { canonical, parseCanonical } from "./canonical.js";
 import { observe, resolveBuild } from "./build.js";
+import { recordInvalidRequest } from "./diagnostics.js";
 import { check, checkModuleExports, EngineError, entrypoints, instantiateABI, xlsxEntrypoint } from "./wasm-abi.js";
 import type { Entrypoint, Guest } from "./wasm-abi.js";
 
@@ -293,9 +294,14 @@ export function loadEngine(source: WasmSource, expected?: { kit: string } | { en
     info,
     dispose: () => disposeWasm(module),
     run(request, options) {
-      return invoke(module, encoder.encode(canonical(request)), {
+      const bytes = encoder.encode(canonical(request));
+      const { reply } = invoke(module, bytes, {
         ...options, entrypoint: discovered.entrypoint,
-      }, false, operation(request)).reply;
+      }, false, operation(request));
+      if (!reply.ok && reply.code === "InvalidRequest" && Object.keys(reply.details).length === 0) {
+        recordInvalidRequest(reply.details, JSON.parse(decoder.decode(bytes)), "kit" in info ? info.kit : info.engine);
+      }
+      return reply;
     },
   } satisfies WasmEngine);
 }

@@ -1,3 +1,5 @@
+import { applyRequestDiagnostic } from "./diagnostics.js";
+
 export class HostError extends Error {
   constructor(
     readonly code: string,
@@ -6,6 +8,7 @@ export class HostError extends Error {
   ) {
     super(code, options);
     this.name = "HostError";
+    applyRequestDiagnostic(code, details);
   }
 }
 

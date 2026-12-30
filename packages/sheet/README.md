@@ -5,9 +5,24 @@ in the MIT npm package manifest). XLSX is a separate format codec, not a
 calculation tier or a composed application.
 
 The browser-clean root takes preloaded Wasm bytes or a `WebAssembly.Module`.
-Serve `@mayotray/sheet/wasm/<tier>.wasm` as an asset and choose the tier you
-need; no lower-tier modules or host imports are needed. In Node or Bun, the
-separate `/node` entrypoint reads the installed binary.
+In a browser build, fetch the full engine (`tier3_full`) from `sheetWasmUrl`:
+
+```ts
+import { createSheetKit, sheetWasmUrl } from "@mayotray/sheet";
+
+if (!sheetWasmUrl) throw new Error("Pass Sheet Wasm bytes explicitly in this runtime");
+const response = await fetch(sheetWasmUrl);
+if (!response.ok) throw new Error(`Sheet Wasm fetch failed: ${response.status}`);
+const kit = createSheetKit(await response.arrayBuffer());
+```
+
+For a smaller engine, use `sheetCalcWasmUrl` (`tier0_calc`),
+`sheetTableWasmUrl` (`tier1_table`), or `sheetFinanceWasmUrl` (`tier2_finance`).
+`sheetFullWasmUrl` is the same URL as `sheetWasmUrl`. If your bundler leaves
+`new URL(...)` unchanged, serve the selected asset at `wasm/<tier>.wasm` relative
+to the emitted JavaScript, or serve `@mayotray/sheet/wasm/<tier>.wasm` at a URL
+your app supplies. No lower-tier modules or host imports are needed. In Node
+or Bun, the separate `/node` entrypoint reads the installed binary.
 
 ## Install
 
