@@ -1,0 +1,50 @@
+[
+  {
+    "name": "mayotray.config.toml.importToml",
+    "description": "Resolve textRef as TOML text. Supply layer and keysRef to resolve declarations and store typed public config edits; otherwise store a parsed format-specific table. Never apply the edits.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "textRef": {"type": "string", "minLength": 1, "maxLength": 512},
+        "layer": {"type": "string", "maxLength": 96, "pattern": "^[A-Za-z][A-Za-z0-9_-]*$"},
+        "keysRef": {"type": "string", "minLength": 1, "maxLength": 512}
+      },
+      "required": ["textRef"],
+      "additionalProperties": false,
+      "dependentRequired": {"layer": ["keysRef"], "keysRef": ["layer"]}
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {"resultRef": {"type": "string", "minLength": 1, "maxLength": 512}},
+      "required": ["resultRef"],
+      "additionalProperties": false
+    },
+    "mode": "read"
+  },
+  {
+    "name": "mayotray.config.toml.exportToml",
+    "description": "Resolve sourceRef as a TOML table, or as native assignments when layer and keysRef are supplied. Store deterministic text; typed layer projection refuses secrets and unsupported metadata.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "sourceRef": {"type": "string", "minLength": 1, "maxLength": 512},
+        "layer": {"type": "string", "maxLength": 96, "pattern": "^[A-Za-z][A-Za-z0-9_-]*$"},
+        "keysRef": {"type": "string", "minLength": 1, "maxLength": 512}
+      },
+      "required": ["sourceRef"],
+      "additionalProperties": false,
+      "dependentRequired": {"layer": ["keysRef"], "keysRef": ["layer"]}
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {"textRef": {"type": "string", "minLength": 1, "maxLength": 512}},
+      "required": ["textRef"],
+      "additionalProperties": false
+    },
+    "mode": "export"
+  }
+]

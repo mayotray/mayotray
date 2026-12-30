@@ -1,13 +1,15 @@
-import { canonical, parseCanonical } from "@mayotray/host";
-import { assemble, bounded, defaultProfile, exact, frameTicks, header, prepare, readHeader, requireValue, ticks } from "./interchange.js";
+import { canonical } from "@mayotray/host";
+import { assemble, bounded, defaultProfile, exact, frameTicks, header, prepare, readCanonical, readHeader, requireValue, ticks } from "./interchange.js";
 import { asset, clip, fields, marker } from "./protocol.js";
 import type { Asset, Clip, Marker, Profile, Rate, Snapshot } from "./types.js";
+
+export { VideoInterchangeError, type VideoInterchangeErrorCode } from "./interchange.js";
 
 function clock(fps: Rate, drop: boolean) {
   const nominal = Math.round(fps.num / fps.den);
   const ntsc = fps.den === 1001 && (fps.num === 30000 || fps.num === 24000);
   requireValue(ntsc || (fps.den === 1 && [24, 25, 30, 50, 60].includes(fps.num)), "EDL frame rate");
-  requireValue(typeof drop === "boolean" && (!drop || (ntsc && nominal === 30)), "drop frame requires 30000/1001");
+  requireValue(!drop || (ntsc && nominal === 30), "drop frame requires 30000/1001");
   const separator = drop ? ";" : ":";
   const pad = (n: number) => String(n).padStart(2, "0");
 
@@ -39,7 +41,9 @@ function clock(fps: Rate, drop: boolean) {
 export function exportEdl(state: Snapshot, profile: Profile = defaultProfile, options: { dropFrame?: boolean } = {}): string {
   const { cuts } = prepare(state);
   const info = header(state, profile);
-  const drop = options.dropFrame ?? (info.fps.num === 30000 && info.fps.den === 1001);
+  requireValue(options !== null && typeof options === "object" && !Array.isArray(options), "EDL options");
+  const { dropFrame: drop = info.fps.num === 30000 && info.fps.den === 1001 } = options;
+  requireValue(typeof drop === "boolean", "EDL dropFrame option");
   const { format } = clock(info.fps, drop);
   const lines = ["TITLE: mayotray.video", `FCM: ${drop ? "DROP" : "NON-DROP"} FRAME`];
   let index = 0;
@@ -78,22 +82,22 @@ export function importEdl(text: string): Snapshot {
   const footer = lines.pop();
   const prefix = "* MAYOTRAY: ";
   requireValue(footer && footer.startsWith(prefix), "EDL metadata");
-  const info = readHeader(parseCanonical(footer.slice(prefix.length)));
+  const info = readHeader(readCanonical(footer.slice(prefix.length), "EDL metadata"));
   const { parse, format } = clock(info.fps, mode === "DROP FRAME");
   const assets: Asset[] = [], clips: Clip[] = [], markers: Marker[] = [];
   let index = 0;
   while (pos < lines.length) {
     const line = lines[pos]!;
     if (line.startsWith("* ASSET: ")) {
-      const a = parseCanonical(take("* ASSET: "));
+      const a = readCanonical(take("* ASSET: "), "EDL asset");
       requireValue(asset(a), "EDL asset");
       assets.push(a);
     } else if (line.startsWith("* MARKER: ")) {
-      const m = parseCanonical(take("* MARKER: "));
+      const m = readCanonical(take("* MARKER: "), "EDL marker");
       requireValue(marker(m), "EDL marker");
       markers.push(m);
     } else if (line.startsWith("* CAPTION: ")) {
-      const c = parseCanonical(take("* CAPTION: "));
+      const c = readCanonical(take("* CAPTION: "), "EDL caption");
       requireValue(clip(c) && c.track === "caption" && c.rate.num === c.rate.den && !c.curves.length, "EDL caption");
       [c.start, c.sourceIn, c.sourceOut, c.start + (c.sourceOut - c.sourceIn)].forEach(format);
       clips.push(c);
@@ -105,7 +109,7 @@ export function importEdl(text: string): Snapshot {
       const start = parse(event[5]!), end = parse(event[6]!);
       requireValue(sourceOut - sourceIn === end - start, "EDL cut duration");
       const id = take("* FROM CLIP NAME: ");
-      const data = parseCanonical(take("* COMMENT: "));
+      const data = readCanonical(take("* COMMENT: "), "EDL clip metadata");
       requireValue(fields(data, "digest", "lane") && typeof data.digest === "string" && typeof data.lane === "number", "EDL clip metadata");
       clips.push({ id, digest: data.digest, lane: data.lane, track: event[2] === "V" ? "video" : "audio",
         sourceIn, sourceOut, start, rate: { num: 1, den: 1 }, offset: 0, curves: [] });

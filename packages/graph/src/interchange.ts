@@ -1,13 +1,17 @@
+import { HostError } from "@mayotray/host";
 import type { Edge, Node, Property, PropertyValue, Snapshot } from "./types.js";
 
 export type GraphInterchangeInput = Pick<Snapshot, "nodes" | "edges"> & { readonly directed?: boolean };
 export type GraphInterchange = GraphInterchangeInput & { readonly directed: boolean };
 export type GraphInterchangeErrorCode = "InvalidSyntax" | "InvalidGraph" | "UnsupportedFeature" | "LimitExceeded";
 
-export class GraphInterchangeError extends Error {
-  constructor(readonly code: GraphInterchangeErrorCode, message: string, readonly offset?: number) {
-    super(message);
+export class GraphInterchangeError extends HostError {
+  declare readonly code: GraphInterchangeErrorCode;
+
+  constructor(code: GraphInterchangeErrorCode, message: string, readonly offset?: number) {
+    super(code, offset === undefined ? { message } : { message, offset });
     this.name = "GraphInterchangeError";
+    this.message = message;
   }
 }
 

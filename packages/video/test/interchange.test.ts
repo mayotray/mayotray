@@ -1,9 +1,10 @@
+import { HostError } from "@mayotray/host";
 import { createVideo, renderCacheKey, TICKS_PER_SECOND as second, type Profile, type Snapshot } from "@mayotray/video";
 import { loadVideoWasm } from "@mayotray/video/node";
-import { exportEdl, importEdl } from "@mayotray/video/edl";
-import { exportFcpxml, importFcpxml } from "@mayotray/video/fcpxml";
-import { exportOtio, importOtio } from "@mayotray/video/otio";
-import { expect, it } from "vitest";
+import { exportEdl, importEdl, VideoInterchangeError as EdlError } from "@mayotray/video/edl";
+import { exportFcpxml, importFcpxml, VideoInterchangeError as FcpxmlError } from "@mayotray/video/fcpxml";
+import { exportOtio, importOtio, VideoInterchangeError, type VideoInterchangeErrorCode } from "@mayotray/video/otio";
+import { expect, it, vi } from "vitest";
 
 const video = createVideo({ wasm: loadVideoWasm() });
 const ctx = { clockMs: "-10", seed: "2", timeZone: "UTC", tzVersion: "2026e" };
@@ -14,6 +15,19 @@ const label = `Q4 <café> & "growth"\r\n\t'✓'`;
 const df: Profile = { fps: { num: 30000, den: 1001 }, sampleRate: 48000, rounding: "nearest" };
 const frame = 1_177_176;
 const codecs = [[exportOtio, importOtio], [exportFcpxml, importFcpxml], [exportEdl, importEdl]] as const;
+
+function expectRefusal(action: () => unknown, code: VideoInterchangeErrorCode, reason: string) {
+  let error: unknown;
+  try {
+    action();
+  } catch (caught) {
+    error = caught;
+  }
+  expect(error).toBeInstanceOf(VideoInterchangeError);
+  expect(error).toBeInstanceOf(HostError);
+  expect(error).toMatchObject({ name: "VideoInterchangeError", code, details: { reason },
+    message: expect.stringContaining(reason) });
+}
 
 function fixture(unit: number) {
   const base = { digest, start: unit, sourceIn: unit, sourceOut: 8 * unit, rate, lane: 0 };
@@ -133,6 +147,93 @@ it("refuses invalid snapshots and oversized input on all paths", () => {
     expect(() => encode({ ...state, clips: [c, { ...c, id: "b" }] }, df)).toThrow(/overlap/);
     expect(() => encode({ ...state, assets: [] }, df)).toThrow(/source bounds/);
     expect(() => encode({ ...state, clips: [{ ...c, sourceOut: 101 * frame }] }, df)).toThrow(/source bounds/);
-    expect(() => decode(" ".repeat(8 * 1024 * 1024 + 1))).toThrow(/8 MiB/);
+    expectRefusal(() => decode(" ".repeat(8 * 1024 * 1024 + 1)), "LimitExceeded", "expected up to 8 MiB of UTF-8");
   }
+});
+
+it("shares a typed refusal across subpaths and handles invalid runtime export inputs", () => {
+  expect(FcpxmlError).toBe(VideoInterchangeError);
+  expect(EdlError).toBe(VideoInterchangeError);
+  const state = fixture(second / 24);
+  const empty = video.init({ ctx }).state;
+  for (const [encode] of codecs) {
+    expectRefusal(() => encode(null!), "InvalidDocument", "snapshot");
+    expectRefusal(() => encode(empty, null!), "InvalidDocument", "render profile");
+    expectRefusal(() => encode({ ...state, clips: new Array(1) }), "InvalidDocument", "snapshot");
+    expectRefusal(() => encode({ ...state, markers: [{ ...state.markers[0]!, label: "\ud800" }] }),
+      "InvalidDocument", "snapshot");
+  }
+  expectRefusal(() => exportEdl(empty, undefined, null!), "InvalidDocument", "EDL options");
+  expectRefusal(() => exportEdl(empty, undefined, { dropFrame: null! }), "InvalidDocument", "EDL dropFrame option");
+  expectRefusal(() => exportFcpxml({ ...state, markers: [{ ...state.markers[0]!, label: "\x01" }] }),
+    "InvalidXml", "XML character");
+});
+
+it("allows OTIO whitespace, fractional rates and escaped strings, but refuses malformed JSON and duplicate keys", () => {
+  const base = fixture(frame);
+  const state = { ...base, markers: [{ ...base.markers[0]!, label: "[{".repeat(40) + '\\"' + "}]".repeat(40) + "\\" }] };
+  const text = exportOtio(state, df);
+  const pretty = JSON.stringify(JSON.parse(text), null, 2).replace('"name":', '"\\u006eame" :');
+  expect(importOtio(pretty)).toEqual(state);
+  expectRefusal(() => importOtio("{"), "InvalidJson", "malformed OTIO JSON");
+  expectRefusal(() => importOtio(text.replace("{", '{"\\u006eame":0,')), "InvalidJson", "duplicate JSON field");
+  expectRefusal(() => importOtio(text.replace('"global_start_time":', '"missing":')), "InvalidDocument", "Timeline.1");
+});
+
+it("refuses OTIO nesting above 32 containers before native JSON parsing", () => {
+  const depth32 = '{"k":['.repeat(16) + "0" + "]}".repeat(16);
+  expectRefusal(() => importOtio(depth32), "InvalidDocument", "Timeline.1");
+  const deep = "[".repeat(100_000) + "0" + "]".repeat(100_000);
+  const parse = vi.spyOn(JSON, "parse");
+  try {
+    for (const input of [`[${depth32}]`, deep]) {
+      expectRefusal(() => importOtio(input), "LimitExceeded", "OTIO nesting exceeds 32");
+    }
+    expect(parse).not.toHaveBeenCalled();
+  } finally {
+    parse.mockRestore();
+  }
+});
+
+it("refuses malformed, noncanonical and over-deep embedded JSON in FCPXML and EDL", () => {
+  const state = fixture(second / 24);
+  const xml = exportFcpxml(state);
+  const metadata = /(<md key="dev\.mayotray\.video" value=")([^"]*)/;
+  const withXmlMetadata = (value: string) => xml.replace(metadata, (_match, start: string) => start + value);
+  const deep = "[".repeat(33) + "0" + "]".repeat(33);
+  for (const value of ["{", " " + metadata.exec(xml)![2]]) {
+    expectRefusal(() => importFcpxml(withXmlMetadata(value)), "InvalidJson", "FCPXML metadata: expected canonical JSON");
+  }
+  expectRefusal(() => importFcpxml(withXmlMetadata("[]")), "InvalidDocument", "FCPXML asset");
+  expectRefusal(() => importFcpxml(withXmlMetadata(deep)), "LimitExceeded", "FCPXML metadata JSON nesting exceeds 32");
+
+  const lines = exportEdl(state).split("\n");
+  for (const [prefix, field] of [
+    ["* MAYOTRAY: ", "EDL metadata"], ["* ASSET: ", "EDL asset"], ["* MARKER: ", "EDL marker"],
+    ["* CAPTION: ", "EDL caption"], ["* COMMENT: ", "EDL clip metadata"],
+  ] as const) {
+    const index = lines.findIndex(line => line.startsWith(prefix));
+    expect(index).toBeGreaterThanOrEqual(0);
+    const withEdlMetadata = (value: string) => lines.with(index, prefix + value).join("\n");
+    for (const value of ["{", " " + lines[index]!.slice(prefix.length)]) {
+      expectRefusal(() => importEdl(withEdlMetadata(value)), "InvalidJson", `${field}: expected canonical JSON`);
+    }
+    expectRefusal(() => importEdl(withEdlMetadata(deep)), "LimitExceeded", `${field} JSON nesting exceeds 32`);
+  }
+});
+
+it("checks numeric XML references against XML 1.0 before converting them to characters", () => {
+  const text = exportFcpxml(fixture(second / 24));
+  const convert = vi.spyOn(String, "fromCodePoint");
+  try {
+    for (const reference of ["&#9999999;", "&#1114112;", "&#x110000;", "&#55296;", "&#xDFFF;",
+      "&#0;", "&#x1F;", "&#xFFFE;", "&#xFFFF;"]) {
+      expectRefusal(() => importFcpxml(text.replace("&lt;", reference)), "InvalidXml", "XML character reference");
+    }
+    expect(convert).not.toHaveBeenCalled();
+  } finally {
+    convert.mockRestore();
+  }
+  const restored = importFcpxml(text.replace("&lt;", "&#128512;&#x10FFFF;"));
+  expect(restored.markers.find(m => m.id === "caption")?.label).toBe(label.replace("<", "\u{1f600}\u{10ffff}"));
 });

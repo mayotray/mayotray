@@ -74,6 +74,18 @@ export const camt = `<?xml version="1.0" encoding="UTF-8"?>
 <RmtInf><Ustrd><![CDATA[Tools <A>]]></Ustrd></RmtInf></TxDtls></NtryDtls></Ntry>
 </Stmt></BkToCstmrStmt></Document>`;
 
+export const isoExceptions = [
+  [0, "BIF CLP DJF GNF ISK JPY KMF KRW PYG RWF UGX UYI VND VUV XAF XOF XPF"],
+  [3, "BHD IQD JOD KWD LYD OMR TND"],
+  [4, "CLF UYW"],
+].flatMap(([exponent, codes]) => codes.split(" ").map(currency => ({
+  currency, exponent,
+  ofx: card.replace("KWD", currency).replace("-13.705", "12").replace("-3.705", "12"),
+  camt053: camt.replaceAll("EUR", currency).replace(">20.00<", ">20<")
+    .replace(`>35.25</Amt>\n<CdtDbtInd>CRDT`, `>18</Amt>\n<CdtDbtInd>DBIT`)
+    .replace(">65.50<", ">12<").replace(">10.25<", ">10<"),
+})));
+
 export function interchange(kit, ctx) {
   const cases = [
     [bank, importOfx, exportOfx, "USD", "100000", "112450", [["2026120101", "-12550"], ["transfer-a", "25000"]]],

@@ -2,21 +2,30 @@ import { loadBrainWasm } from "@mayotray/brain/node";
 import { CalendarError, createCalendar, createDurableCalendar } from "@mayotray/calendar";
 import { IcsRefusal } from "@mayotray/calendar/ics";
 import { loadCalendarWasm } from "@mayotray/calendar/node";
+import { UblError } from "@mayotray/commitments/ubl";
+import { ConfigInterchangeError } from "@mayotray/config/toml";
+import { DocxError } from "@mayotray/doc/docx";
 import { createDurableFacts, createFacts } from "@mayotray/facts";
 import { loadFactsWasm } from "@mayotray/facts/node";
+import { GraphInterchangeError } from "@mayotray/graph/dot";
 import { compileBuild, createWasmBrainPort, HostError, MemoryStorage } from "@mayotray/host";
+import { LedgerInterchangeError } from "@mayotray/ledger/beancount";
 import { createLink } from "@mayotray/link";
 import { loadLinkWasm } from "@mayotray/link/node";
 import { N8nError } from "@mayotray/pipeline/n8n";
+import { StatementError } from "@mayotray/reconcile/ofx";
 import { createBrainPort, createSheetKit, createWorkbook, Refusal } from "@mayotray/sheet";
 import type { WorkbookOptions } from "@mayotray/sheet";
 import { CsvRefusal } from "@mayotray/sheet/csv";
 import { loadSheetWasm } from "@mayotray/sheet/node";
 import { createXlsxCodec, XlsxRefusal } from "@mayotray/sheet/xlsx";
 import { loadXlsxWasm } from "@mayotray/sheet/xlsx/node";
+import { PptxError } from "@mayotray/slides/pptx";
 import { createDurableTable, createTable } from "@mayotray/table";
 import type { DurableKitOptions, WasmSource } from "@mayotray/table";
 import { loadTableWasm } from "@mayotray/table/node";
+import { TodoInterchangeError } from "@mayotray/todos/vtodo";
+import { importFcpxml, VideoInterchangeError } from "@mayotray/video/fcpxml";
 import { expect, expectTypeOf, it } from "vitest";
 
 it("accepts options with Wasm bytes or a compiled module alongside positional sources", () => {
@@ -78,6 +87,17 @@ it("keeps each refusal's identity, code, and details under HostError", () => {
     [new IcsRefusal("LossyExport"), "IcsRefusal", "LossyExport", {}],
     [new CsvRefusal("InvalidHeader", "/header", "Missing"), "CsvRefusal", "InvalidHeader", { location: "/header", detail: "Missing" }],
     [new N8nError("Unsupported", "/nodes", "Unsupported node"), "N8nError", "Unsupported", { location: "/nodes", detail: "Unsupported node" }],
+    [new DocxError("InvalidZip"), "DocxError", "InvalidZip", {}],
+    [new PptxError("InvalidZip"), "PptxError", "InvalidZip", {}],
+    [new UblError("InvalidXml", "document"), "UblError", "InvalidXml", { field: "document" }],
+    [new StatementError("InvalidAmount", "amount"), "StatementError", "InvalidAmount", { field: "amount" }],
+    [new LedgerInterchangeError("InvalidAccount", "currency"), "LedgerInterchangeError", "InvalidAccount", { reason: "currency" }],
+    [new TodoInterchangeError("LossyConversion", "todo/report", "checklist"), "TodoInterchangeError", "LossyConversion",
+      { location: "todo/report", detail: "checklist" }],
+    [new GraphInterchangeError("InvalidSyntax", "Expected node", 12), "GraphInterchangeError", "InvalidSyntax",
+      { message: "Expected node", offset: 12 }],
+    [new ConfigInterchangeError("toml", "InvalidSyntax", "Expected assignment", 5), "ConfigInterchangeError", "InvalidSyntax",
+      { format: "toml", reason: "Expected assignment", offset: 5 }],
   ] as const;
   for (const [error, name, code, details] of cases) {
     expect(error).toBeInstanceOf(HostError);
@@ -85,6 +105,13 @@ it("keeps each refusal's identity, code, and details under HostError", () => {
     expect(error).toMatchObject({ name, code, details });
   }
   expect(cases[5][0].message).toBe("Unsupported at /nodes: Unsupported node");
+  expect(cases[8][0].field).toBe("document");
+  expect(cases[9][0].field).toBe("amount");
+  expect(cases[11][0]).toMatchObject({ location: "todo/report", detail: "checklist" });
+  expect(cases[12][0].offset).toBe(12);
+  expect(cases[13][0]).toMatchObject({ format: "toml", offset: 5 });
+  expect(() => importFcpxml("")).toThrow(expect.toSatisfy(error =>
+    error instanceof HostError && error instanceof VideoInterchangeError && error.name === "VideoInterchangeError"));
 });
 
 it("keeps the XLSX runner explicit before and after a codec call", () => {

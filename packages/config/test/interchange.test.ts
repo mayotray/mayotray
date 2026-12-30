@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
+import { ConfigError, createConfig } from "@mayotray/config";
 import type { Assignment, Key } from "@mayotray/config";
 import { exportDotenv, importDotenv } from "@mayotray/config/dotenv";
 import { loadConfigWasm } from "@mayotray/config/node";
 import { ConfigInterchangeError, TomlFloat, exportToml, importToml } from "@mayotray/config/toml";
 import type { InterchangeErrorCode, TomlTable } from "@mayotray/config/toml";
-import { runInterchange } from "./publication.js";
+import { ctx, runInterchange } from "./publication.js";
 
 function refuses(run: () => unknown, code: InterchangeErrorCode, format: "toml" | "dotenv" = "toml") {
   expect(run).toThrow(ConfigInterchangeError);
@@ -162,6 +163,37 @@ describe("config layer projection", () => {
     { key: "a.name", type: "text" }, { key: "a.gateway", type: "secret_ref" }, { key: "a.password", type: "text" },
   ];
   const options = { layer: "app", keys };
+
+  it("shares the delimited secret-token rule across layer codecs and the native SDK", () => {
+    const kit = createConfig({ wasm: loadConfigWasm() });
+    const { state } = kit.init({ ctx });
+    for (const key of ["db-password", "api-key", "aws_secret_access_key", "auth.Token.hint", "region-private_key-label",
+      "region_accesskey_label", "region_access-key_label", "passwordless", "tokenizer_mode", "api_keyless", "mysecret_hint"]) {
+      const schema: Key = { key, type: "text" };
+      const options = { layer: "app", keys: [schema] };
+      const assignment: Assignment = { key, layer: options.layer, value: { kind: "text", value: "example" } };
+      const apply = () => kit.apply({ state, ctx, baseTx: state.tx, edits: [
+        { op: "setKey", schema }, { op: "set", assignment },
+      ] });
+      const fromToml = () => importToml(`${key} = "example"`, options);
+      const toToml = () => exportToml([assignment], options);
+      const fromEnv = () => importDotenv(`${key}=example`, options);
+      const toEnv = () => exportDotenv([assignment], options);
+      if (["passwordless", "tokenizer_mode", "api_keyless", "mysecret_hint"].includes(key)) {
+        expect(apply().state.assignments).toEqual([assignment]);
+        expect(fromToml()).toEqual([{ op: "set", assignment }]);
+        expect(toToml()).toBe(`${key} = "example"\n`);
+        expect(fromEnv()).toEqual([{ op: "set", assignment }]);
+        expect(toEnv()).toBe(`${key}="example"\n`);
+      } else {
+        expect(apply).toThrow(new ConfigError("UnsafeSecret"));
+        refuses(fromToml, "UnsafeSecret");
+        refuses(toToml, "UnsafeSecret");
+        if (/^[A-Za-z0-9_]+$/.test(key)) refuses(fromEnv, "UnsafeSecret", "dotenv");
+        refuses(toEnv, "UnsafeSecret", "dotenv");
+      }
+    }
+  });
 
   it("uses the declared types rather than inferring dotenv types or rounding TOML floats", () => {
     const env = { ...options, delimiter: "__" };

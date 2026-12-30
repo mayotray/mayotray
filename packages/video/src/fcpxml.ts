@@ -1,8 +1,10 @@
-import { canonical, parseCanonical } from "@mayotray/host";
-import { assemble, bounded, defaultProfile, duration, exact, header, prepare, readHeader, requireValue, ticks } from "./interchange.js";
+import { canonical } from "@mayotray/host";
+import { assemble, bounded, defaultProfile, duration, exact, header, prepare, readCanonical, readHeader, requireValue, ticks } from "./interchange.js";
 import { fields, marker, rate } from "./protocol.js";
 import type { Asset, Clip, Geometry, Marker, Profile, Snapshot } from "./types.js";
 import { escape, reader } from "./xml.js";
+
+export { VideoInterchangeError, type VideoInterchangeErrorCode } from "./interchange.js";
 
 function seconds(at: number) {
   let a = BigInt(at), b = ticks;
@@ -27,7 +29,7 @@ function readMetadata(xml: ReturnType<typeof reader>) {
   const { key, value } = xml.tag("md", true, "key", "value");
   requireValue(key === "dev.mayotray.video", "FCPXML metadata");
   xml.close("metadata");
-  return parseCanonical(value);
+  return readCanonical(value, "FCPXML metadata");
 }
 
 function point(m: Marker) {

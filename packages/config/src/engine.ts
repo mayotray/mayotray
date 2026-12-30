@@ -1,6 +1,7 @@
 import { canonical, HostError, loadEngine } from "@mayotray/host";
 import type { EngineInfo, Tx } from "@mayotray/host";
 import { array, check, edit, fields, kitId, record, scalar, snapshot, text, tx } from "./protocol.js";
+import { isSecretKey } from "./secret-key.js";
 import type { ConfigOptions, Edit, Snapshot } from "./types.js";
 
 const refusals = [
@@ -31,7 +32,6 @@ function requireInput(condition: unknown): asserts condition {
 const credential = /(?:\bsk[_-]|sk_(?:live|test)_|sk-proj-|rk_live_|gh[pousr]_|github_pat_|xox[baprs]-|(?:bearer|basic)\s|-----BEGIN|eyJ[\w-]+\.|:\/\/[^\s/]+@|(?:password|token|api_key)=)/i;
 const accessKey = /(?:AKIA|ASIA)[A-Z0-9]{16}/;
 const handle = /^[a-z][a-z0-9_-]{0,63}$/;
-const sensitive = /(?:^|[._])(?:password|secret|token|api_?key|private_?key)$/i;
 
 function guardSecrets(state: Snapshot, edits: readonly Edit[], audit: boolean) {
   const keys = new Set(state.keys.filter(key => key.type === "secret_ref").map(key => key.key));
@@ -47,7 +47,7 @@ function guardSecrets(state: Snapshot, edits: readonly Edit[], audit: boolean) {
         value.key = "";
         value.scope = "";
       }
-    } else if (keys.has(key) || value.kind === "text" && sensitive.test(key)) throw new ConfigError("UnsafeSecret");
+    } else if (keys.has(key) || value.kind === "text" && isSecretKey(key)) throw new ConfigError("UnsafeSecret");
   }
 }
 

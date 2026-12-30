@@ -1,0 +1,78 @@
+[
+  {
+    "name": "mayotray.todos.todotxt.importTodoTxt",
+    "description": "Resolve textRef as todo.txt text. Store the task snapshot and page the conversion losses. Unsupported or lossy conversions refuse by default.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "textRef": {"type": "string", "minLength": 1, "maxLength": 512},
+        "partial": {"type": "boolean"},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 256},
+        "skip": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
+      },
+      "required": ["textRef", "limit", "skip"],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "snapshotRef": {"type": "string", "minLength": 1, "maxLength": 512},
+        "losses": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "type": "object",
+            "properties": {"location": {"type": "string"}, "detail": {"type": "string"}},
+            "required": ["location", "detail"],
+            "additionalProperties": false
+          }
+        },
+        "total": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "omitted": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
+      },
+      "required": ["snapshotRef", "losses", "total", "omitted"],
+      "additionalProperties": false
+    },
+    "mode": "read"
+  },
+  {
+    "name": "mayotray.todos.todotxt.exportTodoTxt",
+    "description": "Resolve snapshotRef as a native task snapshot. Store the todo.txt text and page the conversion losses. Set partial to opt in to reported omissions.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "snapshotRef": {"type": "string", "minLength": 1, "maxLength": 512},
+        "partial": {"type": "boolean"},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 256},
+        "skip": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
+      },
+      "required": ["snapshotRef", "limit", "skip"],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "textRef": {"type": "string", "minLength": 1, "maxLength": 512},
+        "losses": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "type": "object",
+            "properties": {"location": {"type": "string"}, "detail": {"type": "string"}},
+            "required": ["location", "detail"],
+            "additionalProperties": false
+          }
+        },
+        "total": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "omitted": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
+      },
+      "required": ["textRef", "losses", "total", "omitted"],
+      "additionalProperties": false
+    },
+    "mode": "export"
+  }
+]

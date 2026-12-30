@@ -30,6 +30,39 @@ it("replays both journals through fresh Wasm engines, preserving the full trial 
   expect(exportBeancount(fromBeancount.state)).toBe(exportBeancount(original.state));
 });
 
+it.each([
+  ["BIF CLP DJF GNF ISK JPY KMF KRW PYG RWF UGX UYI VND VUV XAF XOF XPF", "12"],
+  ["BHD IQD JOD KWD LYD OMR TND", "12000"],
+  ["CLF UYW", "120000"],
+])("uses ISO 4217 minor units for Beancount and IIF imports of %s", (currencies, minor) => {
+  for (const currency of currencies.split(" ")) {
+    const bean = `2026-01-01 open Assets:Bank ${currency}
+2026-01-01 open Income:Trade ${currency}
+2026-01-02 * "Trade"
+  Assets:Bank 12 ${currency}
+  Income:Trade -12 ${currency}`;
+    const iif = `!ACCNT\tNAME\tACCNTTYPE\tCURRENCY
+ACCNT\tBank\tBANK\t${currency}
+ACCNT\tTrade\tINC\t${currency}
+!TRNS\tTRNSTYPE\tDATE\tACCNT\tAMOUNT
+!SPL\tTRNSTYPE\tDATE\tACCNT\tAMOUNT
+!ENDTRNS
+TRNS\tGENERAL JOURNAL\t01/02/2026\tBank\t12
+SPL\tGENERAL JOURNAL\t01/02/2026\tTrade\t-12
+ENDTRNS`;
+    const beanState = replay(importBeancount(bean).edits);
+    const iifState = replay(importIif(iif).edits);
+    for (const state of [beanState, iifState]) {
+      expect(state.entries[0]?.lines, currency).toMatchObject([
+        { currency, amount: minor, side: "debit" }, { currency, amount: minor, side: "credit" },
+      ]);
+    }
+    const decimal = minor.length === 2 ? "12" : `12.${"0".repeat(minor.length - 2)}`;
+    expect(exportBeancount(beanState)).toContain(`  Assets:Assets-Bank  ${decimal} ${currency}`);
+    expect(exportIif(iifState)).toContain(`\tBank\t${decimal}\t`);
+  }
+});
+
 describe("Beancount", () => {
   const chart = "2024-01-01 open Assets:Cash USD\n2024-01-01 open Income:Sales USD\n";
   const sale = `${chart}2024-02-29 * "Sale"\n  Assets:Cash  125.50 USD\n  Income:Sales\n`;

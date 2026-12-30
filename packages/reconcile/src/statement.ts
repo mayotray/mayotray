@@ -1,3 +1,4 @@
+import { HostError } from "@mayotray/host";
 import type { Item, Period } from "./types.js";
 
 export type StatementOptions = { exponent?: number };
@@ -14,10 +15,13 @@ export type Statement = {
 export type StatementErrorCode = "InvalidXml" | "InvalidStatement" | "InvalidAmount" | "InvalidDate" |
   "InvalidCurrency" | "DuplicateId" | "Unsupported" | "LimitExceeded";
 
-export class StatementError extends Error {
-  constructor(readonly code: StatementErrorCode, readonly field: string) {
-    super(`${code}: ${field}`);
+export class StatementError extends HostError {
+  declare readonly code: StatementErrorCode;
+
+  constructor(code: StatementErrorCode, readonly field: string) {
+    super(code, { field });
     this.name = "StatementError";
+    this.message = `${code}: ${field}`;
   }
 }
 

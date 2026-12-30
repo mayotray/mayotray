@@ -3,7 +3,7 @@ import { createReconcile } from "@mayotray/reconcile";
 import { loadReconcileWasm } from "@mayotray/reconcile/node";
 import { exportOfx, importOfx, StatementError } from "@mayotray/reconcile/ofx";
 import { exportCamt053, importCamt053 } from "@mayotray/reconcile/camt053";
-import { bank, camt, card, interchange } from "./interchange.mjs";
+import { bank, camt, card, interchange, isoExceptions } from "./interchange.mjs";
 import { ctx } from "./statement.mjs";
 
 function refused(fn, code) {
@@ -17,6 +17,19 @@ it("closes SGML, XML card and camt.053 statements against independent books in t
   const results = interchange(kit, ctx);
   expect(results.map(({ certificate }) => certificate.clearedLeftMinor)).toEqual(["12450", "-3705", "5525"]);
   expect(results.every(({ certificate }) => certificate.balanced && !certificate.exceptions.length)).toBe(true);
+});
+
+it.each(isoExceptions)("uses ISO 4217 minor units for OFX and CAMT.053 imports of $currency", ({
+  currency, exponent, ofx, camt053,
+}) => {
+  const statements = [importOfx(ofx), importCamt053(camt053)];
+  for (const statement of statements) {
+    expect(statement).toMatchObject({ currency, exponent });
+    expect(statement.items[0].amountMinor).toBe("12" + "0".repeat(exponent));
+  }
+  const xml = exportCamt053(statements[1]);
+  expect(xml).toContain(`<Amt Ccy="${currency}">${exponent ? `12.${"0".repeat(exponent)}` : "12"}</Amt>`);
+  expect(importCamt053(xml)).toEqual(statements[1]);
 });
 
 describe("OFX", () => {
