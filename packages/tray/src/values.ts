@@ -84,7 +84,7 @@ function scaledInt(value: number, scale: number): bigint | undefined {
 
 export function asI64Decimal(scalar: Scalar, scale = 0): Extract<Scalar, { kind: "i64Decimal" }> | undefined {
   if (scalar.kind === "i64Decimal") {
-    if (scale === 0) return parseI64(scalar.value) ? scalar : undefined;
+    if (scale === 0) return parseI64(scalar.value) !== undefined ? scalar : undefined;
     const base = parseI64(scalar.value);
     if (base === undefined) return;
     const factor = 10n ** BigInt(scale);
@@ -134,7 +134,8 @@ export function coerceForExpectation(scalar: Scalar, hints: TargetHints = {}): S
     if (scalar.kind === "text" && asset.test(scalar.value)) return scalar;
     throw new TrayError("TypeMismatch", { expected, scalar });
   }
-  const scale = expected === "currency_minor" ? 2 : 0;
+  // Explicit integer transforms already express the target's units.
+  const scale = expected === "currency_minor" && scalar.kind !== "i64Decimal" ? 2 : 0;
   const converted = asI64Decimal(scalar, scale);
   if (converted) return converted;
   throw new TrayError("TypeMismatch", { expected, scalar });

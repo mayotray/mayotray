@@ -31,11 +31,11 @@ export function parseColumn(letters: string): number {
 }
 
 export function parseA1(ref: string): Addr {
-  const match = /^(?:(?:'([^']+)'|([^'!]+))!)?\$?([A-Za-z]{1,3})\$?([1-9]\d{0,6})$/.exec(ref.trim());
+  const match = /^\$?([A-Za-z]{1,3})\$?([1-9]\d{0,6})$/.exec(ref.trim());
   if (!match) throw new TrayError("InvalidEndpoint", { ref });
-  const row = Number(match[4]);
+  const row = Number(match[2]);
   if (row > 1_048_576) throw new TrayError("InvalidEndpoint", { ref });
-  return { sheetId: 1, row, col: parseColumn(match[3]!) };
+  return { sheetId: 1, row, col: parseColumn(match[1]!) };
 }
 
 export function a1(addr: Addr): string {

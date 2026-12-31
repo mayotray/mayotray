@@ -77,7 +77,8 @@ in the delivery loop.
 Doc targets coerce identity values to the slot’s `expected` kind without
 changing tagged errors: a number becomes decimal text on a `text` slot, and
 an exact two-decimal amount becomes `i64Decimal` minor units on
-`currency_minor` (12 → `"1200"`). `date` and `asset_uri` still require text.
+`currency_minor` (12 → `"1200"`). An explicit integer transform such as
+`minor` supplies the final slot units and skips implicit scaling. `date` and `asset_uri` still require text.
 A transform that cannot produce the slot’s kind is `IncompatibleLink` at
 create time. Two enabled links may not share a target (`DuplicateTarget`).
 
@@ -100,6 +101,8 @@ journal (`ChangesUnavailable`) also forces `gap: true`. Edits made through
 
 `create("sheet", doc)` returns a `SheetHandle` (no cast). Recreating an
 existing document reopens it and does **not** replay `init.edits`.
+A1 strings address sheet 1. Use `{ sheetId, row, col }` for other tabs.
+Tray rejects qualified strings such as `Other!A1`.
 `subscribe` listeners run after commit; a throwing listener is ignored.
 
 Formula edges come from `@mayotray/sheet`’s `formulaGraph` (ranges, whole
@@ -115,6 +118,10 @@ revertible domain rows. The drain **stages** a frozen command before
 `apply`. The same `requestId` is retried after a crash; a duplicate host
 receipt is treated as success. Domain commit and registry update are **not**
 one atomic transaction.
+
+A deferred command stays pending under its original request ID.
+Reinstalling a removed link at the same revision uses a fresh request ID
+when the previous installation already consumed the planner ID.
 
 Target `Conflict` restages the same request against the current head a few
 times. Apply errors are classified and **isolated per link**:

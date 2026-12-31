@@ -134,17 +134,9 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
     return found;
   }
 
-  function mount(kind: EngineKind, doc: Doc): OpenedEngine {
-    const existing = engines.get(doc);
-    if (existing) {
-      if (existing.kind !== kind) throw new TrayError("EngineMismatch", { doc, expected: existing.kind, actual: kind });
-      return existing;
-    }
-    coordinator.registerDocument({ doc, kind });
-    const opened = adapter(kind).open(doc, store);
-    engines.set(doc, opened);
+  function mount(opened: OpenedEngine) {
+    engines.set(opened.doc, opened);
     watch(opened);
-    return opened;
   }
 
   function engine(doc: Doc): OpenedEngine {
@@ -215,7 +207,23 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
     return link.recordDelivery({ state, linkId, sourceRev, outcome });
   }
 
-  async function applyStaged(staged: StagedDelivery, target: OpenedEngine, attempt = 0): Promise<"applied" | "conflict" | "failed"> {
+  function recordFailure(linkId: string, sourceRev: Revision, code: string) {
+    const classified = classifyFailure(code);
+    const state = record(coordinator.registry(), linkId, sourceRev, {
+      kind: classified === "transient" ? "deferred" : "deadLetter", reason: code,
+    });
+    coordinator.saveRegistry(state);
+    const retry = state.cursors.find(item => item.linkId === linkId)?.retry;
+    const deadLetter = retry?.deadLetter ?? (classified !== "transient");
+    fail({
+      linkId, sourceRev, reason: code, code, class: classified, deadLetter,
+      ...(retry ? { attempts: retry.attempts } : {}),
+    });
+    skip.add(linkId);
+    return deadLetter;
+  }
+
+  async function applyStaged(staged: StagedDelivery, target: OpenedEngine, attempt = 0): Promise<"applied" | "failed"> {
     const command = parseCanonical(staged.command) as { requestId: string; baseTx: Tx; edits: unknown[] };
     let receipt: string;
     try {
@@ -224,31 +232,12 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
       const code = codeOf(error) ?? "DeliveryFailed";
       if (code === "Conflict" && attempt < maxConflictRetries) {
         const head = await target.host.head();
-        const next = { ...command, baseTx: head.tx };
-        coordinator.stage({ ...staged, targetBase: head, command: canonical(next) });
-        return "conflict";
+        const next = { ...staged, targetBase: head, command: canonical({ ...command, baseTx: head.tx }) };
+        coordinator.stage(next);
+        return applyStaged(next, target, attempt + 1);
       }
-      const classified = classifyFailure(code);
-      const deadLetter = classified === "terminal" || classified === "authorization";
-      try {
-        coordinator.saveRegistry(record(coordinator.registry(), staged.linkId, staged.sourceRev, {
-          kind: deadLetter ? "deadLetter" : "deferred", reason: code,
-        }));
-        coordinator.acknowledge(staged.requestId);
-      } catch (cause) {
-        if (codeOf(cause) !== "RegressiveDelivery" && codeOf(cause) !== "InvalidRequest") {
-          fail({
-            linkId: staged.linkId, sourceRev: staged.sourceRev, reason: code, code, class: classified, deadLetter: false,
-          });
-          return "failed";
-        }
-        coordinator.acknowledge(staged.requestId);
-      }
-      const cursor = coordinator.registry().cursors.find(item => item.linkId === staged.linkId);
-      fail({
-        linkId: staged.linkId, sourceRev: staged.sourceRev, reason: code, code, class: classified, deadLetter,
-        ...(cursor?.retry ? { attempts: cursor.retry.attempts } : {}),
-      });
+      // Keep deferred commands frozen and pending. Only terminal outcomes close the row.
+      if (recordFailure(staged.linkId, staged.sourceRev, code)) coordinator.acknowledge(staged.requestId);
       return "failed";
     }
     try {
@@ -274,14 +263,12 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
     let progressed = false;
     for (const staged of coordinator.pending()) {
       if (skip.has(staged.linkId)) continue;
-      const target = engine(staged.targetDoc);
-      let result = await applyStaged(staged, target);
-      if (result === "conflict") {
-        const retry = coordinator.staged(staged.requestId);
-        if (retry) result = await applyStaged(retry, target, 1);
+      const retry = coordinator.registry().cursors.find(item => item.linkId === staged.linkId)?.retry;
+      if (retry?.deadLetter && retry.sourceRev.tx === staged.sourceRev.tx) {
+        coordinator.acknowledge(staged.requestId);
+        continue;
       }
-      if (result === "applied") progressed = true;
-      if (result === "failed") skip.add(staged.linkId);
+      if (await applyStaged(staged, engine(staged.targetDoc)) === "applied") progressed = true;
     }
     return progressed;
   }
@@ -304,11 +291,20 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
         if (minTx === undefined || n < minTx) minTx = n;
       }
     }
+    const revisions: { tx: Tx; changes: Change[] }[] = [];
     let changes: Change[] = [];
     if (!uncovered && minTx !== undefined && minTx < BigInt(sourceRev.tx)) {
       try {
         const journal = await source.host.changesSince({ tx: String(minTx) });
-        changes = journal.changes.flatMap(entry => source.projectChanges(entry.diff));
+        for (const entry of journal.changes) {
+          if (BigInt(entry.tx) > BigInt(sourceRev.tx)) break;
+          revisions.push({ tx: entry.tx, changes: source.projectChanges(entry.diff) });
+        }
+        changes = revisions.flatMap(entry => entry.changes);
+        if (revisions.at(-1)?.tx !== sourceRev.tx || changes.length > 65_536) {
+          uncovered = true;
+          changes = [];
+        }
       } catch (error) {
         if (codeOf(error) !== "ChangesUnavailable") throw error;
         uncovered = true;
@@ -334,29 +330,23 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
         value = coerceForExpectation(raw, hints);
       } catch (error) {
         const code = codeOf(error) ?? "DeliveryFailed";
-        const classified = classifyFailure(code);
-        const deadLetter = classified === "terminal";
-        try {
-          coordinator.saveRegistry(record(coordinator.registry(), delivery.link.id, sourceRev, {
-            kind: deadLetter ? "deadLetter" : "deferred", reason: code,
-          }));
-        } catch (cause) {
-          if (codeOf(cause) !== "RegressiveDelivery" && codeOf(cause) !== "InvalidRequest") throw cause;
-        }
-        fail({ linkId: delivery.link.id, sourceRev, reason: code, code, class: classified, deadLetter });
-        skip.add(delivery.link.id);
+        recordFailure(delivery.link.id, sourceRev, code);
         continue;
       }
       const head = await target.host.head();
       const pin = await source.host.pin(sourceRev.tx);
+      // Pending commands drain first. A consumed planner ID belongs to a prior
+      // installation of this link at the same source revision.
+      const requestId = coordinator.staged(delivery.requestId)
+        ? `relink_${crypto.randomUUID()}` : delivery.requestId;
       const command = {
-        requestId: delivery.requestId,
+        requestId,
         baseTx: head.tx,
         edits: target.writeEdits(delivery.link.target.element, value, source.doc, sourceRev),
         txMeta: { cause: "derived" as const, evidenceRefs: [pin.commitDigest] },
       };
       const staged: StagedDelivery = {
-        requestId: delivery.requestId,
+        requestId,
         action: delivery.action,
         linkId: delivery.link.id,
         sourceDoc: source.doc,
@@ -366,30 +356,30 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
         command: canonical(command),
       };
       coordinator.stage(staged);
-      let result = await applyStaged(staged, target);
-      if (result === "conflict") {
-        const retry = coordinator.staged(delivery.requestId);
-        if (retry) result = await applyStaged(retry, target, 1);
-      }
-      if (result === "applied") progressed = true;
-      if (result === "failed") skip.add(delivery.link.id);
+      if (await applyStaged(staged, target) === "applied") progressed = true;
     }
-    if (!uncovered && changes.length > 0) {
-      let observed = coordinator.registry();
+    if (!uncovered && revisions.length) {
+      // Link accepts only consecutive observations, including empty cell projections.
+      const pins = new Map<Tx, Revision>([[sourceRev.tx, sourceRev]]);
+      const current = coordinator.registry();
+      let observed = current;
       for (const spec of outgoing) {
         if (delivered.has(spec.id) || skip.has(spec.id)) continue;
-        if (coordinator.pending().some(item => item.linkId === spec.id)) continue;
         const cursor = observed.cursors.find(item => item.linkId === spec.id);
         const covered = cursor?.observedThrough?.tx ?? cursor?.lastApplied?.sourceRev.tx;
-        if (covered !== undefined && BigInt(covered) >= BigInt(sourceRev.tx)) continue;
-        try {
-          observed = link.ackObserved({ state: observed, linkId: spec.id, sourceRev, changes });
-        } catch (error) {
-          if (codeOf(error) === "InvalidRequest" || codeOf(error) === "RegressiveDelivery") continue;
-          throw error;
+        if (!covered || cursor?.retry) continue;
+        for (const entry of revisions) {
+          if (BigInt(entry.tx) <= BigInt(covered)) continue;
+          let revision = pins.get(entry.tx);
+          if (!revision) {
+            const pin = await source.host.pin(entry.tx);
+            revision = { tx: pin.tx, engine: pin.engine, digest: pin.stateDigest };
+            pins.set(entry.tx, revision);
+          }
+          observed = link.ackObserved({ state: observed, linkId: spec.id, sourceRev: revision, changes: entry.changes });
         }
       }
-      coordinator.saveRegistry(observed);
+      if (observed !== current) coordinator.saveRegistry(observed);
     }
     return progressed;
   }
@@ -525,26 +515,35 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
     return slot;
   }
 
-  for (const record of coordinator.documents()) mount(record.kind, record.doc);
+  for (const { kind, doc } of coordinator.documents()) mount(adapter(kind).open(doc, store));
 
   async function create(kind: EngineKind, doc: Doc, init: CreateInit = {}): Promise<SheetHandle | SlotHandle> {
-    const opened = mount(kind, doc);
+    const existing = engines.get(doc);
+    if (existing && existing.kind !== kind) {
+      throw new TrayError("EngineMismatch", { doc, expected: existing.kind, actual: kind });
+    }
+    const opened = existing ?? adapter(kind).open(doc, store);
     const requestId = init.requestId ?? `create_${doc}`.replace(/[^A-Za-z0-9_-]+/g, "_").slice(0, 128);
-    let created = false;
+    // A replayed create receipt is a success too. Never run setup against a later head.
+    const prior = existing || await storage.head(doc);
+    let created: Revision | undefined;
     try {
-      await opened.host.create({ requestId });
-      created = true;
+      created = revisionOf(await opened.host.create({ requestId }));
     } catch (error) {
       if (codeOf(error) !== "Conflict") throw error;
+      await opened.host.head();
     }
-    if (created && init.edits && init.edits.length > 0) {
-      const head = await opened.host.head();
+    if (!prior && created && init.edits?.length) {
       await opened.host.apply({
-        requestId: `${requestId}-setup`.slice(0, 128),
-        baseTx: head.tx,
+        requestId: `${requestId.slice(0, 122)}-setup`,
+        baseTx: created.tx,
         edits: init.edits,
         txMeta: { cause: "event" },
       });
+    }
+    if (!existing) {
+      coordinator.registerDocument({ doc, kind });
+      mount(opened);
     }
     return handleFor(opened);
   }
@@ -558,7 +557,7 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
     open(doc) {
       return handleFor(engine(doc));
     },
-    create: create as Tray["create"],
+    create: ((kind: EngineKind, doc: Doc, init?: CreateInit) => exclusive(() => create(kind, doc, init))) as Tray["create"],
     link(source, target, options) {
       return exclusive(() => addLinks([specOf(source, target, options)]));
     },

@@ -71,11 +71,13 @@ it("does not re-apply setup edits when recreating an existing document", async (
   const tray = await openTray({ wasm: wasm(), actor: "analyst", authorize });
   const first = await tray.create("sheet", "model");
   await first.set("A1", "7");
+  const before = await first.read("A1");
+  const revision = await first.host.head();
   const again = await tray.create("sheet", "model", {
     edits: [{ op: "set", sheetId: 1, row: 1, col: 1, input: "99" }],
   });
-  expect(await again.read("A1")).toEqual(await first.read("A1"));
-  expect(await first.read("A1")).toMatchObject({ kind: "floatBits" });
+  expect(await again.read("A1")).toEqual(before);
+  expect(await first.host.head()).toEqual(revision);
 }, 30_000);
 
 it("quotes text so sheet targets keep text instead of parsing it as a formula or number", async () => {
