@@ -5,6 +5,13 @@ export type SelectionRule<Ref> = SelectionKey & {
   inputs: readonly Ref[];
   block: { runtime: string; source: string };
 };
+/** Inline application data, such as a grayscale PNG, bound to one successful evaluation. */
+export type SelectionArtifact = { mediaType: string; base64: string };
+export type SelectionResolution = readonly boolean[] | {
+  membership: readonly boolean[];
+  artifact: SelectionArtifact;
+} | null;
+
 export type SelectionVersion<Ref> = {
   revision: Revision;
   base: Revision | null;
@@ -12,7 +19,7 @@ export type SelectionVersion<Ref> = {
   definitionTx: Tx;
   input: Revision;
   failure: "RuntimeUnavailable" | "EvaluationFailed" | null;
-  result: { tx: Tx; definitionTx: Tx; input: Revision; refs: Ref[] } | null;
+  result: { tx: Tx; definitionTx: Tx; input: Revision; refs: Ref[]; artifact?: SelectionArtifact } | null;
 };
 
 export interface NamedSelections<Ref> {
@@ -62,6 +69,20 @@ function validate<Ref>(rule: SelectionRule<Ref>) {
       canonical(rule).length > 131072) throw new HostError("InvalidSelection");
 }
 
+function materialize<Ref>(inputs: readonly Ref[], output: NonNullable<SelectionResolution>) {
+  const flags = "membership" in output ? output.membership : output;
+  if (!Array.isArray(flags) || flags.length !== inputs.length ||
+      Array.from(flags).some(flag => typeof flag !== "boolean")) throw new HostError("InvalidMembership");
+  const refs = inputs.filter((_, i) => flags[i]);
+  if (!("membership" in output)) return { refs };
+
+  const { mediaType, base64 } = output.artifact;
+  if (typeof mediaType !== "string" || !mediaType.trim() || mediaType.length > 128 ||
+      typeof base64 !== "string" || !base64 || base64.length > 4 * 1024 * 1024 ||
+      btoa(atob(base64)) !== base64) throw new HostError("InvalidArtifact");
+  return { refs, artifact: { mediaType, base64 } };
+}
+
 async function digest(data: unknown) {
   const bytes = new TextEncoder().encode(canonical(data));
   const hash = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", bytes));
@@ -74,8 +95,8 @@ export type SelectionOptions<Ref> = {
   authorize(input: { doc: Doc; actor: string; action: "read" | "apply" }): boolean | Promise<boolean>;
   validateInputs?(rule: SelectionRule<Ref>): void;
   head(doc: Doc): Promise<Revision>;
-  /** Return one flag per input, or null when this runtime is unavailable. */
-  resolve(rule: SelectionRule<Ref>, input: Revision): readonly boolean[] | null | Promise<readonly boolean[] | null>;
+  /** Return one flag per input with an optional artifact, or null for an unavailable runtime. */
+  resolve(rule: SelectionRule<Ref>, input: Revision): SelectionResolution | Promise<SelectionResolution>;
   log?: SelectionLog<Ref>;
   onChange?(event: { key: SelectionKey; revision: Revision; membershipChanged: boolean; failure: SelectionVersion<Ref>["failure"] }): void;
   exclusive?<T>(run: () => Promise<T>): Promise<T>;
@@ -127,14 +148,9 @@ export function createSelections<Ref>({
     let result = previous?.result ?? null;
     let failure: SelectionVersion<Ref>["failure"] = null;
     try {
-      const mask = await resolve(structuredClone(rule), structuredClone(input));
-      if (mask === null) failure = "RuntimeUnavailable";
-      else {
-        if (!Array.isArray(mask) || mask.length !== rule.inputs.length ||
-            Array.from(mask).some(flag => typeof flag !== "boolean")) throw new HostError("InvalidMembership");
-        const refs = rule.inputs.filter((_, i) => mask[i]);
-        result = { tx: plan.tx, definitionTx, input, refs };
-      }
+      const output = await resolve(structuredClone(rule), structuredClone(input));
+      if (output === null) failure = "RuntimeUnavailable";
+      else result = { tx: plan.tx, definitionTx, input, ...materialize(rule.inputs, output) };
     } catch {
       failure = "EvaluationFailed";
     }
@@ -145,8 +161,11 @@ export function createSelections<Ref>({
     await access(rule.doc, true);
     if (canonical(await head(rule.doc)) !== canonical(input)) throw new HostError("SelectionConflict");
     log.append(id, base?.tx ?? null, entry);
+    const prior = previous?.result;
+    const membershipChanged = !failure && (canonical(prior?.refs ?? null) !== canonical(result?.refs ?? null) ||
+      prior?.artifact?.mediaType !== result?.artifact?.mediaType || prior?.artifact?.base64 !== result?.artifact?.base64);
     onChange?.({ key: { doc: rule.doc, name: rule.name }, revision: { ...revision }, failure,
-      membershipChanged: !failure && canonical(previous?.result?.refs ?? null) !== canonical(result?.refs ?? null),
+      membershipChanged,
     });
     return structuredClone(entry);
   }

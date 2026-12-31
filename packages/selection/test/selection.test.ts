@@ -87,3 +87,27 @@ it("rejects a source change during evaluation and isolates concurrent definition
   expect(attempts.filter(item => item.status === "fulfilled")).toHaveLength(1);
   expect(attempts.find(item => item.status === "rejected")?.reason.code).toBe("SelectionConflict");
 });
+
+it("reports changed coverage with stable refs and preserves the last good artifact on failure", async () => {
+  let tx = "1";
+  const changes: boolean[] = [];
+  const selections = createSelections<string>({
+    actor: "artist", brain: brain(), authorize: () => true, head: async () => head(tx),
+    resolve: () => ({
+      membership: [true],
+      artifact: { mediaType: "application/octet-stream", base64: tx === "3" ? "invalid!" : btoa(tx) },
+    }),
+    onChange: event => changes.push(event.membershipChanged),
+  });
+  const first = await selections.define({ ...key, inputs: ["image"], block }, null);
+  tx = "2";
+  const second = await selections.refresh(key);
+  expect(second.result?.refs).toEqual(first.result?.refs);
+  expect(second.result?.artifact?.base64).toBe(btoa("2"));
+  tx = "3";
+  const failed = await selections.refresh(key);
+  expect(failed.failure).toBe("EvaluationFailed");
+  expect(failed.result).toEqual(second.result);
+  expect(failed.input.tx).toBe("3");
+  expect(changes).toEqual([true, true, false]);
+});

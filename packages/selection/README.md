@@ -40,7 +40,7 @@ const saved = await selections.define({
 const original = await selections.read(key, saved.revision.tx);
 ```
 
-The application or agent creates the mask first. Keep the mask bytes in application storage.
+This rule selects existing mask references. The image editor retains those files.
 Use stable references encoded as canonical JSON. Each rule accepts 1 to 1,024 unique inputs.
 The serialized rule limit is 131,072 UTF-16 code units.
 
@@ -54,6 +54,38 @@ The serialized rule limit is 131,072 UTF-16 code units.
 A rule edit changes `definitionTx`. A source edit advances the input revision and preserves `definitionTx`.
 Check `failure` before using the result. A failed evaluation retains the last successful result with its original input.
 An empty match returns an empty list. A child receives a snapshot of its parent's references. The application owns parent refresh order.
+
+## Save a computed mask and rerun its code
+
+The [mug test](test/mug.test.mjs) uses the original 800 × 768 photo and the [handle finder](test/mug/finder.mjs).
+The finder locates the largest enclosed opening in a dark blue mug on white. It follows the loop on that side.
+The application passes the image as one candidate and stores the JavaScript module text in `rule.block.source`.
+The [test host](test/mug/run.mjs) checks the code against a reviewed digest before loading it.
+It returns the entire grayscale PNG with the membership flags.
+
+```ts
+return {
+  membership: [true],
+  artifact: { mediaType: "image/png", base64: png.toString("base64") },
+};
+```
+
+Selection saves the bytes in `result.artifact` alongside the source revision.
+Each inline artifact accepts up to 4 MiB of canonical base64 text (3 MiB decoded).
+A change to the artifact triggers `membershipChanged` even when the selected reference stays the same.
+Use external references for larger data.
+
+A second process opens the database with a fresh Brain and a mirrored, repositioned photograph.
+It calls `refresh` with the saved name. The host runs the stored source on the changed pixels.
+A third instance reads both masks from SQLite. The test compares every pixel against the original reference and its transformed counterpart.
+The test keeps the reference mask outside the resolver.
+
+Run the example from the repository root with the pinned Blood toolchain installed.
+
+```sh
+pnpm --filter @mayotray/selection... build
+pnpm exec vitest run packages/selection/test/mug.test.mjs
+```
 
 ## Storage
 
