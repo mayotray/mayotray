@@ -1,0 +1,19 @@
+namespace mayotray.color
+
+test "contrast of extremes and no contrast" {
+    assert contrast("#fff", "#000")? == 21000000
+    assert contrast("#000", "#000")? == 1000000
+    assert contrast("#0000", "white")? == 1000000
+}
+
+test "one saved ramp follows the current role and keeps a literal" {
+    let payload = r##"{"op":"resolve","v":1,"palette":{"id":"light","swatches":[{"role":"paper","label":"Page","source":"#fff"}]},"paper":"paper","gradient":{"id":"sky","space":"linearSrgb","stops":[{"at":0,"role":"paper"},{"at":10000,"literal":"#000"}]},"positions":[0,5000,10000]}"##
+    let result = dispatch(payload)
+    assert result.contains("#bcbcbc")
+}
+
+test "wire refuses unsupported versions, unknown fields and bad colors" {
+    assert dispatch(r#"{"op":"info","v":2}"#).contains("UnsupportedVersion")
+    assert dispatch(r#"{"op":"info","v":1,"extra":false}"#).contains("InvalidRequest")
+    assert dispatch(r#"{"op":"contrast","v":1,"foreground":"garbage","background":"white"}"#).contains("InvalidColor")
+}

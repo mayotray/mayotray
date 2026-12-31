@@ -1,0 +1,182 @@
+namespace mayotray.color
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Refusal {
+    InvalidRequest
+    UnsupportedVersion
+    LimitExceeded
+    InvalidColor
+    DuplicateRole
+    MissingRole
+    InvalidGradient
+    TranslucentBackground
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Profile { Srgb, DisplayP3 }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Space { Srgb, LinearSrgb }
+
+// A role is an address shared between palettes. Keep the caller's source expression.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Swatch {
+    pub role: str
+    pub label: str
+    pub source: str
+    pub profile: Profile = .Srgb
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Palette { pub id: str, pub swatches: Vec<Swatch> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Stop {
+    pub at: u32
+    pub role: Option<str> = .None
+    pub literal: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Gradient { pub id: str, pub space: Space, pub stops: Vec<Stop> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Resolved {
+    pub clipped: bool
+    pub contrast_micros: u32
+    pub hex: str
+}
+
+@derive(std.Json)
+pub struct Entry { pub color: Resolved, pub label: str, pub role: str }
+
+@derive(std.Json)
+pub struct Sample { pub at: u32, pub color: Resolved }
+
+@derive(std.Json)
+pub struct Theme { pub id: str, pub samples: Vec<Sample>, pub swatches: Vec<Entry> }
+
+@derive(Copy)
+priv struct Ink { rgba: color.Rgba, clipped: bool }
+
+priv fn decode(source: str, profile: Profile) -> Ink fails { Refusal } {
+    if source.len() > 256 { fail .InvalidColor }
+    let bits = color.parse_hex(source) ?? {
+        if profile != .Srgb { fail .InvalidColor }
+        color.lookup_named(source) ?? color.parse_rgb(source) ?? color.parse_oklch(source) ?? fail .InvalidColor
+    }
+    let base = color.from_rgba_u32(bits)
+    if profile == .Srgb { return Ink { rgba: base, clipped: false } }
+    let c = color.convert_space(base.rgb(), .LinearDisplayP3, .LinearSrgb)
+    let clipped = c.r < -0.00001 || c.r > 1.00001 ||
+        c.g < -0.00001 || c.g > 1.00001 || c.b < -0.00001 || c.b > 1.00001
+    let rgb = color.Rgb.new(c.r.clamp(0.0, 1.0), c.g.clamp(0.0, 1.0), c.b.clamp(0.0, 1.0))
+    Ink { rgba: rgb.with_alpha(base.a), clipped }
+}
+
+priv fn hex(bits: u32) -> str {
+    let bytes = [(bits >> 24).to_u8(), ((bits >> 16) & 255).to_u8(), ((bits >> 8) & 255).to_u8(), (bits & 255).to_u8()]
+    let digits = if bytes[3] == 255 { std.enc.hex_str(bytes[0..3]) } else { std.enc.hex_str(bytes) }
+    "#$digits"
+}
+
+// Contrast is measured on the exported sRGB colors. Composite in linear light.
+priv fn inspect(ink: Ink, paper: color.Rgb) -> Resolved {
+    let bits = color.to_rgba_u32(ink.rgba)
+    let c = color.from_rgba_u32(bits)
+    let r = 1.0f32 - c.a
+    let visible = color.Rgb.new(c.r*c.a + paper.r*r, c.g*c.a + paper.g*r, c.b*c.a + paper.b*r)
+    // ABI 1 carries integers. Floor keeps threshold tests conservative.
+    let micros = (color.contrast_ratio(visible, paper) * 1000000.0).floor().to_u32()
+    Resolved { clipped: ink.clipped, contrast_micros: micros, hex: hex(bits) }
+}
+
+pub fn contrast(foreground: str, background: str) -> u32 fails { Refusal } {
+    let bg = decode(background, .Srgb)?.rgba
+    if bg.a != 1.0 { fail .TranslucentBackground }
+    inspect(decode(foreground, .Srgb)?, bg.rgb()).contrast_micros
+}
+
+priv fn lookup(colors: Map<str, Ink>, key: str) -> Ink fails { Refusal } {
+    colors.get(key) catch { _ => fail .MissingRole }
+}
+
+priv fn resolve_stops(g: Gradient, colors: Map<str, Ink>) -> Vec<Ink> fails { Refusal } {
+    if g.id.trim().is_empty() || g.stops.len() < 2 || g.stops.len() > 64 { fail .InvalidGradient }
+    let result: Vec<Ink> = []
+    let last: u32 = 0
+    for stop in g.stops {
+        if stop.at < last || stop.at > 10000 || stop.literal.is_some() == stop.role.is_some() {
+            fail .InvalidGradient
+        }
+        last = stop.at
+        if stop.role is .Some(key) {
+            result.push(lookup(colors, key)?)
+        } else {
+            result.push(decode(stop.literal ?? fail .InvalidGradient, .Srgb)?)
+        }
+    }
+    result
+}
+
+// Blend straight colors using premultiplied alpha in the chosen interpolation space.
+priv fn interpolate(a: Ink, b: Ink, t: f32, space: Space) -> Ink {
+    let curve = color.Transfer.Srgb
+    let ca = if space == .Srgb { curve.encode_rgb(a.rgba.rgb()) } else { a.rgba.rgb() }
+    let cb = if space == .Srgb { curve.encode_rgb(b.rgba.rgb()) } else { b.rgba.rgb() }
+    let u = (1.0f32-t)*a.rgba.a
+    let v = t*b.rgba.a
+    if u+v == 0.0 { return Ink { rgba: color.Rgba.clear(), clipped: false } }
+    let rgb = color.Rgb.new((ca.r*u+cb.r*v)/(u+v), (ca.g*u+cb.g*v)/(u+v), (ca.b*u+cb.b*v)/(u+v))
+    let linear = if space == .Srgb { curve.decode_rgb(rgb) } else { rgb }
+    Ink { rgba: linear.with_alpha(u+v), clipped: a.clipped || b.clipped }
+}
+
+priv fn sample(g: Gradient, stops: Vec<Ink>, at: u32) -> Ink fails { Refusal } {
+    if at > 10000 { fail .InvalidGradient }
+    if at < g.stops[0].at { return stops[0] }
+    for i in 1..stops.len() {
+        let next = g.stops[i].at
+        if next > at {
+            let prev = g.stops[i-1].at
+            if prev == at { return stops[i-1] }
+            return interpolate(stops[i-1], stops[i], (at-prev).to_f32() / (next-prev).to_f32(), g.space)
+        }
+    }
+    stops[stops.len()-1]
+}
+
+pub fn resolve(palette: Palette, paper: str, gradient: Option<Gradient>, positions: Vec<u32>) -> Theme fails { Refusal } {
+    if palette.id.trim().is_empty() || palette.id.len() > 128 || palette.swatches.is_empty() { fail .InvalidRequest }
+    if palette.swatches.len() > 256 || positions.len() > 1024 { fail .LimitExceeded }
+    let colors: Map<str, Ink> = Map.new()
+    for item in palette.swatches {
+        if item.role.trim().is_empty() || item.role.len() > 128 || item.label.len() > 256 || item.source.len() > 256 {
+            fail .InvalidRequest
+        }
+        if colors.contains(item.role) { fail .DuplicateRole }
+        colors.insert(item.role.clone(), decode(item.source, item.profile)?)
+    }
+    let bg = lookup(colors, paper)?.rgba
+    if bg.a != 1.0 { fail .TranslucentBackground }
+    let surface = color.from_rgba_u32(color.to_rgba_u32(bg)).rgb()
+    let swatches: Vec<Entry> = []
+    for item in palette.swatches {
+        swatches.push(Entry { role: item.role.clone(), label: item.label.clone(), color: inspect(lookup(colors, item.role)?, surface) })
+    }
+    let samples: Vec<Sample> = []
+    if gradient is .Some(g) {
+        let stops = resolve_stops(g, colors)?
+        for at in positions {
+            samples.push(Sample { at, color: inspect(sample(g, stops, at)?, surface) })
+        }
+    } else if !positions.is_empty() { fail .InvalidGradient }
+    Theme { id: palette.id.clone(), swatches, samples }
+}

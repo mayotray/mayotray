@@ -1,0 +1,55 @@
+namespace mayotray.color
+
+pub fn describe() -> mayotray.abi.Info {
+    mayotray.abi.Info { kit: "mayotray.color", schema: 1, capabilities: ["contrast", "resolve"] }
+}
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "camelCase", deny_unknown_fields)
+priv enum Request {
+    Info { v: u32 }
+    Contrast { v: u32, foreground: str, background: str }
+    Resolve {
+        v: u32
+        palette: Palette
+        paper: str
+        gradient: Option<Gradient> = .None
+        positions: Vec<u32> = []
+    }
+}
+
+@derive(Copy, std.Json)
+priv struct Reply<T> { ok: bool = true, v: u32 = 1, value: T }
+
+@derive(Copy, std.Json)
+priv struct Empty {}
+
+@derive(Copy, std.Json)
+priv struct Failure { code: Refusal, details: Empty = Empty {}, ok: bool = false, v: u32 = 1 }
+
+priv fn count(_key: str, _depth: u64) -> u64 { 1024 }
+
+priv fn handle(input: [u8]) -> str fails { Refusal, std.json.Bad } {
+    mayotray.abi.preflight(input, mayotray.abi.Limits {
+        max_frame: 524288, max_nodes: 8192, max_depth: 12, max_string: 256,
+        decoded_keys: true, array_limit: count
+    }) catch {
+        mayotray.abi.FrameError.LimitExceeded { .. } => fail .LimitExceeded
+        _ => fail .InvalidRequest
+    }
+    if std.json.Cursor.new(input).field("v")?.as_u64()? != 1 { fail .UnsupportedVersion }
+    match std.json.decode_bytes<Request>(input)? {
+        .Info { .. } => std.json.encode(Reply { value: describe() })
+        .Contrast { foreground, background, .. } => std.json.encode(Reply { value: contrast(foreground, background)? })
+        .Resolve { palette, paper, gradient, positions, .. } => {
+            std.json.encode(Reply { value: resolve(palette, paper, gradient, positions)? })
+        }
+    }
+}
+
+pub fn dispatch(input: [u8]) -> str {
+    handle(input) catch {
+        std.json.Bad { .. } => std.json.encode(Failure { code: .InvalidRequest })
+        code => std.json.encode(Failure { code })
+    }
+}
