@@ -5,6 +5,7 @@ import { basename, join } from "node:path";
 import Ajv2020 from "ajv/dist/2020.js";
 import { parseAst } from "rolldown/parseAst";
 import { nodes, propertyName } from "./check-fast.source.mjs";
+import { parseInstallerBlood, parsePinnedBlood, parseReleaseVersion } from "./versioning.mjs";
 
 const sdk = "@mayotray/";
 const infra = new Set(["host", "cloudflare"]);
@@ -444,6 +445,21 @@ export function checkContracts(ws, packages) {
   checkDocsCatalog(ws, published);
   const versions = Map.groupBy(published, pkg => pkg.data.version);
   const release = [...versions].sort((a, b) => b[1].length - a[1].length)[0]?.[0];
+  const blood = parsePinnedBlood(ws.read("scripts/wasm-manifest.mjs") ?? "");
+  const installer = parseInstallerBlood(ws.read("scripts/install-blood.sh") ?? "");
+  if (blood && installer && blood !== installer) {
+    ws.report("scripts/install-blood.sh", 0, "pkg-blood-pin",
+      `install-blood.sh version ${installer} does not match toolchain.blood ${blood}`,
+      `Set version=${blood} in scripts/install-blood.sh to match scripts/wasm-manifest.mjs.`);
+  }
+  const scheme = blood && installer === blood ? parseReleaseVersion(release) : undefined;
+  if (blood && installer === blood && (!scheme || scheme.blood !== blood)) {
+    for (const pkg of published) {
+      pkg.report(["version"], "pkg-version-scheme",
+        `${pkg.data.name} must be ${blood}-rev.N, not a plain Blood version or a separate npm number`,
+        `Set version to "${blood}-rev.1" or the next ${blood}-rev.N and never publish ${blood}.`);
+    }
+  }
   for (const name of Object.keys(root?.data?.devDependencies ?? {})) {
     if (name.startsWith(sdk)) root.report(["devDependencies", name], "pkg-root-sdk-dependency",
       `Root devDependencies declares ${name}`, "Declare it in the workspace package that uses it.");
@@ -489,6 +505,10 @@ export function checkContracts(ws, packages) {
     if (!nonempty(data.version) || data.version !== release) {
       report(["version"], "pkg-version-uniform", `${data.name} must share the public package release version`,
         nonempty(release) ? `Set version to "${release}" across all public packages.` : "Set one version across all public packages.");
+    }
+    if (scheme && data.blood !== blood) {
+      report(["blood"], "pkg-blood-field", `${data.name} must record Blood toolchain ${blood}`,
+        `Set blood to "${blood}".`);
     }
     if (!nonempty(data.description)) {
       report(["description"], "pkg-description", "Public package has no description", "Add a non-empty package description.");

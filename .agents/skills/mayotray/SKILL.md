@@ -19,7 +19,9 @@ price rule produced this invoice, and would it still match after a credit?”
 
 The experimental SDKs wrap pure Blood Wasm engines. The application owns
 authentication, authorization, storage, external facts, I/O and side effects.
-Pin the packages and Wasm together. Check the installed package's public
+Pin the packages and Wasm together at the same `<Blood>-rev.<N>` (currently
+`0.0.28-rev.N`). A range like `^0.0.28` does not match rev pre-releases; use
+`^0.0.28-rev.1` or an exact version. Check the installed package's public
 types and `exports` before writing an adapter; never import its internals.
 
 ## Choose the package

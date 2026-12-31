@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { expectedPaths, verifyWasmIdentity } from "./wasm-manifest.mjs";
+import {
+  assertReleaseVersion, bumpRelease, rangeSatisfiesRelease,
+} from "./versioning.mjs";
+import { expectedPaths, toolchain, verifyWasmIdentity } from "./wasm-manifest.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const registry = "https://registry.npmjs.org/";
@@ -17,9 +20,18 @@ function assertPackage(pkg, dir, version, packed = false) {
   assert(!pkg.private, `${dir}: expected a public package`);
   assert.equal(pkg.name, `@mayotray/${dir}`);
   assert.equal(pkg.version, version, `${pkg.name}: package version does not match the tag`);
+  assert.equal(pkg.blood, toolchain.blood, `${pkg.name}: blood metadata must be ${toolchain.blood}`);
   const url = packed && pkg.repository?.url === `git+${repositoryUrl}.git` ? pkg.repository.url : repositoryUrl;
   assert.deepEqual(pkg.repository, { type: "git", url, directory: `packages/${dir}` },
     `${pkg.name}: invalid repository metadata`);
+  if (!packed) return;
+  for (const field of dependencyFields) {
+    for (const [name, range] of Object.entries(pkg[field] ?? {})) {
+      if (!name.startsWith("@mayotray/")) continue;
+      assert(rangeSatisfiesRelease(range, version),
+        `${pkg.name}: packed ${field} ${name}@${range} does not resolve ${version}`);
+    }
+  }
 }
 
 function packageOrder(version) {
@@ -103,6 +115,14 @@ async function isLive(name, version) {
   return true;
 }
 
+export function npmPublishArgs(tarball, mode) {
+  const args = mode === "stage" ? ["stage", "publish"] : ["publish"];
+  args.push(tarball, "--access", "public", "--registry", registry, "--ignore-scripts", "--userconfig", "/dev/null",
+    "--tag", "latest");
+  if (mode === "dry-run") args.push("--dry-run");
+  return args;
+}
+
 async function main([mode, tag, destination, referencePath]) {
   if (mode === "check-npm") {
     const version = /^(\d+)\.(\d+)\.(\d+)$/.exec(tag ?? "");
@@ -110,9 +130,19 @@ async function main([mode, tag, destination, referencePath]) {
       `npm >= 11.15.0 is required; got ${tag}`);
     return;
   }
+  if (mode === "bump") {
+    const dryRun = tag === "--dry-run" || process.argv.includes("--dry-run");
+    const result = bumpRelease({ dryRun });
+    console.log(`${dryRun ? "Would bump" : "Bumped"} ${result.current} -> ${result.version} (Blood ${result.blood})`);
+    console.log(`Previous tag: ${result.previous ?? "(none)"}`);
+    console.log(`Changed packages: ${result.changed.map(dir => `@mayotray/${dir}`).join(", ") || "(none)"}`);
+    console.log(result.files.join("\n"));
+    return;
+  }
   assert(["pack", "dry-run", "stage", "publish"].includes(mode), `Unknown npm release mode: ${mode}`);
   const version = releaseVersion.exec(tag ?? "")?.[1];
   assert(version && destination, "Expected a v-prefixed release version and a tarball directory");
+  assertReleaseVersion(version, toolchain.blood);
   const order = packageOrder(version);
   const out = resolve(destination);
   const artifacts = mode === "pack" ? verifyWasm(version, referencePath) : [];
@@ -138,16 +168,13 @@ async function main([mode, tag, destination, referencePath]) {
       }
     } else {
       assert(existsSync(tarball), `${name}: no verified tarball for the unpublished version; rebuild the pack job`);
-      const args = mode === "stage" ? ["stage", "publish"] : ["publish"];
-      args.push(tarball, "--access", "public", "--registry", registry, "--ignore-scripts", "--userconfig", "/dev/null");
+      const args = npmPublishArgs(tarball, mode);
       const env = { ...process.env };
       if (mode === "dry-run") {
-        args.push("--dry-run");
         delete env.ACTIONS_ID_TOKEN_REQUEST_URL;
         delete env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
         delete env.NPM_ID_TOKEN;
       }
-      if (version.includes("-")) args.push("--tag", "next");
       execFileSync("npm", args, { cwd: out, env, stdio: "inherit" });
     }
   }

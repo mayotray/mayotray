@@ -265,6 +265,25 @@ execFileSync("blood", ["build", "mayotray.calc_wasm", "--target", "wasm32-unknow
     hasRule(f, "pkg-version-uniform", `${cli}/package.json`);
   });
 
+  it("requires Blood-aligned rev versions once the toolchain pin is present", () => {
+    const f = fixture();
+    f.write("scripts/wasm-manifest.mjs", 'export const toolchain = {\n  blood: "0.0.28",\n};\n');
+    f.write("scripts/install-blood.sh", "version=0.0.29\n");
+    expect(hasRule(f, "pkg-blood-pin", "scripts/install-blood.sh").fix).toContain("version=0.0.28");
+    expect(f.check().some(hit => hit.rule === "pkg-version-scheme")).toBe(false);
+    f.write("scripts/install-blood.sh", "version=0.0.28\n");
+    expect(hasRule(f, "pkg-version-scheme", manifest).fix).toContain("0.0.28-rev.1");
+    f.update(manifest, data => { data.version = "0.0.28"; });
+    f.update(`${cli}/package.json`, data => { data.version = "0.0.28"; });
+    expect(hasRule(f, "pkg-version-scheme", manifest).message).toContain("not a plain Blood version");
+    f.update(manifest, data => { data.version = "0.0.28-rev.1"; data.blood = "0.0.28"; });
+    f.update(`${cli}/package.json`, data => { data.version = "0.0.28-rev.1"; });
+    f.write(`${calc}/README.md`, readme.replaceAll("@v0.3.0", "@v0.0.28-rev.1"));
+    expect(hasRule(f, "pkg-blood-field", `${cli}/package.json`).fix).toBe('Set blood to "0.0.28".');
+    f.update(`${cli}/package.json`, data => { data.blood = "0.0.28"; });
+    expect(f.check().some(hit => hit.rule === "pkg-version-scheme" || hit.rule === "pkg-blood-field")).toBe(false);
+  });
+
   it("catches a stale build label when the version is bumped", () => {
     const f = fixture();
     f.write(source, 'export const build = `@mayotray/calc@0.3.1`;\n');

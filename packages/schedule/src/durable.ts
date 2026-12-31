@@ -12,7 +12,7 @@ export function createDurableSchedule({ wasm, store }: DurableScheduleOptions) {
     ...store,
     engine: ENGINE,
     tier: "core",
-    build: store.build ?? "@mayotray/schedule@0.3.0",
+    build: store.build ?? "@mayotray/schedule@0.0.28-rev.1",
     kit,
   });
   const readAt = (at?: Tx) => host.read(at === undefined ? {} : { at });

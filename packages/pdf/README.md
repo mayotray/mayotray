@@ -107,7 +107,7 @@ mayotray render report.json --out receipts.pdf --json
 From your Blood 0.0.28 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_pdf --name mayotray.pdf github:mayotray/mayotray@v0.3.0
+blood pkg add --path blood/mayotray_pdf --name mayotray.pdf github:mayotray/mayotray@v0.0.28-rev.1
 ```
 
 ## Trust Boundary

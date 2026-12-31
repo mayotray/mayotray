@@ -115,7 +115,7 @@ mayotray trace scene.json --target node/c --json
 From your Blood 0.0.28 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_diagram --name mayotray.diagram github:mayotray/mayotray@v0.3.0
+blood pkg add --path blood/mayotray_diagram --name mayotray.diagram github:mayotray/mayotray@v0.0.28-rev.1
 ```
 
 ## Trust Boundary

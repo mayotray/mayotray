@@ -75,7 +75,7 @@ function openDurableCalendar(wasm: WasmSource, options: DurableKitOptions) {
   const kit = createCalendar({ wasm });
   const host = createDurableHost<Snapshot, Edit, CalendarJournalDiff, never>({
     ...options,
-    build: options.build ?? "@mayotray/calendar@0.3.0",
+    build: options.build ?? "@mayotray/calendar@0.0.28-rev.1",
     engine: "mayotray.calendar/1",
     tier: "core",
     kit: {

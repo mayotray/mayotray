@@ -9,7 +9,7 @@ export type DurableRatesOptions = { wasm: WasmSource; store: DurableKitOptions }
 
 export function createDurableRates({ wasm, store }: DurableRatesOptions) {
   const client = createRates({ wasm });
-  const { build = "@mayotray/rates@0.3.0", ...config } = store;
+  const { build = "@mayotray/rates@0.0.28-rev.1", ...config } = store;
   const kit: HostOptions["kit"] = {
     init({ ctx, names }) {
       if (names.length) throw new HostError("InvalidRequest");

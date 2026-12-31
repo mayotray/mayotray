@@ -137,7 +137,7 @@ For concurrent writers, use `createDurableInventory({ wasm: compileBuild(bytes),
 From your Blood 0.0.28 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_inventory --name mayotray.inventory github:mayotray/mayotray@v0.3.0
+blood pkg add --path blood/mayotray_inventory --name mayotray.inventory github:mayotray/mayotray@v0.0.28-rev.1
 blood pkg fetch && blood check
 ```
 

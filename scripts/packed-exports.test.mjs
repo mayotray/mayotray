@@ -3,6 +3,8 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { toolchain } from "./wasm-manifest.mjs";
+import { parseReleaseVersion, rangeSatisfiesRelease } from "./versioning.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 
@@ -25,6 +27,7 @@ describe("installed package exports", () => {
   it("resolves SDKs, Node loaders and metadata from CommonJS", () => {
     execFileSync(process.execPath, ["--input-type=commonjs", "-e", `
       const assert = require("node:assert/strict");
+      const blood = ${JSON.stringify(toolchain.blood)};
       for (const [pkg, factory] of [["brain", "createBrain"], ["diagram", "createDiagram"], ["sheet", "createWorkbook"],
         ["sql", "createSql"], ["table", "createTable"], ["video", "createVideo"]]) {
         const name = "@mayotray/" + pkg;
@@ -34,10 +37,20 @@ describe("installed package exports", () => {
         assert.equal(metadata.name, name);
         assert.equal(metadata.engines.node, ">=24");
         assert.equal(metadata.repository.directory, "packages/" + pkg);
+        assert.equal(metadata.blood, blood);
+        assert.equal(metadata.version.split("-rev.")[0], blood);
       }
       assert.equal(typeof require("@mayotray/sheet/xlsx").createXlsxCodec, "function");
       assert.equal(typeof require("@mayotray/host").run, "function");
     `], { cwd });
+  });
+
+  it("packs workspace ranges that resolve the lockstep rev", () => {
+    const sheet = JSON.parse(readFileSync(join(cwd, "node_modules/@mayotray/sheet/package.json"), "utf8"));
+    expect(parseReleaseVersion(sheet.version)?.blood).toBe(toolchain.blood);
+    expect(sheet.blood).toBe(toolchain.blood);
+    expect(rangeSatisfiesRelease(sheet.dependencies["@mayotray/host"], sheet.version)).toBe(true);
+    expect(rangeSatisfiesRelease("^" + toolchain.blood, sheet.version)).toBe(false);
   });
 
   it("types Worker static Wasm imports without an ambient *.wasm shim", () => {

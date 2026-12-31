@@ -50,7 +50,7 @@ For browser and Worker roots, pass preloaded bytes or a compiled module instead 
 From your Blood 0.0.28 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_commitments --name mayotray.commitments github:mayotray/mayotray@v0.3.0
+blood pkg add --path blood/mayotray_commitments --name mayotray.commitments github:mayotray/mayotray@v0.0.28-rev.1
 ```
 
 ## Seven journal operations

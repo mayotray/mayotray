@@ -22,6 +22,8 @@ pnpm wasm:manifest
 ```
 
 The workspace pins Blood `0.0.28` (`#de7e0ab5`, store vintage `#b6a0044a`).
+Public npm packages use that pin as `<Blood>-rev.<N>` in lockstep; see
+[Versioning](VERSIONING.md). Each package.json records the pin in `blood`.
 CI and release builds use [`scripts/install-blood.sh`](../scripts/install-blood.sh)
 to verify the Linux x86_64 archive's SHA-256 before extraction. All 12 upstream
 entries in [`package.lock`](../package.lock) use release commit

@@ -321,7 +321,7 @@ For strict history, pass `compileBuild(calendarBytes)` from `@mayotray/host` as 
 From your Blood 0.0.28 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_calendar --name mayotray.calendar github:mayotray/mayotray@v0.3.0
+blood pkg add --path blood/mayotray_calendar --name mayotray.calendar github:mayotray/mayotray@v0.0.28-rev.1
 blood pkg fetch && blood check
 ```
 

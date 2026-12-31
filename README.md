@@ -4,7 +4,8 @@
 
 > **Experimental.** mayotray is built on pre-alpha Blood (`0.0.x`). APIs and
 > behavior may change as both projects evolve. Pin and review the versions you
-> use before relying on them.
+> use before relying on them. npm packages are `<Blood version>-rev.<N>` in
+> lockstep (currently `0.0.28-rev.N`); see [Versioning](docs/VERSIONING.md).
 
 ## Quickstart
 
@@ -12,6 +13,7 @@ On Node.js 24 or later, install one kit. No service, account or database is need
 
 ```sh
 npm install @mayotray/ledger
+# or pin a rev: npm install @mayotray/ledger@^0.0.28-rev.1
 ```
 
 Save this as `invoice.mjs` and run `node invoice.mjs`:
@@ -92,7 +94,7 @@ Blood engines (`mayotray.*`) live in [`blood/`](blood/); TypeScript packages (`@
 
 ### Package Catalog
 
-The 34 public packages in the [`@mayotray` npm scope](https://www.npmjs.com/org/mayotray) are installed separately; take only what you need. Use the documentation at the [release tag](https://github.com/mayotray/mayotray/tags) matching your installed version. `main` can describe packages and subpaths that are not in a release yet.
+The 34 public packages in the [`@mayotray` npm scope](https://www.npmjs.com/org/mayotray) are installed separately; take only what you need. They share one lockstep version, `<Blood>-rev.<N>` — see [Versioning](docs/VERSIONING.md) and the [changelog](CHANGELOG.md). Use the documentation at the [release tag](https://github.com/mayotray/mayotray/tags) matching your installed version. `main` can describe packages and subpaths that are not in a release yet. A range such as `^0.0.28` does not match these pre-releases; use `^0.0.28-rev.1` or an exact pin.
 
 #### Substrate
 

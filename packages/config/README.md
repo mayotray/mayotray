@@ -8,7 +8,7 @@ Install the SDK with `npm install @mayotray/config`
 or use the Blood package directly:
 
 ```sh
-blood pkg add --path blood/mayotray_config --name mayotray.config github:mayotray/mayotray@v0.3.0
+blood pkg add --path blood/mayotray_config --name mayotray.config github:mayotray/mayotray@v0.0.28-rev.1
 ```
 
 ## Set a guardrail and preview an override

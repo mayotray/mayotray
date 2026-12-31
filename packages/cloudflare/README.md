@@ -169,9 +169,9 @@ Wasm module. The optional XLSX asset is the Sheet codec. The SQLite FTS helper
 is not the `mayotray.search` engine. From your Blood 0.0.28 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_brain --name mayotray.brain github:mayotray/mayotray@v0.3.0
-blood pkg add --path blood/mayotray_link --name mayotray.link github:mayotray/mayotray@v0.3.0
-blood pkg add --path blood/mayotray_sheet_xlsx --name mayotray.sheet.xlsx github:mayotray/mayotray@v0.3.0
+blood pkg add --path blood/mayotray_brain --name mayotray.brain github:mayotray/mayotray@v0.0.28-rev.1
+blood pkg add --path blood/mayotray_link --name mayotray.link github:mayotray/mayotray@v0.0.28-rev.1
+blood pkg add --path blood/mayotray_sheet_xlsx --name mayotray.sheet.xlsx github:mayotray/mayotray@v0.0.28-rev.1
 blood pkg fetch && blood check
 ```
 

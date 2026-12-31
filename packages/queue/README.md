@@ -64,7 +64,7 @@ The browser/Worker root accepts bytes or a compiled module. Resolve `queueWasmUr
 The Blood package uses `caps: []` and ABI v1. From your Blood 0.0.28 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_queue --name mayotray.queue github:mayotray/mayotray@v0.3.0
+blood pkg add --path blood/mayotray_queue --name mayotray.queue github:mayotray/mayotray@v0.0.28-rev.1
 ```
 
 From this workspace use `pnpm --filter @mayotray/queue build` and `node packages/queue/scripts/benchmark.mjs`.

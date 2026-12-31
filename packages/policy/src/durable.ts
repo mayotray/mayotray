@@ -27,7 +27,7 @@ export function createPolicyKit(options: PolicyOptions) {
 
 export function createDurablePolicy({ wasm, store }: DurablePolicyOptions) {
   const kit = createPolicyKit({ wasm });
-  const { build = "@mayotray/policy@0.3.0", ...config } = store;
+  const { build = "@mayotray/policy@0.0.28-rev.1", ...config } = store;
   const host = createDurableHost<Snapshot, Edit, MutationDiff, never>({ ...config, engine: engineId, tier: "full", build, kit });
   const stateAt = async (input: Read) => (await host.read(input)).state;
   return {

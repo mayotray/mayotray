@@ -63,7 +63,7 @@ Use safe integer JSON numbers; no fractional units. Limits per snapshot: 2,048 j
 From your Blood 0.0.28 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_schedule --name mayotray.schedule github:mayotray/mayotray@v0.3.0
+blood pkg add --path blood/mayotray_schedule --name mayotray.schedule github:mayotray/mayotray@v0.0.28-rev.1
 ```
 
 ## Trust Boundary
