@@ -22,3 +22,6 @@ export type { FailureClass } from "./failures.js";
 export type {
   Change, CutCheck, ElementRef, Endpoint, LinkRegistry, LinkSpec, Scalar,
 } from "./types.js";
+export type {
+  NamedSelections, SelectionKey, SelectionLog, SelectionRule, SelectionRunner, SelectionVersion,
+} from "./selections.js";

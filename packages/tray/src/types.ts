@@ -1,3 +1,4 @@
+import type { SelectionKey, SelectionVersion } from "./selections.js";
 import type { BrainPort, CommitPin, Ctx, Doc, Revision, StorageAdapter, Tx, TxMeta } from "@mayotray/host";
 import type { Change, CutCheck, ElementRef, Endpoint, LinkRegistry, LinkSpec, Scalar } from "@mayotray/link";
 import type { FailureClass } from "./failures.js";
@@ -98,6 +99,7 @@ export type DeliveryFailure = {
 };
 
 export type Settlement = {
+  staleSelections?: readonly SelectionKey[];
   settled: boolean;
   pending: readonly StagedDelivery[];
   failed: readonly DeliveryFailure[];
@@ -105,6 +107,7 @@ export type Settlement = {
 };
 
 export type TrayEvent =
+  | { type: "selection"; key: SelectionKey; revision: Revision; membershipChanged: boolean; failure: SelectionVersion["failure"] }
   | { type: "delivery"; linkId: string; sourceRev: Revision; targetRev: Revision }
   | { type: "failed"; failure: DeliveryFailure }
   | { type: "settled"; status: Settlement }

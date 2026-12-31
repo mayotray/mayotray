@@ -1,3 +1,4 @@
+import { namedSelections, type NamedSelections, type SelectionRunner } from "./selections.js";
 import { createBrain } from "@mayotray/brain";
 import { canonical, MemoryStorage, parseCanonical } from "@mayotray/host";
 import type { Ctx, Doc, Revision, StorageAdapter, Tx } from "@mayotray/host";
@@ -22,6 +23,7 @@ const maxPasses = 32;
 const maxConflictRetries = 3;
 
 export type TrayOptions = {
+  selectionRunner?: SelectionRunner;
   wasm: TrayWasm;
   storage?: StorageAdapter;
   coordinator?: TrayCoordinator;
@@ -34,6 +36,7 @@ export type TrayOptions = {
 };
 
 export interface Tray {
+  readonly selections: NamedSelections;
   readonly storage: StorageAdapter;
   readonly planner: LinkClient;
   create(kind: "sheet", doc: Doc, init?: CreateInit): Promise<SheetHandle>;
@@ -102,6 +105,9 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
   const feeds = new Map<Doc, ReturnType<DurableEngine["subscribe"]>>();
   const listeners = new Set<(event: TrayEvent) => void | Promise<void>>();
   let busy = Promise.resolve();
+  const live = namedSelections({
+    actor, brain, authorize, engine, exclusive, emit, log: coordinator.selections, run: options.selectionRunner,
+  });
   const skip = new Set<string>();
 
   const store = {
@@ -179,8 +185,10 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
   async function snapshot(): Promise<Settlement> {
     const pending = coordinator.pending();
     const cut = await cutOf(coordinator.registry());
+    const stale = await live.reconcile(false);
     return {
-      settled: pending.length === 0 && cut.settled,
+      settled: pending.length === 0 && cut.settled && stale.length === 0,
+      ...(stale.length ? { staleSelections: stale } : {}),
       pending,
       failed: coordinator.failures(),
       cut,
@@ -426,7 +434,10 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
           throw error;
         }
       }
-      if (!pending && !planned) return report();
+      if (!pending && !planned) {
+        await live.reconcile(true);
+        return report();
+      }
     }
     throw new TrayError("DeliveryLoop", { passes: maxPasses });
   }
@@ -549,6 +560,7 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
   }
 
   const tray: Tray = {
+    selections: live.api,
     storage,
     planner: link,
     documents: () => coordinator.documents(),

@@ -111,6 +111,87 @@ formula cells are not fed to Link. `INDIRECT`/`OFFSET` remain approximate.
 A cycle introduced by a later formula edit is isolated on `status().failed`
 and does not block unrelated links.
 
+## Live named selections
+
+A named selection keeps its identity across source and rule edits.
+Tray stores the rule text and runtime ID with each evaluation.
+A successful evaluation stores addresses, the source revision and the definition transaction.
+The same name follows the latest revision. A pinned read reopens a particular result.
+
+### Save a rule and change its meaning
+
+Use a Tray instance with Sheet, Link and Brain loaded.
+
+```ts
+import { sheetCell } from "@mayotray/tray";
+
+const pay = await tray.create("sheet", "pay");
+await pay.set("A1", "10");
+await pay.set("A2", "=A1*2");
+
+const key = { doc: "pay", name: "Overtime" };
+const first = await tray.selections.define({
+  ...key,
+  inputs: [sheetCell("A1"), sheetCell("A2")],
+  block: { runtime: "tray.scalar/1", source: "number >= 20" },
+}, null);
+await pay.set("A1", "21");
+const second = await tray.selections.read(key);
+const third = await tray.selections.define({
+  ...second.rule, block: { ...second.rule.block, source: "number > 50" },
+}, second.revision.tx);
+const pinned = await tray.selections.read(key, first.revision.tx);
+```
+
+| Read | Definition | Matches |
+| --- | --- | --- |
+| first | number >= 20 | A2 |
+| second | number >= 20 | A1, A2 |
+| third | number > 50 | empty |
+| pinned | number >= 20 | A2 |
+
+Pass null for creation. Pass the latest selection transaction for replacement.
+A concurrent replacement raises `SelectionConflict`. To restore a definition, define its saved rule against the latest transaction.
+Check `version.failure` before using `version.result`. The result retains its own definition and source pins after failure.
+
+### What runs
+
+Each rule reads 1–1,024 distinct scalar addresses from one document at one revision.
+Supply Sheet cell references or named Doc or Slides slots. Addresses follow coordinates across structural edits.
+The result keeps input order. The pinned membership survives compaction of the source.
+Reading historical cell values still requires the source application to retain those values.
+
+The built-in `tray.scalar/1` interpreter accepts `present`, `text == literal` and
+`number OP decimal` with `>`, `<`, `>=`, `<=` or `==`.
+Numeric comparisons accept floatBits scalars. Text comparison preserves case and whitespace.
+Portable rules reopen from SQLite without an agent or a per-rule callback.
+
+For other languages, install a trusted `selectionRunner` when opening Tray.
+The runner receives the saved block and a copy of the declared values.
+Return one boolean per input. Pin the language and required libraries in the runtime identifier.
+Use isolated execution with application limits for agent-authored code. The runner holds the host's privileges.
+Tray calls it inside the serial write queue. Avoid calling back into Tray from the runner.
+Rule text is visible to authorized readers and retained in coordinator history. Keep credentials out of it.
+
+### Refresh and persistence
+
+Tray checks selections after Link drains. Call `tray.settle()` after reopening or editing through a raw host.
+Subscription polling uses the same barrier. The draft reads the latest source head at settlement.
+Several raw edits between settlements can produce one evaluation. An unchanged head and rule reuse the last attempt.
+Use `tray.selections.refresh(key)` to retry a failed attempt at the same head.
+A missing runtime or a failed evaluation keeps the last successful result with its original pins.
+A successful empty result contains an empty array. Check `staleSelections` in the settlement to find unresolved names.
+A committed version emits a `selection` event. Its membership flag distinguishes a changed result from a new input pin.
+
+Names belong to the actor and source document. Reads require source read permission.
+Definitions and refreshes also require apply permission. The default authorizer trusts the local actor.
+Hosts own actor authentication, trusted storage and runtime policy.
+The memory coordinator retains entries for its lifetime. SQLite keeps the complete append-only history across restarts.
+Brain plans the next transaction and checks adjacent revision continuity. Tray calculates the revision digest.
+Source writes and catalog appends are separate commits. A later settle catches up after interruption.
+Custom coordinators can implement `SelectionLog` for named selections. Existing link-only coordinators remain usable.
+This draft exposes member references to consumers. Link delivery still uses its existing scalar endpoints.
+
 ## Persistence and crash recovery
 
 Link registry, outbox and failures live in coordinator tables, not in

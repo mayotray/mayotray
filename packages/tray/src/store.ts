@@ -1,3 +1,4 @@
+import type { SelectionLog, SelectionVersion } from "./selections.js";
 import { canonical, parseCanonical } from "@mayotray/host";
 import type { Doc } from "@mayotray/host";
 import type { LinkRegistry } from "@mayotray/link";
@@ -7,6 +8,7 @@ import type { DeliveryFailure, EngineKind, StagedDelivery } from "./types.js";
 export type DocumentRecord = { doc: Doc; kind: EngineKind };
 
 export interface TrayCoordinator {
+  selections?: SelectionLog;
   registry(): LinkRegistry;
   saveRegistry(state: LinkRegistry): void;
   documents(): DocumentRecord[];
@@ -32,11 +34,33 @@ export function kindsMatch(kind: string): kind is EngineKind {
 }
 
 export function createMemoryCoordinator(): TrayCoordinator {
+  const versions = new Map<string, SelectionVersion[]>();
   let registry: LinkRegistry = { schema: 1, links: [], cursors: [] };
   const docs = new Map<Doc, EngineKind>();
   const outbox = new Map<string, Stored>();
   const failed = new Map<string, DeliveryFailure>();
   return {
+    selections: {
+      keys(actor) {
+        const keys = [];
+        for (const key of versions.keys()) {
+          const [owner, doc, name] = parseCanonical(key) as string[];
+          if (owner === actor && doc && name) keys.push({ doc, name });
+        }
+        return keys;
+      },
+      get(scope, at) {
+        const rows = versions.get(scope);
+        const row = at === undefined ? rows?.at(-1) : rows?.find(entry => entry.revision.tx === at);
+        return row && structuredClone(row);
+      },
+      append(scope, expected, entry) {
+        const rows = versions.get(scope) ?? [];
+        if ((rows.at(-1)?.revision.tx ?? null) !== expected) throw new TrayError("SelectionConflict");
+        rows.push(structuredClone(entry));
+        versions.set(scope, rows);
+      },
+    },
     registry: () => clone(registry),
     saveRegistry(state) { registry = clone(state); },
     documents: () => [...docs.entries()].map(([doc, kind]) => ({ doc, kind })),
