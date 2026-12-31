@@ -7,7 +7,7 @@ import { parseAst } from "rolldown/parseAst";
 import { nodes, propertyName } from "./check-fast.source.mjs";
 
 const sdk = "@mayotray/";
-const infra = new Set(["host", "cloudflare"]);
+const infra = new Set(["host", "cloudflare", "tray"]);
 const kinds = new Set(["primitive", "composed", "cli"]);
 const runtime = /\.[cm]?jsx?$/;
 const declaration = /\.d\.[cm]?ts$/;
@@ -535,6 +535,11 @@ export function checkContracts(ws, packages) {
         Object.entries(dependencies ?? {});
       for (const [name, version] of entries) {
         const dependency = Array.isArray(dependencies) ? version : name;
+        if (["dependencies", "optionalDependencies", "peerDependencies"].includes(scope) &&
+            name.startsWith(sdk) && version !== "workspace:^") {
+          report([scope, name], "pkg-workspace-range", `Public runtime dependency ${name} does not track the release`,
+            "Use workspace:^ so the packed range starts at the public package version.");
+        }
         if (mcp.test(dependency) || typeof version === "string" && version.startsWith("npm:") && mcp.test(version.slice(4))) {
           report([scope, name], "pkg-mcp", `Public package declares an MCP dependency: ${dependency}`,
             "Move MCP dependencies and integration to an external host or an example.");

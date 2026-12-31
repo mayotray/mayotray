@@ -77,7 +77,7 @@ const names = Object.entries(catalog).flatMap(([kit, verbs]) =>
 it("declares every public SDK and exercises exactly the published verbs", () => {
   const published = readdirSync(packages, { withFileTypes: true }).filter(entry => entry.isDirectory())
     .map(entry => new URL(`${entry.name}/package.json`, packages)).filter(existsSync).map(parse)
-    .filter(pkg => !pkg.private && !["@mayotray/cloudflare", "@mayotray/cli"].includes(pkg.name))
+    .filter(pkg => !pkg.private && !["@mayotray/cloudflare", "@mayotray/cli", "@mayotray/tray"].includes(pkg.name))
     .map(pkg => pkg.name.split("/")[1]);
   expect(Object.keys(catalog).filter(kit => !kit.includes("/")).sort()).toEqual(published.sort());
   expect([...fixtures.keys()].sort()).toEqual(names.sort());

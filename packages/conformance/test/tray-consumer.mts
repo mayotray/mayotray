@@ -1,0 +1,37 @@
+import assert from "node:assert/strict";
+import { loadBrainWasm } from "@mayotray/brain/node";
+import { loadLinkWasm } from "@mayotray/link/node";
+import { loadSheetWasm } from "@mayotray/sheet/node";
+import * as sdk from "@mayotray/tray";
+import { openSqliteTray, type SqliteTrayOptions } from "@mayotray/tray/sqlite";
+import { openSqliteTray as reopen } from "@mayotray/tray/sqlite/node";
+
+assert.equal(typeof sdk.openTray, "function");
+assert(!("openSqliteTray" in sdk));
+assert(!("createSqliteCoordinator" in sdk));
+const options: SqliteTrayOptions = {
+  path: "tray.sqlite",
+  wasm: { brain: loadBrainWasm(), link: loadLinkWasm(), sheet: loadSheetWasm("tier0_calc") },
+};
+const tray = await openSqliteTray(options);
+const expected: sdk.Scalar = { kind: "floatBits", value: "4045000000000000" };
+try {
+  const source = await tray.create("sheet", "source");
+  const target = await tray.create("sheet", "target");
+  await source.set("A1", "21");
+  await source.set("B1", "=A1*2");
+  const status: sdk.Settlement = await tray.link(source.cell("B1"), target.cell("A1"), { id: "double" });
+  assert(status.settled);
+  assert.deepEqual(status.pending, []);
+  assert.deepEqual(status.failed, []);
+  assert.deepEqual(await source.read("B1"), expected);
+  assert.deepEqual(await target.read("A1"), expected);
+} finally {
+  tray.close();
+}
+using cold = await reopen(options);
+assert((await cold.settle()).settled);
+assert.deepEqual(cold.registry().links.map(link => link.id), ["double"]);
+assert.equal(cold.registry().cursors[0]?.lastApplied?.sourceRev.tx, "2");
+assert.equal((await cold.host("target").head()).tx, "1");
+assert.deepEqual(await cold.open("target").read("A1"), expected);

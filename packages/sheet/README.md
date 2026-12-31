@@ -56,6 +56,21 @@ Use `createSheetKit(bytesOrModule)` instead for stateless operations over
 caller-owned snapshots. `createWorkbook` defaults to in-memory storage and a
 permissive local policy; supply production storage and authorization explicitly.
 
+`await book.formulaGraph({ at: snapshot.tx })` reads one revision and returns
+`{ edges, uncertain, incomplete, cycles }`. Use `kit.formulaGraph({ state: snapshot })`
+for a detached snapshot. All tiers use the engine’s compiled references and
+sheet-scoped names, without recalculation. Each edge pairs an `output` address
+with an `input` address or inclusive rectangle (`sheetId, r1, c1, r2, c2`).
+Spill cells point to their anchor. The graph retains cyclic edges; `cycles`
+contains the same static groups as `integrity`, including dormant branches.
+
+`uncertain` lists outputs with computed references, local bindings or volatile
+calls, including through names. Known inputs remain in `edges` even when
+`INDIRECT`, `OFFSET`, `LET` or `LAMBDA` prevents a static guarantee. If graph
+work exceeds the cycle analysis limit or 32,768 formula, spill and reference
+occurrences combined, `incomplete` is true and no partial edge list is returned.
+Do not infer independence from an incomplete graph or an uncertain output.
+
 ## Import and export XLSX
 
 `@mayotray/sheet/xlsx` has no filesystem, network or platform-specific

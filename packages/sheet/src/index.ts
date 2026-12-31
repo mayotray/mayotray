@@ -1,4 +1,5 @@
 export * from "./codec.js";
+export * from "./graph.js";
 export * from "./kit.js";
 export * from "./workbook.js";
 
