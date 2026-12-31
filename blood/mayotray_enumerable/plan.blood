@@ -1,0 +1,59 @@
+namespace mayotray.enumerable
+
+// Positions refer to the host's current ordered snapshot. No app values or code cross the ABI.
+@derive(Copy, Show, std.Json)
+pub enum Refusal { InvalidRequest, LimitExceeded, UnsupportedVersion }
+
+pub fn select(matches: Vec<bool>) -> Vec<u64> {
+    let indices: Vec<u64> = []
+    for i in 0..matches.len() {
+        if matches[i] { indices.push(i) }
+    }
+    indices
+}
+
+@derive(Copy)
+priv struct Rank { key: i64, index: u64 }
+
+priv fn compare(a: Rank, b: Rank) -> Ordering {
+    if a.key < b.key { return .Less }
+    if a.key > b.key { return .Greater }
+    if a.index < b.index { return .Less }
+    if a.index > b.index { return .Greater }
+    .Equal
+}
+
+pub fn sort_by(keys: Vec<i64>) -> Vec<u64> {
+    let rows: Vec<Rank> = []
+    for i in 0..keys.len() { rows.push(Rank { key: keys[i], index: i }) }
+    rows.sort_by(compare)
+    let order: Vec<u64> = []
+    for row in rows { order.push(row.index) }
+    order
+}
+
+// A join decision describes the boundary between two successive items.
+pub fn chunk_while(size: u32, joins: Vec<bool>) -> Vec<u64> fails { Refusal } {
+    if size > 4096 { fail .LimitExceeded }
+    if size == 0 {
+        if !joins.is_empty() { fail .InvalidRequest }
+        return []
+    }
+    if joins.len()+1 != size.to_u64() { fail .InvalidRequest }
+    let ends: Vec<u64> = []
+    for i in 0..joins.len() {
+        if !joins[i] { ends.push(i+1) }
+    }
+    ends.push(size.to_u64())
+    ends
+}
+
+test "membership, stable ties and gaps" {
+    let kept = select([false, true, false, true])
+    assert kept.len() == 2 && kept[0] == 1 && kept[1] == 3
+    let order = sort_by([2, -1, 2])
+    assert order[0] == 1 && order[1] == 0 && order[2] == 2
+    let ends = chunk_while(4, [true, false, true])?
+    assert ends.len() == 2 && ends[0] == 2 && ends[1] == 4
+    assert chunk_while(0, [])?.is_empty()
+}
