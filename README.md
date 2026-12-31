@@ -92,7 +92,7 @@ Blood engines (`mayotray.*`) live in [`blood/`](blood/); TypeScript packages (`@
 
 ### Package Catalog
 
-This workspace contains 35 public packages for the [`@mayotray` npm scope](https://www.npmjs.com/org/mayotray). Install only what you need. Use the documentation at the [release tag](https://github.com/mayotray/mayotray/tags) matching your installed version. `main` can describe packages and subpaths that are not in a release yet.
+This workspace contains 36 public packages for the [`@mayotray` npm scope](https://www.npmjs.com/org/mayotray). Install only what you need. Use the documentation at the [release tag](https://github.com/mayotray/mayotray/tags) matching your installed version. `main` can describe packages and subpaths that are not in a release yet.
 
 #### Substrate
 
@@ -101,6 +101,7 @@ This workspace contains 35 public packages for the [`@mayotray` npm scope](https
 | [`@mayotray/host`](packages/host) | — | Wasm loading, durable commits and detached replay over caller-supplied storage. Includes `@mayotray/host/sqlite` (local SQLite store), `@mayotray/host/client` (shared subscriptions and drafts) and `@mayotray/host/csv` (shared CSV codec types). |
 | [`@mayotray/brain`](packages/brain) | [`mayotray.brain`](blood/mayotray_brain) | Revision history, commit planning and retained history verification. |
 | [`@mayotray/link`](packages/link) | [`mayotray.link`](blood/mayotray_link) | Cross-primitive bindings, propagation planning and Cut settlement. |
+| [`@mayotray/selection`](packages/selection) | — | Saves named application references, rules and membership revisions with Brain. |
 | [`@mayotray/tray`](packages/tray) | — | Delivers linked Sheet, Slides and Doc values through Host and Link. The root runs in memory; `@mayotray/tray/sqlite` adds local persistence on Node. Requires a coordinated Host and Sheet release newer than 0.3.0. |
 | [`@mayotray/cloudflare`](packages/cloudflare) | — | Durable Object storage, delivery outbox, search projection and realtime catch-up. |
 

@@ -1,4 +1,4 @@
-import type { SelectionVersion } from "./selections.js";
+import { createSqliteSelectionLog } from "@mayotray/selection/sqlite";
 import { canonical, parseCanonical } from "@mayotray/host";
 import { createSqliteStore, type SqliteStore } from "@mayotray/host/sqlite";
 import type { LinkRegistry } from "@mayotray/link";
@@ -8,14 +8,6 @@ import { coordinatorStore, kindsMatch, type CoordinatorSnapshot, type PendingSet
 import type { DeliveryFailure, StagedDelivery } from "./types.js";
 
 const schema = `
-  CREATE TABLE IF NOT EXISTS mayotray_tray_selections (
-    seq INTEGER PRIMARY KEY,
-    scope TEXT NOT NULL,
-    tx TEXT NOT NULL,
-    body TEXT NOT NULL,
-    UNIQUE(scope, tx)
-  ) STRICT;
-  CREATE INDEX IF NOT EXISTS mayotray_tray_selection_head ON mayotray_tray_selections(scope, seq);
   CREATE TABLE IF NOT EXISTS mayotray_tray_registry (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     state TEXT NOT NULL,
@@ -116,11 +108,6 @@ export function createSqliteCoordinator(storage: SqliteStore): TrayCoordinator {
     });
   }
 
-  const scopes = database.prepare("SELECT DISTINCT scope FROM mayotray_tray_selections ORDER BY scope");
-  const latest = database.prepare("SELECT tx, body FROM mayotray_tray_selections WHERE scope = ? ORDER BY seq DESC LIMIT 1");
-  const pinned = database.prepare("SELECT tx, body FROM mayotray_tray_selections WHERE scope = ? AND tx = ?");
-  const append = database.prepare("INSERT INTO mayotray_tray_selections(scope, tx, body) VALUES (?, ?, ?)");
-
   const coordinator = coordinatorStore(read, () => Number(version.get()!.version), (before, after) => {
     transaction("BEGIN IMMEDIATE", () => {
       if (save.run(canonical(after.registry), canonical([...after.incarnations]), before.version).changes !== 1) {
@@ -141,29 +128,7 @@ export function createSqliteCoordinator(storage: SqliteStore): TrayCoordinator {
   });
   return {
     ...coordinator,
-    selections: {
-      keys(actor) {
-        const keys = [];
-        for (const row of scopes.all()) {
-          const [owner, doc, name] = decode<string[]>(row.scope);
-          if (owner === actor && doc && name) keys.push({ doc, name });
-        }
-        return keys;
-      },
-      get(scope, at) {
-        const row = at === undefined ? latest.get(scope) : pinned.get(scope, at);
-        if (!row) return undefined;
-        const entry = decode<SelectionVersion>(row.body);
-        if (entry.revision.tx !== row.tx) throw new TrayError("CorruptCoordinator");
-        return entry;
-      },
-      append(scope, expected, entry) {
-        transaction("BEGIN IMMEDIATE", () => {
-          if ((latest.get(scope)?.tx ?? null) !== expected) throw new TrayError("SelectionConflict");
-          append.run(scope, entry.revision.tx, canonical(entry));
-        });
-      },
-    },
+    selections: createSqliteSelectionLog(storage),
   };
 }
 

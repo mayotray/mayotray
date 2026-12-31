@@ -236,6 +236,8 @@ after `pnpm build`.
 
 ## Live named selections
 
+Tray uses [`@mayotray/selection`](../selection) for named revisions. Tray supplies endpoint validation, scalar reads and refresh after Link settles.
+
 A named selection keeps its identity across source and rule edits.
 Tray stores the rule text and runtime ID with each evaluation.
 A successful evaluation stores addresses, the source revision and the definition transaction.

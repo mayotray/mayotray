@@ -1,6 +1,7 @@
-import type { SelectionLog, SelectionVersion } from "./selections.js";
-import { parseCanonical, type Doc } from "@mayotray/host";
-import type { LinkRegistry } from "@mayotray/link";
+import { createMemorySelectionLog } from "@mayotray/selection";
+import type { SelectionLog } from "./selections.js";
+import type { Doc } from "@mayotray/host";
+import type { ElementRef, LinkRegistry } from "@mayotray/link";
 import { TrayError } from "./error.js";
 import type { DeliveryFailure, EngineKind, HostApply, StagedDelivery } from "./types.js";
 
@@ -103,7 +104,6 @@ export function createMemoryCoordinator(): TrayCoordinator {
     version: 0, registry: { schema: 1, links: [], cursors: [] }, incarnations: new Map(),
     documents: [], initializing: [], pending: [], failures: [],
   };
-  const versions = new Map<string, SelectionVersion[]>();
   const coordinator = coordinatorStore(() => structuredClone(state), () => state.version, (before, after) => {
     const next = structuredClone(after);
     if (state.version !== before.version) throw new TrayError("CoordinatorConflict");
@@ -111,26 +111,6 @@ export function createMemoryCoordinator(): TrayCoordinator {
   });
   return {
     ...coordinator,
-    selections: {
-      keys(actor) {
-        const keys = [];
-        for (const key of versions.keys()) {
-          const [owner, doc, name] = parseCanonical(key) as string[];
-          if (owner === actor && doc && name) keys.push({ doc, name });
-        }
-        return keys;
-      },
-      get(scope, at) {
-        const rows = versions.get(scope);
-        const row = at === undefined ? rows?.at(-1) : rows?.find(entry => entry.revision.tx === at);
-        return row && structuredClone(row);
-      },
-      append(scope, expected, entry) {
-        const rows = versions.get(scope) ?? [];
-        if ((rows.at(-1)?.revision.tx ?? null) !== expected) throw new TrayError("SelectionConflict");
-        rows.push(structuredClone(entry));
-        versions.set(scope, rows);
-      },
-    },
+    selections: createMemorySelectionLog<ElementRef>(),
   };
 }
