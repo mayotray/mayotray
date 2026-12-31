@@ -57,5 +57,9 @@ function openWorkbook(wasm: WasmSource, {
       const { state } = await host.read(input);
       return kit.integrity({ state });
     },
+    async formulaGraph(input: { at?: Tx } = {}) {
+      const { state } = await host.read(input);
+      return kit.formulaGraph({ state });
+    },
   };
 }

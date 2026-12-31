@@ -29,7 +29,7 @@ types and `exports` before writing an adapter; never import its internals.
 | Substrate | `@mayotray/host` | Wasm execution, storage adapters, durable edits, receipts, subscriptions and replay |
 | Substrate | `@mayotray/brain` | Plan transactions and verify revision chains and retained reads |
 | Substrate | `@mayotray/link` | Route selector changes between documents and check settlement |
-| Substrate | `@mayotray/tray` | Declare cell-to-slot links and let Host+Link keep the documents in sync |
+| Substrate | `@mayotray/tray` | Deliver values between Sheet, Slides and Doc using Host and Link |
 | Substrate | `@mayotray/cloudflare` | Durable Object SQLite storage, delivery outbox and realtime catch-up |
 | Core primitives | `@mayotray/ledger` | Double-entry postings, reversals and account balances |
 | Core primitives | `@mayotray/inventory` | Stock movements, reservations, lot valuation and build capacity |
@@ -333,6 +333,13 @@ esbuild keeps the URL but does not copy the file: serve the package's
 editing; don't treat a Markdown checkbox index as a stable `todos` ID.
 
 ## 4. Brain + Link: coordinate verified revisions
+
+For declarative delivery, use `openTray` from `@mayotray/tray` in memory or
+`openSqliteTray` from `@mayotray/tray/sqlite` on Node. Use matching releases:
+Host and Sheet 0.3.0 lack the commit guard and formula graph Tray needs.
+Pass Wasm bytes for Brain, Link and each mounted engine. Call `settle()`
+after direct Host edits or a restart. Check `settled`, `pending` and `failed`
+before publication; a settled cut alone does not prove target values match.
 
 Brain plans commits inside the durable host. `Revision.digest` identifies
 state, not its history. Preserve trusted commit pins separately. For detached

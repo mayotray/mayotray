@@ -412,6 +412,22 @@ priv const filter: str = "-filter_complex"
 });
 
 describe("workspace boundaries", () => {
+  it("requires public SDK dependencies to advance with the release", () => {
+    const f = fixture();
+    const path = `${cli}/package.json`;
+    f.update(path, data => { data.dependencies["@mayotray/calc"] = "^0.2.0"; });
+    hasRule(f, "pkg-workspace-range", path);
+  });
+
+  it("rejects imports of browser-blocked aliases even without a /node suffix", () => {
+    const f = fixture();
+    f.update(manifest, data => {
+      data.exports["./sqlite"] = { types: "./dist/node.d.ts", browser: null, node: "./dist/node.js", default: null };
+    });
+    f.write(source, 'export * from "@mayotray/calc/sqlite";\n');
+    hasRule(f, "js-browser-node", source, 1);
+  });
+
   it("rejects mayotray dev dependencies in the root manifest", () => {
     const f = fixture();
     f.write("package.json", { devDependencies: { vitest: "^5.0.0", "@mayotray/calc": "workspace:*" }, license: "MIT" });

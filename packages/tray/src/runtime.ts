@@ -1,26 +1,24 @@
 import { namedSelections, type NamedSelections, type SelectionRunner } from "./selections.js";
 import { createBrain } from "@mayotray/brain";
-import { canonical, MemoryStorage, parseCanonical } from "@mayotray/host";
-import type { Ctx, Doc, Revision, StorageAdapter, Tx } from "@mayotray/host";
-import { createLink } from "@mayotray/link";
-import type { Change, CutCheck, Dependency, Endpoint, LinkClient, LinkRegistry, LinkSpec, Scalar } from "@mayotray/link";
+import { canonical, MemoryStorage, type Ctx, type Doc, type Revision, type StorageAdapter } from "@mayotray/host";
+import { createLink, LinkRefusal, type Endpoint, type LinkClient, type LinkRegistry, type LinkSpec } from "@mayotray/link";
 import { createDocAdapter } from "./adapters/doc.js";
 import { createSheetAdapter } from "./adapters/sheet.js";
 import { createSlidesAdapter } from "./adapters/slides.js";
-import { a1, addrOf, linkId, resolveDecl, sheetCell, slotElement } from "./endpoints.js";
+import { deliver } from "./delivery.js";
+import { addrOf, checkEndpoint, linkId, resolveDecl, sanitizeId, sheetCell, slotElement } from "./endpoints.js";
 import { TrayError } from "./error.js";
-import { classifyFailure, codeOf, cyclePath } from "./failures.js";
-import { createMemoryCoordinator, type TrayCoordinator } from "./store.js";
-import { applyTransform, parseTransform, transformKind } from "./transforms.js";
-import { coerceForExpectation, compatibleTransform } from "./values.js";
+import { codeOf } from "./failures.js";
+import { fencedStore } from "./host.js";
+import { scheduler } from "./schedule.js";
+import { createMemoryCoordinator, type PendingSetup, type TrayCoordinator } from "./store.js";
+import { assertMapping, parseTransform } from "./transforms.js";
 import type {
-  Authorization, CellRef, CreateInit, DurableEngine, EngineAdapter, EngineHandle, EngineKind, LinkDecl,
-  DeliveryFailure, OpenedEngine, Settlement, SheetHandle, SlotHandle, StagedDelivery, TrayEvent, TraySubscription, TrayWasm,
+  Authorization, CreateInit, DurableEngine, EngineAdapter, EngineHandle, EngineKind, LinkDecl,
+  OpenedEngine, Settlement, SheetHandle, SlotHandle, TrayEvent, TraySubscription, TrayWasm,
 } from "./types.js";
 
 export const defaultTrayContext: Ctx = { clockMs: "0", seed: "1", timeZone: "UTC", tzVersion: "2026e" };
-const maxPasses = 32;
-const maxConflictRetries = 3;
 
 export type TrayOptions = {
   selectionRunner?: SelectionRunner;
@@ -35,7 +33,7 @@ export type TrayOptions = {
   build?: string;
 };
 
-export interface Tray {
+export interface Tray extends Disposable {
   readonly selections: NamedSelections;
   readonly storage: StorageAdapter;
   readonly planner: LinkClient;
@@ -52,38 +50,10 @@ export interface Tray {
   status(): Promise<Settlement>;
   subscribe(listener: (event: TrayEvent) => void | Promise<void>, options?: { signal?: AbortSignal }): TraySubscription;
   registry(): LinkRegistry;
+  close(): void;
 }
 
 export type { CreateInit, EngineHandle, SheetHandle, SlotHandle };
-
-function revisionOf(receipt: string): Revision {
-  let parsed: unknown;
-  try {
-    parsed = parseCanonical(receipt);
-  } catch (cause) {
-    throw new TrayError("InvalidDeliveryReceipt", {}, { cause });
-  }
-  if (parsed === null || typeof parsed !== "object" || !("ok" in parsed) || parsed.ok !== true || !("value" in parsed)) {
-    throw new TrayError("InvalidDeliveryReceipt");
-  }
-  const value = parsed.value;
-  if (value === null || typeof value !== "object" || !("tx" in value) || !("digest" in value) || !("engine" in value)) {
-    throw new TrayError("InvalidDeliveryReceipt");
-  }
-  const { tx, digest, engine } = value as Revision;
-  if (typeof tx !== "string" || typeof digest !== "string" || typeof engine !== "string") {
-    throw new TrayError("InvalidDeliveryReceipt");
-  }
-  return { tx, digest, engine };
-}
-
-function emptyCut(): CutCheck {
-  return { blockers: [], consistent: true, settled: true };
-}
-
-function sameEndpoint(left: Endpoint, right: Endpoint) {
-  return canonical(left) === canonical(right);
-}
 
 export async function openTray(options: TrayOptions): Promise<Tray> {
   const actor = options.actor ?? "local";
@@ -95,6 +65,8 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
   const brain = createBrain({ wasm: options.wasm.brain });
   const link = createLink({ wasm: options.wasm.link });
   const coordinator = options.coordinator ?? createMemoryCoordinator();
+  const fence = fencedStore(storage, () => coordinator.version());
+  const store = { storage: fence.adapter, actor, brain, requireBuild, build, authorize, sampleContext };
   const adapters = new Map<EngineKind, EngineAdapter>();
   for (const adapter of options.adapters ?? [
     ...(options.wasm.sheet ? [createSheetAdapter(options.wasm.sheet)] : []),
@@ -103,29 +75,22 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
   ]) adapters.set(adapter.kind, adapter);
   const engines = new Map<Doc, OpenedEngine>();
   const feeds = new Map<Doc, ReturnType<DurableEngine["subscribe"]>>();
-  const listeners = new Set<(event: TrayEvent) => void | Promise<void>>();
+  const listeners = new Map<TraySubscription, (event: TrayEvent) => void | Promise<void>>();
   let busy = Promise.resolve();
+  let closed = false;
+
   const live = namedSelections({
     actor, brain, authorize, engine, exclusive, emit, log: coordinator.selections, run: options.selectionRunner,
   });
-  const skip = new Set<string>();
-
-  const store = {
-    storage, actor, brain, requireBuild, build, authorize, sampleContext,
-  };
 
   function emit(event: TrayEvent) {
-    for (const listener of listeners) {
-      try {
-        void Promise.resolve(listener(event)).catch(() => undefined);
-      } catch {
-        /* a failing subscriber must not break delivery */
-      }
+    for (const listener of listeners.values()) {
+      void Promise.resolve().then(() => listener(structuredClone(event))).catch(() => undefined);
     }
   }
 
   function watch(opened: OpenedEngine) {
-    if (feeds.has(opened.doc)) return;
+    if (feeds.has(opened.doc) || closed) return;
     const feed = opened.host.subscribe(opened.doc, {}, event => {
       if (event !== null && typeof event === "object" && "type" in event && event.type === "revision" && "revision" in event) {
         emit({ type: "revision", doc: opened.doc, revision: event.revision as Revision });
@@ -134,483 +99,259 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
     feeds.set(opened.doc, feed);
   }
 
-  function adapter(kind: EngineKind): EngineAdapter {
-    const found = adapters.get(kind);
-    if (!found) throw new TrayError("UnknownEngine", { kind });
-    return found;
+  function close() {
+    closed = true;
+    for (const subscription of listeners.keys()) subscription.unsubscribe();
+    for (const feed of feeds.values()) feed.unsubscribe();
+    feeds.clear();
+  }
+
+  function open(kind: EngineKind, doc: Doc) {
+    const adapter = adapters.get(kind);
+    if (!adapter) throw new TrayError("UnknownEngine", { kind });
+    return adapter.open(doc, store);
   }
 
   function mount(opened: OpenedEngine) {
     engines.set(opened.doc, opened);
     watch(opened);
-  }
-
-  function engine(doc: Doc): OpenedEngine {
-    const opened = engines.get(doc);
-    if (!opened) throw new TrayError("UnknownDocument", { doc });
     return opened;
   }
 
-  function kindOf(doc: Doc): EngineKind | undefined {
-    return engines.get(doc)?.kind;
+  function engine(doc: Doc): OpenedEngine {
+    if (closed) throw new TrayError("Closed");
+    const opened = engines.get(doc);
+    if (opened) return opened;
+    const record = coordinator.documents().find(item => item.doc === doc);
+    if (!record) throw new TrayError("UnknownDocument", { doc });
+    return mount(open(record.kind, doc));
   }
 
-  async function exclusive<T>(run: () => Promise<T>): Promise<T> {
-    const wait = busy;
-    let release!: () => void;
-    busy = new Promise(resolve => { release = resolve; });
-    await wait;
-    try {
-      return await run();
-    } finally {
-      release();
-    }
+  function exclusive<T>(run: () => Promise<T>): Promise<T> {
+    const job = busy.then(() => {
+      if (closed) throw new TrayError("Closed");
+      return run();
+    });
+    busy = job.then(() => {}, () => {});
+    return job;
   }
 
-  async function dependencies(): Promise<Dependency[]> {
-    const lists = await Promise.all([...engines.values()].map(opened => opened.dependencies()));
-    return lists.flat();
-  }
-
-  async function cutOf(registry: LinkRegistry): Promise<CutCheck> {
-    if (engines.size === 0) return emptyCut();
+  async function status(): Promise<Settlement> {
+    if (closed) throw new TrayError("Closed");
+    const snapshot = coordinator.read();
+    const docs = new Set(snapshot.registry.links.filter(item => item.enabled).flatMap(item => [item.source.doc, item.target.doc]));
     const members = [];
-    for (const opened of engines.values()) {
-      const pin = await opened.host.pin();
-      members.push({ doc: pin.doc, tx: pin.tx, digest: pin.stateDigest });
+    const withheld = new Set<Doc>();
+    for (const doc of docs) {
+      try {
+        const pin = await engine(doc).host.pin();
+        members.push({ doc, tx: pin.tx, digest: pin.stateDigest });
+      } catch (error) {
+        if (codeOf(error) !== "Forbidden") throw error;
+        withheld.add(doc);
+      }
     }
-    return link.checkCut({ state: registry, members });
-  }
-
-  async function snapshot(): Promise<Settlement> {
-    const pending = coordinator.pending();
-    const cut = await cutOf(coordinator.registry());
+    const cut = link.checkCut({ state: snapshot.registry, members });
+    const pending = snapshot.pending.map(row => row.actor !== actor || withheld.has(row.sourceDoc) || withheld.has(row.targetDoc)
+      ? { ...row, command: "" } : row);
+    const settled = !pending.length && !snapshot.failures.length && !snapshot.initializing.length &&
+      cut.settled && cut.consistent && snapshot.version === coordinator.version();
     const stale = await live.reconcile(false);
-    return {
-      settled: pending.length === 0 && cut.settled && stale.length === 0,
-      ...(stale.length ? { staleSelections: stale } : {}),
-      pending,
-      failed: coordinator.failures(),
-      cut,
-    };
-  }
-
-  async function report(): Promise<Settlement> {
-    const status = await snapshot();
-    if (status.settled) emit({ type: "settled", status });
-    return status;
-  }
-
-  function fail(failure: DeliveryFailure) {
-    coordinator.recordFailure(failure);
-    emit({ type: "failed", failure });
-  }
-
-  function mappingOf(linkId: string) {
-    const transform = coordinator.registry().links.find(item => item.id === linkId)?.transform;
-    return transform ? { mappingVersion: transform } : {};
-  }
-
-  function record(state: LinkRegistry, linkId: string, sourceRev: Revision, outcome: Parameters<LinkClient["recordDelivery"]>[0]["outcome"]) {
-    return link.recordDelivery({ state, linkId, sourceRev, outcome });
-  }
-
-  function recordFailure(linkId: string, sourceRev: Revision, code: string) {
-    const classified = classifyFailure(code);
-    const state = record(coordinator.registry(), linkId, sourceRev, {
-      kind: classified === "transient" ? "deferred" : "deadLetter", reason: code,
-    });
-    coordinator.saveRegistry(state);
-    const retry = state.cursors.find(item => item.linkId === linkId)?.retry;
-    const deadLetter = retry?.deadLetter ?? (classified !== "transient");
-    fail({
-      linkId, sourceRev, reason: code, code, class: classified, deadLetter,
-      ...(retry ? { attempts: retry.attempts } : {}),
-    });
-    skip.add(linkId);
-    return deadLetter;
-  }
-
-  async function applyStaged(staged: StagedDelivery, target: OpenedEngine, attempt = 0): Promise<"applied" | "failed"> {
-    const command = parseCanonical(staged.command) as { requestId: string; baseTx: Tx; edits: unknown[] };
-    let receipt: string;
-    try {
-      receipt = await target.host.apply(command);
-    } catch (error) {
-      const code = codeOf(error) ?? "DeliveryFailed";
-      if (code === "Conflict" && attempt < maxConflictRetries) {
-        const head = await target.host.head();
-        const next = { ...staged, targetBase: head, command: canonical({ ...command, baseTx: head.tx }) };
-        coordinator.stage(next);
-        return applyStaged(next, target, attempt + 1);
-      }
-      // Keep deferred commands frozen and pending. Only terminal outcomes close the row.
-      if (recordFailure(staged.linkId, staged.sourceRev, code)) coordinator.acknowledge(staged.requestId);
-      return "failed";
-    }
-    try {
-      const targetRev = revisionOf(receipt);
-      coordinator.saveRegistry(record(coordinator.registry(), staged.linkId, staged.sourceRev, {
-        kind: "applied", targetTx: targetRev.tx, targetRev, requestId: staged.requestId, ...mappingOf(staged.linkId),
-      }));
-      coordinator.acknowledge(staged.requestId);
-      coordinator.clearFailure(staged.linkId);
-      emit({ type: "delivery", linkId: staged.linkId, sourceRev: staged.sourceRev, targetRev });
-      return "applied";
-    } catch (error) {
-      if (codeOf(error) === "RegressiveDelivery") {
-        coordinator.acknowledge(staged.requestId);
-        coordinator.clearFailure(staged.linkId);
-        return "applied";
-      }
-      throw error;
-    }
-  }
-
-  async function drainPending(): Promise<boolean> {
-    let progressed = false;
-    for (const staged of coordinator.pending()) {
-      if (skip.has(staged.linkId)) continue;
-      const retry = coordinator.registry().cursors.find(item => item.linkId === staged.linkId)?.retry;
-      if (retry?.deadLetter && retry.sourceRev.tx === staged.sourceRev.tx) {
-        coordinator.acknowledge(staged.requestId);
-        continue;
-      }
-      if (await applyStaged(staged, engine(staged.targetDoc)) === "applied") progressed = true;
-    }
-    return progressed;
-  }
-
-  async function planSource(source: OpenedEngine): Promise<boolean> {
-    const registry = coordinator.registry();
-    const outgoing = link.linksFrom(registry, source.doc).filter(spec => spec.enabled && !skip.has(spec.id));
-    if (outgoing.length === 0) return false;
-    const sourceRev = await source.host.head();
-    let uncovered = false;
-    let minTx: bigint | undefined;
-    for (const spec of outgoing) {
-      const cursor = registry.cursors.find(item => item.linkId === spec.id);
-      const covered = cursor?.observedThrough?.tx ?? cursor?.lastApplied?.sourceRev.tx;
-      if (covered === undefined) {
-        uncovered = true;
-        minTx = 0n;
-      } else {
-        const n = BigInt(covered);
-        if (minTx === undefined || n < minTx) minTx = n;
-      }
-    }
-    const revisions: { tx: Tx; changes: Change[] }[] = [];
-    let changes: Change[] = [];
-    if (!uncovered && minTx !== undefined && minTx < BigInt(sourceRev.tx)) {
-      try {
-        const journal = await source.host.changesSince({ tx: String(minTx) });
-        for (const entry of journal.changes) {
-          if (BigInt(entry.tx) > BigInt(sourceRev.tx)) break;
-          revisions.push({ tx: entry.tx, changes: source.projectChanges(entry.diff) });
-        }
-        changes = revisions.flatMap(entry => entry.changes);
-        if (revisions.at(-1)?.tx !== sourceRev.tx || changes.length > 65_536) {
-          uncovered = true;
-          changes = [];
-        }
-      } catch (error) {
-        if (codeOf(error) !== "ChangesUnavailable") throw error;
-        uncovered = true;
-        changes = [];
-      }
-    }
-    const plan = link.plan({
-      state: registry, sourceDoc: source.doc, sourceRev, changes, gap: uncovered,
-    });
-    let progressed = false;
-    const delivered = new Set<string>();
-    for (const delivery of plan.deliveries) {
-      if (skip.has(delivery.link.id)) continue;
-      delivered.add(delivery.link.id);
-      const target = engine(delivery.link.target.doc);
-      let value: Scalar;
-      try {
-        const raw = applyTransform(
-          delivery.link.transform,
-          link.validateScalar(await source.readScalar(delivery.link.source.element, sourceRev.tx)),
-        );
-        const hints = await target.targetHints?.(delivery.link.target.element) ?? {};
-        value = coerceForExpectation(raw, hints);
-      } catch (error) {
-        const code = codeOf(error) ?? "DeliveryFailed";
-        recordFailure(delivery.link.id, sourceRev, code);
-        continue;
-      }
-      const head = await target.host.head();
-      const pin = await source.host.pin(sourceRev.tx);
-      // Pending commands drain first. A consumed planner ID belongs to a prior
-      // installation of this link at the same source revision.
-      const requestId = coordinator.staged(delivery.requestId)
-        ? `relink_${crypto.randomUUID()}` : delivery.requestId;
-      const command = {
-        requestId,
-        baseTx: head.tx,
-        edits: target.writeEdits(delivery.link.target.element, value, source.doc, sourceRev),
-        txMeta: { cause: "derived" as const, evidenceRefs: [pin.commitDigest] },
-      };
-      const staged: StagedDelivery = {
-        requestId,
-        action: delivery.action,
-        linkId: delivery.link.id,
-        sourceDoc: source.doc,
-        sourceRev,
-        targetDoc: delivery.link.target.doc,
-        targetBase: head,
-        command: canonical(command),
-      };
-      coordinator.stage(staged);
-      if (await applyStaged(staged, target) === "applied") progressed = true;
-    }
-    if (!uncovered && revisions.length) {
-      // Link accepts only consecutive observations, including empty cell projections.
-      const pins = new Map<Tx, Revision>([[sourceRev.tx, sourceRev]]);
-      const current = coordinator.registry();
-      let observed = current;
-      for (const spec of outgoing) {
-        if (delivered.has(spec.id) || skip.has(spec.id)) continue;
-        const cursor = observed.cursors.find(item => item.linkId === spec.id);
-        const covered = cursor?.observedThrough?.tx ?? cursor?.lastApplied?.sourceRev.tx;
-        if (!covered || cursor?.retry) continue;
-        for (const entry of revisions) {
-          if (BigInt(entry.tx) <= BigInt(covered)) continue;
-          let revision = pins.get(entry.tx);
-          if (!revision) {
-            const pin = await source.host.pin(entry.tx);
-            revision = { tx: pin.tx, engine: pin.engine, digest: pin.stateDigest };
-            pins.set(entry.tx, revision);
-          }
-          observed = link.ackObserved({ state: observed, linkId: spec.id, sourceRev: revision, changes: entry.changes });
-        }
-      }
-      if (observed !== current) coordinator.saveRegistry(observed);
-    }
-    return progressed;
-  }
-
-  function isolateCycle(error: unknown) {
-    const path = cyclePath(error);
-    if (path.length === 0) throw error;
-    for (const id of path) {
-      skip.add(id);
-      const cursor = coordinator.registry().cursors.find(item => item.linkId === id);
-      const sourceRev = cursor?.lastApplied?.sourceRev ?? cursor?.observedThrough ?? { tx: "0", digest: "0".repeat(64), engine: "mayotray.tray/1" };
-      fail({
-        linkId: id, sourceRev, reason: "CycleDetected", code: "CycleDetected", class: "terminal", deadLetter: false,
-      });
-    }
+    return { settled: settled && stale.length === 0, ...(stale.length ? { staleSelections: stale } : {}), pending, failed: snapshot.failures, cut };
   }
 
   async function drain(): Promise<Settlement> {
-    skip.clear();
-    for (let pass = 0; pass < maxPasses; pass++) {
-      const pending = await drainPending();
-      try {
-        link.validate(coordinator.registry(), await dependencies());
-      } catch (error) {
-        if (codeOf(error) !== "CycleDetected") throw error;
-        isolateCycle(error);
-      }
-      let planned = false;
-      for (const opened of engines.values()) {
-        try {
-          if (await planSource(opened)) planned = true;
-        } catch (error) {
-          if (codeOf(error) === "CycleDetected") {
-            isolateCycle(error);
-            continue;
-          }
-          if (codeOf(error) === "Forbidden") {
-            fail({
-              linkId: opened.doc, sourceRev: await opened.host.head(),
-              reason: "Forbidden", code: "Forbidden", class: "authorization", deadLetter: false,
-            });
-            continue;
-          }
-          throw error;
-        }
-      }
-      if (!pending && !planned) {
-        await live.reconcile(true);
-        return report();
-      }
-    }
-    throw new TrayError("DeliveryLoop", { passes: maxPasses });
+    await deliver({ coordinator, actor, link, storage, sampleContext, engine, emit, apply: fence.apply });
+    await live.reconcile(true);
+    const result = await status();
+    if (result.settled) emit({ type: "settled", status: result });
+    return result;
   }
 
-  function specOf(source: Endpoint, target: Endpoint, options: { id?: string; transform?: string; enabled?: boolean } = {}): LinkSpec {
+  async function specOf(source: Endpoint, target: Endpoint, options: Pick<LinkDecl, "id" | "transform" | "enabled">): Promise<LinkSpec> {
     const transform = options.transform ?? "";
     parseTransform(transform);
-    return {
-      id: options.id === undefined ? linkId(source, target) : linkId(source, target, options.id),
-      source,
-      target,
-      enabled: options.enabled ?? true,
-      mode: "push",
-      transform,
-    };
-  }
-
-  async function assertCompatible(spec: LinkSpec) {
-    const target = engine(spec.target.doc);
-    const hints = await target.targetHints?.(spec.target.element) ?? {};
-    if (!compatibleTransform(transformKind(spec.transform), hints.expected)) {
-      throw new TrayError("IncompatibleLink", {
-        transform: spec.transform, expected: hints.expected, target: spec.target,
-      });
-    }
-  }
-
-  function assertUniqueTarget(specs: LinkSpec[], registry: LinkRegistry) {
-    const enabled = [...registry.links.filter(item => item.enabled), ...specs.filter(item => item.enabled)];
-    for (let i = 0; i < enabled.length; i++) {
-      for (let j = i + 1; j < enabled.length; j++) {
-        if (enabled[i]!.id !== enabled[j]!.id && sameEndpoint(enabled[i]!.target, enabled[j]!.target)) {
-          throw new TrayError("DuplicateTarget", { target: enabled[i]!.target, links: [enabled[i]!.id, enabled[j]!.id] });
-        }
-      }
-    }
+    checkEndpoint(source, engine(source.doc).kind);
+    checkEndpoint(target, engine(target.doc).kind);
+    return { id: await linkId(source, target, options.id), source, target, enabled: options.enabled ?? true, mode: "push", transform };
   }
 
   async function addLinks(specs: LinkSpec[]): Promise<Settlement> {
-    for (const spec of specs) await assertCompatible(spec);
-    assertUniqueTarget(specs, coordinator.registry());
-    const deps = await dependencies();
-    try {
-      coordinator.saveRegistry(link.add(coordinator.registry(), specs, deps));
-    } catch (error) {
-      if (codeOf(error) !== "CycleDetected") throw error;
-      const path = cyclePath(error);
-      if (specs.some(spec => path.includes(spec.id))) throw error;
-      coordinator.saveRegistry(link.add(coordinator.registry(), specs, []));
-      isolateCycle(error);
+    if (!storage.supportsCommitGuard) throw new TrayError("CommitGuardUnavailable");
+    const { registry, version } = coordinator.read();
+    if (registry.links.length + specs.length > 1024) throw new LinkRefusal("LimitExceeded");
+    const all = [...registry.links, ...specs];
+    const owners = new Map<string, string>();
+    for (const { id, enabled, target } of all) {
+      if (!enabled) continue;
+      const key = canonical(target);
+      const prior = owners.get(key);
+      if (prior && prior !== id) throw new TrayError("DuplicateTarget", { target, links: [prior, id] });
+      owners.set(key, id);
     }
+    const graph = await scheduler(all, engine)();
+    async function hints(endpoint: Endpoint) {
+      const opened = engine(endpoint.doc);
+      const revision = graph.heads.get(endpoint.doc) ?? await opened.host.head();
+      if (opened.kind === "sheet") {
+        try {
+          await opened.readScalar(endpoint.element, revision.tx);
+        } catch (error) {
+          if (codeOf(error) === "InvalidRequest") throw new TrayError("InvalidEndpoint", { endpoint });
+          throw error;
+        }
+      }
+      return await opened.targetHints?.(endpoint.element, revision.tx) ?? {};
+    }
+    for (const spec of specs) {
+      const reason = graph.blocked.get(spec.id);
+      if (reason === "CycleDetected") throw new LinkRefusal(reason, { linkId: spec.id });
+      if (reason) throw new TrayError(reason, { linkId: spec.id });
+      const sourceHints = await hints(spec.source);
+      const targetHints = await hints(spec.target);
+      if (targetHints.sourceDoc !== undefined && targetHints.sourceDoc !== spec.source.doc) {
+        throw new TrayError("StaleRevision", { target: spec.target });
+      }
+      assertMapping(spec.transform, sourceHints, targetHints);
+    }
+    const next = link.add(registry, specs, graph.dependencies);
+    coordinator.saveRegistry(next, version);
     return drain();
   }
 
   function handleFor(opened: OpenedEngine): SheetHandle | SlotHandle {
+    const { host, doc } = opened;
     if (opened.kind === "sheet") {
-      const sheet: SheetHandle = {
-        kind: "sheet",
-        doc: opened.doc,
-        host: opened.host,
-        cell: ref => opened.endpoint(ref),
-        async set(ref: CellRef, input: string, requestId?: string) {
+      return {
+        kind: "sheet", doc, host, cell: ref => opened.endpoint(ref),
+        set(ref, input, requestId) {
           return exclusive(async () => {
-            const head = await opened.host.head();
             const addr = addrOf(ref);
-            await opened.host.apply({
-              requestId: requestId ?? `set_${opened.doc}_${a1(addr)}_${head.tx}`.replace(/[^A-Za-z0-9_-]+/g, "_").slice(0, 128),
-              baseTx: head.tx,
-              edits: [{ op: "set", ...addr, input }],
-              txMeta: { cause: "event" },
+            const head = await host.head();
+            const prior = requestId === undefined ? null : await storage.receipt(doc, requestId);
+            const baseTx = prior && prior.tx !== "0" ? String(BigInt(prior.tx) - 1n) : head.tx;
+            await host.apply({
+              requestId: requestId ?? `set_${crypto.randomUUID()}`, baseTx,
+              edits: [{ op: "set", ...addr, input }], txMeta: { cause: "event" },
             });
             return drain();
           });
         },
         read: ref => opened.readScalar(sheetCell(ref)),
       };
-      return sheet;
     }
-    const slot: SlotHandle = {
-      kind: opened.kind,
-      doc: opened.doc,
-      host: opened.host,
-      slot: key => opened.endpoint(key),
+    return {
+      kind: opened.kind, doc, host, slot: key => opened.endpoint(key),
       read: key => opened.readScalar(slotElement(opened.kind, key)),
     };
-    return slot;
   }
 
-  for (const { kind, doc } of coordinator.documents()) mount(adapter(kind).open(doc, store));
-
-  async function create(kind: EngineKind, doc: Doc, init: CreateInit = {}): Promise<SheetHandle | SlotHandle> {
-    const existing = engines.get(doc);
-    if (existing && existing.kind !== kind) {
-      throw new TrayError("EngineMismatch", { doc, expected: existing.kind, actual: kind });
-    }
-    const opened = existing ?? adapter(kind).open(doc, store);
-    const requestId = init.requestId ?? `create_${doc}`.replace(/[^A-Za-z0-9_-]+/g, "_").slice(0, 128);
-    // A replayed create receipt is a success too. Never run setup against a later head.
-    const prior = existing || await storage.head(doc);
-    let created: Revision | undefined;
+  async function initialize(intent: PendingSetup, opened: OpenedEngine) {
+    const { kind, doc, requestId, setup } = intent;
+    if (intent.actor !== actor) throw new TrayError("WorkerMismatch");
+    const { registry, version } = coordinator.read();
+    watch(opened);
     try {
-      created = revisionOf(await opened.host.create({ requestId }));
+      if (listeners.size) await feeds.get(doc)?.ready;
+      await opened.host.create({ requestId });
     } catch (error) {
-      if (codeOf(error) !== "Conflict") throw error;
+      if (codeOf(error) === "Forbidden" || codeOf(error) === "InvalidRequest") {
+        if (!await storage.head(doc)) coordinator.saveRegistry(registry, version, { cancelSetup: doc });
+      }
+      feeds.get(doc)?.unsubscribe();
+      feeds.delete(doc);
+      throw error;
+    }
+    if (setup) await opened.host.apply(setup);
+    coordinator.saveRegistry(registry, version, { ready: { doc, kind } });
+    return handleFor(mount(opened));
+  }
+
+  async function create(kind: EngineKind, doc: Doc, init: CreateInit = {}) {
+    const snapshot = coordinator.read();
+    const prior = snapshot.documents.find(item => item.doc === doc);
+    const pending = snapshot.initializing.find(item => item.doc === doc);
+    const existing = prior ?? pending;
+    if (existing && existing.kind !== kind) throw new TrayError("EngineMismatch", { doc, expected: existing.kind, actual: kind });
+    if (prior) return handleFor(engine(doc));
+    const opened = open(kind, doc);
+    if (pending) return initialize(pending, opened);
+    if (await storage.head(doc)) {
       await opened.host.head();
+      coordinator.saveRegistry(snapshot.registry, snapshot.version, { ready: { doc, kind } });
+      return handleFor(mount(opened));
     }
-    if (!prior && created && init.edits?.length) {
-      await opened.host.apply({
-        requestId: `${requestId.slice(0, 122)}-setup`,
-        baseTx: created.tx,
-        edits: init.edits,
-        txMeta: { cause: "event" },
-      });
+    const requestId = init.requestId ?? await sanitizeId(`create_${doc}`);
+    const intent: PendingSetup = { state: "pending_setup", doc, kind, actor, requestId };
+    if (init.edits?.length) {
+      intent.setup = {
+        requestId: await sanitizeId(`setup_${canonical([doc, requestId])}`), baseTx: "0",
+        edits: init.edits, txMeta: { cause: "event" },
+      };
     }
-    if (!existing) {
-      coordinator.registerDocument({ doc, kind });
-      mount(opened);
-    }
-    return handleFor(opened);
+    coordinator.saveRegistry(snapshot.registry, snapshot.version, { initialize: intent });
+    return initialize(intent, opened);
+  }
+
+  try {
+    const snapshot = coordinator.read();
+    if (snapshot.pending.some(row => row.actor !== undefined && row.actor !== actor)) throw new TrayError("WorkerMismatch");
+    for (const { kind, doc } of snapshot.documents) mount(open(kind, doc));
+    for (const intent of snapshot.initializing) await initialize(intent, open(intent.kind, intent.doc));
+  } catch (error) {
+    close();
+    throw error;
   }
 
   const tray: Tray = {
     selections: live.api,
-    storage,
-    planner: link,
+    storage, planner: link, close, [Symbol.dispose]: close,
     documents: () => coordinator.documents(),
     registry: () => coordinator.registry(),
     host: doc => engine(doc).host,
-    open(doc) {
-      return handleFor(engine(doc));
+    open: doc => handleFor(engine(doc)),
+    create: ((kind: EngineKind, doc: Doc, init?: CreateInit) => {
+      const copy = structuredClone(init);
+      return exclusive(() => create(kind, doc, copy));
+    }) as Tray["create"],
+    link(source, target, options = {}) {
+      const copy = structuredClone({ source, target, options });
+      return exclusive(async () => addLinks([await specOf(copy.source, copy.target, copy.options)]));
     },
-    create: ((kind: EngineKind, doc: Doc, init?: CreateInit) => exclusive(() => create(kind, doc, init))) as Tray["create"],
-    link(source, target, options) {
-      return exclusive(() => addLinks([specOf(source, target, options)]));
-    },
-    async unlink(id) {
-      await exclusive(async () => {
-        coordinator.saveRegistry(link.remove(coordinator.registry(), id));
-        coordinator.clearFailure(id);
-        coordinator.dropPending(id);
+    unlink(id) {
+      return exclusive(async () => {
+        const { registry, version } = coordinator.read();
+        coordinator.saveRegistry(link.remove(registry, id), version);
       });
     },
-    install({ links: decls }) {
+    install({ links }) {
+      const copy = structuredClone(links);
       return exclusive(async () => {
-        const specs = decls.map(decl => specOf(
-          resolveDecl(decl.source, kindOf),
-          resolveDecl(decl.target, kindOf),
-          {
-            ...(decl.id === undefined ? {} : { id: decl.id }),
-            ...(decl.transform === undefined ? {} : { transform: decl.transform }),
-            ...(decl.enabled === undefined ? {} : { enabled: decl.enabled }),
-          },
-        ));
-        return specs.length === 0 ? drain() : addLinks(specs);
+        const kindOf = (doc: Doc) => engine(doc).kind;
+        const specs = await Promise.all(copy.map(decl =>
+          specOf(resolveDecl(decl.source, kindOf), resolveDecl(decl.target, kindOf), decl)));
+        return specs.length ? addLinks(specs) : drain();
       });
     },
     settle: () => exclusive(drain),
-    status: () => exclusive(snapshot),
-    subscribe(listener, options = {}) {
-      listeners.add(listener);
-      const ready = Promise.all([...feeds.values()].map(feed => feed.ready)).then(() => {});
+    status,
+    subscribe(listener, { signal } = {}) {
+      if (closed) throw new TrayError("Closed");
+      if (signal?.aborted) return { ready: Promise.resolve(), async poll() {}, unsubscribe() {} };
       const subscription: TraySubscription = {
-        ready,
+        ready: Promise.all([...feeds.values()].map(feed => feed.ready)).then(() => {}),
         async poll() {
+          if (!listeners.has(subscription)) return;
           await exclusive(drain);
           await Promise.all([...feeds.values()].map(feed => feed.poll()));
         },
         unsubscribe() {
-          listeners.delete(listener);
-          options.signal?.removeEventListener("abort", subscription.unsubscribe);
+          listeners.delete(subscription);
+          signal?.removeEventListener("abort", subscription.unsubscribe);
         },
       };
-      options.signal?.addEventListener("abort", subscription.unsubscribe, { once: true });
+      listeners.set(subscription, listener);
+      signal?.addEventListener("abort", subscription.unsubscribe, { once: true });
       return subscription;
     },
   };

@@ -2,7 +2,7 @@ export { TrayError } from "./error.js";
 export { openTray, defaultTrayContext } from "./runtime.js";
 export type { Tray, TrayOptions } from "./runtime.js";
 export { createMemoryCoordinator } from "./store.js";
-export type { DocumentRecord, TrayCoordinator } from "./store.js";
+export type { CoordinatorSnapshot, DocumentRecord, PendingSetup, Transition, TrayCoordinator } from "./store.js";
 export { createSheetAdapter } from "./adapters/sheet.js";
 export { createSlidesAdapter } from "./adapters/slides.js";
 export { createDocAdapter } from "./adapters/doc.js";
@@ -14,7 +14,7 @@ export {
 export { coerceForExpectation, fromSheetValue, scalarToSheetInput } from "./values.js";
 export { isSheetHandle, isSlotHandle } from "./types.js";
 export type {
-  AdapterStore, Authorization, CellRef, CreateInit, DeliveryFailure, DurableEngine, EndpointDecl, EngineAdapter,
+  AdapterStore, Authorization, CellRef, CreateInit, DeliveryFailure, DependencyProjection, DurableEngine, EndpointDecl, EngineAdapter,
   EngineHandle, EngineKind, HostApply, LinkDecl, OpenedEngine, Settlement, SheetHandle, SlotHandle, StagedDelivery,
   TrayEvent, TraySubscription, TrayWasm, WasmSource, SlotExpectation, TargetHints,
 } from "./types.js";

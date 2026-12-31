@@ -1,4 +1,4 @@
-import { resolveBuild } from "@mayotray/host";
+import { resolveBuild, type Tx } from "@mayotray/host";
 import type { MutationDiff, SlotBinding, Snapshot } from "@mayotray/doc";
 import { createDurableDoc } from "@mayotray/doc";
 import { TrayError } from "../error.js";
@@ -11,25 +11,25 @@ function isDiff(value: unknown): value is MutationDiff {
   return value !== null && typeof value === "object" && "changedInputs" in value && "recomputedDependents" in value;
 }
 
-function bindingsOf(state: Snapshot): Map<string, SlotBinding> {
-  const found = new Map<string, SlotBinding>();
+function slotOf(state: Snapshot, slotKey: string) {
+  let binding: SlotBinding | undefined;
   for (const node of state.doc_nodes) {
     for (const block of node.blocks) {
       for (const row of block.rows) {
         for (const part of row) {
-          if (part.kind === "slot") found.set(part.slot.slotKey, part.slot);
+          if (part.kind !== "slot" || part.slot.slotKey !== slotKey) continue;
+          if (binding && binding.expected !== part.slot.expected) throw new TrayError("InvalidEndpoint", { slotKey });
+          binding = part.slot;
         }
       }
     }
   }
-  return found;
-}
-
-function hintsOf(binding: SlotBinding | undefined): TargetHints {
-  if (!binding) return {};
-  return binding.format === undefined
-    ? { expected: binding.expected }
-    : { expected: binding.expected, format: binding.format };
+  if (!binding) throw new TrayError("InvalidEndpoint", { slotKey });
+  const slot = state.doc_slots.find(item => item.slotKey === slotKey);
+  const hints: TargetHints = { expected: binding.expected };
+  if (binding.format !== undefined) hints.format = binding.format;
+  if (slot) hints.sourceDoc = slot.sourceDoc;
+  return { slot, hints };
 }
 
 export function createDocAdapter(wasm: WasmSource): EngineAdapter {
@@ -54,19 +54,19 @@ export function createDocAdapter(wasm: WasmSource): EngineAdapter {
           return endpointOf(doc, slotElement("doc", ref));
         },
         projectChanges(diff) {
-          if (!isDiff(diff)) return [];
+          if (!isDiff(diff) || diff.changedInputs.some(({ element }) => element.named.key.startsWith("block/"))) {
+            return undefined;
+          }
           return [...diff.changedInputs, ...diff.recomputedDependents];
         },
         async dependencies() { return []; },
-        async targetHints(element) {
-          const { state } = await document.read();
-          return hintsOf(bindingsOf(state).get(slotKeyOf(element)));
+        async targetHints(element, at?: Tx) {
+          const { state } = await document.read(at === undefined ? {} : { at });
+          return slotOf(state, slotKeyOf(element)).hints;
         },
         async readScalar(element, at) {
-          const slotKey = slotKeyOf(element);
           const { state } = await document.read(at === undefined ? {} : { at });
-          const slot = state.doc_slots.find(item => item.slotKey === slotKey);
-          return slot?.value ?? { kind: "blank" };
+          return slotOf(state, slotKeyOf(element)).slot?.value ?? { kind: "blank" };
         },
         writeEdits(element, value, sourceDoc, sourceRev) {
           return [{ op: "bind", slot: { slotKey: slotKeyOf(element), sourceDoc, sourceRev, value } }];

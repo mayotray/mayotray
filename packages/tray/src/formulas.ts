@@ -1,19 +1,57 @@
-import type { Dependency, ElementRef } from "@mayotray/link";
-import type { Addr, Snapshot } from "@mayotray/sheet";
-import { formulaGraphWithoutCycles, type FormulaRef } from "@mayotray/sheet";
 import type { Doc } from "@mayotray/host";
+import type { LinkSpec } from "@mayotray/link";
+import { inFormulaRef, type Addr, type FormulaGraph, type FormulaRef } from "@mayotray/sheet";
+import type { DependencyProjection } from "./types.js";
 
-function elementOf(ref: FormulaRef): ElementRef {
-  if ("r1" in ref) {
-    return { sheetRange: { sheetId: ref.sheetId, r1: ref.r1, c1: ref.c1, r2: ref.r2, c2: ref.c2 } };
+const key = ({ sheetId, row, col }: Addr) => `${sheetId}/${row}/${col}`;
+
+export function formulaDependencies(doc: Doc, graph: FormulaGraph, links: readonly LinkSpec[]): DependencyProjection {
+  const result: DependencyProjection = { dependencies: [], uncertain: [], incomplete: graph.incomplete };
+  if (graph.incomplete) return result;
+  const uncertain = new Set(graph.uncertain.map(key));
+  const inputs = new Map<string, FormulaRef[]>();
+  const cells = new Map<string, Addr>();
+  const targets = new Set<string>();
+  for (const { output, input } of graph.edges) {
+    const id = key(output);
+    cells.set(id, output);
+    const refs = inputs.get(id) ?? [];
+    refs.push(input);
+    inputs.set(id, refs);
   }
-  return { sheetCell: { sheetId: ref.sheetId, row: ref.row, col: ref.col } };
-}
-
-export function formulaDependencies(doc: Doc, state: Snapshot, cycles: readonly Addr[][] = []): Dependency[] {
-  return formulaGraphWithoutCycles(state, cycles).edges.map(edge => ({
-    doc,
-    input: elementOf(edge.input),
-    output: { sheetCell: edge.output },
-  }));
+  for (const addr of graph.uncertain) cells.set(key(addr), addr);
+  for (const { target } of links) {
+    if (target.doc !== doc || !("sheetCell" in target.element)) continue;
+    const addr = target.element.sheetCell;
+    targets.add(key(addr));
+    cells.set(key(addr), addr);
+  }
+  let budget = 1_000_000;
+  const resolved = new Map<string, boolean>();
+  for (const { source, id } of links) {
+    if (source.doc !== doc || !("sheetCell" in source.element)) continue;
+    const root = key(source.element.sheetCell);
+    if (!resolved.has(root)) {
+      const seen = new Set([root]);
+      let dynamic = false;
+      for (const current of seen) {
+        if (uncertain.has(current)) dynamic = true;
+        if (current !== root && targets.has(current)) {
+          if (result.dependencies.length === 1024) return { dependencies: [], uncertain: [], incomplete: true };
+          result.dependencies.push({ doc, input: { sheetCell: cells.get(current)! }, output: source.element });
+        }
+        for (const ref of inputs.get(current) ?? []) {
+          budget -= "row" in ref ? 1 : cells.size;
+          if (budget < 0) {
+            return { dependencies: [], uncertain: [], incomplete: true };
+          }
+          if ("row" in ref) seen.add(key(ref));
+          else for (const [candidate, addr] of cells) if (inFormulaRef(ref, addr)) seen.add(candidate);
+        }
+      }
+      resolved.set(root, dynamic);
+    }
+    if (resolved.get(root)) result.uncertain.push(id);
+  }
+  return result;
 }

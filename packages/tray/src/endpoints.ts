@@ -1,5 +1,5 @@
 import type { Addr } from "@mayotray/sheet";
-import type { Doc } from "@mayotray/host";
+import { canonical, type Doc } from "@mayotray/host";
 import type { ElementRef, Endpoint } from "@mayotray/link";
 import { TrayError } from "./error.js";
 import type { CellRef, EndpointDecl, EngineKind } from "./types.js";
@@ -45,7 +45,8 @@ export function a1(addr: Addr): string {
 export function addrOf(ref: CellRef): Addr {
   if (typeof ref === "string") return parseA1(ref);
   const sheetId = ref.sheetId ?? 1;
-  if (!Number.isInteger(sheetId) || sheetId < 1 || !Number.isInteger(ref.row) || !Number.isInteger(ref.col)) {
+  if (!Number.isSafeInteger(sheetId) || sheetId < 1 || !Number.isInteger(ref.row) || ref.row < 1 ||
+      ref.row > 1_048_576 || !Number.isInteger(ref.col) || ref.col < 1 || ref.col > 16_384) {
     throw new TrayError("InvalidEndpoint", { ref });
   }
   return { sheetId, row: ref.row, col: ref.col };
@@ -56,7 +57,7 @@ export function sheetCell(ref: CellRef): ElementRef {
 }
 
 export function slotElement(kind: EngineKind, slotKey: string): ElementRef {
-  if (!slotKey || slotKey.length > 128 || /[^\w./-]/.test(slotKey)) {
+  if (kind === "sheet" || typeof slotKey !== "string" || !slotKey || slotKey.length > 128 || /[^\w./-]/.test(slotKey)) {
     throw new TrayError("InvalidEndpoint", { slotKey });
   }
   const namespace = kind === "slides" ? "mayotray.slides" : "mayotray.doc";
@@ -75,30 +76,30 @@ export function endpointOf(doc: Doc, element: ElementRef): Endpoint {
 }
 
 export function resolveDecl(decl: EndpointDecl, kindOf: (doc: Doc) => EngineKind | undefined): Endpoint {
-  if ("cell" in decl && decl.cell !== undefined) return endpointOf(decl.doc, sheetCell(decl.cell));
   const kind = kindOf(decl.doc);
-  if (kind !== "slides" && kind !== "doc") throw new TrayError("InvalidEndpoint", { doc: decl.doc, slot: decl.slot });
-  return endpointOf(decl.doc, slotElement(kind, decl.slot));
+  if (!kind) throw new TrayError("UnknownDocument", { doc: decl.doc });
+  if (kind === "sheet" && decl.cell !== undefined && decl.slot === undefined) return endpointOf(decl.doc, sheetCell(decl.cell));
+  if (kind !== "sheet" && decl.slot !== undefined && decl.cell === undefined) return endpointOf(decl.doc, slotElement(kind, decl.slot));
+  throw new TrayError("InvalidEndpoint", { doc: decl.doc });
 }
 
-export function sanitizeId(value: string): string {
-  const id = value.replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 85);
-  if (!id) throw new TrayError("InvalidRequest", { field: "id" });
-  return id;
+export function checkEndpoint(endpoint: Endpoint, kind: EngineKind) {
+  const element = endpoint.element;
+  const expected = kind === "sheet" && "sheetCell" in element
+    ? sheetCell(element.sheetCell) : slotElement(kind, slotKeyOf(element));
+  if (canonical(endpoint) !== canonical(endpointOf(endpoint.doc, expected))) throw new TrayError("InvalidEndpoint", { endpoint });
 }
 
-export function linkId(source: Endpoint, target: Endpoint, explicit?: string): string {
+export async function sanitizeId(value: string): Promise<string> {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  const digest = Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, "0")).join("");
+  return `${value.replace(/[^A-Za-z0-9_-]+/g, "_").slice(0, 20)}_${digest}`;
+}
+
+export async function linkId(source: Endpoint, target: Endpoint, explicit?: string): Promise<string> {
   if (explicit !== undefined) {
     if (!/^[A-Za-z0-9_-]{1,85}$/.test(explicit)) throw new TrayError("InvalidRequest", { field: "id", actual: explicit });
     return explicit;
   }
-  const label = (endpoint: Endpoint) => {
-    if ("sheetCell" in endpoint.element) {
-      const { sheetId, row, col } = endpoint.element.sheetCell;
-      return `${endpoint.doc}_${sheetId}${a1({ sheetId, row, col })}`;
-    }
-    if ("named" in endpoint.element) return `${endpoint.doc}_${endpoint.element.named.key}`;
-    return endpoint.doc;
-  };
-  return sanitizeId(`${label(source)}__${label(target)}`);
+  return sanitizeId(`link_${canonical([source, target])}`);
 }

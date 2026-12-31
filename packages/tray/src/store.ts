@@ -1,45 +1,116 @@
 import type { SelectionLog, SelectionVersion } from "./selections.js";
-import { canonical, parseCanonical } from "@mayotray/host";
-import type { Doc } from "@mayotray/host";
+import { parseCanonical, type Doc } from "@mayotray/host";
 import type { LinkRegistry } from "@mayotray/link";
 import { TrayError } from "./error.js";
-import type { DeliveryFailure, EngineKind, StagedDelivery } from "./types.js";
+import type { DeliveryFailure, EngineKind, HostApply, StagedDelivery } from "./types.js";
 
 export type DocumentRecord = { doc: Doc; kind: EngineKind };
+export type PendingSetup = DocumentRecord & {
+  state: "pending_setup";
+  actor: string;
+  requestId: string;
+  setup?: HostApply;
+};
+
+export type CoordinatorSnapshot = {
+  version: number;
+  registry: LinkRegistry;
+  incarnations: Map<string, string>;
+  documents: DocumentRecord[];
+  initializing: PendingSetup[];
+  pending: StagedDelivery[];
+  failures: DeliveryFailure[];
+};
+
+export type Transition = {
+  initialize?: PendingSetup;
+  ready?: DocumentRecord;
+  cancelSetup?: Doc;
+  stage?: StagedDelivery;
+  acknowledge?: string;
+  dropPending?: string;
+  failure?: DeliveryFailure;
+  clearFailure?: string;
+};
 
 export interface TrayCoordinator {
   selections?: SelectionLog;
+  read(): CoordinatorSnapshot;
+  version(): number;
   registry(): LinkRegistry;
-  saveRegistry(state: LinkRegistry): void;
   documents(): DocumentRecord[];
-  registerDocument(record: DocumentRecord): void;
-  stage(delivery: StagedDelivery): void;
+  saveRegistry(state: LinkRegistry, version: number, transition?: Transition): void;
+  stage(delivery: StagedDelivery, version?: number): void;
   pending(): StagedDelivery[];
-  staged(requestId: string): StagedDelivery | undefined;
-  acknowledge(requestId: string): void;
   dropPending(linkId: string): void;
   failures(): DeliveryFailure[];
-  recordFailure(failure: DeliveryFailure): void;
-  clearFailure(linkId: string): void;
-}
-
-type Stored = StagedDelivery & { receipt: string | null };
-
-function clone<T>(value: T): T {
-  return parseCanonical(canonical(value)) as T;
 }
 
 export function kindsMatch(kind: string): kind is EngineKind {
   return kind === "sheet" || kind === "slides" || kind === "doc";
 }
 
-export function createMemoryCoordinator(): TrayCoordinator {
-  const versions = new Map<string, SelectionVersion[]>();
-  let registry: LinkRegistry = { schema: 1, links: [], cursors: [] };
-  const docs = new Map<Doc, EngineKind>();
-  const outbox = new Map<string, Stored>();
-  const failed = new Map<string, DeliveryFailure>();
+export function coordinatorStore(
+  read: () => CoordinatorSnapshot,
+  version: () => number,
+  commit: (before: CoordinatorSnapshot, after: CoordinatorSnapshot) => void,
+): TrayCoordinator {
+  function update(before: CoordinatorSnapshot, expected: number, registry: LinkRegistry, change: Transition) {
+    if (expected !== before.version || !Number.isSafeInteger(expected + 1)) throw new TrayError("CoordinatorConflict");
+    const incarnations = new Map(registry.links.map(({ id }) => [id, before.incarnations.get(id) ?? crypto.randomUUID()]));
+    const next: CoordinatorSnapshot = { ...before, version: expected + 1, registry, incarnations };
+    const { initialize, ready, cancelSetup, stage, acknowledge, dropPending, failure, clearFailure } = change;
+    if (initialize) {
+      if (before.documents.some(d => d.doc === initialize.doc) || before.initializing.some(d => d.doc === initialize.doc)) {
+        throw new TrayError("CoordinatorConflict");
+      }
+      next.initializing = [...before.initializing, initialize];
+    }
+    if (ready || cancelSetup !== undefined) {
+      next.initializing = before.initializing.filter(d => d.doc !== (ready?.doc ?? cancelSetup));
+      if (ready) next.documents = [...before.documents, ready];
+    }
+    next.pending = before.pending.filter(row =>
+      row.requestId !== acknowledge && row.requestId !== stage?.requestId && row.linkId !== dropPending &&
+      incarnations.has(row.linkId));
+    if (stage) next.pending.push(stage);
+    next.failures = before.failures.filter(row =>
+      row.linkId !== clearFailure && row.linkId !== failure?.linkId && incarnations.has(row.linkId));
+    if (failure) next.failures.push(failure);
+    commit(before, next);
+  }
+
   return {
+    read, version,
+    registry: () => read().registry,
+    documents: () => read().documents,
+    pending: () => read().pending,
+    failures: () => read().failures,
+    saveRegistry: (state, expected, change = {}) => update(read(), expected, state, change),
+    stage(delivery, expected) {
+      const before = read();
+      update(before, expected ?? before.version, before.registry, { stage: delivery });
+    },
+    dropPending(linkId) {
+      const before = read();
+      update(before, before.version, before.registry, { dropPending: linkId });
+    },
+  };
+}
+
+export function createMemoryCoordinator(): TrayCoordinator {
+  let state: CoordinatorSnapshot = {
+    version: 0, registry: { schema: 1, links: [], cursors: [] }, incarnations: new Map(),
+    documents: [], initializing: [], pending: [], failures: [],
+  };
+  const versions = new Map<string, SelectionVersion[]>();
+  const coordinator = coordinatorStore(() => structuredClone(state), () => state.version, (before, after) => {
+    const next = structuredClone(after);
+    if (state.version !== before.version) throw new TrayError("CoordinatorConflict");
+    state = next;
+  });
+  return {
+    ...coordinator,
     selections: {
       keys(actor) {
         const keys = [];
@@ -61,48 +132,5 @@ export function createMemoryCoordinator(): TrayCoordinator {
         versions.set(scope, rows);
       },
     },
-    registry: () => clone(registry),
-    saveRegistry(state) { registry = clone(state); },
-    documents: () => [...docs.entries()].map(([doc, kind]) => ({ doc, kind })),
-    registerDocument({ doc, kind }) {
-      if (!kindsMatch(kind)) throw new TrayError("InvalidRequest", { kind });
-      const prior = docs.get(doc);
-      if (prior !== undefined && prior !== kind) throw new TrayError("EngineMismatch", { doc, expected: prior, actual: kind });
-      docs.set(doc, kind);
-    },
-    stage(delivery) {
-      const saved = outbox.get(delivery.requestId);
-      if (saved?.receipt) {
-        const { receipt: _, ...prior } = saved;
-        if (canonical(prior) !== canonical(delivery)) throw new TrayError("DeliveryMismatch", { requestId: delivery.requestId });
-        return;
-      }
-      outbox.set(delivery.requestId, { ...clone(delivery), receipt: null });
-    },
-    pending() {
-      return [...outbox.values()].filter(row => row.receipt === null)
-        .sort((a, b) => a.sourceRev.tx.padStart(20, "0") < b.sourceRev.tx.padStart(20, "0") ? -1 :
-          a.sourceRev.tx === b.sourceRev.tx ? a.requestId < b.requestId ? -1 : 1 : 1)
-        .map(({ receipt: _, ...delivery }) => delivery);
-    },
-    staged(requestId) {
-      const row = outbox.get(requestId);
-      if (!row) return undefined;
-      const { receipt: _, ...delivery } = row;
-      return delivery;
-    },
-    acknowledge(requestId) {
-      const row = outbox.get(requestId);
-      if (!row) return;
-      row.receipt = "acked";
-    },
-    dropPending(linkId) {
-      for (const [requestId, row] of outbox) {
-        if (row.linkId === linkId && row.receipt === null) outbox.delete(requestId);
-      }
-    },
-    failures: () => [...failed.values()].map(clone),
-    recordFailure(failure) { failed.set(failure.linkId, clone(failure)); },
-    clearFailure(linkId) { failed.delete(linkId); },
   };
 }

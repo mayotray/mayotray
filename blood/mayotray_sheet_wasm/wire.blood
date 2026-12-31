@@ -228,6 +228,7 @@ priv enum Request {
     Init { v: u32, names: Vec<mayotray.sheet.Name>, ctx: mayotray.sheet.JsonContext }
     Validate { v: u32, state: State }
     Integrity { v: u32, state: State }
+    FormulaGraph { v: u32, state: State }
     Read {
         v: u32, state: State, sheet_id: u32, row: u32, col: u32, height: u32, width: u32,
         @std.Json(omit_empty) display: Option<bool> = .None,
@@ -279,6 +280,7 @@ priv fn route(input: [u8]) -> str fails {
             success(Verified { tx: "$tx" })
         }
         .Integrity { state, .. } => success(mayotray.sheet.json_integrity(mayotray.sheet.integrity(snapshot(state)?)?))
+        .FormulaGraph { state, .. } => success(mayotray.sheet.json_formula_graph(mayotray.sheet.formula_graph(snapshot(state)?)?))
         .Fork { state, .. } => success(mayotray.sheet.json_state(mayotray.sheet.fork(snapshot(state)?)?))
         .Read { state, sheet_id, row, col, height, width, display, formats, .. } => {
             let addr = address(sheet_id, row, col)?

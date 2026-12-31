@@ -4,7 +4,7 @@ import { createSqliteStore, type SqliteStore } from "@mayotray/host/sqlite";
 import type { LinkRegistry } from "@mayotray/link";
 import { TrayError } from "./error.js";
 import { openTray, type Tray, type TrayOptions } from "./runtime.js";
-import { kindsMatch, type DocumentRecord, type TrayCoordinator } from "./store.js";
+import { coordinatorStore, kindsMatch, type CoordinatorSnapshot, type PendingSetup, type TrayCoordinator } from "./store.js";
 import type { DeliveryFailure, StagedDelivery } from "./types.js";
 
 const schema = `
@@ -18,11 +18,14 @@ const schema = `
   CREATE INDEX IF NOT EXISTS mayotray_tray_selection_head ON mayotray_tray_selections(scope, seq);
   CREATE TABLE IF NOT EXISTS mayotray_tray_registry (
     id INTEGER PRIMARY KEY CHECK (id = 1),
-    state TEXT NOT NULL
+    state TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 0,
+    incarnations TEXT NOT NULL DEFAULT '[]'
   ) STRICT;
   CREATE TABLE IF NOT EXISTS mayotray_tray_documents (
     doc TEXT PRIMARY KEY,
-    kind TEXT NOT NULL
+    kind TEXT NOT NULL,
+    setup TEXT
   ) STRICT;
   CREATE TABLE IF NOT EXISTS mayotray_tray_outbox (
     request_id TEXT PRIMARY KEY,
@@ -30,8 +33,6 @@ const schema = `
     envelope TEXT NOT NULL,
     receipt TEXT
   ) STRICT;
-  CREATE INDEX IF NOT EXISTS mayotray_tray_pending
-    ON mayotray_tray_outbox (source_tx, request_id) WHERE receipt IS NULL;
   CREATE TABLE IF NOT EXISTS mayotray_tray_failures (
     link_id TEXT PRIMARY KEY,
     failure TEXT NOT NULL
@@ -49,10 +50,8 @@ function decode<T>(text: unknown): T {
 
 export function createSqliteCoordinator(storage: SqliteStore): TrayCoordinator {
   const { database } = storage;
-  database.exec(schema);
-
-  function transaction<T>(run: () => T): T {
-    database.exec("BEGIN IMMEDIATE");
+  function transaction<T>(begin: "BEGIN" | "BEGIN IMMEDIATE", run: () => T): T {
+    database.exec(begin);
     try {
       const result = run();
       database.exec("COMMIT");
@@ -63,32 +62,85 @@ export function createSqliteCoordinator(storage: SqliteStore): TrayCoordinator {
     }
   }
 
-  const selectRegistry = database.prepare("SELECT state FROM mayotray_tray_registry WHERE id = 1");
-  const saveRegistry = database.prepare(`INSERT INTO mayotray_tray_registry (id, state) VALUES (1, ?)
-    ON CONFLICT (id) DO UPDATE SET state = excluded.state`);
-  const selectDocs = database.prepare("SELECT doc, kind FROM mayotray_tray_documents ORDER BY doc");
-  const selectDoc = database.prepare("SELECT kind FROM mayotray_tray_documents WHERE doc = ?");
-  const insertDoc = database.prepare("INSERT INTO mayotray_tray_documents (doc, kind) VALUES (?, ?)");
-  const selectOutbox = database.prepare("SELECT envelope, receipt FROM mayotray_tray_outbox WHERE request_id = ?");
-  const upsertOutbox = database.prepare(`INSERT INTO mayotray_tray_outbox (request_id, source_tx, envelope, receipt)
-    VALUES (?, ?, ?, NULL)
-    ON CONFLICT (request_id) DO UPDATE SET source_tx = excluded.source_tx, envelope = excluded.envelope
-    WHERE mayotray_tray_outbox.receipt IS NULL`);
-  const pendingRows = database.prepare(`SELECT envelope FROM mayotray_tray_outbox
-    WHERE receipt IS NULL ORDER BY source_tx, request_id`);
-  const ackOutbox = database.prepare("UPDATE mayotray_tray_outbox SET receipt = ? WHERE request_id = ? AND receipt IS NULL");
-  const deletePending = database.prepare("DELETE FROM mayotray_tray_outbox WHERE request_id = ? AND receipt IS NULL");
-  const selectFailures = database.prepare("SELECT failure FROM mayotray_tray_failures ORDER BY link_id");
-  const upsertFailure = database.prepare(`INSERT INTO mayotray_tray_failures (link_id, failure) VALUES (?, ?)
-    ON CONFLICT (link_id) DO UPDATE SET failure = excluded.failure`);
-  const deleteFailure = database.prepare("DELETE FROM mayotray_tray_failures WHERE link_id = ?");
+  transaction("BEGIN IMMEDIATE", () => {
+    database.exec(schema);
+    if (!database.prepare("PRAGMA table_info(mayotray_tray_registry)").all().some(row => row.name === "version")) {
+      database.exec(`
+        ALTER TABLE mayotray_tray_registry ADD COLUMN version INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE mayotray_tray_registry ADD COLUMN incarnations TEXT NOT NULL DEFAULT '[]';
+        ALTER TABLE mayotray_tray_documents ADD COLUMN setup TEXT;
+        DELETE FROM mayotray_tray_outbox WHERE receipt IS NOT NULL;
+      `);
+      const prior = database.prepare("SELECT state FROM mayotray_tray_registry WHERE id = 1").get();
+      if (prior) {
+        const links = decode<LinkRegistry>(prior.state).links;
+        database.prepare("UPDATE mayotray_tray_registry SET incarnations = ? WHERE id = 1")
+          .run(canonical(links.map(({ id }) => [id, crypto.randomUUID()])));
+      }
+    }
+    database.prepare("INSERT OR IGNORE INTO mayotray_tray_registry (id, state) VALUES (1, ?)")
+      .run(canonical({ schema: 1, links: [], cursors: [] }));
+  });
+
+  const select = database.prepare("SELECT state, version, incarnations FROM mayotray_tray_registry WHERE id = 1");
+  const version = database.prepare("SELECT version FROM mayotray_tray_registry WHERE id = 1");
+  const save = database.prepare(`UPDATE mayotray_tray_registry SET state = ?, incarnations = ?, version = version + 1
+    WHERE id = 1 AND version = ?`);
+  const docs = database.prepare("SELECT doc, kind, setup FROM mayotray_tray_documents ORDER BY doc");
+  const upsertDoc = database.prepare(`INSERT INTO mayotray_tray_documents(doc, kind, setup) VALUES (?, ?, ?)
+    ON CONFLICT(doc) DO UPDATE SET setup = excluded.setup WHERE kind = excluded.kind`);
+  const deleteDoc = database.prepare("DELETE FROM mayotray_tray_documents WHERE doc = ? AND setup IS NOT NULL");
+  const pending = database.prepare("SELECT envelope FROM mayotray_tray_outbox WHERE receipt IS NULL ORDER BY source_tx, request_id");
+  const insert = database.prepare("INSERT INTO mayotray_tray_outbox(request_id, source_tx, envelope) VALUES (?, ?, ?)");
+  const remove = database.prepare("DELETE FROM mayotray_tray_outbox WHERE request_id = ?");
+  const failures = database.prepare("SELECT failure FROM mayotray_tray_failures ORDER BY link_id");
+  const fail = database.prepare("INSERT INTO mayotray_tray_failures(link_id, failure) VALUES (?, ?)");
+  const clear = database.prepare("DELETE FROM mayotray_tray_failures WHERE link_id = ?");
+
+  function read(): CoordinatorSnapshot {
+    return transaction("BEGIN", () => {
+      const row = select.get()!;
+      const snapshot: CoordinatorSnapshot = {
+        version: Number(row.version), registry: decode(row.state),
+        incarnations: new Map(decode<[string, string][]>(row.incarnations)),
+        pending: pending.all().map(item => decode<StagedDelivery>(item.envelope)),
+        failures: failures.all().map(item => decode<DeliveryFailure>(item.failure)),
+        documents: [], initializing: [],
+      };
+      for (const { doc, kind, setup } of docs.all()) {
+        if (typeof doc !== "string" || typeof kind !== "string" || !kindsMatch(kind)) throw new TrayError("CorruptCoordinator");
+        if (setup === null) snapshot.documents.push({ doc, kind });
+        else snapshot.initializing.push(decode<PendingSetup>(setup));
+      }
+      return snapshot;
+    });
+  }
 
   const scopes = database.prepare("SELECT DISTINCT scope FROM mayotray_tray_selections ORDER BY scope");
   const latest = database.prepare("SELECT tx, body FROM mayotray_tray_selections WHERE scope = ? ORDER BY seq DESC LIMIT 1");
   const pinned = database.prepare("SELECT tx, body FROM mayotray_tray_selections WHERE scope = ? AND tx = ?");
   const append = database.prepare("INSERT INTO mayotray_tray_selections(scope, tx, body) VALUES (?, ?, ?)");
 
+  const coordinator = coordinatorStore(read, () => Number(version.get()!.version), (before, after) => {
+    transaction("BEGIN IMMEDIATE", () => {
+      if (save.run(canonical(after.registry), canonical([...after.incarnations]), before.version).changes !== 1) {
+        throw new TrayError("CoordinatorConflict");
+      }
+      for (const item of before.initializing) if (!after.initializing.includes(item)) deleteDoc.run(item.doc);
+      for (const item of after.initializing) {
+        if (!before.initializing.includes(item)) upsertDoc.run(item.doc, item.kind, canonical(item));
+      }
+      for (const item of after.documents) if (!before.documents.includes(item)) upsertDoc.run(item.doc, item.kind, null);
+      for (const item of before.pending) if (!after.pending.includes(item)) remove.run(item.requestId);
+      for (const item of after.pending) {
+        if (!before.pending.includes(item)) insert.run(item.requestId, item.sourceRev.tx.padStart(20, "0"), canonical(item));
+      }
+      for (const item of before.failures) if (!after.failures.includes(item)) clear.run(item.linkId);
+      for (const item of after.failures) if (!before.failures.includes(item)) fail.run(item.linkId, canonical(item));
+    });
+  });
   return {
+    ...coordinator,
     selections: {
       keys(actor) {
         const keys = [];
@@ -106,75 +158,11 @@ export function createSqliteCoordinator(storage: SqliteStore): TrayCoordinator {
         return entry;
       },
       append(scope, expected, entry) {
-        transaction(() => {
+        transaction("BEGIN IMMEDIATE", () => {
           if ((latest.get(scope)?.tx ?? null) !== expected) throw new TrayError("SelectionConflict");
           append.run(scope, entry.revision.tx, canonical(entry));
         });
       },
-    },
-    registry() {
-      const row = selectRegistry.get();
-      return row ? decode<LinkRegistry>(row.state) : { schema: 1, links: [], cursors: [] };
-    },
-    saveRegistry(state) {
-      transaction(() => saveRegistry.run(canonical(state)));
-    },
-    documents() {
-      return [...selectDocs.all()].map(row => {
-        if (typeof row.doc !== "string" || typeof row.kind !== "string" || !kindsMatch(row.kind)) {
-          throw new TrayError("CorruptCoordinator", { row });
-        }
-        return { doc: row.doc, kind: row.kind };
-      });
-    },
-    registerDocument({ doc, kind }: DocumentRecord) {
-      transaction(() => {
-        const prior = selectDoc.get(doc);
-        if (prior) {
-          if (prior.kind !== kind) throw new TrayError("EngineMismatch", { doc, expected: prior.kind, actual: kind });
-          return;
-        }
-        insertDoc.run(doc, kind);
-      });
-    },
-    stage(delivery) {
-      transaction(() => {
-        const saved = selectOutbox.get(delivery.requestId);
-        if (saved?.receipt) {
-          if (saved.envelope !== canonical(delivery)) {
-            throw new TrayError("DeliveryMismatch", { requestId: delivery.requestId });
-          }
-          return;
-        }
-        upsertOutbox.run(delivery.requestId, delivery.sourceRev.tx.padStart(20, "0"), canonical(delivery));
-      });
-    },
-    pending() {
-      return [...pendingRows.all()].map(row => decode<StagedDelivery>(row.envelope));
-    },
-    staged(requestId) {
-      const row = selectOutbox.get(requestId);
-      return row ? decode<StagedDelivery>(row.envelope) : undefined;
-    },
-    acknowledge(requestId) {
-      transaction(() => ackOutbox.run("acked", requestId));
-    },
-    dropPending(linkId) {
-      transaction(() => {
-        for (const row of pendingRows.all()) {
-          const delivery = decode<StagedDelivery>(row.envelope);
-          if (delivery.linkId === linkId) deletePending.run(delivery.requestId);
-        }
-      });
-    },
-    failures() {
-      return [...selectFailures.all()].map(row => decode<DeliveryFailure>(row.failure));
-    },
-    recordFailure(failure) {
-      transaction(() => upsertFailure.run(failure.linkId, canonical(failure)));
-    },
-    clearFailure(linkId) {
-      transaction(() => deleteFailure.run(linkId));
     },
   };
 }
@@ -184,14 +172,18 @@ export type SqliteTrayOptions = Omit<TrayOptions, "storage" | "coordinator"> & {
   busyTimeoutMs?: number;
 };
 
-export async function openSqliteTray(options: SqliteTrayOptions): Promise<Tray & Disposable> {
+export async function openSqliteTray(options: SqliteTrayOptions): Promise<Tray & Disposable & { close(): void }> {
   const { path, busyTimeoutMs, ...rest } = options;
   const storage = createSqliteStore({
     path, ...(busyTimeoutMs === undefined ? {} : { busyTimeoutMs }),
   });
   try {
     const tray = await openTray({ ...rest, storage, coordinator: createSqliteCoordinator(storage) });
-    const close = () => storage.close();
+    const dispose = tray.close;
+    const close = () => {
+      dispose();
+      storage.close();
+    };
     return Object.assign(tray, { close, [Symbol.dispose]: close });
   } catch (error) {
     storage.close();

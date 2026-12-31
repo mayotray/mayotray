@@ -56,6 +56,17 @@ export function memoCurrencyEdits(): DocEdit[] {
   }];
 }
 
+export const whole: DocEdit = {
+  op: "setTemplate",
+  root: { kind: "document", title: "Units" },
+  nodes: [{
+    kind: "section", id: "summary", title: "Units",
+    blocks: [{ kind: "paragraph", id: "total", rows: [[{ kind: "slot", slot: {
+      slotKey: "net", expected: "i64", fallback: { kind: "i64Decimal", value: "0" },
+    } }]] }],
+  }],
+};
+
 export function memoEdits(): DocEdit[] {
   return [{
     op: "setTemplate",

@@ -10,21 +10,11 @@ import { authorize, deckEdits, wasm } from "./harness.js";
 
 function crashingCoordinator(inner: TrayCoordinator, crash: () => boolean): TrayCoordinator {
   return {
-    registry: () => inner.registry(),
-    saveRegistry(state) {
+    ...inner,
+    saveRegistry(state, version, change) {
       if (crash() && state.cursors.length > 0) throw new Error("simulated crash");
-      inner.saveRegistry(state);
+      inner.saveRegistry(state, version, change);
     },
-    documents: () => inner.documents(),
-    registerDocument: record => inner.registerDocument(record),
-    stage: delivery => inner.stage(delivery),
-    pending: () => inner.pending(),
-    staged: requestId => inner.staged(requestId),
-    acknowledge: requestId => inner.acknowledge(requestId),
-    dropPending: linkId => inner.dropPending(linkId),
-    failures: () => inner.failures(),
-    recordFailure: failure => inner.recordFailure(failure),
-    clearFailure: linkId => inner.clearFailure(linkId),
   };
 }
 
@@ -77,6 +67,7 @@ it("replays a frozen command after a crash between commit and registry ack", asy
   if (!isSlotHandle(live) || !isSheetHandle(source)) throw new Error("restored handles");
   const status = await restored.settle();
   expect(status.settled).toBe(true);
+  expect((await live.host.head()).tx).toBe("2");
   expect(await live.read("revenue")).toEqual(await source.read("B2"));
   expect((await restored.settle()).pending).toEqual([]);
 }, 30_000);

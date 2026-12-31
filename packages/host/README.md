@@ -379,6 +379,17 @@ Adapters must advertise `supportsReceiptPruning: true` and apply the cutoff
 atomically with the floor update; otherwise the host rejects a pruning request
 with `CapabilityNotInstalled`. Ordinary compaction still works without it.
 
+### Conditional storage commits
+
+`MemoryStorage` and `createSqliteStore` advertise `supportsCommitGuard`.
+For a new write, `commit(doc, proposal, guard)` evaluates the optional
+synchronous predicate after checking the predecessor, in the same critical
+section as publication. Use its `head(doc)` argument to check related
+document revisions. Return `false` to get a conflict with no write. Existing
+receipts remain replayable. A guard must not mutate storage or return a promise.
+Custom storage must explicitly support this contract before a coordinator
+can depend on it.
+
 ## Tool descriptors
 
 `@mayotray/host/tools.json` is a standalone JSON Schema tool catalog. Importing

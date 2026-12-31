@@ -131,3 +131,62 @@ pub fn store_integrity<E: CellEvaluator<P, S>, P, S>(e: E, state: Snapshot) -> V
     let index = dependencies(sources)?
     index.cycles
 }
+
+pub const FORMULA_GRAPH_LIMIT: u64 = 32768
+
+@derive(Copy, Eq, Show)
+pub struct FormulaEdge { pub input: Mention, pub output: Addr }
+
+pub struct FormulaGraph {
+    pub cycles: Vec<Vec<Addr>> = []
+    pub edges: Vec<FormulaEdge> = []
+    pub incomplete: bool = false
+    pub uncertain: Vec<Addr> = []
+}
+
+priv fn computed_reference(plan: Plan) -> bool {
+    plan.nodes.any({ node =>
+        node is .Invoke { .. } | .Binary { op: ":", .. } | .Call { name: "LET" | "LAMBDA", .. }
+    })
+}
+
+priv fn uncertain_output(program: CellProgram<CompiledPlan>) -> bool {
+    if program.dynamic || computed_reference(program.plan.plan) { return true }
+    for name in program.plan.names.keys_view() {
+        if program.plan.names.get_view(name) is .Some(plan) && (dynamic_formula(plan) || computed_reference(plan)) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn formula_graph(state: Snapshot) -> FormulaGraph fails { Refusal } {
+    let sources = open_sources(Linked { tier: TIER }, state)?
+    let index = dependencies(sources) catch {
+        Refusal.LimitExceeded { .. } => return FormulaGraph { incomplete: true }
+        reason => fail reason
+    }
+    let report = FormulaGraph { cycles: index.cycles }
+    let remaining = FORMULA_GRAPH_LIMIT
+    for cell in state.cells {
+        if cell.kind == .Literal { continue }
+        if remaining == 0 { return FormulaGraph { cycles: report.cycles, incomplete: true } }
+        remaining -= 1
+        let output = cell_key(cell)
+        if cell.anchor is .Some(anchor) {
+            report.edges.push(FormulaEdge { input: Mention { first: anchor, last: anchor }, output })
+            continue
+        }
+        let .Some(source) = sources.get_view(output) else { fail .InvalidRequest }
+        let count = source.program.mentions.len()
+        if count > remaining { return FormulaGraph { cycles: report.cycles, incomplete: true } }
+        remaining -= count
+        if uncertain_output(source.program) { report.uncertain.push(output) }
+        let seen: Set<Mention> = Set.new()
+        for mention in source.program.mentions {
+            let input = sheet_mention(mention, output.sheet_id)
+            if seen.insert(input) { report.edges.push(FormulaEdge { input, output }) }
+        }
+    }
+    report
+}

@@ -31,14 +31,12 @@ export function createSheetAdapter(wasm: WasmSource): EngineAdapter {
         }),
         endpoint: (ref: CellRef | string) => endpointOf(doc, sheetCell(ref)),
         projectChanges(diff) {
-          if (!isDiff(diff)) return [];
+          if (!isDiff(diff) || diff.structure?.length) return undefined;
           return [...diff.changedInputs, ...diff.recomputedDependents]
             .map(({ sheetId, row, col }) => ({ element: { sheetCell: { sheetId, row, col } } }));
         },
-        async dependencies() {
-          const { state } = await book.snapshot();
-          const { cycles } = await book.integrity();
-          return formulaDependencies(doc, state, cycles);
+        async dependencies(at, links) {
+          return formulaDependencies(doc, await book.formulaGraph({ at }), links);
         },
         async readScalar(element, at) {
           if (!("sheetCell" in element)) throw new TrayError("InvalidEndpoint", { element });

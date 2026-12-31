@@ -32,6 +32,7 @@ export type HostApply = {
   requestId: string;
   baseTx: Tx;
   edits: readonly unknown[];
+  ctx?: Ctx;
   txMeta?: Partial<TxMeta>;
 };
 
@@ -55,11 +56,17 @@ export type OpenedEngine = {
   doc: Doc;
   host: DurableEngine;
   endpoint(ref: CellRef | string): Endpoint;
-  projectChanges(diff: unknown): Change[];
-  dependencies(): Promise<import("@mayotray/link").Dependency[]>;
+  projectChanges(diff: unknown): Change[] | undefined;
+  dependencies(at: Tx, links: readonly LinkSpec[]): Promise<DependencyProjection | import("@mayotray/link").Dependency[]>;
   readScalar(element: ElementRef, at?: Tx): Promise<Scalar>;
   writeEdits(element: ElementRef, value: Scalar, sourceDoc: Doc, sourceRev: Revision): unknown[];
-  targetHints?(element: ElementRef): Promise<TargetHints>;
+  targetHints?(element: ElementRef, at?: Tx): Promise<TargetHints>;
+};
+
+export type DependencyProjection = {
+  dependencies: import("@mayotray/link").Dependency[];
+  uncertain: string[];
+  incomplete: boolean;
 };
 
 export type EngineAdapter = {
@@ -78,6 +85,8 @@ export type AdapterStore = {
 };
 
 export type StagedDelivery = {
+  actor?: string;
+  incarnation?: string;
   requestId: string;
   action: "deliver" | "fullResync";
   linkId: string;
@@ -90,7 +99,7 @@ export type StagedDelivery = {
 
 export type DeliveryFailure = {
   linkId: string;
-  sourceRev: Revision;
+  sourceRev?: Revision;
   reason: string;
   code: string;
   class: FailureClass;

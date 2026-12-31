@@ -1,6 +1,6 @@
 import type { Scalar } from "@mayotray/link";
 import { TrayError } from "./error.js";
-import { asI64Decimal, floatFromBits, formatNumber, i64Range } from "./values.js";
+import { asI64Decimal, coerceForExpectation, compatibleTransform, floatFromBits, formatNumber, type TargetHints } from "./values.js";
 
 export type TransformKind = "identity" | "text" | "i64Decimal";
 
@@ -11,44 +11,20 @@ export type ParsedTransform =
   | { name: "i64"; kind: "i64Decimal" }
   | { name: "minor"; kind: "i64Decimal"; scale: number };
 
-function asNumber(scalar: Scalar): number | undefined {
-  if (scalar.kind === "floatBits") return floatFromBits(scalar.value);
-  if (scalar.kind === "i64Decimal") return Number(scalar.value);
-  if (scalar.kind === "bool") return scalar.value ? 1 : 0;
-  return undefined;
-}
-
-function textOf(scalar: Scalar, digits: number, prefix = ""): Scalar {
-  if (scalar.kind === "text") return prefix ? { kind: "text", value: `${prefix}${scalar.value}` } : scalar;
-  if (scalar.kind === "blank") return scalar;
-  const number = asNumber(scalar);
-  if (number === undefined) throw new TrayError("InvalidTransform", { scalar, digits, prefix });
-  if (!Number.isFinite(number)) return { kind: "errorCode", value: "#NUM!" };
-  return { kind: "text", value: `${prefix}${formatNumber(number, digits)}` };
-}
-
 export function parseTransform(transform: string): ParsedTransform {
   if (transform === "" || transform === "identity") return { name: "identity", kind: "identity" };
+  if (transform === "i64") return { name: "i64", kind: "i64Decimal" };
   const [name, arg, extra] = transform.split(":");
   if (extra !== undefined) throw new TrayError("InvalidTransform", { transform });
-  if (name === "number") {
-    const digits = arg === undefined || arg === "" ? 2 : Number(arg);
-    if (!Number.isInteger(digits) || digits < 0 || digits > 10) throw new TrayError("InvalidTransform", { transform });
-    return { name: "number", kind: "text", digits };
+  if (name === "number" || name === "minor") {
+    if (arg !== undefined && !/^(?:\d|10)$/.test(arg)) throw new TrayError("InvalidTransform", { transform });
+    const digits = arg === undefined ? 2 : Number(arg);
+    return name === "number" ? { name, kind: "text", digits } : { name, kind: "i64Decimal", scale: digits };
   }
   if (name === "currency") {
     const code = arg ?? "USD";
     if (!/^[A-Z]{3}$/.test(code)) throw new TrayError("InvalidTransform", { transform });
     return { name: "currency", kind: "text", code };
-  }
-  if (name === "i64") {
-    if (arg !== undefined && arg !== "") throw new TrayError("InvalidTransform", { transform });
-    return { name: "i64", kind: "i64Decimal" };
-  }
-  if (name === "minor") {
-    const scale = arg === undefined || arg === "" ? 2 : Number(arg);
-    if (!Number.isInteger(scale) || scale < 0 || scale > 10) throw new TrayError("InvalidTransform", { transform });
-    return { name: "minor", kind: "i64Decimal", scale };
   }
   throw new TrayError("InvalidTransform", { transform });
 }
@@ -57,20 +33,41 @@ export function transformKind(transform: string): TransformKind {
   return parseTransform(transform).kind;
 }
 
-export function applyTransform(transform: string, scalar: Scalar): Scalar {
-  if (scalar.kind === "errorCode") return scalar;
-  const parsed = parseTransform(transform);
-  if (parsed.name === "identity") return scalar;
-  if (parsed.name === "number") return textOf(scalar, parsed.digits);
-  if (parsed.name === "currency") return textOf(scalar, 2, `${parsed.code} `);
-  if (parsed.name === "i64") {
-    const converted = asI64Decimal(scalar, 0);
-    if (!converted) throw new TrayError("InvalidTransform", { transform, scalar });
-    return converted;
+export function assertMapping(transform: string | undefined, source: TargetHints, target: TargetHints): ParsedTransform {
+  const parsed = parseTransform(transform ?? "");
+  const fromMinor = source.expected === "currency_minor";
+  const toMinor = target.expected === "currency_minor";
+  if (!compatibleTransform(parsed.kind, target.expected) ||
+      (parsed.name === "minor" && (fromMinor || toMinor) && parsed.scale !== 2) ||
+      (fromMinor && target.expected === "percent_bps") || (toMinor && source.expected === "percent_bps")) {
+    throw new TrayError("IncompatibleLink", { transform, source: source.expected, expected: target.expected });
   }
-  const converted = asI64Decimal(scalar, parsed.scale);
-  if (!converted) throw new TrayError("InvalidTransform", { transform, scalar });
-  return converted;
+  return parsed;
 }
 
-export { i64Range };
+export function mapScalar(scalar: Scalar, transform: string | undefined, source: TargetHints, target: TargetHints): Scalar {
+  const parsed = assertMapping(transform, source, target);
+  if (parsed.name === "identity") return coerceForExpectation(scalar, target, source);
+  if (scalar.kind === "errorCode") return scalar;
+  if (scalar.kind === "floatBits" && !Number.isFinite(floatFromBits(scalar.value))) {
+    return { kind: "errorCode", value: "#NUM!" };
+  }
+  const fromMinor = source.expected === "currency_minor";
+  if (parsed.kind === "text") {
+    if (scalar.kind === "blank") return scalar;
+    const digits = parsed.name === "number" ? parsed.digits : 2;
+    const text = formatNumber(scalar, digits, fromMinor ? 2 : 0);
+    if (text === undefined) throw new TrayError("InvalidTransform", { transform });
+    return { kind: "text", value: parsed.name === "currency" ? `${parsed.code} ${text}` : text };
+  }
+  const converted = asI64Decimal(scalar, parsed.name === "minor" && !fromMinor ? parsed.scale : 0);
+  if (!converted) throw new TrayError("InvalidTransform", { transform });
+  if (parsed.name === "minor" && target.expected === "currency_minor") return converted;
+  return coerceForExpectation(converted, target, source);
+}
+
+export function applyTransform(transform: string, scalar: Scalar): Scalar {
+  return mapScalar(scalar, transform, {}, {});
+}
+
+export { i64Range } from "./values.js";

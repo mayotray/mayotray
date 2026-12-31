@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { isBuiltin } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, matchesGlob, relative, resolve, sep } from "node:path";
@@ -346,6 +346,29 @@ describe("packed public packages", () => {
     `], { cwd: staging });
     await expect(browserBundle(staging, "@mayotray/host/sqlite")).rejects.toThrow(/@mayotray\/host\/sqlite/);
   });
+
+  it("installs Tray offline and runs a strict consumer through both Node-only SQLite entries", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "mayotray-tray-consumer-"));
+    try {
+      const tarballs = ["host", "brain", "link", "sheet", "doc", "slides", "tray"].map(dir => join(staging, `${dir}.tgz`));
+      execFileSync("npm", ["install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund",
+        "--cache", join(cwd, "cache"), ...tarballs], { cwd });
+      const pkg = json(join(cwd, "node_modules/@mayotray/tray/package.json"));
+      for (const name of ["@mayotray/host", "@mayotray/sheet"]) {
+        expect(pkg.dependencies[name]).toBe(`^${pkg.version}`);
+      }
+      copyFileSync(join(import.meta.dirname, "tray-consumer.mts"), join(cwd, "consumer.mts"));
+      execFileSync("tsc", ["--ignoreConfig", "--module", "NodeNext", "--target", "ES2024", "--strict",
+        "--skipLibCheck", "false", "--types", "node", "--typeRoots", join(root, "node_modules/@types"),
+        "--noEmit", "consumer.mts"], { cwd, stdio: "inherit" });
+      execFileSync(process.execPath, ["consumer.mts"], { cwd });
+      for (const specifier of ["@mayotray/tray/sqlite", "@mayotray/tray/sqlite/node"]) {
+        await expect(browserBundle(cwd, specifier)).rejects.toThrow(specifier);
+      }
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   it("exposes HostError refusals from every packed interchange module", () => {
     const entries = publicPackages.flatMap(({ manifest }) =>

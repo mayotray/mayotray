@@ -13,13 +13,23 @@ const versionPart = "(?:0|[1-9]\\d*)";
 const prereleasePart = `(?:${versionPart}|\\d*[a-zA-Z-][a-zA-Z0-9-]*)`;
 const releaseVersion = new RegExp(`^v(${versionPart}\\.${versionPart}\\.${versionPart}(?:-${prereleasePart}(?:\\.${prereleasePart})*)?)$`);
 
-function assertPackage(pkg, dir, version, packed = false) {
+export function assertPackage(pkg, dir, version, packed = false) {
   assert(!pkg.private, `${dir}: expected a public package`);
   assert.equal(pkg.name, `@mayotray/${dir}`);
   assert.equal(pkg.version, version, `${pkg.name}: package version does not match the tag`);
   const url = packed && pkg.repository?.url === `git+${repositoryUrl}.git` ? pkg.repository.url : repositoryUrl;
   assert.deepEqual(pkg.repository, { type: "git", url, directory: `packages/${dir}` },
     `${pkg.name}: invalid repository metadata`);
+  if (dir === "tray") {
+    const [major, minor, patch] = version.split("-", 1)[0].split(".").map(Number);
+    assert(major > 0 || minor > 3 || minor === 3 && patch > 0,
+      `${pkg.name} requires Host commit guards and Sheet formula graphs; bump all public packages past 0.3.0`);
+    for (const name of ["@mayotray/host", "@mayotray/sheet"]) {
+      assert.equal(pkg.dependencies?.[name], packed ? `^${version}` : "workspace:^",
+        `${pkg.name}: ${name} must start at this release`);
+      assert(!Object.hasOwn(pkg.optionalDependencies ?? {}, name), `${pkg.name}: ${name} cannot be optional`);
+    }
+  }
 }
 
 function packageOrder(version) {
@@ -128,16 +138,18 @@ async function main([mode, tag, destination, referencePath]) {
     if (mode === "pack") {
       const packageDir = join(root, "packages", dir);
       execFileSync("pnpm", ["pack", "--out", tarball, "--silent"], { cwd: packageDir, stdio: "inherit" });
-      const unpack = (file, maxBuffer) => execFileSync("tar", ["-xOzf", tarball, `package/${file}`], { maxBuffer });
-      const manifest = unpack("package.json").toString("utf8");
-      assert(!manifest.includes("workspace:"), `${name}: workspace protocol leaked into the packed manifest`);
-      assertPackage(JSON.parse(manifest), dir, version, true);
+    }
+    assert(existsSync(tarball), `${name}: no verified tarball for the unpublished version; rebuild the pack job`);
+    const unpack = (file, maxBuffer) => execFileSync("tar", ["-xOzf", tarball, `package/${file}`], { maxBuffer });
+    const manifest = unpack("package.json").toString("utf8");
+    assert(!manifest.includes("workspace:"), `${name}: workspace protocol leaked into the packed manifest`);
+    assertPackage(JSON.parse(manifest), dir, version, true);
+    if (mode === "pack") {
       for (const artifact of artifacts.filter(a => a.mayotray.package === name)) {
         const file = artifact.mayotray.artifactPath.slice(`packages/${dir}/`.length);
         verifyWasmIdentity(artifact, unpack(file, artifact.size + 1));
       }
     } else {
-      assert(existsSync(tarball), `${name}: no verified tarball for the unpublished version; rebuild the pack job`);
       const args = mode === "stage" ? ["stage", "publish"] : ["publish"];
       args.push(tarball, "--access", "public", "--registry", registry, "--ignore-scripts", "--userconfig", "/dev/null");
       const env = { ...process.env };

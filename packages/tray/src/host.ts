@@ -1,4 +1,38 @@
+import type { CommitGuard, Doc, Proposal, Revision, StorageAdapter } from "@mayotray/host";
+import { TrayError } from "./error.js";
 import type { DurableEngine, HostApply } from "./types.js";
+
+export function fencedStore(storage: StorageAdapter, version: () => number) {
+  const guards = new Map<string, CommitGuard>();
+  function commit(doc: Doc, proposal: Proposal) {
+    return storage.commit(doc, proposal, guards.get(proposal.receipt.requestId));
+  }
+  const adapter = new Proxy(storage, {
+    get(target, key) {
+      if (key === "commit") return commit;
+      const value = Reflect.get(target, key);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  async function apply(host: DurableEngine, command: HostApply, expected: number, heads: Map<Doc, Revision>) {
+    if (!storage.supportsCommitGuard) throw new TrayError("CommitGuardUnavailable");
+    if (version() !== expected) throw new TrayError("CoordinatorConflict");
+    guards.set(command.requestId, head => {
+      if (version() !== expected) return false;
+      for (const [doc, pin] of heads) {
+        const current = head(doc);
+        if (current?.tx !== pin.tx || current.digest !== pin.digest || current.engine !== pin.engine) return false;
+      }
+      return true;
+    });
+    try {
+      return await host.apply(command);
+    } finally {
+      guards.delete(command.requestId);
+    }
+  }
+  return { adapter, apply };
+}
 
 type HostLike = {
   create(input: { requestId: string }): Promise<string>;
