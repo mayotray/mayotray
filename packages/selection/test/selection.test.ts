@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createBrain } from "@mayotray/brain";
 import { loadBrainWasm } from "@mayotray/brain/node";
-import { canonical, type AuthorizationV2, type CommitPin, type Revision } from "@mayotray/host";
+import { canonical, type OperationAuthorization, type CommitPin, type Revision } from "@mayotray/host";
 import { createSqliteStore, type SqliteStore } from "@mayotray/host/sqlite";
 import { describe, expect, it } from "vitest";
 import { digest } from "../src/history.js";
@@ -234,7 +234,7 @@ describe.each(["memory", "sqlite"])("%s selection log", backend => {
     const access: string[] = [];
     const reader = make({
       log, head: () => { throw new Error("Never sample head during inspect"); },
-      authorizeV2: request => {
+      authorizeOperation: request => {
         access.push(request.doc);
         return request.resources[0]?.key !== canonical("private");
       },
@@ -263,7 +263,7 @@ describe.each(["memory", "sqlite"])("%s selection log", backend => {
     let pause = true;
     const reader = make({
       log: storage.log().log,
-      authorizeV2: async ({ resources }) => {
+      authorizeOperation: async ({ resources }) => {
         if (pause && resources[0]?.key === canonical("B")) {
           pause = false;
           readB.resolve();
@@ -296,13 +296,13 @@ describe.each(["memory", "sqlite"])("%s selection log", backend => {
       self = this;
       denyWrite = true;
       allowCommit = true;
-      checks: AuthorizationV2[] = [];
+      checks: OperationAuthorization[] = [];
       authorizationContext = { origin: "tray" as const, onBehalfOf: "reviewer" };
       authorize({ action }: { action: string }) {
         expect(this).toBe(this.self);
         return action !== "apply" || !this.denyWrite;
       }
-      authorizeV2(request: AuthorizationV2) {
+      authorizeOperation(request: OperationAuthorization) {
         expect(this).toBe(this.self);
         this.checks.push(request);
         return request.phase !== "commit" || this.allowCommit;

@@ -17,7 +17,7 @@ import {
   verifyEntries, type Recovered,
 } from "./history.js";
 import type {
-  Authorization, AuthorizationContext, AuthorizationV2, BaseDiff, BrainPort, Commit, CommitPin,
+  Authorization, AuthorizationContext, OperationAuthorization, BaseDiff, BrainPort, Commit, CommitPin,
   CompactOptions, Ctx, Doc, Entry, JsonText, Kit, Plan, PlanRequest, Proposal, Receipt, Revision, StorageAdapter, Tx, TxMeta,
 } from "./types.js";
 import { EngineError } from "./wasm.js";
@@ -49,10 +49,10 @@ export type DurableHostOptions<S, E, D extends BaseDiff, N = unknown> = {
   archive?: SliceArchive<S>;
   resolveKit?: ResolveKit<S, E, D>;
   tier: string;
-  /** Supply `authorize`, `authorizeV2` or both. With both, each must return exactly `true`. */
+  /** Supply `authorize`, `authorizeOperation` or both. With both, each must return exactly `true`. */
   authorize?(input: Authorization): boolean | Promise<boolean>;
   /** Check a request before it queues, then again against the evaluated commit or stored receipt. */
-  authorizeV2?: (input: AuthorizationV2) => boolean | Promise<boolean>;
+  authorizeOperation?: (input: OperationAuthorization) => boolean | Promise<boolean>;
   /** Trusted attribution for every operation on this handle. */
   authorizationContext?: AuthorizationContext;
   sampleContext(): Ctx | Promise<Ctx>;
@@ -227,7 +227,7 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
   }
 
   async function authorizeReceipt(mutation: Mutation<E, N>, target: Doc, access: Access, receipt: Receipt) {
-    if (!options.authorizeV2) return;
+    if (!options.authorizeOperation) return;
     const { tx } = receipt;
     const saved = await retained(async () => {
       const head = await storage.head(target);

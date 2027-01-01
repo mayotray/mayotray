@@ -21,10 +21,10 @@ export function attribution(input: AuthorizationContext = {}): AuthorizationCont
 }
 
 export function selectionAccess<Ref>(options: SelectionOptions<Ref>) {
-  const { actor, authorize, authorizeV2, authorizationContext } = options;
-  if (!text(actor, 512) || (!authorize && !authorizeV2) ||
-      [authorize, authorizeV2].some(check => check !== undefined && typeof check !== "function")) {
-    throw new HostError("InvalidRequest", { field: "store.authorize", expected: "authorize or authorizeV2" });
+  const { actor, authorize, authorizeOperation, authorizationContext } = options;
+  if (!text(actor, 512) || (!authorize && !authorizeOperation) ||
+      [authorize, authorizeOperation].some(check => check !== undefined && typeof check !== "function")) {
+    throw new HostError("InvalidRequest", { field: "store.authorize", expected: "authorize or authorizeOperation" });
   }
   const bound = attribution(authorizationContext);
   return async function access(key: SelectionKey, op?: "define" | "refresh", phase: "request" | "commit" = "request",
@@ -35,8 +35,8 @@ export function selectionAccess<Ref>(options: SelectionOptions<Ref>) {
     let allowed = false;
     try {
       const { origin = "sdk", tool = null, relatedDocs, onBehalfOf } = structuredClone({ ...bound, ...call });
-      allowed = (!authorize || await authorize({ actor, doc, action }) === true) && (!authorizeV2 ||
-        await authorizeV2({
+      allowed = (!authorize || await authorize({ actor, doc, action }) === true) && (!authorizeOperation ||
+        await authorizeOperation({
           actor, doc, action, engine, phase, effects: [op ? "write" : "read"], editOps: op ? [op] : [],
           resources: [{ doc, namespace: "mayotray.selection", key: canonical(name) }],
           scope: { kind: "listed", complete: true }, base: null, origin, tool,

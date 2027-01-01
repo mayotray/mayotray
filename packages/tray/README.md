@@ -400,8 +400,8 @@ blood pkg fetch && blood check
 ## Trust Boundary
 
 Tray plans with `@mayotray/link` and writes through each document’s durable
-host. `openTray` and `openSqliteTray` accept `authorize`, `authorizeV2`, or
-both. When both are present, both must allow access. With `authorizeV2`,
+host. `openTray` and `openSqliteTray` accept `authorize`, `authorizeOperation`, or
+both. When both are present, both must allow access. With `authorizeOperation`,
 Host checks writes again at commit against the affected rows. All Tray
 handles use `origin: "tray"`; a delivery also supplies
 `relatedDocs: [{ doc: sourceDoc, linkId }]` and `onBehalfOf: actor`, including

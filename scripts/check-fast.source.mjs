@@ -302,7 +302,7 @@ function checkAuthorize(ws, file, program) {
   for (const node of entries) {
     const name = node.key ?? node.id;
     const hook = propertyName(node) ?? node.id?.name;
-    if (hook !== "authorize" && hook !== "authorizeV2") continue;
+    if (hook !== "authorize" && hook !== "authorizeOperation") continue;
     const returns = node.returnType ?? node.value?.returnType ?? node.init?.returnType;
     if (hasVoid(returns) || callbackHasVoid((node.typeAnnotation ?? name?.typeAnnotation)?.typeAnnotation)) {
       ws.report(file, name.start, "host-authorize-void",

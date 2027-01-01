@@ -1,4 +1,4 @@
-import type { AuthorizationContext, AuthorizationV2, BrainPort, CommitPin, Doc, Revision, Tx } from "@mayotray/host";
+import type { AuthorizationContext, OperationAuthorization, BrainPort, CommitPin, Doc, Revision, Tx } from "@mayotray/host";
 
 export type SelectionKey = { doc: Doc; name: string };
 export type SelectionRule<Ref> = SelectionKey & {
@@ -62,7 +62,7 @@ export type SelectionOptions<Ref> = {
   actor: string;
   brain: BrainPort;
   authorize?(input: SelectionAuthorization): boolean | Promise<boolean>;
-  authorizeV2?(input: AuthorizationV2): boolean | Promise<boolean>;
+  authorizeOperation?(input: OperationAuthorization): boolean | Promise<boolean>;
   authorizationContext?: AuthorizationContext;
   validateInputs?(rule: SelectionRule<Ref>): void;
   head(doc: Doc): SelectionPin | Promise<SelectionPin>;

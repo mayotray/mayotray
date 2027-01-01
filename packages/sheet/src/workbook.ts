@@ -42,8 +42,8 @@ function openWorkbook(wasm: WasmSource, {
 }: WorkbookHostOptions) {
   const module = resolveBuild(wasm);
   const brain = suppliedBrain ?? createBrainPort({ wasm: module });
-  // The permissive default is for a workbook with no policy at all. An undefined authorizeV2 is a mistake to refuse.
-  const access = authorize === undefined && !("authorizeV2" in options) ? () => true : authorize;
+  // The permissive default is for a workbook with no policy at all. An undefined authorizeOperation is a mistake to refuse.
+  const access = authorize === undefined && !("authorizeOperation" in options) ? () => true : authorize;
   return bindWorkbook(module, { ...options, brain, storage, doc, actor, sampleContext,
     ...(access !== undefined && { authorize: access }) }, build);
 }

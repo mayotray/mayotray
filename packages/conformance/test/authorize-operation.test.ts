@@ -11,7 +11,7 @@ import { createHistory } from "@mayotray/history";
 import { loadHistoryWasm } from "@mayotray/history/node";
 import {
   compileBuild, createDurableHost, createRecordHost, MemoryStorage,
-  type AuthorizationContext, type AuthorizationV2, type SealedSlice, type SliceArchive, type StorageAdapter,
+  type AuthorizationContext, type OperationAuthorization, type SealedSlice, type SliceArchive, type StorageAdapter,
 } from "@mayotray/host";
 import { openSqliteDurableHost } from "@mayotray/host/sqlite";
 import { createDurableLedger, createLedger, type Edit, type Snapshot } from "@mayotray/ledger";
@@ -23,7 +23,7 @@ const wasm = compileBuild(loadLedgerWasm());
 const brain = createBrain({ wasm: loadBrainWasm() });
 const ctx = { clockMs: "0", seed: "1", timeZone: "UTC", tzVersion: "2026e" };
 const doc = "books";
-type Policy = (input: AuthorizationV2) => boolean | Promise<boolean>;
+type Policy = (input: OperationAuthorization) => boolean | Promise<boolean>;
 const base = { doc, actor: "alex", brain, requireBuild: true, sampleContext: () => ctx, sampleRecordedAtMs: () => "0" };
 
 const accounts: Edit[] = [
@@ -44,10 +44,10 @@ const forbidden = { code: "Forbidden" };
 function ledger(storage: StorageAdapter = new MemoryStorage(), options: {
   authorizationContext?: AuthorizationContext; archive?: SliceArchive<Snapshot>; doc?: string;
 } = {}) {
-  const seen: AuthorizationV2[] = [];
+  const seen: OperationAuthorization[] = [];
   const access: { policy: Policy } = { policy: () => true };
   const book = createDurableLedger({ wasm, store: { ...base, storage, ...options,
-    authorizeV2(input) { seen.push(structuredClone(input)); return access.policy(input); } } });
+    authorizeOperation(input) { seen.push(structuredClone(input)); return access.policy(input); } } });
   return { book, seen, access, storage };
 }
 
@@ -62,9 +62,9 @@ async function seeded(...args: Parameters<typeof ledger>) {
 it("requires both hooks when both are set and refuses a host with neither", async () => {
   const verdicts = [() => true, () => false, () => { throw new Error("Policy offline"); }, () => 1 as never];
   for (const [i, authorize] of verdicts.entries()) {
-    for (const [j, authorizeV2] of verdicts.entries()) {
-      const second = vi.fn(authorizeV2);
-      const store = { ...base, storage: new MemoryStorage(), authorize, authorizeV2: second };
+    for (const [j, authorizeOperation] of verdicts.entries()) {
+      const second = vi.fn(authorizeOperation);
+      const store = { ...base, storage: new MemoryStorage(), authorize, authorizeOperation: second };
       const created = createDurableLedger({ wasm, store }).create({ requestId: "init" });
       if (i === 0 && j === 0) await created;
       else await expect(created).rejects.toMatchObject(forbidden);
@@ -215,10 +215,10 @@ it("authorizes both ends of a fork at both phases and on retry", async () => {
 });
 
 it("derives revert effects and rows", async () => {
-  const seen: AuthorizationV2[] = [];
+  const seen: OperationAuthorization[] = [];
   let policy: Policy = ({ effects }) => !effects.includes("revert");
   const graph = createDurableGraph({ wasm: loadGraphWasm(), store: { ...base, storage: new MemoryStorage(),
-    authorizeV2(input) { seen.push(input); return policy(input); } } });
+    authorizeOperation(input) { seen.push(input); return policy(input); } } });
   await graph.create({ requestId: "init" });
   await graph.apply({ requestId: "node", baseTx: "0", edits: [{ op: "addNode", node: { id: "aster", kind: "asset" } }] });
   const back = { requestId: "back", baseTx: "1", tx: "0" };
@@ -261,7 +261,7 @@ it("derives effects for reads, seals and compaction", async () => {
   expect((await book.historyBounds()).floor).toBe("2");
 });
 
-it("rechecks History members with authorizeV2 before and after each archive read", async () => {
+it("rechecks History members with authorizeOperation before and after each archive read", async () => {
   const review = createHistory({ wasm: loadHistoryWasm() });
   const { book, access, seen } = await seeded();
   await review.tag("scope", "saved", [book]);
@@ -344,7 +344,7 @@ it("keeps prototype hooks on a durable, record and SQLite host", async () => {
     readonly authorize = () => true;
     #calls = 0;
     get calls() { return this.#calls; }
-    authorizeV2({ phase }: AuthorizationV2) { this.#calls++; return phase === "request"; }
+    authorizeOperation({ phase }: OperationAuthorization) { this.#calls++; return phase === "request"; }
     sampleContext() { return ctx; }
   }
   const model = linkModel(createLink({ wasm: loadLinkWasm() }));

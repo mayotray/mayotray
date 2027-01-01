@@ -1,5 +1,5 @@
 import type {
-  AuthorizationContext, AuthorizationV2, BrainPort, CommitPin, Coverage, Ctx, Doc, Finding, FindingsReport, Health,
+  AuthorizationContext, OperationAuthorization, BrainPort, CommitPin, Coverage, Ctx, Doc, Finding, FindingsReport, Health,
   Revision, StorageAdapter, Tx, TxMeta,
 } from "@mayotray/host";
 import type { Change, CutCheck, ElementRef, Endpoint, LinkRegistry, LinkSpec, Scalar } from "@mayotray/link";
@@ -88,7 +88,7 @@ export type AdapterStore = {
   actor: string;
   brain: BrainPort;
   authorize(input: Authorization): boolean | Promise<boolean>;
-  authorizeV2?: (input: AuthorizationV2) => boolean | Promise<boolean>;
+  authorizeOperation?: (input: OperationAuthorization) => boolean | Promise<boolean>;
   authorizationContext?: AuthorizationContext;
   sampleContext(): Ctx | Promise<Ctx>;
   requireBuild: boolean;

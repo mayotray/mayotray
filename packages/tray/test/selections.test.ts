@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { canonical, MemoryStorage, type AuthorizationV2 } from "@mayotray/host";
+import { canonical, MemoryStorage, type OperationAuthorization } from "@mayotray/host";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   createMemoryCoordinator, openTray, sheetCell, type SelectionRule, type Tray, type TrayOptions,
@@ -19,7 +19,7 @@ const unavailable = (name: string): SelectionRule => ({
   ...rule(name), block: { runtime: "not-installed", source: "test rule" },
 });
 const key = (name: string) => ({ doc: "source", name });
-const nameOf = (input: AuthorizationV2) => input.resources.find(item => item.namespace === "mayotray.selection")?.key;
+const nameOf = (input: OperationAuthorization) => input.resources.find(item => item.namespace === "mayotray.selection")?.key;
 
 describe.each(["memory", "sqlite"])("%s Tray selections", backend => {
   const clients = new Set<Tray>();
@@ -88,7 +88,7 @@ describe.each(["memory", "sqlite"])("%s Tray selections", backend => {
     const transitions: unknown[] = [];
     let raced = false;
     const reader = await open({
-      async authorizeV2(input) {
+      async authorizeOperation(input) {
         if (input.action !== "read" || nameOf(input) !== canonical("B") || raced) return true;
         raced = true;
         await writer.selections.define(unavailable("A"), "0");
@@ -113,7 +113,7 @@ describe.each(["memory", "sqlite"])("%s Tray selections", backend => {
     const before = await source.host.pin();
     let moved = false;
     const reader = await open({
-      async authorizeV2(input) {
+      async authorizeOperation(input) {
         if (!moved && input.action === "read" && nameOf(input) === canonical("Pinned")) {
           moved = true;
           await source.host.apply({ requestId: "race", baseTx: before.tx, edits: [edit(1, "11")] });
@@ -138,7 +138,7 @@ describe.each(["memory", "sqlite"])("%s Tray selections", backend => {
     }
     const reader = await open({
       authorize: () => true,
-      authorizeV2: input => nameOf(input) !== canonical(secret),
+      authorizeOperation: input => nameOf(input) !== canonical(secret),
     });
     await expect(reader.selections.read(key(secret))).rejects.toMatchObject({ code: "Forbidden" });
     await expect(reader.selections.refresh(key(secret))).rejects.toMatchObject({ code: "Forbidden" });
@@ -153,9 +153,9 @@ describe.each(["memory", "sqlite"])("%s Tray selections", backend => {
 
   it("keeps committed selections and automatic refreshes successful when observers throw", async () => {
     const errors: string[] = [];
-    const operations: AuthorizationV2[] = [];
+    const operations: OperationAuthorization[] = [];
     const tray = await open({
-      authorizeV2: input => { operations.push(input); return true; },
+      authorizeOperation: input => { operations.push(input); return true; },
       onHandlerError: error => { errors.push((error as Error).message); },
     });
     const source = await setup(tray);
