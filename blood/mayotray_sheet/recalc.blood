@@ -160,6 +160,11 @@ priv fn evaluate_cells<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S: s
     for key in staged { priority.push(key) }
     let layout = allocate_spills(sources, priority, existing, mut work)?
     let incremental = dirty.is_some() && state.spills.is_empty()
+    let past: Vec<Vec<Spill>> = []
+    let sizes: Map<Addr, Spill> = Map.new()
+    let circular: Set<Addr> = Set.new()
+    let settled: Vec<Vec<Spill>> = []
+    if staged.is_empty() { settled.push(state.spills.clone()) }
     loop {
         let occupied = roots.clone()
         if layout.owners.len() > 0 {
@@ -168,7 +173,7 @@ priv fn evaluate_cells<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S: s
         }
         let calc = Calculation {
             pass: RecalcPass { tracing, remaining: SNAPSHOT_LIMIT },
-            values: Map.new(), candidates: Map.new(), active: Map.new(), pinned: Set.new()
+            values: Map.new(), candidates: Map.new(), active: Map.new(), pinned: circular.clone()
         }
         if incremental && dirty is .Some(changed) {
             for cell in state.cells {
@@ -182,8 +187,29 @@ priv fn evaluate_cells<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S: s
             }
         }
         let next = allocate_spills(sources, priority, calc.candidates, mut work)?
-        if layout.spills == next.spills { return (move calc, move layout) }
+        if layout.spills == next.spills {
+            if circular.is_empty() || settled.contains(layout.spills) { return (move calc, move layout) }
+            // Settle again from this layout alone, so that reopening the stored book gives the same cells.
+            settled.push(layout.spills.clone())
+            priority = layout.spills.map(spill_key)
+            circular = Set.new()
+            past.clear()
+            continue
+        }
         incremental = false
+        if past.contains(next.spills) {
+            // The layout repeats, so the spills that keep changing size are circular.
+            for key in sizes.keys_view() {
+                if sizes.lookup(key) != calc.candidates.lookup(key) { let _ = circular.insert(key) }
+            }
+            for key in calc.candidates.keys_view() {
+                if !sizes.contains(key) { let _ = circular.insert(key) }
+            }
+            past.clear()
+        } else {
+            past.push(layout.spills.clone())
+        }
+        sizes = move calc.candidates
         layout = move next
     }
 }
