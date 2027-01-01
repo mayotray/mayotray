@@ -92,13 +92,22 @@ Blood engines (`mayotray.*`) live in [`blood/`](blood/); TypeScript packages (`@
 
 ### Package Catalog
 
-The 34 public packages in the [`@mayotray` npm scope](https://www.npmjs.com/org/mayotray) are installed separately; take only what you need. Use the documentation at the [release tag](https://github.com/mayotray/mayotray/tags) matching your installed version. `main` can describe packages and subpaths that are not in a release yet.
+The [engine mode audit](docs/mayotray.engine-modes.md) compares stateless execution, in-memory sessions and SQLite recovery for each engine.
+The [composition guide](docs/mayotray.composition.md) connects Sheet, Brain, Link, Palette and History in a runnable finance review.
+The [persistence plan](docs/mayotray.persistence.md) covers KV adapters, recovery and integration order.
+
+The 37 public packages in the [`@mayotray` npm scope](https://www.npmjs.com/org/mayotray) are installed separately; take only what you need. Use the documentation at the [release tag](https://github.com/mayotray/mayotray/tags) matching your installed version. `main` can describe packages and subpaths that are not in a release yet.
 
 #### Substrate
+
+The [worked scenarios](docs/mayotray.scenarios.md) combine History, TimeTravel and Palette across independent workbooks and tables.
 
 | Package | Blood engine | Owns |
 | --- | --- | --- |
 | [`@mayotray/host`](packages/host) | — | Wasm loading, durable commits and detached replay over caller-supplied storage. Includes `@mayotray/host/sqlite` (local SQLite store), `@mayotray/host/client` (shared subscriptions and drafts) and `@mayotray/host/csv` (shared CSV codec types). |
+| [`@mayotray/palette`](packages/palette) | [`mayotray.palette`](blood/mayotray_palette) | Recall authored highlights and render temporary review lenses. |
+| [`@mayotray/timetravel`](packages/timetravel) | [`mayotray.timetravel`](blood/mayotray_timetravel) | Advance and fork modeled clocks independently of recording time. |
+| [`@mayotray/history`](packages/history) | [`mayotray.history`](blood/mayotray_history) | Align, compare and tag revisions across independent applications. |
 | [`@mayotray/brain`](packages/brain) | [`mayotray.brain`](blood/mayotray_brain) | Revision history, commit planning and retained history verification. |
 | [`@mayotray/link`](packages/link) | [`mayotray.link`](blood/mayotray_link) | Cross-primitive bindings, propagation planning and Cut settlement. |
 | [`@mayotray/cloudflare`](packages/cloudflare) | — | Durable Object storage, delivery outbox, search projection and realtime catch-up. |

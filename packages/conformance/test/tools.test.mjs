@@ -40,6 +40,9 @@ const modes = (mode, verbs) => Object.fromEntries(verbs.map(verb => [verb, mode]
 const core = modes("inspect", ["inspect", "audit", "trace", "impact", "preview"]);
 const catalog = {
   ...Object.fromEntries(Object.entries(domains).map(([kit, extensions]) => [kit, { ...core, ...extensions }])),
+  history: { select: "inspect" },
+  timetravel: { advance: "inspect" },
+  palette: { inspect: "inspect" },
   host: modes("inspect", ["log", "diff", "replay", "verify", "lineage"]),
   brain: modes("inspect", ["plan", "window", "verify", "checkRead", "verifyRetained"]),
   pdf: { inspect: "inspect", render: "export" },

@@ -11,6 +11,9 @@ const semver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:(?:0|[1-9]\d*|\d
 const catalog = {
   allocations: ["allocations"],
   brain: ["mayotray_brain"],
+  palette: ["mayotray_palette"],
+  timetravel: ["mayotray_timetravel"],
+  history: ["mayotray_history"],
   calendar: ["calendar"],
   cloudflare: ["sheet_xlsx"],
   commitments: ["commitments"],

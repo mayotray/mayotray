@@ -39,13 +39,17 @@ function text(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.isWellFormed();
 }
 
+export function isCommitPin(pin: unknown): pin is CommitPin {
+  return fields(pin, "doc", "tx", "engine", "stateDigest", "commitDigest", "buildDigest") &&
+    text(pin.doc) && isTx(pin.tx) && text(pin.engine) &&
+    isDigest(pin.stateDigest) && isDigest(pin.commitDigest) && isDigest(pin.buildDigest);
+}
+
 function members(value: unknown): CommitPin[] {
   if (!Array.isArray(value) || !value.length) throw new HostError("InvalidRequest");
   const docs = new Set<string>();
   for (const pin of value) {
-    if (!fields(pin, "doc", "tx", "engine", "stateDigest", "commitDigest", "buildDigest") ||
-        !text(pin.doc) || docs.has(pin.doc) || !isTx(pin.tx) || !text(pin.engine) ||
-        !isDigest(pin.stateDigest) || !isDigest(pin.commitDigest) || !isDigest(pin.buildDigest)) {
+    if (!isCommitPin(pin) || docs.has(pin.doc)) {
       throw new HostError("InvalidRequest");
     }
     docs.add(pin.doc);
@@ -55,6 +59,18 @@ function members(value: unknown): CommitPin[] {
 
 export function cutProofDigest(proof: CutProof): Promise<string> {
   return sha256(canonical(proof));
+}
+
+export type LinkRecord<L, C> = { kind: "link"; index: number; link: L } |
+  { kind: "cursor"; index: number; cursor: C };
+
+export function linkRecords<L extends { id: string }, C extends { linkId: string }>(
+  { links, cursors }: { links: readonly L[]; cursors: readonly C[] },
+) {
+  const records = new Map<string, LinkRecord<L, C>>();
+  links.forEach((link, index) => records.set("link/" + link.id, { kind: "link", link, index }));
+  cursors.forEach((cursor, index) => records.set("cursor/" + cursor.linkId, { kind: "cursor", cursor, index }));
+  return records;
 }
 
 export class CutCatalog {
@@ -87,6 +103,14 @@ export class CutCatalog {
       members: pins.map(({ doc, tx, stateDigest }) => ({ doc, tx, digest: stateDigest })),
     });
     if (!result.ok) throw new HostError(result.code, result.details);
+    for (const { engine, tx, stateDigest } of pins) {
+      if (engine !== "mayotray.link/1") continue;
+      const state = snapshot.state;
+      if (!fields(state, "schema", "links", "cursors") || state.schema !== 1 ||
+          !Array.isArray(state.links) || !Array.isArray(state.cursors)) throw new HostError("CutProofMismatch");
+      const records = Object.fromEntries(linkRecords({ links: state.links, cursors: state.cursors }));
+      if (await sha256(canonical({ engine, tx, records })) !== stateDigest) throw new HostError("CutProofMismatch");
+    }
     const check = result.value;
     if (!fields(check, "consistent", "settled", "blockers") || typeof check.consistent !== "boolean" ||
         !Array.isArray(check.blockers) || check.settled !== (check.blockers.length === 0)) {

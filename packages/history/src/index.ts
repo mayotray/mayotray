@@ -1,0 +1,325 @@
+import { canonical, CutCatalog, HostError, loadEngine, MemoryStorage, restoreSlice } from "@mayotray/host";
+import type { CommitPin, ExecutableSlice, Revision, Row, SliceBounds, TxMeta } from "@mayotray/host";
+
+export const historyWasmUrl = (() => {
+  try { return new URL("./wasm/mayotray_history.wasm", import.meta.url); } catch { return undefined; }
+})();
+type Bounds = { doc: string; head: Revision; floor: string };
+export type Point<S> = {
+  doc: string; revision: Revision; state: S; txMeta: TxMeta | null; bytes: number;
+  recordedAtMs: string | null; observedAtMs: string | null; clockMs: string | null;
+};
+export interface Source<S> {
+  historyBounds(): Promise<Bounds>;
+  recording(tx: string): Promise<{ recordedAtMs: string | null }>;
+  revisionAt(tx: string): Promise<Point<S>>;
+}
+export interface Recoverable<S> extends Source<S> {
+  pin(tx: string): Promise<CommitPin>;
+  slice(from: string, to: string, end: CommitPin): Promise<ExecutableSlice<S>>;
+  kit: {
+    toRows(state: S): Row[];
+    fromRows(rows: Row[]): S;
+    fork(input: { state: S }): { state: S };
+  };
+}
+export type Selector = { head: true } | { tx: string } | { recordedAtMs: string } | {
+  clockId: string; runId: string; segmentId?: string; clockMs: string; recordedAtMs: string;
+};
+type Miss = { status: "NotYetCreated" | "TimeUnavailable" | "BelowFloor" | "SourceUnavailable" | "NoMatch" }
+  | { status: "Ambiguous"; segments: string[] };
+export type Selection<S> = Bounds & (Miss | { status: "Found"; point: Point<S> });
+type Unavailable = { status: "SourceUnavailable"; doc: string; head: null; floor: null };
+export type Window = { startMs: string; endMs: string };
+type Change<S> = { before: Point<S> | null; after: Point<S> };
+type Archive = {
+  put(scope: string, key: string, value: ExecutableSlice<unknown>): Promise<void>;
+  get(scope: string, key: string): Promise<ExecutableSlice<unknown> | undefined>;
+};
+
+function memoryArchive(): Archive {
+  const data = new Map<string, ExecutableSlice<unknown>>();
+  return {
+    async put(scope, key, value) { data.set(canonical([scope, key]), structuredClone(value)); },
+    async get(scope, key) { return structuredClone(data.get(canonical([scope, key]))); },
+  };
+}
+
+function natural(value: string) {
+  if (typeof value !== "string" || !/^(0|[1-9][0-9]{0,19})$/.test(value) ||
+      BigInt(value) > 18446744073709551615n) throw new HostError("InvalidRequest");
+  return BigInt(value);
+}
+
+function selector(input: Selector): Selector {
+  const query = structuredClone(input);
+  if (!query || typeof query !== "object") throw new HostError("InvalidRequest");
+  const count = Object.keys(query).length;
+  if ("head" in query) {
+    if (count !== 1 || query.head !== true) throw new HostError("InvalidRequest");
+  } else if ("tx" in query) {
+    if (count !== 1) throw new HostError("InvalidRequest");
+    natural(query.tx);
+  } else {
+    natural(query.recordedAtMs);
+    if ("clockMs" in query) {
+      if (count !== ("segmentId" in query ? 5 : 4) ||
+          typeof query.clockId !== "string" || !query.clockId || typeof query.runId !== "string" || !query.runId ||
+          ("segmentId" in query && (typeof query.segmentId !== "string" || !query.segmentId)) ||
+          typeof query.clockMs !== "string" || !/^(0|-?[1-9][0-9]{0,18})$/.test(query.clockMs) ||
+          BigInt.asIntN(64, BigInt(query.clockMs)) !== BigInt(query.clockMs)) throw new HostError("InvalidRequest");
+    } else if (count !== 1) throw new HostError("InvalidRequest");
+  }
+  return query;
+}
+
+// The head is fixed before each search. Later commits at the same millisecond cannot enter.
+async function upper<S>(source: Source<S>, bounds: Bounds, cutoff: bigint) {
+  let low = BigInt(bounds.floor), high = BigInt(bounds.head.tx) + 1n;
+  while (low < high) {
+    const mid = (low + high) / 2n;
+    const { recordedAtMs } = await source.recording(String(mid));
+    if (recordedAtMs === null || BigInt(recordedAtMs) <= cutoff) low = mid + 1n;
+    else high = mid;
+  }
+  return low;
+}
+
+export function diff<T>(before: ReadonlyMap<string, T>, after: ReadonlyMap<string, T>) {
+  const changes: { id: string; kind: "added" | "removed" | "changed"; before?: T; after?: T }[] = [];
+  for (const id of [...new Set([...before.keys(), ...after.keys()])].sort()) {
+    if (!before.has(id)) changes.push({ id, kind: "added", after: after.get(id)! });
+    else if (!after.has(id)) changes.push({ id, kind: "removed", before: before.get(id)! });
+    else if (canonical(before.get(id)) !== canonical(after.get(id))) {
+      changes.push({ id, kind: "changed", before: before.get(id)!, after: after.get(id)! });
+    }
+  }
+  return changes;
+}
+
+export function createHistory({ wasm, catalog = new CutCatalog(), archive = memoryArchive() }: {
+  wasm: WebAssembly.Module | BufferSource; catalog?: CutCatalog; archive?: Archive;
+}) {
+  const engine = loadEngine(wasm, { kit: "mayotray.history" });
+  function select(input: { times: string[]; cutoff: string }) {
+    const reply = engine.run({ ...input, v: 1, op: "history.select" });
+    if (!reply.ok) throw new HostError(reply.code, reply.details);
+    return reply.value as { count: number };
+  }
+
+  async function resolve<S>(source: Source<S>, bounds: Bounds, query: Selector): Promise<Selection<S>> {
+    const miss = (result: Miss) => ({ ...bounds, ...result });
+    const found = (point: Point<S>) => ({ ...bounds, status: "Found" as const, point });
+    const floor = BigInt(bounds.floor);
+    if ("head" in query) return found(await source.revisionAt(bounds.head.tx));
+    if ("tx" in query) {
+      if (natural(query.tx) < floor) return miss({ status: "BelowFloor" });
+      if (natural(query.tx) > BigInt(bounds.head.tx)) return miss({ status: "NoMatch" });
+      return found(await source.revisionAt(query.tx));
+    }
+    const end = await upper(source, bounds, natural(query.recordedAtMs));
+    if (end === floor) return miss({ status: floor ? "BelowFloor" : "NotYetCreated" });
+    const last = await source.revisionAt(String(end - 1n));
+    if (last.recordedAtMs === null) return miss({ status: "TimeUnavailable" });
+    if (!("clockMs" in query)) return found(last);
+
+    // Repeated instants on different runs or rewind segments are independent.
+    const cutoff = query.clockMs;
+    const segments = new Map<string, { times: string[]; txs: string[]; match?: string; previous?: bigint }>();
+    function flush(segment: { times: string[]; txs: string[]; match?: string }) {
+      const { count } = select({ times: segment.times, cutoff });
+      if (count) segment.match = segment.txs[count - 1]!;
+      segment.times = [];
+      segment.txs = [];
+    }
+    for (let i = floor; i < end; i++) {
+      const point = await source.revisionAt(String(i));
+      const tags = point.txMeta?.inputTags;
+      if (tags?.clockId !== query.clockId || tags.runId !== query.runId) continue;
+      const id = tags.segmentId;
+      if (!id || point.clockMs === null || !point.recordedAtMs) return miss({ status: "TimeUnavailable" });
+      if (query.segmentId !== undefined && id !== query.segmentId) continue;
+      if (!segments.has(id)) segments.set(id, { times: [], txs: [] });
+      const segment = segments.get(id)!;
+      const time = BigInt(point.clockMs);
+      if (segment.previous !== undefined && segment.previous > time) throw new HostError("InvalidSegment");
+      segment.previous = time;
+      segment.times.push(point.clockMs);
+      segment.txs.push(String(i));
+      if (segment.times.length === 4096) flush(segment);
+    }
+    for (const segment of segments.values()) flush(segment);
+    const choices = [...segments].filter(([, s]) => s.match !== undefined);
+    if (choices.length > 1) return miss({ status: "Ambiguous", segments: choices.map(([id]) => id) });
+    if (floor && (!choices.length || query.segmentId === undefined)) return miss({ status: "BelowFloor" });
+    if (!choices.length) return miss({ status: segments.size ? "NoMatch" : "TimeUnavailable" });
+    return found(await source.revisionAt(choices[0]![1].match!));
+  }
+
+  async function at<S>(source: Source<S>, query: Selector = { head: true }) {
+    const requested = selector(query);
+    return resolve(source, await source.historyBounds(), requested);
+  }
+
+  /** Pin the declaration once. The caller evaluates it against each input without recording matches. */
+  async function reapply<D, S, R>(declaration: { source: Source<D>; at: Selector }
+    | { source: Recoverable<D>; pin: CommitPin }, target: Source<S>,
+    queries: readonly Selector[], evaluate: (definition: D, state: S) => R) {
+    const requested = queries.map(selector);
+    const definition = "pin" in declaration
+      ? { source: declaration.source, pin: structuredClone(declaration.pin) }
+      : { source: declaration.source, at: selector(declaration.at) };
+    const [definitions, inputs] = await Promise.all([definition.source.historyBounds(), target.historyBounds()]);
+    const rule = await resolve(definition.source, definitions, definition.pin ? { tx: definition.pin.tx } : definition.at);
+    if (rule.status !== "Found") return rule;
+    if (definition.pin && (definition.pin.doc !== rule.doc ||
+        definition.pin.stateDigest !== rule.point.revision.digest ||
+        canonical(await definition.source.pin(rule.point.revision.tx)) !== canonical(definition.pin))) {
+      throw new HostError("Conflict");
+    }
+    const results: (Miss | { status: "Found"; revision: Revision; value: Awaited<R> })[] = [];
+    for (const query of requested) {
+      const input = await resolve(target, inputs, query);
+      if (input.status !== "Found") {
+        results.push(input);
+        continue;
+      }
+      const value = await evaluate(structuredClone(rule.point.state), input.point.state);
+      results.push({ status: "Found", revision: input.point.revision, value });
+    }
+    return { status: "Found" as const, declaration: { doc: rule.doc, revision: rule.point.revision },
+      target: inputs.doc, results };
+  }
+  async function align<const Sources extends readonly Source<unknown>[]>(sources: Sources, query: Selector = { head: true }) {
+    type S = Awaited<ReturnType<Sources[number]["revisionAt"]>>["state"];
+    const handles = [...sources], requested = selector(query);
+    const pinned = await Promise.all(handles.map(async source => {
+      try { return { source, bounds: await source.historyBounds() }; }
+      catch (error) {
+        if (error instanceof HostError && error.code === "Forbidden") return null;
+        if (error instanceof HostError && error.code === "SourceUnavailable" && typeof error.details.doc === "string") {
+          return { doc: error.details.doc, head: null, floor: null, status: "SourceUnavailable" } as const;
+        }
+        throw error;
+      }
+    }));
+    const results: (Selection<S> | Unavailable)[] = [];
+    for (const item of pinned) {
+      if (!item) continue;
+      if (item.status === "SourceUnavailable") { results.push(item); continue; }
+      try { results.push(await resolve(item.source as Source<S>, item.bounds, requested)); }
+      catch (error) {
+        if (!(error instanceof HostError) || error.code === "InvalidRequest") throw error;
+        if (error.code !== "Forbidden") results.push({ ...item.bounds,
+          status: error.code === "BelowFloor" ? "BelowFloor" : "SourceUnavailable" });
+      }
+    }
+    return results;
+  }
+
+  // Stream the predecessor and every intermediate revision, including reversed edits.
+  async function* between<S>(source: Source<S>, window: Window): AsyncGenerator<Change<S>> {
+    const start = natural(window.startMs), end = natural(window.endMs);
+    if (start >= end) throw new HostError("InvalidRequest");
+    const bounds = await source.historyBounds();
+    const first = await upper(source, bounds, start - 1n);
+    const floor = BigInt(bounds.floor);
+    if (floor && first === floor) throw new HostError("BelowFloor");
+    let before = first === floor ? null : await source.revisionAt(String(first - 1n));
+    if (before && before.recordedAtMs === null) throw new HostError("TimeUnavailable");
+    for (let i = first; i <= BigInt(bounds.head.tx); i++) {
+      const after = await source.revisionAt(String(i));
+      if (after.recordedAtMs === null) throw new HostError("TimeUnavailable");
+      if (BigInt(after.recordedAtMs) >= end) break;
+      yield { before, after };
+      before = after;
+    }
+  }
+  async function transitions<S, T>(source: Source<S>, window: Window, project: (state: S) => ReadonlyMap<string, T>) {
+    const results = [];
+    for await (const { before, after } of between(source, window)) {
+      const changes = diff(before ? project(before.state) : new Map<string, T>(), project(after.state));
+      if (changes.length) results.push({ revision: after.revision, recordedAtMs: after.recordedAtMs, changes });
+    }
+    return results;
+  }
+
+  async function tag(scope: string, name: string, sources: readonly Recoverable<unknown>[], query: Selector = { head: true },
+    assurance: { assurance: "captured" } | { assurance: "settled"; proofDigest: string } = { assurance: "captured" }) {
+    const handles = [...sources], requested = selector(query), claim = structuredClone(assurance);
+    const bounds = await Promise.all(handles.map(source => source.historyBounds()));
+    const members = await Promise.all(handles.map(async (source, index) => {
+      const result = await resolve(source, bounds[index]!, requested);
+      if (result.status !== "Found") throw new HostError(result.status);
+      const tx = result.point.revision.tx;
+      const pin = await source.pin(tx);
+      if (pin.doc !== result.doc || pin.stateDigest !== result.point.revision.digest) throw new HostError("Conflict");
+      const slice = await source.slice(tx, tx, pin);
+      await archive.put(scope, pin.commitDigest, slice);
+      const copy = await archive.get(scope, pin.commitDigest);
+      if (!copy) throw new HostError("ArchiveRequired");
+      await restoreSlice(copy, pin, source.kit);
+      return pin;
+    }));
+    return catalog.bind(scope, name, { ...claim, members });
+  }
+
+  async function inspect<const Sources extends readonly Recoverable<unknown>[]>(scope: string, name: string, sources: Sources) {
+    type S = Awaited<ReturnType<Sources[number]["revisionAt"]>>["state"];
+    const cut = await catalog.resolve(scope, name);
+    const readers = new Map<string, Recoverable<unknown>>();
+    for (const source of sources) readers.set((await source.historyBounds()).doc, source);
+    return Promise.all(cut.members.map(async pin => {
+      const source = readers.get(pin.doc);
+      if (!source) throw new HostError("Forbidden");
+      const copy = await archive.get(scope, pin.commitDigest);
+      if (!copy) throw new HostError("ArchiveRequired");
+      const result = await restoreSlice(copy, pin, source.kit);
+      return { ...result, state: result.state as S, pin, assurance: cut.assurance };
+    }));
+  }
+
+  function destinationMap(members: readonly CommitPin[], destinations: ReadonlyMap<string, string>) {
+    const ids = new Map(destinations);
+    if (ids.size !== members.length || new Set(ids.values()).size !== ids.size ||
+        members.some(pin => !ids.get(pin.doc) || ids.has(ids.get(pin.doc)!))) throw new HostError("InvalidRequest");
+    return ids;
+  }
+
+  async function fork<S>(scope: string, name: string, sources: readonly Recoverable<S>[],
+    destinations: ReadonlyMap<string, string>) {
+    const originals = await inspect(scope, name, sources);
+    const ids = destinationMap(originals.map(item => item.pin), destinations);
+    const kits = new Map<string, Recoverable<S>["kit"]>();
+    for (const source of sources) kits.set((await source.historyBounds()).doc, source.kit);
+    return originals.map(({ pin, state }) => ({
+      doc: ids.get(pin.doc)!, source: pin, state: kits.get(pin.doc)!.fork({ state }).state,
+    }));
+  }
+
+  /** No caller can open a partially restored collection. The copied storage has no live delivery bindings. */
+  async function forkWorkspace(scope: string, name: string, sources: readonly {
+    historyBounds(): Promise<Bounds>;
+    stageFork(slice: ExecutableSlice<unknown>, pin: CommitPin, target: string, destination: MemoryStorage): Promise<void>;
+  }[], destinations: ReadonlyMap<string, string>) {
+    const { members } = await catalog.resolve(scope, name);
+    const ids = destinationMap(members, destinations);
+    const storage = new MemoryStorage();
+    const readers = new Map<string, typeof sources[number]>();
+    for (const source of sources) readers.set((await source.historyBounds()).doc, source);
+    for (const pin of members) {
+      const source = readers.get(pin.doc);
+      if (!source) throw new HostError("Forbidden");
+      const copy = await archive.get(scope, pin.commitDigest);
+      if (!copy) throw new HostError("ArchiveRequired");
+      await source.stageFork(copy, pin, ids.get(pin.doc)!, storage);
+    }
+    return { storage, ids, members };
+  }
+
+  function replay<S>(source: Recoverable<S> & { reexecute(slice: ExecutableSlice<S>, bounds: SliceBounds): Promise<unknown> },
+    slice: ExecutableSlice<S>, bounds: SliceBounds, mode: "restore" | "re-execute") {
+    return mode === "restore" ? restoreSlice(slice, bounds, source.kit) : source.reexecute(slice, bounds);
+  }
+  return { select, at, align, reapply, between, diff, transitions, tag, inspect, fork, forkWorkspace, replay };
+}

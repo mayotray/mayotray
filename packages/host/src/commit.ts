@@ -6,6 +6,7 @@ import { capture } from "./build.js";
 import { createCommit, legacyCommitDigest, pinOf, recordingTime, validMeta, verifyEntry } from "./evidence.js";
 import { notifyCommit, revisionFeed, type RevisionChange } from "./revisions.js";
 import { validRequestId } from "./storage.js";
+import type { MemoryStorage } from "./memory.js";
 import {
   readSeal, reexecuteSlice, restoreSlice, sealSlice,
   type ExecutableSlice, type ResolveKit, type SliceArchive, type SliceBounds,
@@ -103,6 +104,11 @@ function receiptBytes(codec: ReturnType<typeof diffCodec>, engine: string, recei
 }
 
 export function createDurableHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E, D, N>) {
+  return openHost(options);
+}
+
+function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E, D, N>,
+  archived?: { state: S; revision: Revision }) {
   const { doc, actor, brain, kit, storage, engine, tier, build, sampleContext } = options;
   if (typeof brain?.plan !== "function" || typeof brain?.verify !== "function" || typeof brain?.window !== "function") {
     throw new HostError("InvalidRequest", { field: "store.brain", expected: "BrainPort" });
@@ -194,7 +200,7 @@ export function createDurableHost<S, E, D extends BaseDiff, N>(options: DurableH
     const fingerprint = await sha256(canonical({ ...request, engine }));
     const head = await storage.head(target);
     const prior = await storage.receipt(target, requestId);
-    const sourceHead = method === "fork" ? await storage.head(doc) : null;
+    const sourceHead = method === "fork" ? archived?.revision ?? await storage.head(doc) : null;
     if ((head !== null && !isRevision(head)) || (sourceHead !== null && !isRevision(sourceHead)) ||
         (prior && (!isDigest(prior.fingerprint) || !isTx(prior.tx)))) corrupt();
     const retryFingerprint = prior && head?.engine === engine && prior.fingerprint !== fingerprint &&
@@ -255,7 +261,8 @@ export function createDurableHost<S, E, D extends BaseDiff, N>(options: DurableH
       }
       case "fork": {
         if (target === doc) invalid();
-        const source = await history.recover(doc, plan.at!, sourceHead!);
+        const source = archived ?? await history.recover(doc, plan.at!, sourceHead!);
+        if (source.revision.tx !== plan.at) invalid();
         sourceTx = source.revision.tx;
         operation = { op: "fork", source: doc, revision: source.revision };
         ({ state } = execute(() => kit.fork({ state: source.state })));
@@ -293,7 +300,7 @@ export function createDurableHost<S, E, D extends BaseDiff, N>(options: DurableH
       decision = await storage.commit(target, structuredClone(proposal));
       if (decision.kind === "committed") {
         if (receiptBytes(codec, engine, decision.receipt, requestId, fingerprint, revision.tx) !== result) corrupt();
-        history.remember(target, revision, rows, text, entry.commit, generation);
+        history.remember(target, revision, rows, text, entry.commit, generation, entry.context);
         return result;
       }
       if (decision.kind === "duplicate") return receiptBytes(codec, engine, decision.receipt, requestId, fingerprint);
@@ -496,6 +503,27 @@ export function createDurableHost<S, E, D extends BaseDiff, N>(options: DurableH
     async pin(at?: Tx) {
       return pinOf((await recoverAt(at)).commit);
     },
+    async historyBounds() {
+      await authorize("read");
+      const head = await storage.head(doc);
+      if (!head) throw new HostError("SourceUnavailable", { doc });
+      history.checkEngine(head);
+      const floor = await history.checkRead(doc, head.tx, head.tx);
+      return { doc, head, floor };
+    },
+    async revisionAt(at?: Tx) {
+      const { state, revision, context, commit } = await recoverAt(at);
+      // An unannotated fork has no execution time, even if its copied state contains an older context.
+      const ctx = commit && context ? parseCanonical(context) as Ctx | null : null;
+      const header = commit?.header;
+      return {
+        state, revision, doc, clockMs: ctx?.clockMs ?? null,
+        recordedAtMs: header?.recordedAtMs ?? null,
+        observedAtMs: header?.observedAtMs ?? header?.recordedAtMs ?? null,
+        txMeta: structuredClone(header?.txMeta ?? null),
+        bytes: byteLength(canonical(state)),
+      };
+    },
     async recording(at?: Tx) {
       const { revision, commit } = await recoverAt(at);
       const { recordedAtMs, observedAtMs } = commit?.header ?? {};
@@ -559,5 +587,16 @@ export function createDurableHost<S, E, D extends BaseDiff, N>(options: DurableH
       return mutate({ method: "revertTo", input: { ...input, tx: String(BigInt(input.baseTx) - 1n) } });
     },
     fork: (input: Fork) => mutate({ method: "fork", input }),
+    /** Restore a trusted archived pin into a private workspace, even after source compaction. */
+    async stageFork(slice: ExecutableSlice<S>, trusted: CommitPin, target: Doc, destination: MemoryStorage): Promise<void> {
+      const pin = userCopy(trusted);
+      if (destination === storage || pin.doc !== doc || pin.engine !== engine || doc === target) invalid();
+      await authorize("read");
+      const source = await restoreSlice(slice, pin, kit);
+      const staging = openHost({ ...options, storage: destination, requireBuild: true }, source);
+      // The ordinary fork path checks both permissions, records lineage and samples a fresh recording time.
+      await staging.fork({ requestId: "fork-" + pin.commitDigest, at: pin.tx, target,
+        txMeta: { evidenceRefs: [pin.commitDigest] } });
+    },
   };
 }
