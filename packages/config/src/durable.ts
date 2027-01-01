@@ -25,7 +25,11 @@ export function createConfigKit(options: ConfigOptions) {
   };
 }
 
-export function createDurableConfig({ wasm, store }: DurableConfigOptions) {
+export function createDurableConfig(options: DurableConfigOptions): DurableConfig {
+  return openDurableConfig(options);
+}
+
+function openDurableConfig({ wasm, store }: DurableConfigOptions) {
   const kit = createConfigKit({ wasm });
   const { build = "@mayotray/config@0.3.0", ...config } = store;
   const host = createDurableHost<Snapshot, Edit, MutationDiff, never>({ ...config, engine: engineId, tier: "full", build, kit });
@@ -64,4 +68,4 @@ export function createDurableConfig({ wasm, store }: DurableConfigOptions) {
   };
 }
 
-export type DurableConfig = ReturnType<typeof createDurableConfig>;
+export interface DurableConfig extends ReturnType<typeof openDurableConfig> {}

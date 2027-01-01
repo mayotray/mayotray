@@ -17,6 +17,6 @@ export { receiptPruneCutoff, receiptPruneLimit } from "./compaction.js";
 export type { Continuation, DurableHostOptions } from "./commit.js";
 export type { ResyncRequired, RevisionChange, RevisionEvent, RevisionSubscription, SubscribeOptions } from "./revisions.js";
 export { MemoryStorage } from "./memory.js";
-export { createKvStorage, createKvSliceArchive, type ImmutableStore, type TransactionalStore } from "./kv.js";
+export { createKvStorage, createKvSliceArchive, kvHistoryIdentity, type ImmutableStore, type TransactionalStore } from "./kv.js";
 export { createSession, createLocalSession, type SessionOptions, type SessionStore } from "./session.js";
 export { compareRows } from "./history.js";

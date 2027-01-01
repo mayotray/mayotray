@@ -5,7 +5,7 @@ import type { Addr, CellError, Edit, MutationDiff, Name, Snapshot, Value } from 
 import { timeZone } from "./snapshot.js";
 
 export type Tier = "tier0_calc" | "tier1_table" | "tier2_finance" | "tier3_full";
-export type WasmSource = WebAssembly.Module | BufferSource;
+export type WasmSource = (WebAssembly.Module & object) | BufferSource;
 export type Info = { abi: 1; engine: "mayotray.sheet/1"; schema: 1; tier: Tier; tzVersion: "2026e" };
 
 export interface SheetKit extends Kit<Snapshot, Edit, MutationDiff, Name> {
@@ -195,7 +195,7 @@ function call(module: WebAssembly.Module, op: string, input: object): unknown {
 }
 
 export function createSheetKit(options: { wasm: WasmSource }): SheetKit;
-export function createSheetKit(wasm: WasmSource): SheetKit;
+export function createSheetKit(wasm: WasmSource & { wasm?: never }): SheetKit;
 export function createSheetKit(source: WasmSource | { wasm: WasmSource }): SheetKit {
   const wasm = "wasm" in source ? source.wasm : source;
   const module = resolveBuild(wasm);

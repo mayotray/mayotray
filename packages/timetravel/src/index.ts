@@ -1,4 +1,5 @@
 import { canonical, HostError, loadEngine, type Ctx } from "@mayotray/host";
+export { createDurableTimeTravel, type ClockRequest, type TimeTravelStore } from "./durable.js";
 
 export const timetravelWasmUrl = (() => {
   try { return new URL("./wasm/mayotray_timetravel.wasm", import.meta.url); } catch { return undefined; }
@@ -79,7 +80,8 @@ export function createTimeTravel({ wasm, calendar }: { wasm: WebAssembly.Module 
     return result.value as { positionMs: string; remainder: string };
   }
   function validate(clock: Clock) {
-    requireClock(clock.clockId && clock.runId && clock.timeZone && clock.tzVersion &&
+    requireClock([clock.clockId, clock.runId, clock.timeZone, clock.tzVersion].every(
+      id => typeof id === "string" && id.length && id.isWellFormed()) &&
       number(clock.segmentId) >= 0n && number(clock.step) >= 0n &&
       (clock.mode === "paused" || clock.mode === "running"));
     const { positionMs, numerator, denominator, remainder } = clock;
@@ -93,7 +95,7 @@ export function createTimeTravel({ wasm, calendar }: { wasm: WebAssembly.Module 
   }
   function fork(clock: Clock, runId: string): Clock {
     validate(clock);
-    requireClock(runId && runId !== clock.runId);
+    requireClock(typeof runId === "string" && runId && runId.isWellFormed() && runId !== clock.runId);
     return { ...clock, parent: reference(clock), runId, segmentId: "0", mode: "paused", step: "0" };
   }
   function transition(prior: Clock, command: Command, events?: Pending[]) {
@@ -181,7 +183,11 @@ export function createTimeTravel({ wasm, calendar }: { wasm: WebAssembly.Module 
       },
     };
   }
-  return { advance, create, driver, transition, execution, fork };
+  function sampleCalendar(clock: Clock, command: Extract<Command, { op: "advanceCalendar" }>) {
+    const { positionMs, tzVersion } = transition(clock, command).clock;
+    return { positionMs, tzVersion };
+  }
+  return { advance, create, driver, transition, execution, fork, validate, sampleCalendar };
 }
 
 /** Limit same-instant cycles. The caller owns the queue and all side effects. */
