@@ -27,6 +27,7 @@ types and `exports` before writing an adapter; never import its internals.
 | Group | Package | Use it for |
 | --- | --- | --- |
 | Substrate | `@mayotray/host` | Wasm execution, storage adapters, durable edits, receipts, subscriptions and replay |
+| Substrate | `@mayotray/kv` | Ordered transactional key-value storage in memory and SQLite |
 | Substrate | `@mayotray/palette` | Recall authored highlights and render temporary review lenses |
 | Substrate | `@mayotray/timetravel` | Advance and fork modeled clocks independently of recording time |
 | Substrate | `@mayotray/history` | Align, compare and tag revisions across independent applications |

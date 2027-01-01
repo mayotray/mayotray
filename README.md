@@ -94,9 +94,9 @@ Blood engines (`mayotray.*`) live in [`blood/`](blood/); TypeScript packages (`@
 
 The [engine mode audit](docs/mayotray.engine-modes.md) compares stateless execution, in-memory sessions and SQLite recovery for each engine.
 The [composition guide](docs/mayotray.composition.md) connects Sheet, Brain, Link, Palette and History in a runnable finance review.
-The [persistence plan](docs/mayotray.persistence.md) covers KV adapters, recovery and integration order.
+The [persistence guide](docs/mayotray.persistence.md) covers KV adapters, recovery and integration order.
 
-The 37 public packages in the [`@mayotray` npm scope](https://www.npmjs.com/org/mayotray) are installed separately; take only what you need. Use the documentation at the [release tag](https://github.com/mayotray/mayotray/tags) matching your installed version. `main` can describe packages and subpaths that are not in a release yet.
+The workspace has 38 public packages. Check the [release tag](https://github.com/mayotray/mayotray/tags) matching your installed version for availability in the [`@mayotray` npm scope](https://www.npmjs.com/org/mayotray).
 
 #### Substrate
 
@@ -104,6 +104,7 @@ The [worked scenarios](docs/mayotray.scenarios.md) combine History, TimeTravel a
 
 | Package | Blood engine | Owns |
 | --- | --- | --- |
+| [`@mayotray/kv`](packages/kv) | — | Ordered byte records, snapshot reads and conditional commits in memory or SQLite. |
 | [`@mayotray/host`](packages/host) | — | Wasm loading, durable commits and detached replay over caller-supplied storage. Includes `@mayotray/host/sqlite` (local SQLite store), `@mayotray/host/client` (shared subscriptions and drafts) and `@mayotray/host/csv` (shared CSV codec types). |
 | [`@mayotray/palette`](packages/palette) | [`mayotray.palette`](blood/mayotray_palette) | Recall authored highlights and render temporary review lenses. |
 | [`@mayotray/timetravel`](packages/timetravel) | [`mayotray.timetravel`](blood/mayotray_timetravel) | Advance and fork modeled clocks independently of recording time. |

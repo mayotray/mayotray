@@ -29,6 +29,34 @@ npm install @mayotray/host
   CSV types. For a ready-to-use codec, use `@mayotray/table/csv` or
   `@mayotray/sheet/csv` with that kit's CSV Wasm.
 
+## Sessions and KV storage
+
+```ts
+import { createKvStorage, createSession, createLocalSession } from "@mayotray/host"
+import { createSqliteKV } from "@mayotray/kv/sqlite"
+import { createDurableTodos } from "@mayotray/todos"
+
+const scratch = createLocalSession({ brain })
+using kv = createSqliteKV({ path: "workspace.sqlite" })
+const session = createSession({
+  storage: createKvStorage(kv, "team"), brain, actor, authorize, sampleContext
+})
+const board = session.open("accounts", createDurableTodos, { wasm })
+await board.create({ requestId: "start" })
+const snapshot = await board.snapshot()
+```
+
+Supply the Brain port, Wasm, actor, authorization function and context sampler from the application.
+`open` binds a handle. Creation is explicit. `session.store(id)` returns the options for direct factory calls.
+The local helper uses a fresh memory store and permits all operations. Use it only for single-user scratch documents.
+The caller owns the connection. Reopen KV documents through the same namespace and adapter.
+The direct SQLite adapter uses a separate schema. Both implement the Host storage contract.
+
+Pass `archive: createKvSliceArchive<Snapshot>(kv, namespace)` to the session with the kit's `Snapshot` type.
+Archived sessions require measured builds. Use Wasm bytes or `compileBuild(bytes)` and provide `resolveKit` for older builds.
+Use `seal` and `compact` to persist replay windows and their Wasm builds before pruning live history.
+Keep the returned start and end pins and archive key in a trusted index. Retain the required application code for replay.
+
 ## Small documents
 
 `createRecordHost(store, model)` adapts a keyed record collection to the durable host.
