@@ -58,6 +58,9 @@ background overrides its master's background. Use `#rrggbb` colors and decimal
 strings for run sizes in EMU, or `@key` for color, font and size tokens.
 
 Use `setDeck`, `setSlide`, `setSlot`, `removeSlide`, `bind` and `unbind` in ordered batches.
+To repoint a slot at the same source revision, send `unbind` immediately
+followed by `bind` for that key in one batch. The source document, engine,
+transaction and digest must match.
 `setDeck` replaces the template catalog and slide order, retaining bindings.
 `setSlide` replaces an existing slide in place or appends a new one.
 Keep identifiers to 1–96 ASCII letters, digits or `._:-`; element IDs are unique

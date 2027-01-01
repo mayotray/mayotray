@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { isBuiltin } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, matchesGlob, relative, resolve, sep } from "node:path";
@@ -43,11 +43,13 @@ const infrastructureSubpaths = new Map([
   ["@mayotray/kv", new Set(["./sqlite"])],
   ["@mayotray/host", new Set(["./testing", "./sqlite"])],
   ["@mayotray/cloudflare", new Set(["./outbox", "./realtime", "./search"])],
+  ["@mayotray/tray", new Set(["./sqlite"])],
 ]);
 const infrastructureBlood = new Map([
   ["@mayotray/kv", []],
   ["@mayotray/host", ["mayotray.brain"]],
   ["@mayotray/cloudflare", ["mayotray.sheet.xlsx"]],
+  ["@mayotray/tray", ["mayotray.link"]],
 ]);
 const sheetTiers = ["tier0_calc", "tier1_table", "tier2_finance", "tier3_full"];
 
@@ -386,6 +388,29 @@ describe("packed public packages", () => {
       "--exactOptionalPropertyTypes", "--declaration", "--emitDeclarationOnly", "session.mts"], { cwd: staging });
   });
 
+  it("installs Tray offline and runs a strict consumer through both Node-only SQLite entries", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "mayotray-tray-consumer-"));
+    try {
+      const tarballs = ["host", "brain", "link", "sheet", "doc", "slides", "tray"].map(dir => join(staging, `${dir}.tgz`));
+      execFileSync("npm", ["install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund",
+        "--cache", join(cwd, "cache"), ...tarballs], { cwd });
+      const pkg = json(join(cwd, "node_modules/@mayotray/tray/package.json"));
+      for (const name of ["@mayotray/host", "@mayotray/sheet"]) {
+        expect(pkg.dependencies[name]).toBe(`^${pkg.version}`);
+      }
+      copyFileSync(join(import.meta.dirname, "tray-consumer.mts"), join(cwd, "consumer.mts"));
+      execFileSync("tsc", ["--ignoreConfig", "--module", "NodeNext", "--target", "ES2024", "--strict",
+        "--skipLibCheck", "false", "--types", "node", "--typeRoots", join(root, "node_modules/@types"),
+        "--exactOptionalPropertyTypes", "--declaration", "--emitDeclarationOnly", "consumer.mts"], { cwd, stdio: "inherit" });
+      execFileSync(process.execPath, ["consumer.mts"], { cwd });
+      for (const specifier of ["@mayotray/tray/sqlite", "@mayotray/tray/sqlite/node"]) {
+        await expect(browserBundle(cwd, specifier)).rejects.toThrow(specifier);
+      }
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   it("exposes HostError refusals from every packed interchange module", () => {
     const entries = publicPackages.flatMap(({ manifest }) =>
       interchangeSubpaths(manifest).map(key => manifest.name + key.slice(1)));
@@ -488,7 +513,7 @@ describe("packed public packages", () => {
       expect(violations, violations.join("\n")).toEqual([]);
     });
 
-    if (!["cli", "cloudflare", "kv"].includes(dir)) {
+    if (!["cli", "cloudflare", "kv", "tray"].includes(dir)) {
       it("packs plain JSON tool catalogs and bundles them without SDK or Node code", async () => {
         const { exports, dependencies, optionalDependencies, peerDependencies } = json(join(packedPath(), "package.json"));
         const catalogs = Object.keys(exports).filter(key => key === "./tools.json" || key.endsWith("/tools.json"));

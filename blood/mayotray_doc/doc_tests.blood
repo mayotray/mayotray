@@ -118,6 +118,17 @@ test "node order, block moves and removals are distinguished from scalar invalid
     assert (try validate(second)).err() is .Some(.InvalidRequest)
 }
 
+test "atomic unbind and bind can repoint a required slot only at its exact source revision" {
+    let binding = Binding { expected: .Text, slot_key: "metric" }
+    let first = apply(init(), 0, [sample(binding), input(.Text { value: "5" }, "2")])?
+    let clear: Edit = .Unbind { slot_key: "metric" }
+    let next = apply(first.state, 1, [clear.clone(), input(.Text { value: "6" }, "2")])?
+    assert next.state.doc_slots[0].value == .Text { value: "6" }
+    assert next.diff == diff_revisions(first.state, next.state)?
+    assert (try apply(first.state, 1, [clear.clone(), input(.Text { value: "6" })])).err() is .Some(.StaleRevision { .. })
+    assert (try apply(first.state, 1, [clear, input(.Blank, "2")])).err() is .Some(.UnboundSlot { .. })
+}
+
 test "one atomic batch can remove a binding and its last reference" {
     let binding = Binding { expected: .Text, slot_key: "metric" }
     let initial = apply(init(), 0, [sample(binding), input(.Text { value: "Published" })])?

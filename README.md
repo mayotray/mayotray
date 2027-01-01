@@ -96,7 +96,7 @@ The [engine mode audit](docs/mayotray.engine-modes.md) compares stateless execut
 The [composition guide](docs/mayotray.composition.md) connects Sheet, Brain, Link, Palette and History in a runnable finance review.
 The [persistence guide](docs/mayotray.persistence.md) covers KV adapters, recovery and integration order.
 
-The workspace has 38 public packages. Check the [release tag](https://github.com/mayotray/mayotray/tags) matching your installed version for availability in the [`@mayotray` npm scope](https://www.npmjs.com/org/mayotray).
+The workspace has 39 public packages. Check the [release tag](https://github.com/mayotray/mayotray/tags) matching your installed version for availability in the [`@mayotray` npm scope](https://www.npmjs.com/org/mayotray).
 
 #### Substrate
 
@@ -111,6 +111,7 @@ The [worked scenarios](docs/mayotray.scenarios.md) combine History, TimeTravel a
 | [`@mayotray/history`](packages/history) | [`mayotray.history`](blood/mayotray_history) | Align, compare and tag revisions across independent applications. |
 | [`@mayotray/brain`](packages/brain) | [`mayotray.brain`](blood/mayotray_brain) | Revision history, commit planning and retained history verification. |
 | [`@mayotray/link`](packages/link) | [`mayotray.link`](blood/mayotray_link) | Cross-primitive bindings, propagation planning and Cut settlement. |
+| [`@mayotray/tray`](packages/tray) | — | Delivers linked Sheet, Slides and Doc values through Host and Link. The root runs in memory; `@mayotray/tray/sqlite` adds local persistence on Node. Requires a coordinated Host and Sheet release newer than 0.3.0. |
 | [`@mayotray/cloudflare`](packages/cloudflare) | — | Durable Object storage, delivery outbox, search projection and realtime catch-up. |
 
 [`mayotray.abi`](blood/mayotray_abi) defines the canonical JSON framing and shared types beneath every engine.
@@ -214,6 +215,7 @@ History and replay use canonical native snapshots, not external file bytes. Code
 
 ## Runnable Examples
 
+- [Declarative tray forecast](examples/tray-forecast): one sheet feeds two decks and a memo through `@mayotray/tray` links; a `#DIV/0!` blocks PPTX until the input is fixed.
 - [Calendar + Sheet operating model](examples/calendar-sheet-ops): book a client job, recalculate margin, and compare staffing plans without changing the live schedule.
 - [Offline harness inspection and approval](examples/pi-durable-inspection): catch a workbook error before approving a deck and release it with checkable evidence.
 - [Offline MCP bridge](examples/mcp-bridge): discover tool descriptors, check a pinned schedule, and publish an audited ICS artifact with an explicit loss report.

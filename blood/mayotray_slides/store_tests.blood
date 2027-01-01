@@ -33,6 +33,17 @@ test "typed errors remain inspectable while publication fails even on a differen
     }
 }
 
+test "atomic unbind and bind preserve the source revision and emit a single inverse" {
+    let first = apply(init(), 0, [.SetSlide { slide: stack() }, metric(.Text { value: "5" }, "2")])?
+    let clear: Edit = .Unbind { slot_key: "margin" }
+    let next = apply(first.state, 1, [clear.clone(), metric(.Text { value: "6" }, "2")])?
+    assert next.state.slots[0].value == .Text { value: "6" }
+    assert next.diff == diff_revisions(first.state, next.state)?
+    let inverse = next.inverse_edits ?? []
+    assert inverse.len() == 1 && undo(next.state, inverse)? == first.state
+    assert (try apply(first.state, 1, [clear, metric(.Blank)])).err() is .Some(.StaleRevision { .. })
+}
+
 test "selectors retain exact source revision changes through transitions and forks" {
     let first = apply(init(), 0, [.SetSlide { slide: report_slide() }, metric(.Text { value: "21%" })])?
     let second = apply(first.state, 1, [metric(.Text { value: "21%" }, "2")])?

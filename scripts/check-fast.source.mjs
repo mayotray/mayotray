@@ -231,7 +231,8 @@ function checkReference(ws, packages, file, specifier, start, owner, isBrowserNo
     }
   }
   if (isBrowserNode && (specifier.startsWith("node:") || isBuiltin(specifier) || specifier === "@types/node" ||
-      target && isBrowserNode(target) || named && nodeOnly(subpath))) {
+      target && isBrowserNode(target) || named && (nodeOnly(subpath) ||
+        packages.get(named[1])?.data.exports?.[subpath]?.browser === null))) {
     ws.report(file, start, "js-browser-node", `Browser source references Node-only ${specifier}`, nodeFix);
   }
 }
