@@ -68,6 +68,55 @@ describe("offers, call-offs and changes", () => {
     const revised = change(empty, offer, { ...offer, lines: [item(100, 1200)] }, commit);
     expect(positions(revised).committedMinor).toBe("120000");
   });
+
+  it("locks line terms at the first tender, acceptance or bill without a commitment", () => {
+    const tender = receive({ ...key, lines: [qty(5)] })[0];
+    for (const evidence of [tender, accept(5), claim(5, 0), claim(0, 100), claim(5, 100)]) {
+      const state = change(empty, offer, evidence);
+      expect(balance(state).committed).toBe("0");
+      for (const terms of [{ unitPriceMinor: "30" }, { direction: "outbound" as const }, { itemRef: "other" }, { unit: "box" }]) {
+        refuse(state, { ...offer, lines: [{ ...line, ...terms }] }, "TermsImmutable");
+      }
+      expect(balance(change(state, { ...offer, lines: [item(120, 20)] })).offered).toBe("120");
+    }
+    expect(() => change(empty, offer, accept(5), claim(5, 100), { ...offer, lines: [item(100, 30)] }))
+      .toThrowError(expect.objectContaining({ code: "TermsImmutable", details: { editIndex: 3 } }));
+  });
+
+  it("does not lock other lines or mistake an unlined charge for line evidence", () => {
+    const state = change(empty, { ...offer, lines: [line, item(1, 5, "b")] }, claim(5, 100),
+      ...bill({ ...key, id: "fee", lines: [{ legId: "b", direction: "inbound", qty: "0", amountMinor: "10" }] }));
+    const revised = change(state, { ...offer, lines: [item(1, 6, "b", "outbound")] });
+    expect(positions(revised).lines[1]?.line).toMatchObject({ direction: "outbound", unitPriceMinor: "6" });
+    expect(standing(revised, "fee").legs[0]?.direction).toBe("inbound");
+  });
+
+  it("keeps accepted and billed values creditable and locks the line even after complete reversal", () => {
+    const billed = change(empty, offer, accept(5), claim(5, 100));
+    const reverse = { ...offer, lines: [item(100, 20, "a", "outbound")] };
+    refuse(billed, reverse, "TermsImmutable");
+    expect(balance(billed)).toMatchObject({ accrued: "0", varianceMinor: "0", compliance: { price: true } });
+    expect(kit.toLedgerMovements({ state: billed, eventIndex: 2 })).toMatchObject([{ direction: "inbound", valueMinor: "100" }]);
+    expect(standing(change(billed, credit(0, 10))).remainingMinor).toBe("90");
+    const credited = change(empty, offer, claim(5, 100), credit(5, 100));
+    const returned = change(empty, offer, accept(5), ...returnGoods({ ...key, id: "return", reverses: "r", lines: [qty(5)] }));
+    for (const state of [credited, returned]) {
+      expect(balance(state)).toMatchObject({ claimedQty: "0", claimedMinor: "0", tendered: "0", fulfilled: "0" });
+      refuse(state, reverse, "TermsImmutable");
+      refuse(state, { ...offer, lines: [item(100, 30)] }, "TermsImmutable");
+    }
+  });
+
+  it("reads prior v1 repricing without permitting further term changes or ignoring commitment locks", () => {
+    const repriced = { clockMs: ctx.clockMs, edit: { ...offer, lines: [item(100, 30)] } };
+    const state = change(empty, offer, accept(5));
+    const prior = { ...state, events: [...state.events, repriced] };
+    expect(balance(prior).line.unitPriceMinor).toBe("30");
+    expect(kit.toLedgerMovements({ state: prior, eventIndex: 1 }).at(-1)?.valueMinor).toBe("100");
+    refuse(prior, { ...offer, lines: [item(100, 40)] }, "TermsImmutable");
+    const committed = change(empty, offer, commit);
+    expect(() => kit.validate({ state: { ...committed, events: [...committed.events, repriced] } })).toThrow("TermsImmutable");
+  });
 });
 
 describe("performance and materialized claims", () => {

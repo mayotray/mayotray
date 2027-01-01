@@ -2,6 +2,21 @@ namespace mayotray.rates
 
 pub const TAX_DENOMINATOR: i64 = 1000000
 
+@derive(Copy)
+priv struct I128 { high: i64 = 0, low: u64 = 0 }
+
+priv fn add_minor(mut sum: I128, value: i64) {
+    let (low, carry) = std.u64.add_carry(sum.low, value.cast_unsigned(), 0)
+    sum.low = low
+    sum.high += (value >> 63) + carry.to_i64()
+}
+
+priv fn narrow(sum: I128) -> i64 fails { Refusal } {
+    let value = sum.low.cast_signed()
+    if sum.high != value >> 63 { fail .Overflow }
+    value
+}
+
 priv fn tax_order(rules: Vec<TaxRule>, as_of: i64, mut at: Details) -> Vec<u64> fails { Refusal } {
     let active: Map<str, u64> = []
     for i in 0..rules.len() {
@@ -52,7 +67,7 @@ priv fn tax_order(rules: Vec<TaxRule>, as_of: i64, mut at: Details) -> Vec<u64> 
 
 priv fn compound(rule: TaxRule, prior: Vec<TaxTrace>, mut at: Details) -> i64 fails { Refusal } {
     let .Some(deps) = rule.compound_on else { return 0 }
-    let sum: i64 = 0
+    let sum = I128 {}
     for dep in deps {
         let part = for tax in prior {
             if tax.id == dep { break tax.tax_minor.value }
@@ -60,9 +75,9 @@ priv fn compound(rule: TaxRule, prior: Vec<TaxTrace>, mut at: Details) -> i64 fa
             at.dependency_id = .Some(dep.clone())
             fail .MissingDependency
         }
-        sum = sum.checked_add(part) ?? fail .Overflow
+        add_minor(mut sum, part)
     }
-    sum
+    narrow(sum)?
 }
 
 priv fn category_exempt(rule: TaxRule, line: Line) -> bool {
@@ -172,23 +187,26 @@ priv fn common_divisor(a: i64, b: i64) -> i64 fails { Refusal } {
     (a / gcd).checked_mul(b) ?? fail .Overflow
 }
 
-priv fn add_signed(mut sum: Fraction, part: Fraction, divisor: i64) fails { Refusal } {
-    sum.whole = sum.whole.checked_add(part.whole) ?? fail .Overflow
+@derive(Copy)
+priv struct TaxSum { whole: I128 = I128 {}, remainder: i64 = 0 }
+
+priv fn add_signed(mut sum: TaxSum, part: Fraction, divisor: i64) {
+    add_minor(mut sum.whole, part.whole)
     let r = part.remainder
     if r > 0 && sum.remainder >= divisor - r {
         sum.remainder -= divisor - r
-        sum.whole = sum.whole.checked_add(1) ?? fail .Overflow
+        add_minor(mut sum.whole, 1)
     } else if r < 0 && sum.remainder <= -divisor - r {
         sum.remainder += divisor + r
-        sum.whole = sum.whole.checked_sub(1) ?? fail .Overflow
+        add_minor(mut sum.whole, -1)
     } else {
         sum.remainder += r
     }
-    if sum.whole < 0 && sum.remainder > 0 {
-        sum.whole += 1
+    if sum.whole.high < 0 && sum.remainder > 0 {
+        add_minor(mut sum.whole, 1)
         sum.remainder -= divisor
-    } else if sum.whole > 0 && sum.remainder < 0 {
-        sum.whole -= 1
+    } else if (sum.whole.high > 0 || sum.whole.high == 0 && sum.whole.low > 0) && sum.remainder < 0 {
+        add_minor(mut sum.whole, -1)
         sum.remainder += divisor
     }
 }
@@ -222,9 +240,9 @@ priv fn allocate(mut quote: Quote, mut shares: Vec<Share>, extra: i64, divisor: 
 priv fn apply_tax(mut quote: Quote, rule: TaxRule, input: Evaluation, candidates: Vec<u64>, divisors: Vec<i64>, mut count: u64,
     mut at: Details) fails { Refusal, Bound } {
     let shares: Vec<Share> = []
-    let sum = Fraction {}
+    let sum = TaxSum {}
     let divisor: i64 = if input.tax_inclusive { 1 } else { TAX_DENOMINATOR }
-    let total: i64 = 0
+    let allocated = I128 {}
     let matched = false
     at.rule_id = .Some(rule.id.clone())
     for i in candidates {
@@ -248,30 +266,42 @@ priv fn apply_tax(mut quote: Quote, rule: TaxRule, input: Evaluation, candidates
             part.remainder *= common / d
             divisor = common
         }
-        add_signed(mut sum, part, divisor)?
-        total = total.checked_add(trace.tax_minor.value) ?? fail .Overflow
+        add_signed(mut sum, part, divisor)
+        add_minor(mut allocated, trace.tax_minor.value)
         quote.lines[i].trace.taxes.push(move trace)
     }
     if !matched { return }
     at.line_id = .None
-    if input.tax_rounding == .DocumentAggregate {
-        let rounded = round_signed(sum, divisor, input.rounding)?
-        allocate(mut quote, mut shares, rounded.checked_sub(total) ?? fail .Overflow, divisor)?
-        total = rounded
-    }
+    let total = if input.tax_rounding == .DocumentAggregate {
+        let amount = Fraction { whole: narrow(sum.whole)?, remainder: sum.remainder }
+        let rounded = round_signed(amount, divisor, input.rounding)?
+        let (low, borrow) = std.u64.sub_borrow(rounded.cast_unsigned(), allocated.low, 0)
+        let extra = I128 { high: (rounded >> 63) - allocated.high - borrow.to_i64(), low }
+        allocate(mut quote, mut shares, narrow(extra)?, divisor)?
+        rounded
+    } else { narrow(allocated)? }
     quote.trace.taxes.push(TaxTotal {
         denominator: if input.tax_inclusive { .Some(exact(divisor)) } else { .None },
         effective_from_ms: rule.effective_from_ms, effective_to_ms: rule.effective_to_ms, id: rule.id.clone(),
         jurisdiction: rule.jurisdiction.clone(), remainder: exact(sum.remainder), tax_minor: exact(total)
     })
-    quote.tax_minor.value = quote.tax_minor.value.checked_add(total) ?? fail .Overflow
-    for item in mut quote.jurisdictions {
-        if item.jurisdiction == rule.jurisdiction {
-            item.tax_minor.value = item.tax_minor.value.checked_add(total) ?? fail .Overflow
-            return
-        }
+}
+
+priv fn tax_totals(mut quote: Quote) fails { Refusal } {
+    let total = I128 {}
+    let jurisdictions: Map<str, I128> = []
+    for tax in quote.trace.taxes {
+        add_minor(mut total, tax.tax_minor.value)
+        let local = jurisdictions.lookup(tax.jurisdiction) ?? I128 {}
+        add_minor(mut local, tax.tax_minor.value)
+        jurisdictions.insert(tax.jurisdiction.clone(), local)
     }
-    quote.jurisdictions.push(Jurisdiction { jurisdiction: rule.jurisdiction.clone(), tax_minor: exact(total) })
+    quote.tax_minor = exact(narrow(total)?)
+    for key in jurisdictions.keys_view() {
+        let local = jurisdictions.get(key) ?? fail .InvalidRule
+        quote.jurisdictions.push(Jurisdiction { jurisdiction: key.clone(), tax_minor: exact(narrow(local)?) })
+    }
+    quote.jurisdictions.sort_by { a, b => std.text.cmp(a.jurisdiction, b.jurisdiction) }
 }
 
 priv fn check_line(line: Line) fails { Refusal, Bound } {
@@ -287,10 +317,11 @@ priv fn check_line(line: Line) fails { Refusal, Bound } {
 }
 
 priv fn finalize(mut line: LineResult, inclusive: bool) fails { Refusal } {
-    let taxes: i64 = 0
+    let total = I128 {}
     for tax in line.trace.taxes {
-        taxes = taxes.checked_add(tax.tax_minor.value) ?? fail .Overflow
+        add_minor(mut total, tax.tax_minor.value)
     }
+    let taxes = narrow(total)?
     line.tax_minor = exact(taxes)
     if inclusive {
         let gross = line.total_minor.value
@@ -340,8 +371,6 @@ priv fn evaluate(table: RateTable, input: Evaluation, pricing: bool, mut at: Det
         }
         let discount = amount(line.discount_minor)
         if discount < std.num.min(0, subtotal) || discount > std.num.max(0, subtotal) { fail .InvalidLine }
-        quote.subtotal_minor.value = quote.subtotal_minor.value.checked_add(subtotal) ?? fail .Overflow
-        quote.discount_minor.value = quote.discount_minor.value.checked_add(discount) ?? fail .Overflow
         quote.lines.push(LineResult {
             id: line.id.clone(), subtotal_minor: exact(subtotal), discount_minor: exact(discount), tax_minor: exact(0),
             total_minor: exact(subtotal - discount), trace
@@ -360,19 +389,24 @@ priv fn evaluate(table: RateTable, input: Evaluation, pricing: bool, mut at: Det
         apply_tax(mut quote, table.tax_rules[tax], input, groups.buckets[bucket], divisors, mut count, mut at)?
     }
     at.rule_id = .None
-    quote.jurisdictions.sort_by { a, b => std.text.cmp(a.jurisdiction, b.jurisdiction) }
-    let grand_total: i64 = 0
+    tax_totals(mut quote)?
+    let subtotals = I128 {}
+    let discounts = I128 {}
+    let totals = I128 {}
     for line in mut quote.lines {
         at.line_id = .Some(line.id.clone())
         finalize(mut line, input.tax_inclusive)?
-        grand_total = grand_total.checked_add(line.total_minor.value) ?? fail .Overflow
+        add_minor(mut subtotals, line.subtotal_minor.value)
+        add_minor(mut discounts, line.discount_minor.value)
+        add_minor(mut totals, line.total_minor.value)
     }
     at.line_id = .None
+    quote.subtotal_minor = exact(narrow(subtotals)?)
+    quote.discount_minor = exact(narrow(discounts)?)
+    quote.total_minor = exact(narrow(totals)?)
     if input.tax_inclusive {
-        quote.net_minor = .Some(exact(grand_total.checked_sub(quote.tax_minor.value) ?? fail .Overflow))
-        quote.subtotal_minor = exact(quote.subtotal_minor.value.checked_sub(quote.tax_minor.value) ?? fail .Overflow)
+        quote.net_minor = .Some(exact(quote.total_minor.value.checked_sub(quote.tax_minor.value) ?? fail .Overflow))
     }
-    quote.total_minor = exact(grand_total)
     quote
 }
 

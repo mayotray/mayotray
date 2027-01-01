@@ -31,7 +31,11 @@ priv fn invalidate(mut effects: Effects, bin: Bin) {
     let _ = effects.dependents.insert("checkReorders")
 }
 
-priv fn stage(mut book: Book, edit: Edit, mut details: Details, mut effects: Effects) fails { Refusal } {
+@derive(Copy)
+priv enum Phase { Replay, Append }
+
+priv fn stage(mut book: Book, edit: Edit, mut details: Details, mut effects: Effects,
+    phase: Phase, clock_ms: Option<i64> = .None) fails { Refusal } {
     let _ = effects.inputs.insert("event/${event_id(edit)?}")
     match edit {
         .Checkpoint { .. } => fail .InvalidRequest
@@ -49,7 +53,7 @@ priv fn stage(mut book: Book, edit: Edit, mut details: Details, mut effects: Eff
             let sku = book.bins[origin].sku.clone()
             let source = bin_index(mut book, sku, from)?
             let target = bin_index(mut book, sku, to)?
-            remove_free(mut book.bins[source], layer, quantity.value, mut details)?
+            remove_free(mut book.bins[source], book.layers, layer, quantity.value, clock_ms, mut details)?
             change(mut book.bins[target], layer, quantity.value)?
             invalidate(mut effects, book.bins[source])
             invalidate(mut effects, book.bins[target])
@@ -60,7 +64,7 @@ priv fn stage(mut book: Book, edit: Edit, mut details: Details, mut effects: Eff
             let sku = book.bins[origin].sku.clone()
             let i = bin_index(mut book, sku, location)?
             if delta.value < 0 {
-                remove_free(mut book.bins[i], layer, -delta.value, mut details)?
+                remove_free(mut book.bins[i], book.layers, layer, -delta.value, clock_ms, mut details)?
             } else {
                 if book.layers[layer].serial.is_some() { fail .InvalidQuantity }
                 change(mut book.bins[i], layer, delta.value)?
@@ -69,20 +73,23 @@ priv fn stage(mut book: Book, edit: Edit, mut details: Details, mut effects: Eff
         }
         .Reserve { allow_backorder, id, location, quantity, sku } => {
             let i = bin_index(mut book, sku, location)?
-            reserve(mut book.bins[i], id, quantity.value, allow_backorder ?? false, mut details)?
+            let stock: Option<i64> = if allow_backorder ?? false { .None } else {
+                .Some(eligible(book.bins[i], book.layers, clock_ms))
+            }
+            reserve(mut book.bins[i], id, quantity.value, stock, mut details)?
             book.orders.insert(id.clone(), i)
             invalidate(mut effects, book.bins[i])
         }
         .Release { quantity, reservation_id, .. } => {
             let i = book.orders.get(reservation_id) catch { _ => fail .UnknownReservation }
-            draw(mut book.bins[i], reservation_id, quantity.value, false, mut details)?
+            draw(mut book.bins[i], reservation_id, quantity.value, .None, mut details)?
             invalidate(mut effects, book.bins[i])
         }
         .Ship { at_utc, cogs_account, id, inventory_account, location, method, quantity, reservation_id, sku } => {
             let i = bin_index(mut book, sku, location)?
             effects.shipments.push(ship(
                 mut book.bins[i], book.layers, id, quantity.value, reservation_id, method, at_utc,
-                cogs_account, inventory_account, mut details
+                cogs_account, inventory_account, phase, mut details
             )?)
             invalidate(mut effects, book.bins[i])
         }
@@ -113,7 +120,7 @@ priv fn open_state(state: Snapshot) -> Book fails { Refusal } {
         if book.ids.contains(id) { fail .IdMismatch }
         book.ids.insert(id.to_owned(), book.sealed + i)
         let ignored = Effects {}
-        stage(mut book, edit, mut details, mut ignored)?
+        stage(mut book, edit, mut details, mut ignored, .Replay)?
     }
     book
 }
@@ -177,7 +184,8 @@ pub fn checkpoint(state: Snapshot, base_tx: u64, mut details: Details, archive: 
     finish(move next, base_tx, move effects)?
 }
 
-pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>, mut details: Details) -> Mutation fails { Refusal } {
+pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>, mut details: Details,
+    clock_ms: Option<i64> = .None) -> Mutation fails { Refusal } {
     details = Details {}
     if edits.len() > MAX_EDITS { fail .LimitExceeded }
     if edits.len() == 1 && edits[0] is .Checkpoint { archive } {
@@ -197,7 +205,7 @@ pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>, mut details: Detai
         if next.events.len() >= MAX_EVENTS || book.ids.len() >= std.u64.MAX - book.archived_events {
             fail .LimitExceeded
         }
-        stage(mut book, edits[i], mut details, mut effects)?
+        stage(mut book, edits[i], mut details, mut effects, .Append, clock_ms)?
         book.ids.insert(id.to_owned(), book.sealed + next.events.len())
         next.events.push(edits[i].clone())
     }

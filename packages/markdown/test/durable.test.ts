@@ -87,6 +87,27 @@ it("retains historical frontmatter across sparse edits, forks and forward revert
   expect((await report.snapshot()).state).toEqual({ ...state, tx: "3" });
 });
 
+it("replays block removal and insertion against the updated tree and round-trips the result", async () => {
+  const storage = new MemoryStorage();
+  const report = open(storage);
+  await report.create({ requestId: "new" });
+  await report.apply({ requestId: "write", baseTx: "0", edits: [
+    { op: "setMarkdown", source: "one\n# H\ntwo\n```\ncode\n" },
+  ] });
+  const start = await report.pin();
+  await report.apply({ requestId: "edit", baseTx: start.tx, edits: [
+    { op: "deleteBlock", blockIndex: 1 }, { op: "insertBlock", blockIndex: 3, markdown: "outside" },
+  ] });
+  const end = await report.pin();
+  const cold = open(MemoryStorage.importBytes(storage.exportBytes()));
+  const text = await cold.renderMarkdown();
+  expect(text).toBe("one\n\ntwo\n```\ncode\n```\n\noutside\n");
+  expect(cold.kit.parse(text)).toEqual(await cold.ast());
+  expect(await cold.reexecute(await cold.slice(start.tx), { start, end })).toEqual({
+    grade: "re-execute", ...await report.snapshot(),
+  });
+});
+
 it("re-executes Unicode keys and nullable nested metadata from canonical history", async () => {
   const storage = new MemoryStorage();
   const report = open(storage);

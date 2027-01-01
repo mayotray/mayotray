@@ -34,19 +34,32 @@ priv fn invalidation(scope: str, id: str) -> Invalidation {
     Invalidation { element: Element { named: Named { key: id.clone(), r#namespace: scope.clone() } } }
 }
 
-priv fn mutation(before: Snapshot, move state: Snapshot) -> Mutation fails { Refusal } {
+priv fn mutation(before: Snapshot, move state: Snapshot) -> Mutation {
     let assets = changes(before.assets, state.assets, asset_key)
     let clips = changes(before.clips, state.clips, clip_key)
     let markers = changes(before.markers, state.markers, marker_key)
     let changed_inputs: Vec<Invalidation> = []
     let recomputed_dependents: Vec<Invalidation> = []
+    let changed_geometry: Vec<str> = []
     for change in assets {
-        if change.before.is_some() && change.after.is_some() { fail .InvalidRestore }
+        if change.before is .Some(old) && change.after is .Some(next) && old.geometry != next.geometry {
+            changed_geometry.push(change.id.clone())
+        }
         changed_inputs.push(invalidation("mayotray.video.asset", change.id))
     }
     for change in clips {
         changed_inputs.push(invalidation("mayotray.video.clip", change.id))
         recomputed_dependents.push(invalidation("mayotray.video.segment", change.id))
+    }
+    if !changed_geometry.is_empty() {
+        for clip in state.clips {
+            if (try changed_geometry.binary_search(clip.digest)).is_err() { continue }
+            let i = lower_bound(before.clips, clip.id, clip_key)
+            if i < before.clips.len() && before.clips[i] == clip {
+                recomputed_dependents.push(invalidation("mayotray.video.segment", clip.id))
+            }
+        }
+        recomputed_dependents.sort_by { a, b => std.text.cmp(a.element.named.key, b.element.named.key) }
     }
     for change in markers { changed_inputs.push(invalidation("mayotray.video.marker", change.id)) }
     let inverse: Vec<Edit> = [.Restore {

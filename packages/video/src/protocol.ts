@@ -131,15 +131,33 @@ function selector(value: unknown, kind: string, id: string): boolean {
     value.element.named.namespace === `mayotray.video.${kind}` && value.element.named.key === id;
 }
 
-export function mutationDiff(value: unknown): value is MutationDiff {
+function segmentSelectors(value: unknown, assets: Change<Asset>[], clips: Change<Clip>[], state?: Snapshot): boolean {
+  if (!Array.isArray(value) || value.length > 2048) return false;
+  const changedGeometry = new Set(assets.filter(({ before, after }) =>
+    before && after && canonical(before.geometry) !== canonical(after.geometry)).map(change => change.id));
+  const required = new Set(clips.map(change => change.id));
+  if (state && changedGeometry.size) {
+    for (const clip of state.clips) if (changedGeometry.has(clip.digest)) required.add(clip.id);
+  }
+  let last = "";
+  for (const item of value) {
+    const key = item?.element?.named?.key;
+    if (!id(key) || key <= last || !selector(item, "segment", key)) return false;
+    if (!required.delete(key) && (state || !changedGeometry.size)) return false;
+    last = key;
+  }
+  return required.size === 0;
+}
+
+export function mutationDiff(value: unknown, state?: Snapshot): value is MutationDiff {
   if (!fields(value, "v", "baseTx", "tx", "assets", "clips", "markers", "changedInputs", "recomputedDependents") ||
     value.v !== 1 || !tx(value.baseTx) || !tx(value.tx) || BigInt(value.tx) !== BigInt(value.baseTx) + 1n ||
     !assetChanges(value.assets) || !clipChanges(value.clips) || !markerChanges(value.markers)) return false;
   const { assets, clips, markers, changedInputs, recomputedDependents } = value;
   return Array.isArray(changedInputs) && changedInputs.length === assets.length + clips.length + markers.length &&
-    Array.isArray(recomputedDependents) && recomputedDependents.length === clips.length &&
-    assets.every(({ id, before, after }, i) => (before === null || after === null) && selector(changedInputs[i], "asset", id)) &&
-    clips.every(({ id }, i) => selector(changedInputs[assets.length + i], "clip", id) && selector(recomputedDependents[i], "segment", id)) &&
+    segmentSelectors(recomputedDependents, assets, clips, state) &&
+    assets.every(({ id }, i) => selector(changedInputs[i], "asset", id)) &&
+    clips.every(({ id }, i) => selector(changedInputs[assets.length + i], "clip", id)) &&
     markers.every(({ id }, i) => selector(changedInputs[assets.length + clips.length + i], "marker", id));
 }
 

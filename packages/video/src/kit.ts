@@ -81,7 +81,7 @@ export function createVideo({ wasm }: { wasm: WasmSource }): VideoKit {
 
   function mutate(op: "apply" | "transition", input: MutationInput): Mutation {
     const value = call(op, input);
-    check(fields(value, "state", "diff", "inverse") && snapshot(value.state) && mutationDiff(value.diff) &&
+    check(fields(value, "state", "diff", "inverse") && snapshot(value.state) && mutationDiff(value.diff, value.state) &&
       input.state.tx === input.baseTx && value.diff.baseTx === input.baseTx && value.diff.tx === value.state.tx &&
       canonical(value.state.ctx) === canonical(input.ctx) && inverse(value.inverse, value.diff));
     return { state: value.state, diff: value.diff, inverse: value.inverse };

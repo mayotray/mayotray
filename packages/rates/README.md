@@ -133,8 +133,9 @@ two full quantities instead of repricing just the units returned.
   at most its magnitude).
   Tier savings are in the price, not counted again as a discount.
 - Every evaluation explicitly selects `half_even`, `half_up`, `floor` or
-  `ceil` and `per_line` or `document_aggregate`. Products use 128-bit wide
-  integer arithmetic. Remainders are signed numerator residues before
+  `ceil` and `per_line` or `document_aggregate`. Products and signed sums
+  use 128-bit arithmetic. Line, rule, jurisdiction and document totals must
+  each fit i64 after credits are included. Remainders are signed numerator residues before
   rounding. Overflow, including an unrepresentable i64 magnitude, refuses
   the document. A category in `exemptCategories` matches
   the `taxCategory` dimension. A nonblank `exemptionCertRef` (or its alias

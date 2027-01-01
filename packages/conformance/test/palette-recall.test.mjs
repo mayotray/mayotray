@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { createPalette, groupByCustomer, investigate, reviewLens, project, combine, reviewPeriods, scaleLens } from "@mayotray/palette";
@@ -6,7 +7,7 @@ import { createLink } from "@mayotray/link";
 import { loadLinkWasm } from "@mayotray/link/node";
 import { createWorkbook } from "@mayotray/sheet";
 import { loadSheetWasm } from "@mayotray/sheet/node";
-import { compileBuild, MemoryStorage } from "@mayotray/host";
+import { canonical, compileBuild, MemoryStorage } from "@mayotray/host";
 import { createHistory } from "@mayotray/history";
 import { loadHistoryWasm } from "@mayotray/history/node";
 
@@ -116,6 +117,145 @@ it("does not turn repeated highlights into new gestures after compaction discard
   await write(4, null);
   await write(5, yellow);
   expect(await recall("5")).toMatchObject({ coverage: "complete", gestureCount: 1, uncertain: [] });
+});
+
+async function markHistory(wasm = sheet) {
+  let now = "0";
+  const storage = new MemoryStorage();
+  const open = (doc, store = storage) => createWorkbook({ doc, actor: plan.actor, wasm, storage: store,
+    requireBuild: wasm === sheet, sampleRecordedAtMs: () => now, authorize: () => true });
+  const book = open("marks");
+  await book.create({ requestId: "create" });
+  async function write(target, time, after, ids = ["i17"]) {
+    now = String(time);
+    const txMeta = after === undefined ? {} : palette.record({
+      eventId: now, gestureId: now, occurredAtMs: now, origin: "manual", operation: after ? "apply" : "clear",
+      channel: "highlight", targets: ids.map(id => ({ id, original: targets[id].original })), after,
+    });
+    await target.apply({ requestId: now, baseTx: (await target.head()).tx, txMeta,
+      edits: ids.map(id => ({ op: "set", sheetId: 1, row: Number(targets[id].original.match(/\d+$/)[0]),
+        col: after === undefined ? 6 : 5, input: after === undefined ? "other" : after?.family ?? "" })) });
+  }
+  return { book, storage, open, write };
+}
+
+async function recallAt(book, time, access = locate, pin) {
+  const journal = await palette.readJournal(book, { startMs: "0", endMs: "10" }, pin);
+  return palette.query({ ...plan, startMs: String(time), endMs: String(time + 1) }, [journal], access);
+}
+
+it("keeps evidence but not stale current marks across a revert and resumes after a known write", async () => {
+  const { book, write } = await markHistory();
+  await write(book, 1, yellow);
+  const before = await book.pin();
+  await book.revertTo({ requestId: "revert", baseTx: "1", tx: "0" });
+  expect(await recallAt(book, 1, locate, before)).toMatchObject({ coverage: "complete", results: [{ state: "yellow", current: yellow }] });
+  expect(await recallAt(book, 1)).toMatchObject({
+    coverage: "partial", gaps: [], uncertain: [], results: [{ state: "unknown", current: null, evidence: [{ eventId: "1" }] }],
+  });
+  expect(await recallAt(book, 1, () => ({ open: "A1", current: null })))
+    .toMatchObject({ coverage: "complete", results: [{ state: "cleared", current: null }] });
+  expect(await recallAt(book, 1, () => ({ open: "A1", current: green })))
+    .toMatchObject({ coverage: "complete", results: [{ state: "green", current: green }] });
+  expect(await recallAt(book, 1, () => ({ open: null })))
+    .toMatchObject({ coverage: "complete", results: [{ state: "deleted", current: null }] });
+  await write(book, 3, yellow);
+  expect(await recallAt(book, 3)).toMatchObject({ coverage: "partial", gaps: [], results: [], gestureCount: 0,
+    uncertain: [{ source: "marks", id: "i17", eventId: "3" }] });
+  expect(await recallAt(book, 3, () => undefined)).toMatchObject({ coverage: "complete", results: [], uncertain: [] });
+  await write(book, 4, yellow);
+  expect(await recallAt(book, 4)).toMatchObject({ coverage: "complete", results: [], uncertain: [] });
+  await write(book, 5, null);
+  await write(book, 6, yellow);
+  expect(await recallAt(book, 6)).toMatchObject({ coverage: "complete", gestureCount: 1, uncertain: [] });
+});
+
+it("limits a revert to targets written after its retained destination when that destination is available", async () => {
+  const { book, write } = await markHistory();
+  await write(book, 1, yellow);
+  await write(book, 2, yellow, ["i18"]);
+  await book.revertTo({ requestId: "revert", baseTx: "2", tx: "1" });
+  expect(await recallAt(book, 1)).toMatchObject({ results: [{ state: "yellow", current: yellow }] });
+  await write(book, 4, yellow, ["i17", "i18"]);
+  expect(await recallAt(book, 4)).toMatchObject({ coverage: "partial", results: [],
+    uncertain: [{ id: "i18", eventId: "4" }] });
+  expect(await recallAt(book, 4, ref => ref.id === "i17" ? locate(ref) : undefined))
+    .toMatchObject({ coverage: "complete", results: [], uncertain: [] });
+  const withoutSlices = { historyBounds: book.historyBounds, revisionAt: book.revisionAt };
+  expect(await recallAt(withoutSlices, 4)).toMatchObject({ coverage: "partial", results: [],
+    uncertain: [{ id: "i17", eventId: "4" }, { id: "i18", eventId: "4" }] });
+});
+
+it("keeps recall available but conservative when an unmeasured workbook cannot supply a revert slice", async () => {
+  const { book, write } = await markHistory(new WebAssembly.Module(loadSheetWasm("tier0_calc")));
+  await write(book, 1, yellow);
+  await book.revertTo({ requestId: "revert", baseTx: "1", tx: "0" });
+  await write(book, 3, yellow);
+  expect(await recallAt(book, 3)).toMatchObject({ coverage: "partial", results: [],
+    uncertain: [{ id: "i17", eventId: "3" }] });
+});
+
+it("respects the compaction floor when a revert destination or the previous mark is pruned", async () => {
+  const { book, write } = await markHistory();
+  await write(book, 1, yellow);
+  await write(book, 2, null);
+  await book.revertTo({ requestId: "revert", baseTx: "2", tx: "1" });
+  await write(book, 4, yellow);
+  const archive = new Map();
+  for (const floor of ["2", "3"]) {
+    await book.sealAndCompactThrough(floor, {
+      async put(key, slice) { archive.set(key, slice); }, async get(key) { return archive.get(key) ?? null; },
+    });
+    expect(await recallAt(book, 4)).toMatchObject({ coverage: "partial", gaps: [], results: [],
+      uncertain: [{ id: "i17", eventId: "4" }] });
+  }
+});
+
+it("does not count a repeated highlight inherited by a fork as a new decision", async () => {
+  const { book, open, write } = await markHistory();
+  await write(book, 1, yellow);
+  await book.fork({ requestId: "fork", at: "1", target: "copy" });
+  const copy = open("copy");
+  await write(copy, 3, yellow);
+  await write(book, 3, yellow);
+  expect(await recallAt(copy, 3)).toMatchObject({ coverage: "partial", gaps: [], results: [],
+    uncertain: [{ source: "copy", id: "i17", eventId: "3" }] });
+  expect(await recallAt(book, 3)).toMatchObject({ coverage: "complete", results: [], uncertain: [] });
+  await write(copy, 4, green);
+  await write(copy, 5, yellow);
+  expect(await recallAt(copy, 5)).toMatchObject({ coverage: "complete", gestureCount: 1, uncertain: [] });
+});
+
+it("does not infer an empty mark from a dated unrelated edit after an undated highlight", async () => {
+  const { book, open, write, storage } = await markHistory();
+  await write(book, 1, yellow);
+  const data = JSON.parse(new TextDecoder().decode(storage.exportBytes()));
+  let parent = null;
+  for (const { commit } of data.documents[0].entries) {
+    delete commit.header.recordedAtMs;
+    commit.header.parentCommitDigest = parent;
+    commit.commitDigest = createHash("sha256").update(canonical(commit.header)).digest("hex");
+    parent = commit.commitDigest;
+  }
+  const legacy = open("marks", MemoryStorage.importBytes(new TextEncoder().encode(canonical(data))));
+  await write(legacy, 2, undefined, ["i18"]);
+  await write(legacy, 3, yellow);
+  expect(await recallAt(legacy, 3)).toMatchObject({ coverage: "partial", gaps: [], results: [],
+    uncertain: [{ source: "marks", id: "i17", eventId: "3" }] });
+  await write(legacy, 4, yellow);
+  expect(await recallAt(legacy, 4)).toMatchObject({ coverage: "complete", results: [], uncertain: [] });
+});
+
+it("refuses missing time or metadata inside an already dated journal", async () => {
+  const { book, write } = await markHistory();
+  await write(book, 1, yellow);
+  for (const missing of [{ recordedAtMs: null }, { txMeta: null }]) {
+    const source = { ...book, async revisionAt(tx) {
+      const revision = await book.revisionAt(tx);
+      return tx === "1" ? { ...revision, ...missing } : revision;
+    } };
+    await expect(palette.readJournal(source, plan)).rejects.toThrow("TimeUnavailable");
+  }
 });
 
 it("returns only evidence known and effective at the investigation cutoff, never a later live state", () => {

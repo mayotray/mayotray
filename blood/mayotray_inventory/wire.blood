@@ -35,13 +35,14 @@ pub fn describe() -> mayotray.abi.Info {
 @std.Json(deny_unknown_fields, rename_all: "camelCase")
 priv struct Context { clock_ms: str, seed: str, time_zone: str, tz_version: str }
 
-priv fn check_context(ctx: Context) fails { Refusal } {
+priv fn clock(ctx: Context) -> i64 fails { Refusal } {
     let clock = std.num.parse_i64(ctx.clock_ms) catch { _ => fail .InvalidContext }
     let seed = unsigned(ctx.seed) catch { _ => fail .InvalidContext }
     if "$clock" != ctx.clock_ms || seed > std.i64.MAX.to_u64() || ctx.time_zone != "UTC" ||
         !mayotray.abi.portable_tz_version(ctx.tz_version) {
         fail .InvalidContext
     }
+    clock
 }
 
 @derive(std.Json)
@@ -83,7 +84,7 @@ priv fn route(move request: Request, mut details: Details) -> str fails { Refusa
     match move request {
         .Info { .. } => reply(describe())
         .Init { ctx, .. } => {
-            check_context(ctx)?
+            let _ = clock(ctx)?
             reply(Genesis { state: init() })
         }
         .Validate { state, .. } => {
@@ -92,11 +93,11 @@ priv fn route(move request: Request, mut details: Details) -> str fails { Refusa
         }
         .Fork { state, .. } => reply(Genesis { state: fork(state)? })
         .Apply { state, base_tx, ctx, edits, .. } => {
-            check_context(ctx)?
-            reply(apply(state, unsigned(base_tx)?, edits, mut details)?)
+            let now = clock(ctx)?
+            reply(apply(state, unsigned(base_tx)?, edits, mut details, .Some(now))?)
         }
         .Checkpoint { state, base_tx, ctx, archive, .. } => {
-            check_context(ctx)?
+            let _ = clock(ctx)?
             reply(checkpoint(state, unsigned(base_tx)?, mut details, archive)?)
         }
         .Transition { .. } => fail .AppendOnly

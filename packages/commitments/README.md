@@ -59,7 +59,7 @@ Quantities, money and clocks are canonical signed i64 decimal strings. Prices ar
 
 | Action | Meaning |
 | --- | --- |
-| `offer` | Set offered quantity on the named lines, leaving others alone. Never reduce it below committed quantity. Direction, item, unit and price are fixed once any quantity is committed. A new price then requires a new line. A new offer replaces validity and retains the ceiling unless a new ceiling is supplied. |
+| `offer` | Set offered quantity on the named lines, leaving others alone. Never reduce it below committed quantity. A line's direction, item, unit and price lock at its first positive commitment, tender, acceptance or lined claim, including amount-only and quantity-only bills. Returns and credits do not unlock it. Use a new line for new terms. A new offer replaces validity and retains the ceiling unless a new ceiling is supplied. |
 | `commit` | Bind the supplied line quantities or, with no `lines`, all outstanding offers. The clock must not exceed `validUntilMs`. An optional `valueCeilingMinor` caps the sum of price × (committed − released) across lines, including reinstatements. |
 | `tender` | Positive arrival or submitted work; negative refusal or withdrawal, bounded by the amount in inspection. |
 | `fulfill` | Positive acceptance consumes pending units first and tenders any excess. Negative quantity names a prior receipt with `reverses`, cannot exceed its remaining quantity, and puts those units back in inspection. |
@@ -114,6 +114,8 @@ advance              = max(0, −accrued)
 ## History, tooling and limits
 
 `createDurableCommitments({ wasm, store })` forwards host options including build, archive and resolver settings. Use `compileBuild(bytes)` for measured identity. Historical reads accept `at`. Snapshots preserve ordered events and their clocks. Forks reset the transaction to zero without rewriting evidence. `toRows` and `fromRows` use one meta row and sortable event rows. Diffs select `agreement/ID` inputs and `positions/ID`, `standing/ID` (agreement scope), `exposure` and `movements/INDEX` dependents.
+
+Existing v1 journals remain readable, including earlier offers that changed terms after performance or billing without a commitment. New offers enforce the lock even when the evidence predates the upgrade. Review any such historical changes before upgrading: replay does not repair them. Use the recorded build to re-execute historical commands.
 
 The JSON Schema catalog at `@mayotray/commitments/tools.json` includes the nine expansions, reads and preview. CLI `trace` and `impact` take an agreement ID as `--target`. Pass `--query '{"claimId":"bill"}'` to `audit` or `preview --set EDIT_JSON` for a conservative check of every basis. Without a query, audit validates replay and exposure arithmetic.
 

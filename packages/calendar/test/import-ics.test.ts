@@ -57,6 +57,27 @@ it("matches registered daylight rules, binds the exact zone bytes and resolves U
   expect(kit.expand({ state: imported.snapshot, ...range })).toEqual(kit.expand({ state, ...range }));
 });
 
+it.each([
+  { hour: "skipped", policy: "first", date: localDateTime({ year: 2027, month: 3, day: 14 }, 2, 30) },
+  { hour: "repeated", policy: "reject", date: localDateTime({ year: 2027, month: 11, day: 7 }, 1, 30) },
+] as const)("round-trips nominal RDATEs in a $hour hour in strict and partial mode", ({ date, policy }) => {
+  const { snapshot: base } = load(doc(event("shift", "DTSTART;TZID=America/Chicago:20270301T090000", "DURATION:PT1H")));
+  for (const exdates of [[], [date]]) {
+    const { state } = kit.apply({ state: base, ctx, baseTx: base.tx, edits: [
+      { op: "upsertEvent", event: { ...base.events[0]!, policy, rdates: [date], exdates } },
+    ] });
+    const text = kit.exportIcs({ state });
+    for (const partial of [false, true]) {
+      const { snapshot, losses } = load(text, partial);
+      expect(losses).toEqual([]);
+      expect(snapshot.events).toEqual(state.events);
+      const expand = () => kit.expand({ state: snapshot, startMs: utc(1), endMs: String(Date.UTC(2027, 11, 1)) });
+      if (policy === "reject" && !exdates.length) expect(expand).toThrow("AmbiguousLocalTime");
+      else expect(expand()).toMatchObject([{ eventId: "shift", startMs: utc(1, 15) }]);
+    }
+  }
+});
+
 it("pairs out-of-order replacements and cancellations without resurrecting a cancelled series", () => {
   const text = doc(
     event("weekly", "RECURRENCE-ID:20270308T090000Z", "DTSTART:20270309T110000Z", "DURATION:PT45M"),

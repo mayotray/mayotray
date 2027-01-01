@@ -2,6 +2,7 @@ namespace mayotray.commitments
 
 priv struct Tally {
     line: Line
+    has_evidence: bool = false
     committed: i64 = 0
     released: i64 = 0
     tendered: i64 = 0
@@ -71,7 +72,7 @@ priv fn transfer(mut output: Output, order: Order, line: Line, src: str, dst: st
 }
 
 priv fn offer(mut order: Order, items: Vec<Line>, until: Option<Exact>, ceiling: Option<Exact>,
-    mut output: Output, mut details: Details) fails { Refusal } {
+    phase: Phase, mut output: Output, mut details: Details) fails { Refusal } {
     bound(items.len(), MAX_LINES, "lines", mut details)?
     if ceiling is .Some(limit) {
         if limit.value < order.value { fail .BelowCommitted }
@@ -99,7 +100,7 @@ priv fn offer(mut order: Order, items: Vec<Line>, until: Option<Exact>, ceiling:
             let prior = t.line
             if line.unit != prior.unit || line.item_ref != prior.item_ref || line.direction != prior.direction ||
                 line.unit_price_minor != prior.unit_price_minor {
-                if t.committed > 0 { fail .TermsImmutable }
+                if t.committed > 0 || phase is .Append && t.has_evidence { fail .TermsImmutable }
                 let _ = product(t.tendered, line.unit_price_minor.value)?
                 let _ = product(t.claimed_qty, line.unit_price_minor.value)?
                 transfer(mut output, order, prior, "outside", "offered", -prior.qty_offered.value)?
@@ -198,6 +199,7 @@ priv fn perform(mut order: Order, edit: Edit, items: Vec<Qty>, reason: Option<st
             }
             _ => fail .InvalidRequest
         }
+        order.lines[i].has_evidence = true
     }
     check_ceiling(order)?
 }

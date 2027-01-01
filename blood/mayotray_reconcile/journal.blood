@@ -69,10 +69,25 @@ priv fn position(book: Book, id: str) -> u64 fails { Refusal } {
     book.positions.get(id) ?? fail .UnknownItem
 }
 
+@derive(Copy)
+priv struct I128 { high: i64 = 0, low: u64 = 0 }
+
+priv fn add_minor(mut sum: I128, value: i64) {
+    let (low, carry) = std.u64.add_carry(sum.low, value.cast_unsigned(), 0)
+    sum.low = low
+    sum.high += (value >> 63) + carry.to_i64()
+}
+
+priv fn narrow(sum: I128) -> i64 fails { Refusal } {
+    let value = sum.low.cast_signed()
+    if sum.high != value >> 63 { fail .Overflow }
+    value
+}
+
 priv fn allocations(state: Snapshot, mut book: Book, entries: Vec<Allocation>, side: Side,
     currency: str, undo: bool, cancellation: bool) -> i64 fails { Refusal } {
     let seen: Set<str> = []
-    let sum: i64 = 0
+    let sum = I128 {}
     for entry in entries {
         let i = position(book, entry.item_id)?
         let item = state.items[i].item
@@ -86,9 +101,9 @@ priv fn allocations(state: Snapshot, mut book: Book, entries: Vec<Allocation>, s
         if !undo && (n > 0 && n > open || n < 0 && n < open) { fail .OverAllocated }
         let balance = if undo { open.checked_add(n) ?? fail .Overflow } else { open.checked_sub(n) ?? fail .Overflow }
         book.open[i] = balance
-        sum = sum.checked_add(n) ?? fail .Overflow
+        add_minor(mut sum, n)
     }
-    sum
+    narrow(sum)?
 }
 
 priv fn period_legs(group: ClearingGroup) -> view Vec<Allocation> {
@@ -110,14 +125,14 @@ priv fn settle(state: Snapshot, mut book: Book, group: ClearingGroup, undo: bool
     let currency = state.items[position(book, period_legs(group)[0].item_id)?].item.currency
     let left = allocations(state, mut book, group.left_allocations, .Left, currency, undo, cancellation)?
     let right = allocations(state, mut book, group.right_allocations, .Right, currency, undo, cancellation)?
-    let delta: i64 = 0
+    let delta = I128 {}
     for variance in group.variances {
         let n = variance.amount_minor.value
         bound("reasonBytes", variance.reason.len(), 512)?
         if n == 0 || n == std.i64.MIN || variance.reason.trim().is_empty() { fail .InvalidVariance }
-        delta = delta.checked_add(n) ?? fail .Overflow
+        add_minor(mut delta, n)
     }
-    let adjusted = left.checked_add(delta) ?? fail .Overflow
+    let adjusted = left.checked_add(narrow(delta)?) ?? fail .Overflow
     if adjusted != right { fail .UnbalancedClearing }
 }
 

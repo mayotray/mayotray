@@ -285,6 +285,30 @@ describe("same-side cancellations", () => {
 });
 
 describe("conservation and period replay", () => {
+  it("clears and unmatches balanced allocations regardless of intermediate signed overflow", () => {
+    for (const n of [min, max]) {
+      const state = start(left(n), right(n), right(1, "c"), right(-1, "d"));
+      const offsets = [allocation("c", 1), allocation("d", -1)];
+      for (const order of [offsets, offsets.toReversed()]) {
+        const next = clear(state, { ...pair(n), rightAllocations: [allocation("b", n), ...order] });
+        expect(next.items.map(row => row.openAmountMinor)).toEqual(["0", "0", "0", "0"]);
+        expect(unmatch(next).items).toEqual(state.items);
+      }
+    }
+  });
+
+  it("certifies the same signed allocation and variance sums used to clear", () => {
+    const state = start(left(max), left(1, "c"), left(-1, "d"), right(max));
+    const cleared = clear(state, {
+      ...pair(max), leftAllocations: [allocation("a", max), allocation("c", 1), allocation("d", -1)],
+      variances: [variance(max), variance(1), variance(-1), variance(-max)],
+    });
+    const statement = { ...period, statementStartMinor: "0", statementEndMinor: String(max) };
+    const closed = kit.closePeriod({ ...input(cleared), ...statement });
+    expect(closed.certificate).toMatchObject({ balanced: true, clearedLeftMinor: String(max), varianceTotals: { fee: "0" } });
+    expect(kit.fork({ state: closed.state }).state.events).toEqual(closed.state.events);
+  });
+
   it("permits many-to-many partial allocations and reverses them exactly, keeping an audit trail", () => {
     const state = start(left(100), right(90), left(70, "c"), right(200, "d"));
     const group = { ...pair(70, 89), leftAllocations: [allocation("a", 70), allocation("c", 70)],

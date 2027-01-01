@@ -94,6 +94,59 @@ it("protects hard holds, prioritizes earlier backorders and handles partial rele
   });
 });
 
+it.each(["fifo", "fefo"] as const)("protects earlier holds with only unexpired units under %s", method => {
+  const { state } = apply(empty, { ...receipt, quantity: "5", expiresUtc: sale.atUtc },
+    { ...receipt, id: "fresh", quantity: "5" }, { ...reserve, quantity: "5" });
+  const ship = { ...sale, method, quantity: "5" };
+  const later = apply(state, { ...reserve, id: "later", quantity: "5" }).state;
+  const saved = kit.checkpoint({ state: later, baseTx: later.tx, ctx }).state;
+  const shortage = expect.objectContaining({
+    code: "Shortage", details: { editIndex: 0, shortage: { ...key, requested: "5", available: "0", missing: "5" } },
+  });
+  expect(() => apply(state, ship)).toThrowError(shortage);
+  expect(() => apply(saved, { ...ship, reservationId: "later" })).toThrowError(shortage);
+  const first = apply(saved, { ...ship, reservationId: "held" });
+  expect(first.diff.shipments[0]?.valuation).toMatchObject([{ lot: { lotId: "fresh", quantity: "5" } }]);
+  expect(kit.stock({ state: first.state, ...key })).toMatchObject({
+    onHand: "5", lots: [{ lotId: "old" }], reservations: [{ id: "later", quantity: "5" }],
+  });
+});
+
+it("uses the request clock for new holds and protects fresh stock during transfers and losses", () => {
+  const { state } = apply(empty, { ...receipt, expiresUtc: "10" }, { ...receipt, id: "fresh" }, reserve);
+  const atExpiry = (...edits: Edit[]) => kit.apply({ state, ctx: { ...ctx, clockMs: "10" }, baseTx: state.tx, edits });
+  const later = { ...reserve, id: "later" };
+  const loss = { action: "adjust", id: "loss", location: key.location, lotId: "fresh", delta: "-1" } as const;
+  const transfer = { action: "transfer", id: "move", lotId: "fresh", from: key.location, to: "east", quantity: "1" } as const;
+  expect(kit.stock({ state, ...key }).available).toBe("1");
+  for (const edit of [later, loss, transfer]) {
+    expect(() => atExpiry(edit)).toThrowError(expect.objectContaining({
+      code: "Shortage", details: { editIndex: 0, shortage: { ...key, requested: "1", available: "0", missing: "1" } },
+    }));
+  }
+  expect(atExpiry(reserve).diff.changedInputs).toEqual([]);
+  expect(() => atExpiry({ ...sale, reservationId: "held" }, later)).toThrowError(expect.objectContaining({
+    code: "Shortage", details: { editIndex: 1, shortage: { ...key, requested: "1", available: "0", missing: "1" } },
+  }));
+  const backorder = atExpiry({ ...loss, lotId: "old" }, { ...later, allowBackorder: true });
+  expect(kit.stock({ state: backorder.state, ...key })).toMatchObject({
+    available: "-1", reserved: "2", lots: [{ lotId: "fresh" }],
+  });
+  const reassigned = atExpiry({ action: "release", id: "free", reservationId: "held", quantity: "1" }, later);
+  expect(kit.stock({ state: reassigned.state, ...key }).reservations).toEqual([{ id: "later", quantity: "1" }]);
+});
+
+it("reopens prior v1 shipments without using expired stock as cover for new shipments", () => {
+  const { state } = apply(empty, { ...receipt, expiresUtc: "10", quantity: "2" }, { ...receipt, id: "fresh", quantity: "2" },
+    { ...reserve, quantity: "2" });
+  const prior = { ...state, events: [...state.events, sale] };
+  expect(kit.stock({ state: prior, ...key })).toMatchObject({ onHand: "3", reserved: "2" });
+  expect(apply(prior, sale).diff.shipments).toEqual([]);
+  expect(() => apply(prior, { ...sale, id: "new" })).toThrow("Shortage");
+  const overdraw = { ...sale, id: "new", atUtc: "9", quantity: "2" };
+  expect(() => kit.validate({ state: { ...prior, events: [...prior.events, overdraw] } })).toThrow("Shortage");
+});
+
 it("reports an actual closed cycle, rejects an atomic batch and flattens shared subassemblies", () => {
   const recipe = (sku: string, ...parts: string[]): Edit => ({
     action: "setRecipe", id: `plan-${sku}`, sku, components: parts.map(sku => ({ sku, quantity: "2" })),

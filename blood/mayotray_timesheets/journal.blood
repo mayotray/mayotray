@@ -298,6 +298,11 @@ pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Mutation fails 
         record(mut book, state.policy, event)?
         next.events.push(move event)
     }
+    if next.events.len() == MAX_EVENTS && (state.policy.require_approval ?? false) {
+        for item in book.pending.to_vec_cloned() {
+            if !book.punches[item.index].approved { bound("events", next.events.len() + 1, MAX_EVENTS)? }
+        }
+    }
     next.tx = "${base_tx + 1}"
     let diff = MutationDiff { v: 1, base_tx: state.tx.clone(), tx: next.tx.clone(),
         changed_inputs: changes(book.inputs), recomputed_dependents: changes(book.outputs) }

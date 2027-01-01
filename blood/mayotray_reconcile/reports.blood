@@ -1,18 +1,23 @@
 namespace mayotray.reconcile
 
-priv fn add(mut amount: Exact, delta: i64) fails { Refusal } {
-    amount.value = amount.value.checked_add(delta) ?? fail .Overflow
+priv struct VarianceSums {
+    fee: I128 = I128 {}
+    fx: I128 = I128 {}
+    other: I128 = I128 {}
+    rounding: I128 = I128 {}
+    tax: I128 = I128 {}
+    write_off: I128 = I128 {}
 }
 
-priv fn accumulate(mut totals: VarianceTotals, variance: Variance) fails { Refusal } {
+priv fn accumulate(mut totals: VarianceSums, variance: Variance) {
     let n = variance.amount_minor.value
     match variance.kind {
-        .Fee => add(mut totals.fee, n)?
-        .Fx => add(mut totals.fx, n)?
-        .Other => add(mut totals.other, n)?
-        .Rounding => add(mut totals.rounding, n)?
-        .Tax => add(mut totals.tax, n)?
-        .WriteOff => add(mut totals.write_off, n)?
+        .Fee => add_minor(mut totals.fee, n)
+        .Fx => add_minor(mut totals.fx, n)
+        .Other => add_minor(mut totals.other, n)
+        .Rounding => add_minor(mut totals.rounding, n)
+        .Tax => add_minor(mut totals.tax, n)
+        .WriteOff => add_minor(mut totals.write_off, n)
     }
 }
 
@@ -37,9 +42,8 @@ priv fn certify(state: Snapshot, book: Book, period: Period, end: u64) -> Certif
         if period.statement_start_minor != prior.statement_end_minor { fail .UnbalancedPeriod }
     }
     let open = book.open.clone()
-    let cleared = exact(0)
-    let zero = exact(0)
-    let totals = VarianceTotals { fee: zero, fx: zero, other: zero, rounding: zero, tax: zero, write_off: zero }
+    let cleared = I128 {}
+    let sums = VarianceSums {}
     for pos in 0..end {
         let .Clear { group } = state.events[pos] else { continue }
         if book.reversed.contains(group.id) { continue }
@@ -49,10 +53,10 @@ priv fn certify(state: Snapshot, book: Book, period: Period, end: u64) -> Certif
         for entry in period_legs(group) {
             let item = state.items[position(book, entry.item_id)?].item
             if due != (item.date_ms.value <= cutoff) { fail .CrossPeriod }
-            if due && !(group.same_side_cancellation ?? false) { add(mut cleared, entry.amount_minor.value)? }
+            if due && !(group.same_side_cancellation ?? false) { add_minor(mut cleared, entry.amount_minor.value) }
         }
         if due {
-            for variance in group.variances { accumulate(mut totals, variance)? }
+            for variance in group.variances { accumulate(mut sums, variance) }
         } else {
             for entry in group.right_allocations {
                 let i = position(book, entry.item_id)?
@@ -71,12 +75,17 @@ priv fn certify(state: Snapshot, book: Book, period: Period, end: u64) -> Certif
     }
     exceptions.sort_by { a, b => std.text.cmp(a.item_id, b.item_id) }
     transit.sort_by { a, b => std.text.cmp(a.item_id, b.item_id) }
-    let expected = period.statement_start_minor.value.checked_add(cleared.value) ?? fail .Overflow
+    let amount = narrow(cleared)?
+    let totals = VarianceTotals {
+        fee: exact(narrow(sums.fee)?), fx: exact(narrow(sums.fx)?), other: exact(narrow(sums.other)?),
+        rounding: exact(narrow(sums.rounding)?), tax: exact(narrow(sums.tax)?), write_off: exact(narrow(sums.write_off)?)
+    }
+    let expected = period.statement_start_minor.value.checked_add(amount) ?? fail .Overflow
     let statement = period.clone()
     statement.currency = .Some(currency.clone())
     Certificate {
         balanced: exceptions.is_empty() && expected == period.statement_end_minor.value,
-        cleared_left_minor: cleared, currency, exceptions, in_transit: transit, period: statement, variance_totals: totals
+        cleared_left_minor: exact(amount), currency, exceptions, in_transit: transit, period: statement, variance_totals: totals
     }
 }
 

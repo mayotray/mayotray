@@ -185,6 +185,49 @@ it("reparses after every structural edit and replaces the entire section subtree
   expect(last.state.markdown.endsWith("keep\n\nend\n")).toBe(true);
 });
 
+it.each([
+  ["one\n# H\ntwo\n", "one\n\ntwo\n"],
+  ["one\n```\nx\n```\ntwo\n", "one\n\ntwo\n"],
+  ["one\n# H\n---\n", "one\n\n---\n"],
+  ["one\n\n# H\ntwo\n", "one\n\ntwo\n"],
+  ["one\n# H\n\ntwo\n", "one\n\ntwo\n"],
+  ["one\n\n# H\n\ntwo\n", "one\n\n\ntwo\n"],
+])("keeps both neighbors intact when removing the middle block in %s", (source, expected) => {
+  const before = load(source);
+  const shape = state => kit.ast({ state }).blocks.map(({ kind, text }) => [kind, text]);
+  const remaining = shape(before).toSpliced(1, 1);
+  for (const edit of [{ op: "deleteBlock", blockIndex: 1 }, { op: "replaceBlock", blockIndex: 1, markdown: "" }]) {
+    const { state } = apply(before, edit);
+    expect(state.markdown).toBe(expected);
+    expect(shape(state)).toEqual(remaining);
+  }
+});
+
+it("does not add separators for empty insertions or at a deleted edge", () => {
+  const before = load("one\n# H\ntwo\n");
+  const empty = apply(before, { op: "insertBlock", blockIndex: 1, markdown: "" });
+  expect(empty.state.markdown).toBe(before.markdown);
+  expect(empty.diff.changedInputs).toEqual([]);
+  expect(apply(before, { op: "deleteBlock", blockIndex: 0 }).state.markdown).toBe("# H\ntwo\n");
+  expect(apply(before, { op: "deleteBlock", blockIndex: 2 }).state.markdown).toBe("one\n# H\n");
+});
+
+it.each([
+  ["```js\ncode\n", "```\n"],
+  ["  ~~~~~\n~~~\n", "~~~~~\n"],
+  ["<!-- note\n", "-->\n"],
+  ["```js\ncode\n```` \t\n", ""],
+  ["- item\n  ```\n  code\n", ""],
+])("closes only unfinished top-level blocks before inserting at EOF: %s", (source, closer) => {
+  const before = load(source);
+  const blockIndex = kit.ast({ state: before }).blocks.length;
+  const insert = markdown => apply(before, { op: "insertBlock", blockIndex, markdown });
+  expect(insert("").state.markdown).toBe(source);
+  const { state } = insert("outside");
+  expect(state.markdown).toBe(`${source}${closer}\noutside\n`);
+  expect(kit.ast({ state }).blocks.at(-1)).toMatchObject({ kind: "paragraph", text: "outside" });
+});
+
 it.each(["```js\nhello\n# Not a heading\n", "  ~~~~~\n~~~\n", "<!--\ncomment\n", "```\n"])(
   "appends prose outside an unfinished block: %s", unfinished => {
     const before = load("# Log\n\n" + unfinished);

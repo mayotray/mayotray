@@ -100,6 +100,70 @@ describe("deterministic dataflow", () => {
     expect(finish(state, "job/review/1/action").runStatus).toBe("completed");
   });
 
+  it.each([
+    { prefix: "é", suffix: "" }, { prefix: "", suffix: "é" }, { prefix: "[", suffix: "]" },
+  ])("keeps action success when formatting '$prefix' + ref + '$suffix' blocks the path", ({ prefix, suffix }) => {
+    const waiting = start(init({
+      name: "receipt", version: 1,
+      nodes: [
+        { id: "in", kind: "trigger" },
+        { id: "charge", kind: "action", target: "billing", retry: { maxAttempts: 2, backoffMs: 10 } },
+        { id: "format", kind: "transform", mappings: [{ key: "message", source: "ref", prefix, suffix }] },
+        { id: "send", kind: "action", target: "notify" },
+      ],
+      edges: [{ from: "in", to: "charge" }, { from: "charge", to: "format" }, { from: "format", to: "send" }],
+    })).state;
+    const commandId = "job/charge/1/action";
+    const fit = "x".repeat(4096 - Buffer.byteLength(prefix + suffix));
+    expect(finish(waiting, commandId, text("ref", fit)).commands).toMatchObject([
+      { nodeId: "send", payload: text("message", prefix + fit + suffix) },
+    ]);
+    expect(() => finish(waiting, commandId, text("ref", "x".repeat(4097)))).toThrow(/LimitExceeded/);
+    const unformattable: Payload[] = [
+      [{ key: "ref", value: { kind: "i64Decimal", value: "42" } }], [], text("ref", fit + "x"),
+    ];
+    for (const output of unformattable) {
+      const { state, commands, runStatus } = finish(waiting, commandId, output);
+      expect(runStatus).toBe("blocked");
+      expect(commands).toEqual([]);
+      expect(state.runs[0]).toMatchObject({
+        results: [{ commandId, ok: true, output }], commands: [], deadLetters: [],
+        steps: [
+          { nodeId: "in", status: "completed" },
+          { nodeId: "charge", status: "completed", attempts: 1, output },
+          { nodeId: "format", status: "blocked", output: [
+            { key: "message", value: { kind: "errorCode", value: "#VALUE!" } },
+          ] },
+          { nodeId: "send", status: "blocked" },
+        ],
+      });
+      expect(client.audit({ state })).toMatchObject([
+        { code: "Blocked", nodeId: "format", runId: "job" }, { code: "Blocked", nodeId: "send", runId: "job" },
+      ]);
+      expect(() => finish(state, commandId, output)).toThrow(/InvalidResult/);
+    }
+  });
+
+  it("records a timer completion and preserves literal errors alongside failed text mappings", () => {
+    const error = { kind: "errorCode", value: "#DIV/0!" } as const;
+    const waiting = start(init({
+      name: "reminder", version: 1,
+      nodes: [
+        { id: "in", kind: "trigger" }, { id: "wait", kind: "delay", delayMs: 10 },
+        { id: "format", kind: "transform", mappings: [
+          { key: "message", source: "missing", prefix: "For " }, { key: "amount", value: error, suffix: " due" },
+        ] },
+      ],
+      edges: [{ from: "in", to: "wait" }, { from: "wait", to: "format" }],
+    }));
+    const { state, runStatus } = finish(waiting.state, "job/wait/1/delay");
+    expect(runStatus).toBe("blocked");
+    expect(state.runs[0]!.steps[1]!.status).toBe("completed");
+    expect(state.runs[0]!.steps[2]!.output).toEqual([
+      { key: "message", value: { kind: "errorCode", value: "#VALUE!" } }, { key: "amount", value: error },
+    ]);
+  });
+
   it("waits for all selected inputs, or freezes the first result and never reissues a command", () => {
     for (const mode of ["all", "first"] as const) {
       const graph = { ...split, nodes: split.nodes.map(node => node.id === "both" ? { ...node, mode } : node) };

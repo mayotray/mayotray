@@ -110,27 +110,44 @@ priv fn receive(mut book: Book, i: u64, move lot: Lot) fails { Refusal } {
     book.layers.push(move lot)
 }
 
-priv fn remove_free(mut bin: Bin, layer: u64, quantity: i64, mut details: Details) fails { Refusal } {
+priv fn expired(lot: Lot, at: i64) -> bool {
+    lot.expires_utc is .Some(expiry) && expiry.value <= at
+}
+
+priv fn eligible(bin: Bin, layers: Vec<Lot>, at: Option<i64>) -> i64 {
+    let .Some(time) = at else { return bin.on_hand }
+    let count = bin.on_hand
+    for i in bin.quantities.keys_view() {
+        if expired(layers[i], time) { count -= bin.quantities.lookup(i) ?? 0 }
+    }
+    count
+}
+
+priv fn remove_free(mut bin: Bin, layers: Vec<Lot>, layer: u64, quantity: i64, at: Option<i64>,
+    mut details: Details) fails { Refusal } {
     let count = bin.quantities.lookup(layer) ?? 0
-    require_stock(bin, quantity, std.num.min(count, bin.on_hand - bin.reserved), mut details)?
+    let stock = if bin.reserved > 0 && at is .Some(time) && !expired(layers[layer], time) {
+        eligible(bin, layers, at)
+    } else { bin.on_hand }
+    require_stock(bin, quantity, std.num.min(count, stock - bin.reserved), mut details)?
     change(mut bin, layer, -quantity)?
 }
 
-priv fn reserve(mut bin: Bin, id: str, quantity: i64, backorder: bool, mut details: Details) fails { Refusal } {
+priv fn reserve(mut bin: Bin, id: str, quantity: i64, stock: Option<i64>, mut details: Details) fails { Refusal } {
     positive(quantity)?
-    if !backorder { require_stock(bin, quantity, bin.on_hand - bin.reserved, mut details)? }
+    if stock is .Some(count) { require_stock(bin, quantity, count - bin.reserved, mut details)? }
     bin.reserved = add(bin.reserved, quantity)?
     bin.holds.push(Reservation { id: id.clone(), quantity: exact(quantity) })
 }
 
-priv fn draw(mut bin: Bin, id: str, quantity: i64, shipping: bool, mut details: Details) fails { Refusal } {
+priv fn draw(mut bin: Bin, id: str, quantity: i64, stock: Option<i64>, mut details: Details) fails { Refusal } {
     positive(quantity)?
     let prior: i64 = 0
     for j in 0..bin.holds.len() {
         let held = bin.holds[j].quantity.value
         if bin.holds[j].id == id {
             if quantity > held { fail .InvalidQuantity }
-            if shipping { require_stock(bin, quantity, bin.on_hand - prior, mut details)? }
+            if stock is .Some(count) { require_stock(bin, quantity, count - prior, mut details)? }
             bin.holds[j].quantity = exact(held - quantity)
             bin.reserved -= quantity
             return
@@ -159,22 +176,23 @@ priv fn ordered_layers(bin: Bin, layers: Vec<Lot>, method: Method) -> Vec<u64> {
 
 priv fn ship(
     mut bin: Bin, layers: Vec<Lot>, id: str, quantity: i64, reservation: Option<str>,
-    method: Method, at: Exact, debit: str, credit: str, mut details: Details
+    method: Method, at: Exact, debit: str, credit: str, phase: Phase, mut details: Details
 ) -> Shipment fails { Refusal } {
     identify(debit)?
     identify(credit)?
     if debit == credit { fail .InvalidRequest }
     positive(quantity)?
+    let stock = if phase is .Replay { bin.on_hand } else { eligible(bin, layers, .Some(at.value)) }
     if reservation is .Some(order) {
-        draw(mut bin, order, quantity, true, mut details)?
+        draw(mut bin, order, quantity, .Some(stock), mut details)?
     } else {
-        require_stock(bin, quantity, bin.on_hand - bin.reserved, mut details)?
+        require_stock(bin, quantity, stock - bin.reserved, mut details)?
     }
     let remaining = quantity
     let total: i64 = 0
     let valuation: Vec<Valuation> = []
     for i in ordered_layers(bin, layers, method) {
-        if layers[i].expires_utc is .Some(expiry) && expiry.value <= at.value { continue }
+        if expired(layers[i], at.value) { continue }
         let taken = std.num.min(remaining, bin.quantities.lookup(i) ?? 0)
         let amount = multiply(taken, layers[i].unit_cost.value)?
         total = add(total, amount)?

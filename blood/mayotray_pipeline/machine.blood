@@ -39,9 +39,11 @@ priv fn transform(fields: Vec<Field>, node: Node) -> Vec<Field> fails { Refusal 
     for m in node.mappings {
         let value = m.value.clone() ?? field_value(fields, m.source)
         if !m.prefix.is_empty() || !m.suffix.is_empty() {
-            let .Text { value: text } = value else { fail .InvalidRequest }
-            if m.prefix.len() + text.len() + m.suffix.len() > MAX_TEXT { fail .LimitExceeded }
-            value = .Text { value: "${m.prefix}$text${m.suffix}" }
+            if value is .Text { value: text } && m.prefix.len() + text.len() + m.suffix.len() <= MAX_TEXT {
+                value = .Text { value: "${m.prefix}$text${m.suffix}" }
+            } else if !(value is .ErrorCode { .. }) {
+                value = .ErrorCode { value: "#VALUE!" }
+            }
         }
         put(mut output, Field { key: m.key.clone(), value })?
     }
