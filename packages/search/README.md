@@ -52,7 +52,7 @@ The browser/worker root has no filesystem or network calls. Serve `@mayotray/sea
 ## Query and mutation contract
 
 - Supply all document fields, using `""` for empty title/body/tags and `[]` for no facets. Use `upsert` to replace a document by ID, `delete` to remove it, and `configure` to replace weights and stop words. Default title/body/tags weights are 3/1/2; the stop list defaults to empty.
-- The tokenizer reads maximal runs of Unicode alphanumeric scalars using Blood 0.0.28 and applies simple lowercase. There is no locale folding, Unicode normalization, or stemming. Exact mode matches complete terms and prefix mode matches token prefixes. Terms are ORed and configured stop words are excluded from term matching. Empty, whitespace-only, or punctuation-only text matches all documents, subject to the filter. Text that tokenizes only to stop words matches none. Integer scores rank descending; equal scores break by canonical UTF-8 document ID. Scores are not probabilities.
+- The tokenizer reads maximal runs of Unicode alphanumeric scalars using Blood 0.0.29 and applies simple lowercase. There is no locale folding, Unicode normalization, or stemming. Exact mode matches complete terms and prefix mode matches token prefixes. Terms are ORed and configured stop words are excluded from term matching. Empty, whitespace-only, or punctuation-only text matches all documents, subject to the filter. Text that tokenizes only to stop words matches none. Integer scores rank descending; equal scores break by canonical UTF-8 document ID. Scores are not probabilities.
 - `eq` and `in` compare tagged values without coercion. `string` and `keyword` are distinct tags even for the same text. `range` applies to `i64` facets with inclusive bounds; decimal strings preserve values outside JavaScript's safe integer range. Compose predicates with `and`, `or`, and `not`.
 - `limit` and `offset` default to `20` and `0`. `total` and facet counts reflect the matched, filtered set **before** paging. Facets sort by UTF-8 name, with an empty list when a requested name has no buckets. Buckets sort by tag (`string`, `keyword`, `i64`, `bool`) and then by UTF-8 text, signed integer, or `false`/`true`, respectively.
 - Highlights refer to the original text, in title/body/tags order and token order within each field. Exact matches highlight the whole token; prefix matches highlight the longest matching source prefix. `byteStart`/`byteEnd` are UTF-8 offsets; `charStart`/`charEnd` count Unicode scalars. Both are half-open. Use `Array.from(fieldText).slice(charStart, charEnd).join("")` to extract a scalar span in JavaScript; do not pass scalar offsets to `String.prototype.slice` or insert raw text as HTML.
@@ -183,7 +183,7 @@ Choose stable document IDs across updates and explicit delete edits for removed 
 
 ## Install the Blood library
 
-From your Blood 0.0.28 project, run:
+From your Blood 0.0.29 project, run:
 
 ```sh
 blood pkg add --path blood/mayotray_search --name mayotray.search github:mayotray/mayotray@v0.3.0

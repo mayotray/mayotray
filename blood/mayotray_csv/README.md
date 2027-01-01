@@ -1,6 +1,6 @@
 # mayotray.csv
 
-This stateless boundary uses Blood 0.0.28's `csv.Cursor` with strict quotes
+This stateless boundary uses Blood 0.0.29's `csv.Cursor` with strict quotes
 and `csv.write_field` with CRLF record terminators. It does not execute
 formulas, resolve files or own a journal. Persist the resulting native
 `mayotray.table/1` or `mayotray.sheet/1` snapshot, not CSV bytes.

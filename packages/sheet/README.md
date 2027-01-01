@@ -176,7 +176,7 @@ draw ordinal. They are for workbook replay, not security.
 
 ## Install the Blood libraries
 
-In a Blood 0.0.28 project, add Sheet for calculation and the optional XLSX
+In a Blood 0.0.29 project, add Sheet for calculation and the optional XLSX
 library when calling its codec. These source packages do not install the npm
 Wasm assets.
 
