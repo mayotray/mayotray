@@ -51,7 +51,7 @@ a floor beyond the head raises `CorruptHistory`. The caller can use
 
 ## Blood
 
-From your Blood 0.0.28 project, run:
+From your Blood 0.0.29 project, run:
 
 ```sh
 blood pkg add --path blood/mayotray_abi --name mayotray.abi github:mayotray/mayotray@v0.3.0

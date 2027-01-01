@@ -21,11 +21,11 @@ pnpm build
 pnpm wasm:manifest
 ```
 
-The workspace pins Blood `0.0.28` (`#de7e0ab5`, store vintage `#b6a0044a`).
+The workspace pins Blood `0.0.29` (`#60aab0c7`, store vintage `#0a10e4f8`).
 CI and release builds use [`scripts/install-blood.sh`](../scripts/install-blood.sh)
 to verify the Linux x86_64 archive's SHA-256 before extraction. All 12 upstream
 entries in [`package.lock`](../package.lock) use release commit
-`c3b7430d145ebedb7248e0b92a86780d14c8c211`: `ansi`, `csv`, `decimal`, `graph`,
+`e81cbcb1b714fe58b5f7105029795fb684385674`: `ansi`, `csv`, `decimal`, `graph`,
 `html`, `md`, `pdf`, `rational`, `verify` (test-only), `xml`, `yaml`, and `zip`.
 Run the workspace gate once. The Sheet builder runs only the generated dispatch
 test for each tier before producing its native peer and Wasm.

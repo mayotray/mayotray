@@ -242,7 +242,7 @@ from the workspace root for warm guest medians, p95 and memory pages. Pass
 the previous 4,096-item release Wasm path as the sole argument to measure its
 refusals on the same inputs; those timings are not successful matches.
 
-From your Blood 0.0.28 project, run:
+From your Blood 0.0.29 project, run:
 
 ```sh
 blood pkg add --path blood/mayotray_reconcile --name mayotray.reconcile github:mayotray/mayotray@v0.3.0

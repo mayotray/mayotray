@@ -4,7 +4,7 @@ A Chicago bike service team has one assessment bay, two employees and a contract
 
 ## Run it
 
-From the repository root, with Node 24, Bun 1.4, the workspace's pinned pnpm, Blood 0.0.28, `clang` and `wasm-ld`:
+From the repository root, with Node 24, Bun 1.4, the workspace's pinned pnpm, Blood 0.0.29, `clang` and `wasm-ld`:
 
 ```sh
 pnpm install --frozen-lockfile

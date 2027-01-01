@@ -104,7 +104,7 @@ mayotray inspect report.json --kind pdf --json
 mayotray render report.json --out receipts.pdf --json
 ```
 
-From your Blood 0.0.28 project, run:
+From your Blood 0.0.29 project, run:
 
 ```sh
 blood pkg add --path blood/mayotray_pdf --name mayotray.pdf github:mayotray/mayotray@v0.3.0

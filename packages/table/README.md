@@ -104,7 +104,7 @@ For strict history, pass `compileBuild(loadTableWasm())` from `@mayotray/host` a
 
 ## Install the Blood library
 
-From your Blood 0.0.28 project, run:
+From your Blood 0.0.29 project, run:
 
 ```sh
 blood pkg add --path blood/mayotray_table --name mayotray.table github:mayotray/mayotray@v0.3.0
@@ -119,7 +119,7 @@ The engine checks types, constraints and exact tagged values against the supplie
 
 | Checked for this build | Not claimed |
 | --- | --- |
-| The packaged Blood 0.0.28 release guest has zero imports. Tests execute the bundled Wasm through `@mayotray/host`. | An audit or signature of every Wasm file supplied by a caller; authorization to install, execute, or send data. |
+| The packaged Blood 0.0.29 release guest has zero imports. Tests execute the bundled Wasm through `@mayotray/host`. | An audit or signature of every Wasm file supplied by a caller; authorization to install, execute, or send data. |
 | The fixtures exercise exact tagged values, sparse null/default behavior, atomic constraint refusals, sorting, and aggregate overflow. | SQL equivalence, numeric rounding policy for your business, or correctness of your source data. Check the outcomes you care about on your own fixtures. |
 | The host adapter and real Brain port exercise revision stamps, cold receipt replay, historical queries, and forward reversals. | A signed audit log, cross-document atomicity, unbounded history, or durable disks when using `MemoryStorage`. Validate your storage and authorization choices. |
 | v1 bounds snapshots to 2 MiB, edit batches to 4,096 entries, and read results to 10,000 rows or groups; a work or frame limit can refuse a smaller input. Context accepts `UTC` with `tzVersion` of `2026e` or `2026f`. | Timezone conversion, unlimited table sizes, or production latency guarantees. |
@@ -202,7 +202,7 @@ Each CSV input or output is bounded to 1 MiB, 10,000 records (including the head
 
 `csv.scan(bytes, { offset: 100, limit: 10 })` validates every record, but returns only the requested data rows, `header`, `width`, `total` and `losses`. Offset is zero-based and excludes the header; limit is 0–256 (default 50). Scan checks structure, not native column types. Partial mode reports UTF-8 BOM removal and each ragged row padded with empty fields or truncated to the first record's width. Corrections include records outside the window. Malformed quotes, NULs and invalid UTF-8 always refuse. Scan and strict import reject empty or duplicate headers. Export writes CRLF and partial mode prefixes risky fields with an apostrophe. The data-only tool catalog is `@mayotray/table/csv/tools.json`.
 
-From your Blood 0.0.28 project, run:
+From your Blood 0.0.29 project, run:
 
 ```sh
 blood pkg add --path blood/mayotray_csv --name mayotray.csv github:mayotray/mayotray@v0.3.0

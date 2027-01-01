@@ -177,9 +177,9 @@ priv fn concat_text(c: Cell) -> str fails { Refusal } {
 
 priv fn decimal_bound(op: str, a: decimal.Decimal, b: decimal.Decimal, mode: decimal.Rounding) -> decimal.Decimal fails { Refusal } {
     match op {
-        "+" => a.add_with(b, mode) ?? fail .Overflow
-        "-" => a.sub_with(b, mode) ?? fail .Overflow
-        "*" => a.mul_with(b, mode) ?? fail .Overflow
+        "+" => a.checked_add(b, mode) ?? fail .Overflow
+        "-" => a.checked_sub(b, mode) ?? fail .Overflow
+        "*" => a.checked_mul(b, mode) ?? fail .Overflow
         _ => fail .InvalidQuery
     }
 }
@@ -194,7 +194,7 @@ priv fn exact_decimal(op: str, a: decimal.Decimal, b: decimal.Decimal) -> decima
 priv fn decimal_operation(op: str, a: decimal.Decimal, b: decimal.Decimal) -> Cell fails { Refusal } {
     if (op == "/" || op == "%") && b.is_zero() { return .Blank }
     let result = match op {
-        "/" => a.div_with(b, .HalfEven) ?? fail .Overflow
+        "/" => a.checked_div(b, .HalfEven) ?? fail .Overflow
         "%" => a.checked_rem(b) ?? fail .Overflow
         _ => exact_decimal(op, a, b)?
     }
