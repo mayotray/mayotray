@@ -448,7 +448,8 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
     const cutoff = receiptPruneCutoff(target, retention);
     await authorize("compact");
     if (!archive) throw new HostError("ArchiveRequired");
-    if (!storage.compact || !storage.floor) throw new HostError("CapabilityNotInstalled");
+    if (!storage.compact || !storage.floor || typeof brain.checkRead !== "function" ||
+        typeof brain.verifyRetained !== "function") throw new HostError("CapabilityNotInstalled");
     if (cutoff !== undefined && storage.supportsReceiptPruning !== true) throw new HostError("CapabilityNotInstalled");
     let floor = await storage.floor(doc);
     if (!isTx(floor)) corrupt();
@@ -462,11 +463,14 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
       const limit = BigInt(floor) + BigInt(windowLimit);
       const through = mode === "sealWindows" && limit < BigInt(target) ? String(limit) : target;
       const prefix = await slice(floor, through);
+      const last = prefix.tail.at(-1)!;
+      const header = { base: last.base, revision: last.revision };
+      if (brain.checkRead({ floor: through, at: through, head: through }).tx !== through) corrupt();
+      verifyEntries(brain, last.revision, [], last.revision, header, last.commit);
       const { state, revision } = mode === "sealWindows"
         ? await sealSlice(archive, prefix, resolveKit)
         : await readSeal(archive, pinOf(prefix.anchor.commit), prefix.end, kit);
-      const base = prefix.tail.at(-1)!.base;
-      await storage.compact(doc, floor, { revision, rows: kit.toRows(state), header: { base, revision } },
+      await storage.compact(doc, floor, { revision, rows: kit.toRows(state), header },
         prefix.end.commitDigest, cutoff === undefined ? undefined : { pruneReceiptsBeforeTx: cutoff });
       history.forget(doc);
       notifyCommit(storage, doc);

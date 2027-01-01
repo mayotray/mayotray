@@ -40,10 +40,12 @@ const runtimeFile = /\.[cm]?jsx?$/;
 const declaration = /\.d\.[cm]?ts$/;
 const nodeSubpath = /(?:^|\/)node(?:\/|$)/;
 const infrastructureSubpaths = new Map([
+  ["@mayotray/kv", new Set(["./sqlite"])],
   ["@mayotray/host", new Set(["./testing", "./sqlite"])],
   ["@mayotray/cloudflare", new Set(["./outbox", "./realtime", "./search"])],
 ]);
 const infrastructureBlood = new Map([
+  ["@mayotray/kv", []],
   ["@mayotray/host", ["mayotray.brain"]],
   ["@mayotray/cloudflare", ["mayotray.sheet.xlsx"]],
 ]);
@@ -345,6 +347,45 @@ describe("packed public packages", () => {
     await expect(browserBundle(staging, "@mayotray/host/sqlite")).rejects.toThrow(/@mayotray\/host\/sqlite/);
   });
 
+  it("keeps both packed KV SQLite entrypoints out of browser bundles", async () => {
+    for (const specifier of ["@mayotray/kv/sqlite", "@mayotray/kv/sqlite/node"]) {
+      await expect(browserBundle(staging, specifier)).rejects.toThrow(specifier);
+    }
+  });
+
+  it("emits strict packed KV session declarations and rejects invalid factory options", () => {
+    writeFileSync(join(staging, "session.mts"), `
+      import { createKvStorage, createSession, type BrainPort } from "@mayotray/host";
+      import { createMemoryKV } from "@mayotray/kv";
+      import { createSqliteKV } from "@mayotray/kv/sqlite";
+      import { createDurableTable } from "@mayotray/table";
+      import { createDurableTodos } from "@mayotray/todos";
+      import { createDurablePlan } from "@mayotray/plan";
+      declare const brain: BrainPort, wasm: WebAssembly.Module;
+      using kv = createSqliteKV({ path: ":memory:" });
+      const session = createSession({
+        brain, storage: createKvStorage(kv, "team"), actor: "reader", authorize: () => true,
+        sampleContext: () => ({ clockMs: "0", seed: "1", timeZone: "UTC", tzVersion: "2026e" }),
+      });
+      export const memory = createKvStorage(createMemoryKV(), "scratch");
+      export const board = session.open("board", createDurableTodos, { wasm });
+      session.open("table", createDurableTable, { wasm: new Uint8Array() }).snapshot();
+      const extra = { wasm, actor: "other" };
+      // @ts-expect-error the session supplies the store
+      session.open("board", createDurableTodos, { wasm, store: session.store("other") });
+      // @ts-expect-error unknown options are rejected even through variables
+      session.open("board", createDurableTodos, extra);
+      // @ts-expect-error WebAssembly.Module is not a string
+      session.open("table", createDurableTable, { wasm: "path" });
+      // @ts-expect-error a plan requires a calendar
+      session.open("plan", createDurablePlan, { wasm });
+      // @ts-expect-error factory options retain their specific types
+      session.open("plan", createDurablePlan, { wasm, calendar: 1 });
+    `);
+    execFileSync("tsc", ["--ignoreConfig", "--module", "NodeNext", "--target", "ES2024", "--strict",
+      "--exactOptionalPropertyTypes", "--declaration", "--emitDeclarationOnly", "session.mts"], { cwd: staging });
+  });
+
   it("exposes HostError refusals from every packed interchange module", () => {
     const entries = publicPackages.flatMap(({ manifest }) =>
       interchangeSubpaths(manifest).map(key => manifest.name + key.slice(1)));
@@ -447,7 +488,7 @@ describe("packed public packages", () => {
       expect(violations, violations.join("\n")).toEqual([]);
     });
 
-    if (!["cli", "cloudflare"].includes(dir)) {
+    if (!["cli", "cloudflare", "kv"].includes(dir)) {
       it("packs plain JSON tool catalogs and bundles them without SDK or Node code", async () => {
         const { exports, dependencies, optionalDependencies, peerDependencies } = json(join(packedPath(), "package.json"));
         const catalogs = Object.keys(exports).filter(key => key === "./tools.json" || key.endsWith("/tools.json"));
