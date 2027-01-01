@@ -161,6 +161,66 @@ it("forwards synchronous and asynchronous head evidence per document, without fa
   db.close();
 });
 
+it("upgrades a legacy journal only for the canonical legacy parent digest", async () => {
+  const { db, backend } = nodeSqlite();
+  try {
+    const storage = new SqliteStorage(backend);
+    const { open } = fixture();
+    const commit = storage.commit.bind(storage);
+    const spy = vi.spyOn(storage, "commit");
+    spy.mockImplementationOnce((doc, proposal) => {
+      delete proposal.entry.commit;
+      return commit(doc, proposal);
+    });
+    await open(storage).create({ requestId: "create" });
+    expect((await storage.load(doc))?.anchorEntry).toBeUndefined();
+
+    spy.mockImplementationOnce(async (doc, proposal) => {
+      const forged = structuredClone(proposal);
+      forged.entry.commit!.header.parentCommitDigest = digest;
+      expect(await commit(doc, forged)).toEqual({ kind: "conflict", head: proposal.entry.base });
+      expect(await storage.receipt(doc, proposal.receipt.requestId)).toBeNull();
+      return commit(doc, proposal);
+    });
+    await open(storage).apply(write(1));
+    expect((await storage.range(doc, "0", "1", true))[0]?.commit?.header.parentCommitDigest)
+      .toMatch(/^[0-9a-f]{64}$/);
+
+    spy.mockImplementationOnce(async (doc, proposal) => {
+      const unsigned = structuredClone(proposal);
+      delete unsigned.entry.commit;
+      await expect(commit(doc, unsigned)).rejects.toMatchObject({ code: "CorruptHistory" });
+      expect(await storage.receipt(doc, proposal.receipt.requestId)).toBeNull();
+      return commit(doc, proposal);
+    });
+    await open(storage).apply(write(2));
+    expect((await open(storage).snapshot()).revision.tx).toBe("2");
+  } finally {
+    db.close();
+  }
+});
+
+it("assigns one stable identity to a migrated version 2 head", async () => {
+  const { db: database, backend } = nodeSqlite();
+  using db = database;
+  await new SqliteStorage(backend).commit(doc, create);
+  db.exec("ALTER TABLE head DROP COLUMN incarnation; UPDATE meta SET value = 2 WHERE key = 'schema_version'");
+  const migrated = new SqliteStorage({ ...backend });
+  expect(await migrated.load(doc)).toEqual({ checkpoint: create.checkpoint, tail: [], at: create.entry.revision });
+  const identity = await migrated.historyIdentity(doc);
+  expect(await new SqliteStorage({ ...backend }).historyIdentity(doc)).toBe(identity);
+});
+
+it("preserves storage generation when routing over an in-memory adapter", async () => {
+  const storage = new MemoryStorage();
+  await storage.commit(doc, create);
+  const routed = routedStorage(() => storage);
+  const identity = await routed.historyIdentity!(doc);
+  expect(await routed.historyIdentity!(doc)).toBe(identity);
+  storage.importBytes(storage.exportBytes());
+  expect(await routed.historyIdentity!(doc)).not.toBe(identity);
+});
+
 it("retries rolled-back nested initialization and compacts within one backend transaction", async () => {
   const { db, backend } = nodeSqlite();
   expect(() => transaction(backend, () => {
@@ -200,6 +260,7 @@ it.each(["off", "none", "incremental"])("migrates chunked receipts atomically wi
     const old = await book.storage.receipt(doc, "create");
     const data = new TextEncoder().encode(canonical({ ...old, result: canonical("x".repeat(1_200_000)) }));
     db.exec(`DROP INDEX receipts_by_tx; DROP TABLE pruned_receipts; ALTER TABLE receipts DROP COLUMN tx_key;
+      ALTER TABLE head DROP COLUMN incarnation;
       UPDATE meta SET value = 1 WHERE key = 'schema_version'; DELETE FROM receipts WHERE request_id = 'create'`);
     const insert = db.prepare("INSERT INTO receipts (doc, request_id, fingerprint, part, part_count, body) VALUES (?, ?, ?, ?, ?, ?)");
     const chunk = 262144;
@@ -208,6 +269,8 @@ it.each(["off", "none", "incremental"])("migrates chunked receipts atomically wi
     }
     const exec = vi.spyOn(backend.sql, "exec");
     const migrated = open(new SqliteStorage({ ...backend }, { incrementalVacuum: mode !== "off" }));
+    const identity = await migrated.storage.historyIdentity!(doc);
+    expect(await new SqliteStorage({ ...backend }).historyIdentity(doc)).toBe(identity);
     const prune = { pruneReceiptsBeforeTx: "2" };
     db.exec(`CREATE TRIGGER rollback_prune BEFORE INSERT ON pruned_receipts WHEN NEW.request_id = 'set-1'
       BEGIN SELECT RAISE(ABORT, 'failed prune'); END`);

@@ -1,9 +1,14 @@
 import { createHash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { brainWasmUrl, createBrain } from "@mayotray/brain";
 import { loadBrainWasm } from "@mayotray/brain/node";
+import { routedStorage, SqliteStorage } from "@mayotray/cloudflare";
+import { createHistory } from "@mayotray/history";
+import { loadHistoryWasm } from "@mayotray/history/node";
 import { loadTableWasm } from "@mayotray/table/node";
 import { canonical, loadEngine, MemoryStorage, parseCanonical } from "@mayotray/host";
 import { expect, it } from "vitest";
+import { cloudflareBackend } from "./cloudflare-backend.js";
 import { durableFixtures, loadFixtureSdk } from "./durable-fixtures.mjs";
 
 const ctx = { clockMs: "0", seed: "1", timeZone: "UTC", tzVersion: "2026e" };
@@ -110,6 +115,43 @@ it("atomically rejects a staged write whose parent was replaced by a restore", a
   await expect(alice.apply({ requestId: "entry", baseTx: "0", edits: fixture.edits() }))
     .rejects.toMatchObject({ code: "Conflict", details: { headTx: "0" } });
   expect(storage.exportBytes()).toEqual(replacement.exportBytes());
+});
+
+it("reopens Cloudflare history tags across adapters but refuses them after same-pin recreation", async () => {
+  using db = new DatabaseSync(":memory:");
+  const storage = new SqliteStorage(cloudflareBackend(db));
+  const { open, fixture } = await fixtureFor("config");
+  const store = storeFor(storage, { sampleRecordedAtMs: () => "42" });
+  const seed = async () => {
+    const config = open(store);
+    await config.create({ requestId: "init" });
+    await config.apply({ requestId: "edit", baseTx: "0", edits: fixture.edits() });
+    return config;
+  };
+  const config = await seed();
+  const review = createHistory({ wasm: loadHistoryWasm() });
+  const [scope, name] = ["workspace", "checkpoint"];
+  const { identity } = await config.historyAccess();
+  const pin = await config.pin();
+  await review.tag(scope, name, [config]);
+
+  const reopened = new SqliteStorage(cloudflareBackend(db));
+  const routed = routedStorage(async () => reopened);
+  const source = open({ ...store, storage: routed });
+  expect((await source.historyAccess()).identity).toBe(identity);
+  expect((await review.inspect(scope, name, [source]))[0].pin).toEqual(pin);
+
+  db.exec("DELETE FROM head; DELETE FROM live; DELETE FROM journal; DELETE FROM checkpoints; DELETE FROM receipts");
+  await expect(reopened.historyIdentity(store.doc)).rejects.toMatchObject({ code: "SourceUnavailable" });
+  await seed();
+  expect(await source.pin()).toEqual(pin);
+  expect((await source.historyAccess()).identity).not.toBe(identity);
+  for (const candidate of [config, source]) {
+    await expect(review.inspect(scope, name, [candidate])).rejects.toMatchObject({ code: "Forbidden" });
+  }
+  await expect(review.forkWorkspace(scope, name, [source], new Map([[store.doc, "copy"]])))
+    .rejects.toMatchObject({ code: "Forbidden" });
+  expect(await storage.head("copy")).toBeNull();
 });
 
 it("scopes init receipts to the engine but not to its build", async () => {

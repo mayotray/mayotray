@@ -1,7 +1,10 @@
+import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout } from "node:timers/promises";
+import { Worker } from "node:worker_threads";
 import { afterAll, expect, it } from "vitest";
 import { createBrain } from "@mayotray/brain";
 import { loadBrainWasm } from "@mayotray/brain/node";
@@ -35,6 +38,43 @@ const ctx = { clockMs: "7", seed: "1", timeZone: "UTC", tzVersion: "2026e" };
 const doc = "board";
 const prefix = ["mayotray.host/1", "test", doc];
 const keyAt = (kind: string, tx: number) => [...prefix, kind, String(tx).padStart(20, "0")];
+
+it("opens and initializes the same new SQLite KV file concurrently despite a busy WAL switch", async () => {
+  const path = next();
+  using blocker = new DatabaseSync(path);
+  blocker.exec("BEGIN IMMEDIATE");
+  const workers = Array.from({ length: 3 }, (_, id) => new Worker(`
+    const { parentPort, workerData } = require("node:worker_threads");
+    import(workerData.module).then(({ createSqliteKV }) => {
+      parentPort.once("message", async () => {
+        parentPort.postMessage("opening");
+        const kv = createSqliteKV({ path: workerData.path });
+        try {
+          await kv.put([String(workerData.id)], Uint8Array.of(workerData.id));
+        } finally {
+          kv.close();
+        }
+      });
+      parentPort.postMessage("ready");
+    });
+  `, { eval: true, workerData: { id, path, module: import.meta.resolve("@mayotray/kv/sqlite") } }));
+  const exits = Promise.allSettled(workers.map(worker => once(worker, "exit")));
+  try {
+    await Promise.all(workers.map(worker => once(worker, "message")));
+    const opening = workers.map(worker => once(worker, "message"));
+    workers.forEach(worker => worker.postMessage("go"));
+    expect(await Promise.all(opening)).toEqual([["opening"], ["opening"], ["opening"]]);
+    await setTimeout(150);
+    blocker.exec("ROLLBACK");
+    expect(await exits).toEqual(workers.map(() => ({ status: "fulfilled", value: [0] })));
+    const entries = await sqlite(path).scan([]);
+    expect(entries.map(([key, entry]) => [key, [...entry.value]])).toEqual([[["0"], [0]], [["1"], [1]], [["2"], [2]]]);
+    expect(entries.map(([, entry]) => entry.version).sort()).toEqual(["1", "2", "3"]);
+  } finally {
+    if (blocker.isTransaction) blocker.exec("ROLLBACK");
+    await Promise.all(workers.map(worker => worker.terminate()));
+  }
+});
 
 class Services {
   brain = brain;

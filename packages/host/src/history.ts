@@ -287,6 +287,12 @@ export function createHistory<S>(storage: StorageAdapter, brain: BrainPort, kit:
   async function recover(doc: Doc, tx: Tx, head: Revision, checkedFloor?: Tx): Promise<Recovered<S>> {
     const generation = storage.generation;
     const floor = checkedFloor ?? await checkRead(doc, tx, head.tx);
+    const restart = async (error: unknown) => {
+      if (codeOf(error) !== "BelowFloor") throw error;
+      const latest = await checkRead(doc, tx, head.tx);
+      if (BigInt(latest) <= BigInt(floor)) throw error;
+      return recover(doc, tx, head, latest);
+    };
     const expected = tx === head.tx ? head : undefined;
     const cached = cache.get(doc);
     let view: Awaited<ReturnType<typeof load>> | undefined;
@@ -321,7 +327,12 @@ export function createHistory<S>(storage: StorageAdapter, brain: BrainPort, kit:
         break;
       } catch (error) {
         if (codeOf(error) !== "CorruptHistory" || checkpointTx === floor) throw error;
-        const older = await load(doc, String(BigInt(checkpointTx) - 1n));
+        let older: Awaited<ReturnType<typeof load>>;
+        try {
+          older = await load(doc, String(BigInt(checkpointTx) - 1n));
+        } catch (failure) {
+          return restart(failure);
+        }
         if (!isTx(older.checkpoint.revision?.tx) || BigInt(older.checkpoint.revision.tx) >= BigInt(checkpointTx)) corrupt();
         checkpoint = older.checkpoint;
         anchorEntry = older.anchorEntry;
@@ -332,7 +343,7 @@ export function createHistory<S>(storage: StorageAdapter, brain: BrainPort, kit:
       try {
         tail = await range(doc, checkpoint.revision.tx, tx, anchorEntry?.commit);
       } catch (error) {
-        if (codeOf(error) === "BelowFloor") throw error;
+        if (codeOf(error) === "BelowFloor") return restart(error);
         return stored(() => { throw error; });
       }
     }

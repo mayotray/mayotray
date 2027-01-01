@@ -141,25 +141,29 @@ export class MemoryStorage implements StorageAdapter {
 
   async commit(doc: Doc, proposal: Proposal, guard?: CommitGuard): Promise<Decision> {
     if (this.#staging) throw new Error("Reentrant memory commit");
+    const staged = structuredClone(proposal);
+    const { entry, receipt, checkpoint } = staged;
+    const before = this.#documents.get(doc)?.head;
+    const legacy = before && entry.commit && this.headCommitDigest(doc) === null
+      ? await legacyCommitDigest(doc, before) : null;
     const document = this.#documents.get(doc);
-    if (document?.prunedRequestIds.has(proposal.receipt.requestId)) return { kind: "mismatch" };
-    const prior = document?.receipts.get(proposal.receipt.requestId);
+    if (document?.prunedRequestIds.has(receipt.requestId)) return { kind: "mismatch" };
+    const prior = document?.receipts.get(receipt.requestId);
     if (prior) {
-      return prior.fingerprint === proposal.receipt.fingerprint
+      return prior.fingerprint === receipt.fingerprint
         ? { kind: "duplicate", receipt: structuredClone(prior) }
         : { kind: "mismatch" };
     }
     const head = document?.head ?? null;
-    const staged = structuredClone(proposal);
-    const { entry, receipt, checkpoint } = staged;
     if (entry.base !== null && !isRevision(entry.base)) corrupt();
     if (!sameRevision(head, entry.base)) return { kind: "conflict", head: structuredClone(head) };
+    const digest = this.headCommitDigest(doc);
     if (entry.commit) {
-      const parent = head ? this.headCommitDigest(doc) ?? await legacyCommitDigest(doc, head) : null;
-      if (this.#documents.get(doc) !== document || entry.commit.header.parentCommitDigest !== parent) {
-        return { kind: "conflict", head: await this.head(doc) };
+      const parent = head ? digest ?? (sameRevision(head, before ?? null) ? legacy : null) : null;
+      if ((head && parent === null) || entry.commit.header.parentCommitDigest !== parent) {
+        return { kind: "conflict", head: structuredClone(head) };
       }
-    } else if (this.headCommitDigest(doc) !== null) corrupt();
+    } else if (digest !== null) corrupt();
     checkProposal(head, staged);
     if (document?.entries.has(entry.revision.tx)) corrupt();
     const rows = patchRows(document?.rows ?? [], entry.patch);

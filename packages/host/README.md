@@ -91,12 +91,12 @@ Host builds each `OperationAuthorization` from the operation it is about to run:
 
 | Field | Meaning |
 | --- | --- |
-| `phase` | `request` before the operation reads or queues. Writes are checked again at `commit`, after evaluation and immediately before storage. |
+| `phase` | `request` before the operation reads or queues. Writes and floor advances are checked again at `commit`, immediately before storage. |
 | `engine` | The engine ID, such as `mayotray.ledger/1` |
 | `effects` | `read`, `write`, `seal` or `compact`. Reverts add `revert`. A fork is `read` and `fork` on its source, `write` and `fork` on its target. Host never emits `preview` or `export`, which are reserved for adapters in front of it. |
 | `editOps` | Distinct `apply` operations in order. An edit with no recognizable operation is `unknown`. Other actions have none. |
-| `resources`, `scope` | At `commit`, every row the patch adds, changes or removes. `namespace` is the row relation and `key` is its canonical JSON text. This includes engine metadata rows. Otherwise, the whole document. |
-| `base` | At `commit`, the pin of the revision being changed. It is null for a new document or an unmeasured build. |
+| `resources`, `scope` | At `commit` for a write, every row the patch adds, changes or removes. `namespace` is the row relation and `key` is its canonical JSON text. This includes engine metadata rows. Otherwise, the whole document. |
+| `base` | At `commit`, the pin of the revision being changed (the current floor for compaction). It is null for a new document or an unmeasured build. |
 | `receiptDigest` | On a retry, the SHA-256 of the stored result about to be returned |
 | `relatedDocs` | The other end of a fork, followed by any documents in the supplied context |
 | `origin`, `tool`, `onBehalfOf` | Attribution from the application. `origin` defaults to `sdk` and `tool` to null. |
@@ -536,6 +536,9 @@ the floor. The helper returns the final commit pin and keeps retry receipts.
 It requires `seal`, `compact` and `read` access. Each window commits separately:
 on failure, completed windows stay compacted. Check `storage.floor(doc)` and
 retry toward the same target if it is still ahead of the floor.
+With `authorizeOperation`, both `compact()` and `sealAndCompactThrough()` recheck
+`compact` access at `phase: "commit"` after archive readback, before advancing the
+floor. Hosts using only `authorize` keep their existing checks.
 
 ### Receipt retention during compaction
 

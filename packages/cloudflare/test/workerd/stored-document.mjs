@@ -26,6 +26,7 @@ export class StoredDocument extends DurableObject {
   identity() { return this.instance; }
   inject(fault) { this.fault = fault; }
   head(doc) { return this.adapter.head(doc); }
+  historyIdentity(doc) { return this.adapter.historyIdentity(doc); }
   floor(doc) { return this.adapter.floor(doc); }
   receipt(doc, id) { return this.adapter.receipt(doc, id); }
   load(doc, tx) { return this.adapter.load(doc, tx); }

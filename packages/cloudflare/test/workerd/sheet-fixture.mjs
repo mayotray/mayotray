@@ -37,6 +37,7 @@ export class SheetDocument extends StoredDocument {
       sampleContext: () => { this.counts.samples++; return context; },
       storage: {
         head: key => this.head(key),
+        historyIdentity: key => this.historyIdentity(key),
         floor: key => this.floor(key),
         receipt: (key, id) => {
           if (this.pendingLoss) throw new Error("Receipt lookup unavailable after loss");
@@ -101,6 +102,7 @@ function facetStorage(supervisor, scope, seen = new Set()) {
     const call = (method, ...args) => supervisor.invoke(scope, doc, method, args);
     return {
       head: () => call("head"),
+      historyIdentity: () => call("historyIdentity"),
       floor: () => call("floor"),
       receipt: (_, id) => call("receipt", id),
       load: (_, at) => call("load", at),
@@ -138,6 +140,7 @@ export class AdapterSuiteRunner extends DurableObject {
     equal(pinnedModule === full, true);
     const doc = `${source}/pinned`;
     await books(doc, storage, true).create({ requestId: "create" });
+    const identity = await storage.historyIdentity(doc);
     const pending = await delivery(doc, "2");
     const archive = new Map();
     const store = {
@@ -160,6 +163,7 @@ export class AdapterSuiteRunner extends DurableObject {
     });
     equal(applied.kind, "applied");
     await supervisor.evict(scope, doc);
+    equal(await storage.historyIdentity(doc), identity);
     equal(await storage.floor(doc), "1");
     equal(await storage.receipt(doc, "create"), null);
     await expectReject(storage.range(doc, "0", "1", true), "BelowFloor");

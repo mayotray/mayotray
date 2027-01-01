@@ -67,7 +67,8 @@ const states = await saved.inspect("finance", "week-36", sources)
 Use sources opened with `createKvStorage(kv, "team")`. Reopen the same namespace with authorized handles for every member.
 For separate document storage, pass a trusted `workspace` resolver, for example
 `workspace: doc => storage.historyIdentity(doc)` for a direct SQLite store.
-History checks each document's incarnation, not just its ID or state. The name becomes visible after all slices verify.
+History checks each document's incarnation, not just its ID or state. The name and its source identities are stored together after all slices verify.
+Recreating a document cannot transfer an existing tag, even if the new document reproduces the same commit.
 A tag preserves the selected states. To retain intermediate actions through compaction, seal the source logs with Host's `createKvSliceArchive`.
 
 ## Trust Boundary

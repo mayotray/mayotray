@@ -7,7 +7,7 @@ import { createWorkbook, type Snapshot } from "@mayotray/sheet";
 import { loadSheetWasm } from "@mayotray/sheet/node";
 import { createCalendar } from "@mayotray/calendar";
 import { loadCalendarWasm } from "@mayotray/calendar/node";
-import { compileBuild, MemoryStorage, type SealedSlice } from "@mayotray/host";
+import { canonical, compileBuild, CutCatalog, MemoryStorage, type SealedSlice } from "@mayotray/host";
 import { createDurableTable } from "@mayotray/table";
 import { loadTableWasm } from "@mayotray/table/node";
 
@@ -23,11 +23,11 @@ const amounts = (state: Snapshot) => new Map(state.cells.map(cell => ["North", c
 const model = time.create(origin);
 const sample = execution(model, "7");
 
-function workbook(doc: string, first = "0") {
+function workbook(doc: string, first = "0", storage?: MemoryStorage) {
   let now = first;
   let allowed = true;
   const book = createWorkbook({ wasm, doc, sampleContext: () => sample.ctx,
-    sampleRecordedAtMs: () => now, authorize: () => allowed, requireBuild: true });
+    sampleRecordedAtMs: () => now, authorize: () => allowed, requireBuild: true, ...(storage && { storage }) });
   return {
     book,
     create: () => book.create({ ...sample, requestId: "create" }),
@@ -97,7 +97,77 @@ it("reports an authorized uncreated peer without inventing bounds or binding a p
     { status: "Found", doc: "ready", head: { tx: "0" } },
   ]);
   await expect(history.tag("snap", "missing", [a.book, b.book])).rejects.toThrow("SourceUnavailable");
+  await expect(history.at(b.book)).rejects.toThrow("SourceUnavailable");
   await expect(history.inspect("snap", "missing", [a.book])).rejects.toThrow("UnknownTag");
+});
+
+it("takes tag bounds after identification and refuses an incoherent recovered head", async () => {
+  const storage = new MemoryStorage(), replacement = new MemoryStorage();
+  const a = workbook("recreated", "0", storage), b = workbook("recreated", "0", replacement);
+  await a.create();
+  await a.set("old", "1");
+  await b.create();
+  await b.set("new", "1");
+  await b.set("latest", "2");
+  const original = storage.exportBytes();
+  const replacing = (onRead: number) => {
+    let reads = 0;
+    return { ...a.book, async historyBounds() {
+      const bounds = await a.book.historyBounds();
+      if (++reads === onRead) storage.importBytes(replacement.exportBytes());
+      return bounds;
+    } };
+  };
+
+  await expect(history.at(replacing(1))).rejects.toThrow("Conflict");
+  storage.importBytes(original);
+  await expect(history.tag("snap", "raced", [replacing(2)])).rejects.toThrow("Conflict");
+  await expect(history.inspect("snap", "raced", [a.book])).rejects.toThrow("UnknownTag");
+
+  storage.importBytes(original);
+  const reloaded = { ...a.book, async historyAccess() {
+    const access = await a.book.historyAccess();
+    storage.importBytes(original);
+    return access;
+  } };
+  await expect(history.tag("snap", "reloaded", [reloaded])).rejects.toThrow("Forbidden");
+  await expect(history.inspect("snap", "reloaded", [a.book])).rejects.toThrow("UnknownTag");
+
+  storage.importBytes(original);
+  await history.tag("snap", "coherent", [replacing(1)]);
+  expect(await history.inspect("snap", "coherent", [a.book])).toMatchObject([
+    { pin: await b.book.pin(), state: { cells: [{ input: "latest" }] } },
+  ]);
+});
+
+it("keeps custom catalogs atomic when a tag is interrupted before an equal-commit recreation", async () => {
+  const names = new Map<string, string>();
+  let interrupted = false;
+  const catalog = new CutCatalog({ storage: {
+    async get(scope, name) { return names.get(canonical([scope, name])) ?? null; },
+    async createOrGet(scope, name, cut) {
+      if (interrupted) throw new Error("Interrupted");
+      const key = canonical([scope, name]);
+      if (!names.has(key)) names.set(key, cut);
+      return names.get(key)!;
+    },
+  } });
+  const review = createHistory({ wasm: loadHistoryWasm(), catalog });
+  const storage = new MemoryStorage();
+  const { book, create } = workbook("custom", "0", storage);
+  await create();
+  const pin = await book.pin();
+  await review.tag("scope", "saved", [book]);
+  interrupted = true;
+  await expect(review.tag("scope", "retry", [book])).rejects.toThrow("Interrupted");
+  await expect(review.inspect("scope", "retry", [book])).rejects.toThrow("UnknownTag");
+
+  storage.importBytes(storage.exportBytes());
+  expect(await book.pin()).toEqual(pin);
+  interrupted = false;
+  await review.tag("scope", "retry", [book]);
+  expect(await review.inspect("scope", "retry", [book])).toMatchObject([{ pin }]);
+  await expect(review.inspect("scope", "saved", [book])).rejects.toThrow("Forbidden");
 });
 
 it("finds a reversal in ISO week 36 even when the sheet only stores the latest amount", async () => {

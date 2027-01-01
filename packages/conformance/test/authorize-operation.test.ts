@@ -261,6 +261,55 @@ it("derives effects for reads, seals and compaction", async () => {
   expect((await book.historyBounds()).floor).toBe("2");
 });
 
+it.each([false, true])("rechecks compaction access after archive readback (seal windows: %s)", async (sealWindows) => {
+  const seals = new Map<string, SealedSlice<Snapshot>>();
+  const archive: SliceArchive<Snapshot> = {
+    async put(key, value) { seals.set(key, value); },
+    async get(key) { return seals.get(key) ?? null; },
+  };
+  const { book, access, seen, storage } = await seeded(new MemoryStorage(), { archive });
+  const basePin = await book.pin("0");
+  if (!sealWindows) await book.seal("1");
+  const get = archive.get;
+  vi.spyOn(archive, "get").mockImplementation(async key => {
+    const value = await get(key);
+    access.policy = () => false;
+    return value;
+  });
+  seen.length = 0;
+  const run = () => sealWindows ? book.sealAndCompactThrough("1") : book.compact("1");
+  await expect(run()).rejects.toMatchObject(forbidden);
+  expect(seen.filter(({ action }) => action === "compact")).toMatchObject([
+    { phase: "request", base: null },
+    { phase: "commit", base: basePin, effects: ["compact"], resources: [{ doc }], scope: { kind: "document" } },
+  ]);
+  expect(await storage.floor!(doc)).toBe("0");
+  vi.mocked(archive.get).mockRestore();
+  access.policy = () => true;
+  await expect(run()).resolves.toMatchObject({ tx: "1" });
+  expect(await storage.floor!(doc)).toBe("1");
+});
+
+it("keeps the original compaction authorization calls when only authorize is set", async () => {
+  const seals = new Map<string, SealedSlice<Snapshot>>();
+  let allowed = true;
+  const archive: SliceArchive<Snapshot> = {
+    async put(key, value) { seals.set(key, value); },
+    async get(key) { allowed = false; return seals.get(key) ?? null; },
+  };
+  const authorize = vi.fn(() => allowed);
+  const storage = new MemoryStorage();
+  const book = createDurableLedger({ wasm, store: { ...base, storage, authorize, archive } });
+  await book.create({ requestId: "init" });
+  await book.apply(setup);
+  await book.seal("1");
+  allowed = true;
+  authorize.mockClear();
+  await expect(book.compact("1")).resolves.toMatchObject({ tx: "1" });
+  expect(authorize.mock.calls).toEqual(["compact", "read"].map(action => [{ actor: "alex", doc, action }]));
+  expect(await storage.floor(doc)).toBe("1");
+});
+
 it("rechecks History members with authorizeOperation before and after each archive read", async () => {
   const review = createHistory({ wasm: loadHistoryWasm() });
   const { book, access, seen } = await seeded();

@@ -287,8 +287,9 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
       if (!isTx(baseTx) || BigInt(baseTx) + 1n !== BigInt(value.tx)) corrupt();
       const floor = await storage.floor?.(target) ?? "0";
       if (!isTx(floor)) corrupt();
-      const commit = BigInt(value.tx) < BigInt(floor) ? receipt.commit
-        : (await history.recover(target, value.tx, await current(), floor)).commit;
+      const kept = BigInt(value.tx) < BigInt(floor) ? null
+        : await retained(async () => history.recover(target, value.tx, await current(), floor));
+      const commit = kept ? kept.commit : receipt.commit;
       if (!commit) corrupt();
       await verifyHeader(commit, target, value);
       if (commit.header.opDigest !== await sha256(canonical({ op: "apply", edits }))) corrupt();
@@ -311,7 +312,13 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
       throw new EngineError("EngineProtocol");
     }
 
-    const previous = head ? await history.recover(target, head.tx, head) : null;
+    let previous: Recovered<S> | null = null;
+    try {
+      if (head) previous = await history.recover(target, head.tx, head);
+    } catch (error) {
+      if (codeOf(error) !== "BelowFloor" || sameRevision(head, await storage.head(target))) throw error;
+      return stage(target, mutation, access);
+    }
     const ctx = mutation.method === "fork" ? null : userCopy(mutation.input.ctx ?? await sampleContext());
     let state: S;
     let diff: D | null = null;
@@ -406,6 +413,8 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
       if (decision.kind !== "conflict" && decision.kind !== "mismatch") corrupt();
     } catch (error) {
       return reuse(await resolvedCommit(target, proposal, error));
+    } finally {
+      if (!decision || decision.kind === "committed") notifyCommit(storage, target);
     }
     if (decision.kind === "conflict") conflict(decision.head);
     throw new HostError("RequestMismatch");
@@ -430,9 +439,7 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
     const settled = job.then(() => {}, () => {});
     pending.set(target, settled);
     try {
-      const result = await job;
-      notifyCommit(storage, target);
-      return result;
+      return await job;
     } finally {
       if (pending.get(target) === settled) pending.delete(target);
     }
@@ -571,7 +578,9 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
       const { state, revision } = mode === "sealWindows"
         ? await sealSlice(archive, prefix, resolveKit)
         : await readSeal(archive, pinOf(prefix.anchor.commit), prefix.end, kit);
-      await storage.compact(doc, floor, { revision, rows: kit.toRows(state), header },
+      const checkpoint = { revision, rows: kit.toRows(state), header };
+      if (options.authorizeOperation) await authorize("compact", doc, { phase: "commit", base: pinOf(prefix.anchor.commit) });
+      await storage.compact(doc, floor, checkpoint,
         prefix.end.commitDigest, cutoff === undefined ? undefined : { pruneReceiptsBeforeTx: cutoff });
       history.forget(doc);
       notifyCommit(storage, doc);

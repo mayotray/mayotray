@@ -255,6 +255,7 @@ export async function receiveFrozenDelivery(
   try {
     const result = await apply(command, {
       head: doc => storage.head(doc),
+      ...(storage.historyIdentity && { historyIdentity: doc => storage.historyIdentity!(doc) }),
       ...(storage.headCommitDigest && { headCommitDigest: doc => storage.headCommitDigest!(doc) }),
       receipt: (doc, id) => storage.receipt(doc, id),
       load: (doc, at) => storage.load(doc, at),
