@@ -63,6 +63,9 @@ function openDurableSlides({ wasm, store }: DurableSlidesOptions) {
     async audit(input: Read = {}) {
       return kit.audit({ state: await stateAt(input) });
     },
+    async findings(input: Read = {}) {
+      return kit.findings({ state: await stateAt(input) });
+    },
     async trace(input: Read & { target: SlidesSelectorKey }) {
       return kit.trace({ state: await stateAt(input), target: input.target });
     },

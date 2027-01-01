@@ -1,0 +1,103 @@
+namespace mayotray.abi
+
+priv const CONTROLS: std.bytes.ByteSet = std.bytes.ByteSet.ascii_ctrl_or(b"\x7f")
+
+priv fn finding_text(value: str, max: u64) -> bool {
+    !value.is_empty() && value.len() <= max && !value.starts_with(" ") && !value.ends_with(" ") &&
+        !CONTROLS.contains_any(value)
+}
+
+priv fn finding_namespace(value: str) -> bool {
+    if value.is_empty() || value.len() > 64 || !std.text.is_ascii_lower(value.byte(0)) { return false }
+    for i in 1..value.len() {
+        let c = value.byte(i)
+        if !(std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c is '.' | '_' | '-') { return false }
+    }
+    true
+}
+
+priv fn finding_area(sheet_id: u32, r1: u32, c1: u32, r2: u32, c2: u32) -> bool {
+    sheet_id > 0 && r1 > 0 && r1 <= r2 && r2 <= 1048576 && c1 > 0 && c1 <= c2 && c2 <= 16384
+}
+
+priv fn finding_name(name: str) -> bool {
+    finding_text(name, 1024) && std.text.upper(name).len() <= 1024
+}
+
+pub fn valid_finding_element(element: FindingElement) -> bool {
+    match element {
+        .SheetCell { sheet_id, row, col } => finding_area(sheet_id, row, col, row, col)
+        .SheetRange { sheet_id, r1, c1, r2, c2 } => finding_area(sheet_id, r1, c1, r2, c2)
+        .SheetName { name } => finding_name(name)
+        .Named { r#namespace: domain, key } => finding_namespace(domain) && finding_text(key, 1024)
+    }
+}
+
+pub fn valid_subject(subject: Subject) -> bool {
+    match subject {
+        .Document { reserved } => reserved.is_none()
+        .SheetCell { sheet_id, row, col } => finding_area(sheet_id, row, col, row, col)
+        .SheetRange { sheet_id, r1, c1, r2, c2 } => finding_area(sheet_id, r1, c1, r2, c2)
+        .SheetName { name, scope } => finding_name(name) && scope != .Some(0)
+        .Resource { r#namespace: domain, segments, span } => {
+            if !finding_namespace(domain) || segments.is_empty() || segments.len() > 16 { return false }
+            if span is .Some(range) && range.start > range.end { return false }
+            for part in segments { if !finding_text(part, 1024) { return false } }
+            true
+        }
+    }
+}
+
+priv fn decimal_text(value: str) -> bool fails { std.json.Bad } {
+    if !finding_text(value, 128) || value.contains("e") || value.contains("E") { return false }
+    let parser = std.json.Pull.new(value)
+    if parser.peek_kind()? != .Number { return false }
+    parser.skip_value()?
+    parser.at_end()
+}
+
+priv fn valid_evidence(evidence: FindingEvidence) -> bool {
+    match evidence {
+        .Witness { id } => finding_text(id, 1024)
+        .Quantity { unit, value } => finding_text(unit, 64) && (decimal_text(value) ?? false)
+        .Related { subject } => valid_subject(subject)
+    }
+}
+
+priv fn valid_finding_fields(finding: LocalFinding) -> bool {
+    if !finding_namespace(finding.issuer) || !finding.issuer.starts_with("mayotray.") ||
+        finding.issuer.len() <= 9 || !std.text.is_ascii_lower(finding.issuer.byte(9)) ||
+        !finding_text(finding.code, 128) || !finding_text(finding.cause_key, 1024) ||
+        !valid_subject(finding.subject) || finding.affected_selectors.len() > 16 ||
+        finding.parents.len() > 16 || finding.evidence.len() > 8 {
+        return false
+    }
+    if finding.root is .Some(root) && !finding_text(root, 1024) { return false }
+    if finding.detail is .Some(detail) && !finding_text(detail, 256) { return false }
+    for selector in finding.affected_selectors { if !valid_finding_element(selector) { return false } }
+    for parent in finding.parents { if !finding_text(parent, 1024) { return false } }
+    for item in finding.evidence { if !valid_evidence(item) { return false } }
+    true
+}
+
+pub fn valid_local_finding(finding: LocalFinding) -> bool {
+    valid_finding_fields(finding) && std.json.encode(finding).len() <= FINDING_BYTES
+}
+
+pub fn valid_coverage(coverage: Coverage) -> bool {
+    if coverage.kind == .Complete { return coverage.reason.is_none() && coverage.bound.is_none() }
+    let .Some(reason) = coverage.reason else { return false }
+    if !finding_text(reason, 128) { return false }
+    if coverage.bound is .Some(bound) { return bound > 0 && bound <= 9007199254740991 }
+    coverage.kind == .Incomplete
+}
+
+pub fn valid_findings_report(report: FindingsReport) -> bool {
+    if report.version != FINDINGS_VERSION || report.findings.len() > FINDINGS_LIMIT ||
+        !valid_coverage(report.coverage) { return false }
+    let seen = std.Set.new<str>()
+    for finding in report.findings {
+        if !valid_local_finding(finding) || !seen.insert(finding.cause_key.clone()) { return false }
+    }
+    true
+}

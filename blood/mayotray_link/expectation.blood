@@ -1,0 +1,141 @@
+namespace mayotray.link
+
+@derive(Copy, Eq, Ord, Show, std.Json)
+@std.Json(rename_all: "lowercase", deny_unknown_fields)
+pub enum DeliveryAction { Pass, Hold, Block }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase", deny_unknown_fields)
+pub enum ExpectedType { Number, Integer, Text, Bool, Error }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ValueExpectation {
+    @std.Json(omit_empty) pub max: Option<str> = .None
+    @std.Json(omit_empty) pub min: Option<str> = .None
+    @std.Json(omit_empty) pub required: Option<bool> = .None
+    @std.Json(omit_empty) pub r#type: Option<ExpectedType> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct LinkPolicy {
+    @std.Json(omit_empty) pub expect: Option<ValueExpectation> = .None
+    @std.Json(omit_empty) pub expect_output: Option<ValueExpectation> = .None
+    @std.Json(omit_empty) pub on_error: Option<DeliveryAction> = .None
+    @std.Json(omit_empty) pub on_warning: Option<DeliveryAction> = .None
+}
+
+@derive(Copy)
+priv struct Contract {
+    expected: Option<ExpectedType> = .None
+    required: bool = false
+    min: Option<decimal.Decimal> = .None
+    max: Option<decimal.Decimal> = .None
+}
+
+priv fn bound(text: Option<str>) -> Option<decimal.Decimal> fails { LinkRefusal } {
+    let .Some(value) = text else { return .None }
+    if value.len() > decimal.Decimal.MAX_STR_LEN { fail .InvalidRequest }
+    let n = decimal.Decimal.parse_exact(value) ?? fail .InvalidRequest
+    if n.to_str() != value || n.is_zero() && value.starts_with("-") { fail .InvalidRequest }
+    .Some(n)
+}
+
+priv fn contract(expect: Option<ValueExpectation>) -> Contract fails { LinkRefusal } {
+    let .Some(spec) = expect else { return Contract {} }
+    let min = bound(spec.min)?
+    let max = bound(spec.max)?
+    if min is .Some(lo) && max is .Some(hi) && lo > hi { fail .InvalidRequest }
+    let required = spec.required ?? false
+    let expected = spec.r#type
+    if min.is_some() || max.is_some() {
+        if expected.is_none() { expected = .Some(.Number) }
+        if !(expected is .Some(.Number) | .Some(.Integer)) { fail .InvalidRequest }
+    }
+    if required && expected is .Some(.Error) { fail .InvalidRequest }
+    Contract { expected, required, min, max }
+}
+
+pub fn validate_policy(policy: LinkPolicy) fails { LinkRefusal } {
+    let _ = contract(policy.expect)?
+    let _ = contract(policy.expect_output)?
+}
+
+/// The shortest decimal that reads back as `value`, as digits and a count of decimal places.
+priv fn shortest_decimal(value: f64) -> (u64, u64) fails { LinkRefusal } {
+    let text = ""
+    std.text.push_f64_shortest_compact(mut text, value)
+    let digits: u64 = 0
+    let places: u64 = 0
+    let fraction = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '.' { fraction = true }
+        else if c == 'e' {
+            let exponent = std.num.parse_i64(text[i + 1..]) ?? fail .InvalidRequest
+            return (digits, (places.to_i64() - exponent).to_u64())
+        } else {
+            digits = digits * 10 + (c - '0').to_u64()
+            if fraction { places += 1 }
+        }
+    }
+    (digits, places)
+}
+
+/// Integral values compare exactly; other values compare by their shortest round-tripping decimal.
+priv fn compare_float(value: f64, limit: decimal.Decimal) -> Ordering fails { LinkRefusal } {
+    let (lo, hi, negative, scale) = limit.to_parts()
+    if (value < 0.0) != negative { return if negative { .Greater } else { .Less } }
+    let ten = std.bigint.BigInt.from_u64(10)
+    let units = std.bigint.BigInt.from_u64(hi.to_u64()).shl(64).add(std.bigint.BigInt.from_u64(lo))
+    let digits = std.bigint.BigInt.from_u64(0)
+    if value.trunc() == value {
+        let bits = value.abs().to_bits()
+        let biased = bits >> 52
+        let mantissa = bits & 0x000fffffffffffff
+        if biased != 0 { mantissa |= 0x0010000000000000 }
+        let exponent = std.num.max(biased, 1).to_i64() - 1075
+        digits = std.bigint.BigInt.from_u64(mantissa)
+        if exponent < 0 { units = units.shl((-exponent).to_u64()) } else { digits = digits.shl(exponent.to_u64()) }
+    } else {
+        let (significand, places) = shortest_decimal(value.abs())?
+        digits = std.bigint.BigInt.from_u64(significand)
+        units = units.mul(ten.pow(places.to_u32()))
+    }
+    digits = digits.mul(ten.pow(scale.to_u32()))
+    if negative { units.cmp(digits) } else { digits.cmp(units) }
+}
+
+priv fn check_value(scalar: Scalar, spec: Contract) -> Option<str> fails { LinkRefusal } {
+    validate_scalar(scalar)?
+    if spec.required && (scalar is .Blank | .ErrorCode { .. } || scalar is .Text { value } && value.is_empty()) {
+        return .Some("Required")
+    }
+    let expected = spec.expected
+    match scalar {
+        .Blank => return .None
+        .Text { .. } if expected is .None | .Some(.Text) => return .None
+        .Bool { .. } if expected is .None | .Some(.Bool) => return .None
+        .ErrorCode { .. } if expected is .None | .Some(.Error) => return .None
+        .I64Decimal { value } if expected is .None | .Some(.Number) | .Some(.Integer) => {
+            let n = decimal.Decimal.from_i64(std.num.parse_i64(value) ?? fail .InvalidRequest)
+            if spec.min is .Some(min) && n < min || spec.max is .Some(max) && n > max {
+                return .Some("OutOfRange")
+            }
+        }
+        .FloatBits { value } => {
+            let n = std.f64.from_bits(std.num.parse_u64_radix(value, 16) ?? fail .InvalidRequest)
+            if !n.is_finite() { fail .InvalidRequest }
+            if !(expected is .None | .Some(.Number)) && !(expected is .Some(.Integer) && n.trunc() == n) {
+                return .Some("TypeMismatch")
+            }
+            if spec.min is .Some(min) && compare_float(n, min)? is .Less ||
+                spec.max is .Some(max) && compare_float(n, max)? is .Greater {
+                return .Some("OutOfRange")
+            }
+        }
+        _ => return .Some("TypeMismatch")
+    }
+    .None
+}

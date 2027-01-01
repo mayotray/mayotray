@@ -1,5 +1,5 @@
 import { bindStore, resolveBuild } from "@mayotray/host";
-import type { MutationDiff } from "@mayotray/sheet";
+import type { Edit, MutationDiff } from "@mayotray/sheet";
 import { createWorkbook } from "@mayotray/sheet";
 import { TrayError } from "../error.js";
 import { formulaDependencies } from "../formulas.js";
@@ -47,6 +47,17 @@ export function createSheetAdapter(wasm: WasmSource): EngineAdapter {
         writeEdits(element, value) {
           if (!("sheetCell" in element)) throw new TrayError("InvalidEndpoint", { element });
           return [{ op: "set", ...element.sheetCell, input: scalarToSheetInput(value) }];
+        },
+        audit: at => book.findings({ at }),
+        async previewEdits(head, edits, ctx) {
+          const branch = await book.branchAt(head);
+          const next = await branch.withEdits({ edits: edits as Edit[], ctx });
+          return {
+            base: book.kit.findings({ state: branch.state }),
+            candidate: book.kit.findings({ state: next.state }),
+            standing: branch.state.cells.flatMap(({ value, sheetId, row, col }) =>
+              value[0] === "error" ? [`${value[1]}:${sheetId}:${row}:${col}`] : []),
+          };
         },
       };
     },

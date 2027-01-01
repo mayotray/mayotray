@@ -2,7 +2,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { encodeSortableKey, type AuthorizationV2 } from "@mayotray/host";
+import { canonical, encodeSortableKey, parseCanonical, type AuthorizationV2 } from "@mayotray/host";
 import { createSqliteStore } from "@mayotray/host/sqlite";
 import { isSheetHandle, isSlotHandle, openTray } from "../src/index.js";
 import { createSqliteCoordinator, openSqliteTray } from "../src/sqlite.js";
@@ -111,4 +111,72 @@ it("replays a frozen command after a crash between commit and registry ack", asy
   expect((await live.host.head()).tx).toBe("2");
   expect(await live.read("revenue")).toEqual(await source.read("B2"));
   expect((await restored.settle()).pending).toEqual([]);
+}, 30_000);
+
+it("rolls back links when a coordinator overlay write fails", async () => {
+  const path = join(mkdtempSync(join(tmpdir(), "tray-policy-")), "tray.sqlite");
+  const guests = wasm();
+  const storage = createSqliteStore({ path });
+  try {
+    const coordinator = createSqliteCoordinator(storage);
+    const tray = await openTray({ storage, coordinator, wasm: guests });
+    const source = await tray.create("sheet", "source", { policy: { refuseOnError: true } });
+    await tray.create("sheet", "target", { policy: { onError: "block" } });
+    await source.set("A1", "10");
+    storage.database.exec(`
+      CREATE TEMP TRIGGER interrupt_overlay BEFORE UPDATE OF overlay ON mayotray_tray_registry
+      WHEN NEW.overlay IS NOT OLD.overlay
+      BEGIN SELECT RAISE(ABORT, 'interrupted policy write'); END;
+    `);
+    await expect(tray.install({ links: [
+      { source: { doc: "source", cell: "A1" }, target: { doc: "target", cell: "A1" }, expect: { max: 5 } },
+      { source: { doc: "source", cell: "A1" }, target: { doc: "target", cell: "A2" } },
+    ] })).rejects.toThrow("interrupted policy write");
+    expect(tray.registry().links).toEqual([]);
+  } finally {
+    storage.close();
+  }
+  using cold = await openSqliteTray({ path, wasm: guests });
+  const source = cold.open("source");
+  const target = cold.open("target");
+  if (!isSheetHandle(source) || !isSheetHandle(target)) throw new Error("Expected sheets");
+  expect((await cold.settle()).publishable).toBe(true);
+  expect(await target.read("A1")).toEqual({ kind: "blank" });
+  await expect(source.set("A1", "=1/0")).rejects.toMatchObject({ code: "EditRefused" });
+  const blocked = await cold.link(source.cell("A1"), target.cell("A1"), { expect: { max: 5 } });
+  expect(blocked.failed[0]?.code).toBe("PolicyBlocked");
+  expect(await target.read("A1")).toEqual({ kind: "blank" });
+}, 30_000);
+
+it("loads an overlay that predates expectationFindings", async () => {
+  const path = join(mkdtempSync(join(tmpdir(), "tray-overlay-")), "tray.sqlite");
+  const guests = wasm();
+  {
+    using tray = await openSqliteTray({ path, wasm: guests });
+    const source = await tray.create("sheet", "source");
+    const target = await tray.create("sheet", "target");
+    await source.set("A1", "12");
+    await tray.link(source.cell("A1"), target.cell("A1"), { expect: { max: 10 } });
+  }
+  const storage = createSqliteStore({ path });
+  try {
+    const row = storage.database.prepare("SELECT overlay FROM mayotray_tray_registry WHERE id = 1").get();
+    if (typeof row?.overlay !== "string") throw new Error("missing overlay");
+    const parsed = parseCanonical(row.overlay) as Record<string, unknown>;
+    expect(parsed.schema).toBe(2);
+    expect(parsed.decisions).toBeDefined();
+    delete parsed.expectationFindings;
+    parsed.findings = [];
+    storage.database.prepare("UPDATE mayotray_tray_registry SET overlay = ? WHERE id = 1").run(canonical(parsed));
+  } finally {
+    storage.close();
+  }
+  using cold = await openSqliteTray({ path, wasm: guests });
+  const status = await cold.status();
+  expect(status.settled).toBe(true);
+  expect(status.publishable).toBe(false);
+  expect(status.findings.map(item => item.code)).toContain("OutOfRange");
+  const source = cold.open("source");
+  if (!isSheetHandle(source)) throw new Error("Expected sheet");
+  expect((await source.set("A1", "9")).publishable).toBe(true);
 }, 30_000);

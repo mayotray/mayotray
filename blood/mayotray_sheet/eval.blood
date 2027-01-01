@@ -5,6 +5,7 @@ priv enum Action {
     LeaveName
     Resolve
     ResolveTable
+    ResolveScan
     Unary(str)
     Binary { op: str, snap: bool }
     Choose { yes: u32, no: Option<u32> }
@@ -23,6 +24,9 @@ priv struct ReadCursor {
     rect: Mention
     position: u64 = 0
     aggregate: bool
+    requested: Option<Addr> = .None
+    scan: bool = false
+    blanks: u64 = 0
 }
 
 pub struct EvalFrame {
@@ -149,7 +153,10 @@ priv fn at_offset(a: Arg, row: u64, col: u64) -> view Value {
 priv fn apply_binary(op: str, left: Arg, right: Arg, snap: bool, mut frame: EvalFrame) -> Arg fails { Refusal } {
     if op == ":" { return join_references(left, right) }
     if !left.ranged && !right.ranged {
-        return scalar_arg(binary_value(op, left.values[0], right.values[0], snap)?)
+        let result = scalar_arg(binary_value(op, left.values[0], right.values[0], snap)?)
+        if left.values[0] is .Error(_) { result.error_parent = left.error_parent }
+        else if right.values[0] is .Error(_) { result.error_parent = right.error_parent }
+        return result
     }
     if left.height != right.height && left.height != 1 && right.height != 1 ||
         left.width != right.width && left.width != 1 && right.width != 1 {
@@ -287,6 +294,19 @@ priv fn schedule_value(mut tasks: Vec<Action>, id: u32) {
     tasks.push(.Visit(id))
 }
 
+/// Arguments in which a blank cell is an ordinary non-match or empty addend, not a missing input.
+priv fn scans_range(name: str, pos: u64) -> bool {
+    match name {
+        "SUMPRODUCT" => true
+        "COUNTBLANK" => pos == 0
+        "XMATCH" => pos == 1
+        "LOOKUP" => pos == 1 || pos == 2
+        "COUNTIFS" => pos % 2 == 0
+        "SUMIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => pos == 0 || pos % 2 == 1
+        _ => is_database(name) && pos != 1
+    }
+}
+
 priv fn schedule_call(mut frame: EvalFrame, name: str, args: Vec<u32>) {
     let n = args.len()
     if name == "IF" || name == "IFERROR" {
@@ -324,7 +344,9 @@ priv fn schedule_call(mut frame: EvalFrame, name: str, args: Vec<u32>) {
         let table = (pos == 1 && name is "VLOOKUP" | "HLOOKUP" | "MATCH" | "XLOOKUP") ||
             (pos == 2 && name == "XLOOKUP") ||
             ((pos == 0 || pos == 2) && name is "COUNTIF" | "SUMIF" | "AVERAGEIF")
-        if !by_ref { frame.tasks.push(if table { .ResolveTable } else { .Resolve }) }
+        if !by_ref {
+            frame.tasks.push(if table { .ResolveTable } else if scans_range(name, pos) { .ResolveScan } else { .Resolve })
+        }
         frame.tasks.push(.Visit(args[pos]))
     }
 }
@@ -399,7 +421,11 @@ priv fn pop_arg(mut frame: EvalFrame) -> Arg fails { Refusal } {
     frame.data.pop() catch { _ => fail .InvalidRequest }
 }
 
-priv fn start_read<F: FunctionSet>(set: F, mut frame: EvalFrame, aggregate: bool, mut pass: RecalcPass, table: bool = false) fails { Refusal } {
+priv fn testing_blank(frame: EvalFrame) -> bool {
+    !frame.tasks.is_empty() && frame.tasks[frame.tasks.len() - 1] is .Apply { name: "ISBLANK", .. }
+}
+
+priv fn start_read<F: FunctionSet>(set: F, mut frame: EvalFrame, aggregate: bool, mut pass: RecalcPass, table: bool = false, scan: bool = false) fails { Refusal } {
     if frame.data.is_empty() { fail .InvalidRequest }
     let last = frame.data.len() - 1
     if frame.data[last].values.is_empty() {
@@ -408,25 +434,30 @@ priv fn start_read<F: FunctionSet>(set: F, mut frame: EvalFrame, aggregate: bool
             frame.data.truncate(last)
         } else if frame.data[last].ranged {
             reserve_elements(mut frame.elements, frame.data[last].height * frame.data[last].width)?
-            if pass.ranges.get_view(rect) is .Some(scan) {
-                if table && scan.arg.values.len() >= TABLE_VIEW_MIN {
+            if pass.ranges.get_view(rect) is .Some(cached) {
+                let blanks = cached.blanks
+                if table && cached.arg.values.len() >= TABLE_VIEW_MIN {
                     pass.skipped += 1
                     return
                 }
-                charge(mut frame.work, scan.arg.values.len() + scan.text_bytes)?
-                frame.data[last].values = scan.arg.values.clone()
-                pass.skipped += scan.arg.values.len()
+                charge(mut frame.work, cached.arg.values.len() + cached.text_bytes)?
+                frame.data[last].values = cached.arg.values.clone()
+                pass.skipped += cached.arg.values.len()
+                if !scan && !testing_blank(frame) { note_empty(mut pass, frame.addr, rect, blanks) }
                 return
             }
         }
-        frame.reading = .Some(ReadCursor { rect, aggregate })
+        frame.reading = .Some(ReadCursor { rect, aggregate, scan: scan || testing_blank(frame) })
     } else if aggregate {
         let arg = pop_arg(mut frame)?
         let i = frame.folds.len() - 1
         charge(mut frame.work, arg.values.len())?
         for v in arg.values {
             set.collect(mut frame.folds[i], v, arg.ranged || arg.reference.is_some(), arg.ranged && arg.reference.is_none())
-            if frame.folds[i].error.is_some() { break }
+            if frame.folds[i].error.is_some() {
+                if v is .Error(_) { frame.folds[i].error_parent = arg.error_parent }
+                break
+            }
         }
     }
 }
@@ -434,14 +465,31 @@ priv fn start_read<F: FunctionSet>(set: F, mut frame: EvalFrame, aggregate: bool
 priv fn resume_read<F: FunctionSet>(set: F, mut frame: EvalFrame, answer: Value) fails { Refusal } {
     let .Some(cursor) = frame.reading else { fail .InvalidRequest }
     check_text(answer)?
+    if answer is .Blank && !cursor.scan {
+        cursor.blanks += 1
+        frame.reading = .Some(cursor)
+    }
     if cursor.aggregate {
         let i = frame.folds.len() - 1
         set.collect(mut frame.folds[i], answer, true, false)
-        if frame.folds[i].error.is_some() { frame.reading = .None }
+        if frame.folds[i].error.is_some() {
+            if answer is .Error(_) { frame.folds[i].error_parent = cursor.requested }
+            frame.reading = .None
+        }
     } else {
         let i = frame.data.len() - 1
         if answer is .Text(s) { charge(mut frame.work, s.len())? }
+        if answer is .Error(_) && cursor.rect.first == cursor.rect.last { frame.data[i].error_parent = cursor.requested }
         frame.data[i].values.push(answer.clone())
+    }
+}
+
+priv fn reference_cell(rect: Mention, position: u64) -> Addr {
+    let width = (rect.last.col - rect.first.col + 1).to_u64()
+    Addr {
+        sheet_id: rect.first.sheet_id,
+        row: rect.first.row + (position / width).to_u32(),
+        col: rect.first.col + (position % width).to_u32()
     }
 }
 
@@ -464,9 +512,9 @@ priv fn demand(mut cursor: ReadCursor, occupied: [Addr], sparse: bool, mut work:
     let row = cursor.position / width
     if row > (last.row - first.row).to_u64() { return .None }
     charge(mut work, 1)?
-    let col = cursor.position % width
+    let point = reference_cell(cursor.rect, cursor.position)
     cursor.position += 1
-    .Some(Addr { sheet_id: first.sheet_id, row: first.row + row.to_u32(), col: first.col + col.to_u32() })
+    .Some(point)
 }
 
 priv fn schedule_mask(mut frame: EvalFrame, move mask: Arg, yes: Option<u32>, no: Option<u32>) fails { Refusal } {
@@ -525,7 +573,8 @@ priv fn step_action<F: FunctionSet>(set: F, mut frame: EvalFrame, task: Action, 
             let _ = frame.active_names.remove(name)
         }
         .Resolve => start_read(set, mut frame, false, mut pass)?
-        .ResolveTable => start_read(set, mut frame, false, mut pass, true)?
+        .ResolveTable => start_read(set, mut frame, false, mut pass, true, true)?
+        .ResolveScan => start_read(set, mut frame, false, mut pass, false, true)?
         .Unary(op) => {
             let arg = pop_arg(mut frame)?
             let result = apply_unary(op, move arg, frame.addr, spills, mut frame.work)?
@@ -546,7 +595,9 @@ priv fn step_action<F: FunctionSet>(set: F, mut frame: EvalFrame, task: Action, 
                 else if no is .Some(id) { frame.tasks.push(.Visit(id)) }
                 else { frame.data.push(scalar_arg(.Bool(false))) }
             } else {
-                frame.data.push(scalar_arg(condition))
+                let result = scalar_arg(condition)
+                result.error_parent = arg.error_parent
+                frame.data.push(move result)
             }
         }
         .CatchError(fallback) => {
@@ -570,7 +621,9 @@ priv fn step_action<F: FunctionSet>(set: F, mut frame: EvalFrame, task: Action, 
         .Collect => start_read(set, mut frame, true, mut pass)?
         .Reduce => {
             let acc = frame.folds.pop() catch { _ => fail .InvalidRequest }
-            frame.data.push(scalar_arg(aggregate_result(acc)))
+            let result = scalar_arg(aggregate_result(acc))
+            result.error_parent = acc.error_parent
+            frame.data.push(move result)
         }
         .Apply { name, count } => {
             let args = Vec.with_capacity<Arg>(count)
@@ -608,12 +661,14 @@ priv fn advance_in_pass<F: FunctionSet>(
         if frame.reading is .Some(cursor) {
             let read = cursor
             if demand(mut read, occupied, sparse, mut frame.work)? is .Some(point) {
+                if pass.tracing { read.requested = .Some(point) }
                 frame.reading = .Some(read)
                 return .NeedValue(point)
             }
             if !cursor.aggregate && cursor.rect.first != cursor.rect.last {
                 remember_range(mut pass, cursor.rect, frame.data[frame.data.len() - 1])
             }
+            note_empty(mut pass, frame.addr, cursor.rect, cursor.blanks)
             frame.reading = .None
         }
         let .Some(task) = frame.tasks.try_pop() else { break }
@@ -622,6 +677,12 @@ priv fn advance_in_pass<F: FunctionSet>(
     }
     if frame.data.len() != 1 { fail .InvalidRequest }
     let result = pop_arg(mut frame)?
+    if pass.tracing {
+        pass.output_range = result.reference
+        if result.values.len() == 1 && result.values[0] is .Error(_) && result.error_parent is .Some(parent) {
+            pass.error_parents.insert(frame.addr, parent)
+        }
+    }
     if result.ranged {
         for value in mut result.values {
             if value is .Blank { value = .Number(0.0) }

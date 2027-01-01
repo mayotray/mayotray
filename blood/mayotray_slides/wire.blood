@@ -26,6 +26,7 @@ priv enum Request {
     Transition { v: u32, state: Snapshot, base_tx: str, ctx: Context, target: Snapshot }
     DiffRevisions { v: u32, before: Snapshot, after: Snapshot }
     Audit { v: u32, state: Snapshot }
+    Findings { v: u32, state: Snapshot }
     Trace { v: u32, state: Snapshot, target: str }
     Impact { v: u32, state: Snapshot, target: str }
     RenderSlideSvg { v: u32, state: Snapshot, slide_id: str }
@@ -107,6 +108,7 @@ priv fn route(input: [u8]) -> str fails { Refusal } {
         }
         .DiffRevisions { before, after, .. } => success_frame(diff_revisions(before, after)?)
         .Audit { state, .. } => success_frame(audit(state)?)
+        .Findings { state, .. } => success_frame(findings(state)?)
         .Trace { state, target, .. } => success_frame(trace(state, target)?)
         .Impact { state, target, .. } => success_frame(impact(state, target)?)
         .RenderSlideSvg { state, slide_id, .. } => success_frame(render_slide_svg(state, slide_id)?)

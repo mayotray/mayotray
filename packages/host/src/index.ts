@@ -1,5 +1,6 @@
 export * from "./types.js";
 export * from "./canonical.js";
+export * from "./findings.js";
 export * from "./wasm.js";
 export { buildDigest, compileBuild, registerPrebuiltModule, resolveBuild } from "./build.js";
 export * from "./cuts.js";

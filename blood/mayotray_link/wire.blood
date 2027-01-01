@@ -108,6 +108,13 @@ priv enum Request {
     }
     @std.Json(rename: "link.validateScalar")
     ValidateScalar { v: u32, scalar: Scalar }
+    @std.Json(rename: "link.validatePolicy")
+    ValidatePolicy { v: u32, policy: LinkPolicy }
+    @std.Json(rename: "link.evaluatePolicy")
+    EvaluatePolicy {
+        v: u32, policy: LinkPolicy, source: Scalar, output: Scalar, link: LinkSpec,
+        findings: Vec<mayotray.abi.LocalFinding>, dependencies: Vec<Dependency> = []
+    }
     @std.Json(rename: "link.remove")
     Remove { v: u32, state: WireRegistry, link_id: str }
     @std.Json(rename: "link.setEnabled")
@@ -126,6 +133,10 @@ priv enum Request {
     RecordDeliveries { v: u32, state: WireRegistry, deliveries: Vec<WireDeliveryRecord> }
     @std.Json(rename: "link.ackObserved")
     AckObserved { v: u32, state: WireRegistry, link_id: str, source_rev: WireRevision, changes: Vec<ChangedElement>, gap: bool }
+    @std.Json(rename: "link.ackHeld")
+    AckHeld { v: u32, state: WireRegistry, link_id: str, source_rev: WireRevision }
+    @std.Json(rename: "link.reopen")
+    Reopen { v: u32, state: WireRegistry, link_id: str, source_rev: WireRevision }
     @std.Json(rename: "link.checkCut")
     CheckCut { v: u32, state: WireRegistry, members: Vec<WireMember> }
     @std.Json(rename: "link.staleTargets")
@@ -238,14 +249,22 @@ priv fn refusal(code: str, move details: Details = Details {}) -> str {
 priv fn array_limit(key: str, _depth: u64) -> u64 {
     match key {
         "links" | "cursors" | "dependencies" | "deliveries" => LINK_LIMIT
+        "findings" => mayotray.abi.FINDINGS_LIMIT
         "changes" => MAX_CHANGES
         _ => HEAD_LIMIT
     }
 }
 
 priv fn frame_kind(key: str, _depth: u64, kind: std.json.Kind) -> Option<mayotray.abi.FrameError> {
-    if (key is "mode") && !(kind is .Str) { return .Some(.InvalidRequest) }
-    .None
+    let valid = match key {
+        "mode" | "type" | "onError" | "onWarning" | "min" | "max" | "severity" | "detail" | "root" => kind is .Str
+        "expect" | "expectOutput" | "span" => kind is .Object
+        "scope" => kind is .Number
+        "required" => kind is .Bool
+        "reserved" => false
+        _ => true
+    }
+    if valid { .None } else { .Some(.InvalidRequest) }
 }
 
 priv fn route(input: [u8]) -> str fails { LinkRefusal, std.json.Bad } {
@@ -281,6 +300,13 @@ priv fn route(input: [u8]) -> str fails { LinkRefusal, std.json.Bad } {
             validate_scalar(scalar)?
             success(scalar)
         }
+        .ValidatePolicy { policy, .. } => {
+            validate_policy(policy)?
+            success(policy)
+        }
+        .EvaluatePolicy { policy, source, output, link, findings, dependencies, .. } => {
+            success(evaluate_policy(policy, source, output, link, findings, dependencies)?)
+        }
         .Remove { state, link_id, .. } => success(to_registry(remove_link(from_registry(state)?, link_id)?))
         .SetEnabled { state, link_id, enabled, dependencies, .. } => {
             success(to_registry(set_enabled(from_registry(state)?, link_id, enabled, dependencies ?? [])?))
@@ -306,6 +332,12 @@ priv fn route(input: [u8]) -> str fails { LinkRefusal, std.json.Bad } {
         }
         .AckObserved { state, link_id, source_rev, changes, gap, .. } => {
             success(to_registry(ack_observed(from_registry(state)?, link_id, from_revision(source_rev)?, changes, gap)?))
+        }
+        .AckHeld { state, link_id, source_rev, .. } => {
+            success(to_registry(ack_held(from_registry(state)?, link_id, from_revision(source_rev)?)?))
+        }
+        .Reopen { state, link_id, source_rev, .. } => {
+            success(to_registry(reopen(from_registry(state)?, link_id, from_revision(source_rev)?)?))
         }
         .CheckCut { state, members, .. } => {
             let pins: Vec<CutMember> = []

@@ -1,4 +1,5 @@
 import type { Ctx, Tx } from "@mayotray/host";
+import { normalizeFindingsReport } from "@mayotray/host";
 import { openEngine, SlidesError } from "./engine.js";
 import { check, explanation, fields, findings, inverseEdits, kitId, mutationDiff, overflows, snapshot, strings, tx } from "./protocol.js";
 import type {
@@ -19,7 +20,9 @@ const capabilities = [
 ] as const;
 
 export function createSlides(options: SlidesOptions) {
-  const { info, call } = openEngine<typeof kitId, typeof capabilities[number] | "undo" | "preview">(options, kitId, capabilities, SlidesError);
+  const { info, call } = openEngine<typeof kitId, typeof capabilities[number] | "undo" | "preview" | "findings">(
+    options, kitId, capabilities, SlidesError,
+  );
 
   function genesis(op: "init" | "fork", input: { ctx: Ctx } | StateInput) {
     const value = call(op, input);
@@ -124,6 +127,9 @@ export function createSlides(options: SlidesOptions) {
       };
     },
     audit,
+    findings(input: StateInput) {
+      return normalizeFindingsReport(call("findings", input), kitId);
+    },
     trace: (input: Query) => explain("trace", input),
     impact: (input: Query) => explain("impact", input),
     preview,

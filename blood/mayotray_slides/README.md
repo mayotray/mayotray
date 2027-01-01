@@ -23,6 +23,12 @@ errors before rendering or PowerPoint export. `trace`, `impact` and
 owns revision digests, storage, Link cursors, settled Cuts and release policy.
 The separate `mayotray.slides.pptx` package is not a core dependency.
 
+`findings(state)?` runs the same draft checks and returns a bounded
+`mayotray.abi.FindingsReport`. Its resource subject preserves the display
+location. Link and asset slots use their content key (`slot/<key>`) in
+`affected_selectors`, not the visible element ID. Check `coverage` before
+interpreting an empty report.
+
 For constraint layout, set `Slide.flow` to a `Flow` frame and assign
 `Element.slot` a `LayoutSlot` with a slide-local ID and zero-based column.
 Slots stack in element order on a 12,700-EMU point grid. `apply` resolves

@@ -72,5 +72,9 @@ function bindWorkbook(module: WebAssembly.Module, store: SheetStore, build = "@m
       const { state } = await host.read(input);
       return kit.formulaGraph({ state });
     },
+    async findings(input: { at?: Tx } = {}) {
+      const { state } = await host.read(input);
+      return kit.findings({ state });
+    },
   };
 }

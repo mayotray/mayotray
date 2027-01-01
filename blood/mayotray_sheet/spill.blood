@@ -105,7 +105,11 @@ priv fn publish_output(mut calc: Calculation, key: Addr, output: Output, layout:
                 return
             }
             for i in 0..values.len() {
-                publish_value(mut calc, footprint_cell(spill, i), values[i])?
+                let point = footprint_cell(spill, i)
+                if values[i] is .Error(_) && calc.pass.output_range is .Some(rect) {
+                    calc.pass.error_parents.insert(point, reference_cell(rect, i))
+                }
+                publish_value(mut calc, point, values[i])?
             }
         }
     }

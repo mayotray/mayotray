@@ -1,0 +1,177 @@
+namespace mayotray.link
+
+test "policy accepts closed declarations and refuses inverted or malformed bounds" {
+    let policy = r#"{"expect":{"max":"10.50","min":"-1","required":false,"type":"number"},"expectOutput":{"type":"text"},"onError":"hold","onWarning":"block"}"#
+    assert value_of(dispatch("{\"op\":\"link.validatePolicy\",\"policy\":$policy,\"v\":1}"))? == policy
+    for bad in [
+        r#"{"expect":{"min":"9007199254740993","max":"9007199254740992"}}"#,
+        r#"{"expectOutput":{"min":"1","type":"bool"}}"#,
+        r#"{"expect":{"min":"-0"}}"#, r#"{"expect":{"max":"01"}}"#, r#"{"expect":{"max":"NaN"}}"#,
+        r#"{"expect":{"min":"1e-2"}}"#, r#"{"expect":{"max":"1.00000000000000000000000000001"}}"#,
+        r#"{"expect":{"min":10}}"#, r#"{"expect":{"max":null}}"#, r#"{"expect":{"type":"num"}}"#,
+        r#"{"expect":{"required":1}}"#, r#"{"expect":{"required":true,"type":"error"}}"#,
+        r#"{"onError":"blok"}"#, r#"{"onWarning":null}"#, r#"{"expect":null}"#, r#"{"unknown":true}"#
+    ] {
+        assert dispatch("{\"op\":\"link.validatePolicy\",\"policy\":$bad,\"v\":1}") == BAD_FRAME
+    }
+}
+
+test "exact scalar checks preserve both i64 extrema and binary64 fractions" {
+    let spec = contract(.Some(ValueExpectation { max: .Some("9007199254740992"), min: .Some("-9007199254740992") }))?
+    for value in ["9007199254740993", "-9007199254740993", "9223372036854775807", "-9223372036854775808"] {
+        assert check_value(.I64Decimal { value: value.clone() }, spec)? == .Some("OutOfRange")
+    }
+    assert check_value(.I64Decimal { value: "9007199254740992" }, spec)?.is_none()
+    assert check_value(.I64Decimal { value: "-9007199254740992" }, spec)?.is_none()
+    assert check_value(.Text { value: "5" }, spec)? == .Some("TypeMismatch")
+    let tenth = decimal.Decimal.parse_exact("0.1")?
+    assert compare_float(0.1, tenth)? is .Equal
+    assert compare_float(-0.1, tenth.neg())? is .Equal
+    assert compare_float(std.f64.from_bits(1), decimal.Decimal.ZERO)? is .Greater
+    assert compare_float(std.f64.from_bits(0x8000000000000000), decimal.Decimal.ZERO)? is .Equal
+    assert compare_float(std.f64.MAX, decimal.Decimal.MAX)? is .Greater
+    assert compare_float(0.5, decimal.Decimal.parse_exact("0.50")?)? is .Equal
+    for value in ["7ff0000000000000", "fff0000000000000", "7ff8000000000001", "7ff0000000000001"] {
+        assert (try check_value(.FloatBits { value: value.clone() }, Contract {})) is .Err(.InvalidRequest)
+    }
+}
+
+test "inclusive bounds accept their own shortest decimal and refuse the adjacent doubles" {
+    let bounds: Vec<(str, f64)> = [
+        ("0.1", 0.1), ("0.3", 0.3), ("1.1", 1.1), ("-0.1", -0.1), ("0.29", 0.29), ("19.99", 19.99),
+        ("0.0000001", 1e-7), ("-123456789.125", -123456789.125), ("4503599627370495.5", 4503599627370495.5)
+    ]
+    for item in bounds {
+        let (text, value) = item
+        let limit = decimal.Decimal.parse_exact(text)?
+        assert compare_float(value, limit)? is .Equal
+        assert compare_float(value.next_down(), limit)? is .Less
+        assert compare_float(value.next_up(), limit)? is .Greater
+    }
+    let huge = decimal.Decimal.parse_exact("99999999999999991611392")?
+    assert compare_float(1e23, huge)? is .Equal
+    assert compare_float(0.30000000000000004, decimal.Decimal.parse_exact("0.3")?)? is .Greater
+}
+
+test "a hold clears a deferred retry of the same revision but not a dead letter or a later retry" {
+    let setup = add_link(empty_registry(), edge("ab", "A", "B"))?
+    let state = record_delivery(setup, "ab", rev(4), .Applied { target_tx: 8 }, .Some(rev(8)))?
+    let retry = record_delivery(state, "ab", rev(5), .Deferred { reason: "busy" })?
+    let held = ack_held(retry, "ab", rev(5))?
+    assert held.cursors[0].retry.is_none() && held.cursors[0].observed_through == .Some(rev(5))
+    let later = record_delivery(state, "ab", rev(6), .Deferred { reason: "busy" })?
+    assert (try ack_held(later, "ab", rev(5))) is .Err(.InvalidRequest)
+    let dead = record_delivery(state, "ab", rev(5), .DeadLetter { reason: "blocked" })?
+    assert (try ack_held(dead, "ab", rev(5))) is .Err(.InvalidRequest)
+}
+
+test "reopen withdraws only the exact held or dead revision and makes it deliverable again" {
+    let setup = add_link(empty_registry(), edge("ab", "A", "B"))?
+    let state = record_delivery(setup, "ab", rev(4), .Applied { target_tx: 8 }, .Some(rev(8)))?
+    let held = ack_held(state, "ab", rev(6))?
+    assert reopen(held, "ab", rev(6))? == state
+    assert plan_propagation(held, "A", rev(6), [], true)?.deliveries.is_empty()
+    assert plan_propagation(reopen(held, "ab", rev(6))?, "A", rev(6), [], true)?.deliveries.len() == 1
+    let dead = record_delivery(held, "ab", rev(7), .DeadLetter { reason: "blocked" })?
+    assert reopen(dead, "ab", rev(7))? == held
+    let first = record_delivery(setup, "ab", rev(4), .DeadLetter { reason: "blocked" })?
+    assert reopen(first, "ab", rev(4))? == setup
+    let deferred = record_delivery(state, "ab", rev(5), .Deferred { reason: "busy" })?
+    for invalid in [setup, state, deferred, set_enabled(held, "ab", false)?] {
+        assert (try reopen(invalid, "ab", rev(5))) is .Err(.InvalidRequest)
+    }
+    assert (try reopen(held, "ab", rev(5))) is .Err(.InvalidRequest)
+    assert (try reopen(held, "ab", rev(6, std.text.repeat("b", 64)))) is .Err(.RevisionMismatch { tx: 6 })
+}
+
+test "held observations require an application and never replace its target or source" {
+    let setup = add_link(empty_registry(), edge("ab", "A", "B"))?
+    let legacy = record_delivery(setup, "ab", rev(4), .Applied { target_tx: 8 })?
+    let state = record_delivery(setup, "ab", rev(4), .Applied { target_tx: 8 }, .Some(rev(8)), .Some("write"), .Some("v1"))?
+    let disabled = set_enabled(state, "ab", false)?
+    let dead = record_delivery(state, "ab", rev(5), .DeadLetter { reason: "blocked" })?
+    for invalid in [setup, legacy, disabled, dead.clone()] {
+        assert (try ack_held(invalid, "ab", rev(5))) is .Err(.InvalidRequest)
+    }
+    let held = ack_held(dead, "ab", rev(6))?
+    assert held.cursors[0].retry.is_none()
+    assert held.cursors[0].last_applied == state.cursors[0].last_applied
+    assert held.cursors[0].observed_through == .Some(rev(6))
+    assert cut(held, 6, 8)?.settled
+    assert !cut(held, 6, 7)?.settled
+    assert !cut(held, 7, 8)?.settled
+    assert ack_held(held, "ab", rev(6))? == held
+    assert (try ack_held(held, "ab", rev(5))) is .Err(.RegressiveDelivery { .. })
+    assert (try ack_held(held, "ab", rev(6, std.text.repeat("b", 64)))) is .Err(.RevisionMismatch { tx: 6 })
+    let recovered = record_delivery(held, "ab", rev(7), .Applied { target_tx: 9 }, .Some(rev(9)))?
+    assert recovered.cursors[0].observed_through.is_none()
+    assert cut(recovered, 7, 9)?.settled
+}
+
+test "policy wire separates source and output checks and refuses malformed findings" {
+    let number = r#"{"kind":"floatBits","value":"4028000000000000"}"#
+    let text = r#"{"kind":"text","value":"USD 12.00"}"#
+    let policy = r#"{"expect":{"type":"number","min":"0"},"expectOutput":{"type":"text"},"onError":"block"}"#
+    let request = "{\"op\":\"link.evaluatePolicy\",\"v\":1,\"link\":$EXAMPLE_LINK,\"source\":$number,\"output\":$text,\"policy\":$policy,\"findings\":[]}"
+    assert value_of(dispatch(request))? == r#"{"action":"pass","findings":[],"good":true,"sourceIndexes":[]}"#
+    let invalid = dispatch(request.replace(text, number))
+    assert invalid.contains("\"action\":\"block\"") && invalid.contains("\"causeKey\":\"link:r-1:output:TypeMismatch\"")
+    assert dispatch(request.replace("4028000000000000", "7ff0000000000000")) == BAD_FRAME
+    assert dispatch(request.replace(text, number.replace("4028000000000000", "7ff8000000000000"))) == BAD_FRAME
+    let issue = r#"{"causeKey":"x","code":"ReadsBlank","issuer":"mayotray.sheet","severity":"error","subject":{"document":{}}}"#
+    assert dispatch(request.replace("[]", "[$issue]")).contains("\"sourceIndexes\":[0]")
+    assert dispatch(request.replace("[]", "[$issue,$issue]")) == BAD_FRAME
+    assert dispatch(request.replace("[]", "[${issue.replace("{}", "{\"reserved\":null}")}]")) == BAD_FRAME
+    assert dispatch(request.replace("[]", "[],\"dependencies\":null")) == BAD_FRAME
+}
+
+test "policy projects only overlapping causes through pinned dependencies and inherited slot selectors" {
+    let dep = Dependency { doc: "source", input: area(1, 2, 1, 3, 3), output: cell(1, 1, 1) }
+    let upstream = mayotray.abi.LocalFinding {
+        cause_key: "cause", severity: .Warning, code: "ReadsBlank", issuer: "mayotray.sheet",
+        subject: .SheetCell { sheet_id: 1, row: 2, col: 2 }, parents: ["first", "second"], root: .Some("first")
+    }
+    let slot = named("slot/check", "mayotray.slides")
+    let first = link("a", ep("source", cell(1, 1, 1)), ep("deck", slot.clone()))
+    let policy = LinkPolicy {
+        expect: .Some(ValueExpectation { max: .Some("10") }),
+        on_warning: .Some(.Hold), on_error: .Some(.Pass)
+    }
+    let value = Scalar.I64Decimal { value: "12" }
+    let ignored = evaluate_policy(policy, value, value, first, [upstream.clone()])?
+    assert ignored.action == .Pass && !ignored.good && ignored.findings.len() == 1
+    let decision = evaluate_policy(policy, value, value, first, [upstream], [dep])?
+    assert decision.action == .Hold && !decision.good
+    assert decision.source_indexes == [.Some(0), .None]
+    assert decision.findings[0].parents == ["cause"]
+    assert decision.findings[0].root == .Some("first")
+    for f in decision.findings {
+        assert f.subject == .Resource { r#namespace: "mayotray.slides", segments: ["slot", "check"] }
+        assert f.affected_selectors == [.Named { key: "slot/check", r#namespace: "mayotray.slides" }]
+    }
+    let second = link("b", ep("deck", slot), ep("report", cell(1, 5, 3)))
+    let downstream = evaluate_policy(LinkPolicy { on_error: .Some(.Block) }, value, value, second, decision.findings)?
+    assert downstream.action == .Block && !downstream.good
+    assert downstream.source_indexes == [.Some(0), .Some(1)]
+    assert downstream.findings[1].parents == ["link:a:source:OutOfRange"]
+    assert downstream.findings[1].subject == .SheetCell { sheet_id: 1, row: 5, col: 3 }
+}
+
+test "projected causes stay bounded across 32 hops with the longest identifiers" {
+    let finding = mayotray.abi.LocalFinding {
+        cause_key: std.text.repeat("k", 1024), severity: .Warning, code: "NumericText", issuer: "mayotray.sheet",
+        subject: .SheetCell { sheet_id: 1, row: 1, col: 1 }
+    }
+    let root = finding.cause_key.clone()
+    let value = Scalar.Text { value: "12" }
+    for hop in 0u64..32 {
+        let id = "${std.text.repeat("x", 83)}${std.text.fmt_hex_u64(hop, 2)}"
+        let spec = link(id, ep("s$hop", cell(1, 1, 1)), ep("s${hop + 1}", cell(1, 1, 1)))
+        let parent = finding.cause_key.clone()
+        let decision = evaluate_policy(LinkPolicy {}, value, value, spec, [finding])?
+        assert decision.good && decision.findings.len() == 1
+        finding = decision.findings[0].clone()
+        assert finding.cause_key.len() == "link:$id:via:".len() + 32
+        assert finding.parents == [parent] && finding.root == .Some(root.clone())
+    }
+}

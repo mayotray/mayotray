@@ -1,7 +1,7 @@
-import type { Revision } from "@mayotray/host";
+import { isFindingsReport, type Revision } from "@mayotray/host";
 import type {
   AppliedDelivery, CutBlocker, CutCheck, Delivery, ElementRef, Endpoint, LinkCursor, LinkRegistry, LinkSpec, Plan, RetryState,
-  SearchEvent, StaleTarget,
+  PolicyDecision, SearchEvent, StaleTarget,
 } from "./index.js";
 
 export function fields<K extends string>(value: unknown, ...keys: K[]): value is Record<K, unknown> {
@@ -78,6 +78,15 @@ function delivery(value: unknown): value is Delivery {
 export function plan(value: unknown): value is Plan {
   return fields(value, "deliveries", "sourceDoc", "sourceRev") &&
     list(value.deliveries, delivery) && string(value.sourceDoc) && revision(value.sourceRev);
+}
+
+export function policyDecision(value: unknown, count: number): value is PolicyDecision {
+  return fields(value, "action", "good", "findings", "sourceIndexes") &&
+    (value.action === "pass" || value.action === "hold" || value.action === "block") &&
+    typeof value.good === "boolean" && (!value.good || value.action === "pass") &&
+    Array.isArray(value.findings) && isFindingsReport({ version: 1, coverage: { kind: "complete" }, findings: value.findings }) &&
+    Array.isArray(value.sourceIndexes) && value.sourceIndexes.length === value.findings.length &&
+    value.sourceIndexes.every(i => i === null || (Number.isSafeInteger(i) && i >= 0 && i < count));
 }
 
 export const cutReasons = [

@@ -1,0 +1,40 @@
+namespace mayotray.slides
+
+priv fn element_selector(element: Element) -> str {
+    match element.content {
+        .LinkSlot { slot_key } | .AssetSlot { slot_key } => "slot/$slot_key"
+        _ => "element/${element.id}"
+    }
+}
+
+priv fn diagnose(mut review: Review, code: str, location: str, detail: str, related: Option<str>) fails { Refusal } {
+    let selectors: Vec<mayotray.abi.FindingElement> = [
+        .Named { r#namespace: "mayotray.slides", key: review.selector.clone() }
+    ]
+    if related is .Some(other) && other != review.selector {
+        selectors.push(.Named { r#namespace: "mayotray.slides", key: other.clone() })
+    }
+    let cause = "$code/$location/${review.selector}"
+    if code is "overlap" | "missing_theme_token" | "missing_layout" | "missing_master" | "missing_placeholder" {
+        cause.push("/$detail")
+    }
+    let occurrence = review.occurrences.lookup(cause) ?? 0
+    review.occurrences.insert(cause.clone(), occurrence + 1)
+    let item = mayotray.abi.LocalFinding {
+        issuer: "mayotray.slides", code: code.clone(), severity: .Error,
+        cause_key: "$cause/$occurrence",
+        subject: .Resource { r#namespace: "mayotray.slides", segments: location.split("/") },
+        affected_selectors: selectors,
+        detail: if code is "slot_error" | "table_error" { .None } else { .Some(detail.clone()) }
+    }
+    if !mayotray.abi.add_finding(mut review.diagnostics, move item) { fail .LimitExceeded }
+}
+
+pub fn findings(state: Snapshot) -> mayotray.abi.FindingsReport fails { Refusal } {
+    let review = Review { shared: true }
+    review_draft(mut review, state) catch {
+        Refusal.LimitExceeded => mayotray.abi.incomplete_findings(mut review.diagnostics, "AuditLimit")
+        _ => ?
+    }
+    review.diagnostics
+}

@@ -1,6 +1,13 @@
 namespace mayotray.sheet
 
+@derive(Copy, Eq, Hash)
+priv struct EmptyRead { output: Addr, input: Mention }
+
 pub struct RecalcPass {
+    priv tracing: bool = false
+    priv empty_reads: Map<EmptyRead, u64> = []
+    priv error_parents: Map<Addr, Addr> = []
+    priv output_range: Option<Mention> = .None
     priv remaining: u64 = 0
     priv skipped: u64 = 0
     priv ranges: Map<Mention, RangeScan> = []
@@ -12,6 +19,7 @@ pub struct RecalcPass {
 priv struct RangeScan {
     arg: Arg
     text_bytes: u64
+    blanks: u64
 }
 
 priv const TABLE_VIEW_MIN: u64 = 32
@@ -21,14 +29,22 @@ priv fn remember_range(mut pass: RecalcPass, rect: Mention, arg: Arg) {
     let cost = 512 + 64 * values.len()
     if values.len() < 2 || cost > pass.remaining || pass.ranges.contains(rect) { return }
     let text_bytes: u64 = 0
+    let blanks: u64 = 0
     for value in values {
         if value is .Error("#CIRC!") { return }
         if value is .Text(text) { text_bytes += text.len() }
+        if value is .Blank { blanks += 1 }
     }
     cost += 2 * text_bytes
     if cost > pass.remaining { return }
     pass.remaining -= cost
-    pass.ranges.insert(rect, RangeScan { arg: arg.clone(), text_bytes })
+    pass.ranges.insert(rect, RangeScan { arg: arg.clone(), text_bytes, blanks })
+}
+
+priv fn note_empty(mut pass: RecalcPass, output: Addr, input: Mention, blanks: u64) {
+    if pass.tracing && blanks > 0 && pass.empty_reads.len() <= mayotray.abi.FINDINGS_LIMIT {
+        pass.empty_reads.insert(EmptyRead { output, input }, blanks)
+    }
 }
 
 priv fn table_arg(arg: Arg, ranges: Map<Mention, RangeScan>) -> view Arg from { arg, ranges } {

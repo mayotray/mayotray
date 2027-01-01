@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { HostError } from "@mayotray/host";
 import { LinkRefusal } from "@mayotray/link";
 import { createMemoryCoordinator, openTray, TrayError } from "../src/index.js";
@@ -160,4 +160,26 @@ it("drops pending outbox rows when a link is removed", async () => {
   expect(coordinator.pending()).toHaveLength(1);
   coordinator.dropPending("gone");
   expect(coordinator.pending()).toEqual([]);
+});
+
+it("bounds feedback through the handler's own tray without async context", async () => {
+  vi.resetModules();
+  vi.doMock("#context", () => import("../src/context.js"));
+  try {
+    const { openTray } = await import("../src/index.js");
+    const errors: unknown[] = [];
+    const tray = await openTray({ wasm: wasm(), onHandlerError: error => { errors.push(error); } });
+    const model = await tray.create("sheet", "model");
+    let runs = 0;
+    tray.handle({ types: ["settled"] }, async (_event, own) => {
+      await new Promise(resolve => { setTimeout(resolve); });
+      if (++runs < 30) await own.settle();
+    });
+    await model.set("A1", "1");
+    await vi.waitFor(() => expect(errors).toMatchObject([{ code: "HandlerLoop" }]));
+    expect(runs).toBe(16);
+  } finally {
+    vi.doUnmock("#context");
+    vi.resetModules();
+  }
 });

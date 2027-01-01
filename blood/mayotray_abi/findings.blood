@@ -1,0 +1,121 @@
+namespace mayotray.abi
+
+pub const FINDINGS_VERSION: u32 = 1
+pub const FINDINGS_LIMIT: u64 = 1024
+pub const FINDING_BYTES: u64 = 4096
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase", deny_unknown_fields)
+pub enum Severity { Notice, Warning, Error }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct FindingSpan { pub end: u32, pub start: u32 }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
+pub enum Subject {
+    Document { @std.Json(omit_empty) reserved: Option<bool> = .None }
+    SheetCell { col: u32, row: u32, sheet_id: u32 }
+    SheetRange { c1: u32, c2: u32, r1: u32, r2: u32, sheet_id: u32 }
+    SheetName { name: str, @std.Json(omit_empty) scope: Option<u32> = .None }
+    Resource {
+        r#namespace: str
+        segments: Vec<str>
+        @std.Json(omit_empty) span: Option<FindingSpan> = .None
+    }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
+pub enum FindingElement {
+    SheetCell { col: u32, row: u32, sheet_id: u32 }
+    SheetRange { c1: u32, c2: u32, r1: u32, r2: u32, sheet_id: u32 }
+    SheetName { name: str }
+    Named { key: str, r#namespace: str }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub enum FindingEvidence {
+    Witness { id: str }
+    Quantity { unit: str, value: str }
+    Related { subject: Subject }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct LocalFinding {
+    @std.Json(omit_empty) pub affected_selectors: Vec<FindingElement> = []
+    pub cause_key: str
+    pub code: str
+    @std.Json(omit_empty) pub detail: Option<str> = .None
+    @std.Json(omit_empty) pub evidence: Vec<FindingEvidence> = []
+    pub issuer: str
+    @std.Json(omit_empty) pub parents: Vec<str> = []
+    @std.Json(omit_empty) pub root: Option<str> = .None
+    pub severity: Severity
+    pub subject: Subject
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase", deny_unknown_fields)
+pub enum CoverageKind { Complete, Truncated, Incomplete }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Coverage {
+    @std.Json(omit_empty) pub bound: Option<u64> = .None
+    pub kind: CoverageKind = .Complete
+    @std.Json(omit_empty) pub reason: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct FindingsReport {
+    pub coverage: Coverage = Coverage {}
+    pub findings: Vec<LocalFinding> = []
+    pub version: u32 = FINDINGS_VERSION
+}
+
+pub fn truncate_findings(mut report: FindingsReport, reason: str, bound: u64) {
+    if report.coverage.kind == .Complete {
+        let coverage = Coverage { kind: .Truncated, reason: .Some(reason.clone()), bound: .Some(bound) }
+        report.coverage = checked_coverage(coverage)
+    }
+}
+
+pub fn incomplete_findings(mut report: FindingsReport, reason: str) {
+    if report.coverage.kind == .Complete {
+        report.coverage = checked_coverage(Coverage { kind: .Incomplete, reason: .Some(reason.clone()) })
+    }
+}
+
+priv fn checked_coverage(coverage: Coverage) -> Coverage {
+    if valid_coverage(coverage) { return coverage.clone() }
+    Coverage { kind: .Incomplete, reason: .Some("InvalidCoverage") }
+}
+
+pub fn add_finding(mut report: FindingsReport, move finding: LocalFinding) -> bool {
+    if report.coverage.kind != .Complete { return false }
+    if report.findings.len() >= FINDINGS_LIMIT {
+        truncate_findings(mut report, "FindingCount", FINDINGS_LIMIT)
+        return false
+    }
+    if !valid_finding_fields(finding) {
+        incomplete_findings(mut report, "InvalidFinding")
+        return false
+    }
+    if std.json.encode(finding).len() > FINDING_BYTES {
+        truncate_findings(mut report, "FindingBytes", FINDING_BYTES)
+        return false
+    }
+    for i in 0..report.findings.len() {
+        if report.findings[i].cause_key == finding.cause_key {
+            incomplete_findings(mut report, "DuplicateCause")
+            return false
+        }
+    }
+    report.findings.push(move finding)
+    true
+}

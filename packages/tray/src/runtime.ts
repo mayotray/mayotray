@@ -1,22 +1,31 @@
 import { createBrain } from "@mayotray/brain";
 import {
-  bindStore, canonical, MemoryStorage, type AuthorizationV2, type Ctx, type Doc, type Revision, type StorageAdapter,
+  bindStore, canonical, MemoryStorage, type AuthorizationV2, type Ctx, type Doc, type Finding, type Revision,
+  type StorageAdapter,
 } from "@mayotray/host";
 import { createLink, LinkRefusal, type Endpoint, type LinkClient, type LinkRegistry, type LinkSpec } from "@mayotray/link";
 import { createDocAdapter } from "./adapters/doc.js";
 import { createSheetAdapter } from "./adapters/sheet.js";
 import { createSlidesAdapter } from "./adapters/slides.js";
+import { causedBy, currentCause, independent, looping, runCaused, type Cause } from "./causes.js";
 import { deliver } from "./delivery.js";
 import { addrOf, checkEndpoint, linkId, resolveDecl, sanitizeId, sheetCell, slotElement } from "./endpoints.js";
 import { TrayError } from "./error.js";
 import { classifyFailure, codeOf, failureCode } from "./failures.js";
+import {
+  copyFilter, diffFindings, dispatchHandlers, handlerError, immutable, type HandlerErrorSink,
+  type HandlerEvent, type HandlerFilter, type TrayHandler,
+} from "./handlers.js";
 import { fencedStore } from "./host.js";
+import { bindingFor, documentPolicy, overlayOf, withDocumentPolicy } from "./overlay.js";
+import { guardEdits, linkPolicy, mergePolicy, type DeliveryPolicy, type PolicyOptions } from "./policies.js";
 import { scheduler } from "./schedule.js";
-import { createMemoryCoordinator, type PendingSetup, type TrayCoordinator } from "./store.js";
+import { inspect } from "./status.js";
+import { createMemoryCoordinator, findingBytes, wireBytes, type PendingSetup, type TrayCoordinator } from "./store.js";
 import { assertMapping, parseTransform } from "./transforms.js";
 import type {
   AdapterStore, Authorization, CreateInit, DurableEngine, EngineAdapter, EngineHandle, EngineKind, LinkDecl,
-  OpenedEngine, Settlement, SheetHandle, SlotHandle, TrayEvent, TraySubscription, TrayWasm,
+  OpenedEngine, PublicationProfile, SheetHandle, SlotHandle, TrayEvent, TrayStatus, TraySubscription, TrayWasm,
 } from "./types.js";
 
 export const defaultTrayContext: Ctx = { clockMs: "0", seed: "1", timeZone: "UTC", tzVersion: "2026e" };
@@ -32,7 +41,11 @@ export type TrayOptions = {
   adapters?: EngineAdapter[];
   requireBuild?: boolean;
   build?: string;
+  policy?: DeliveryPolicy;
+  onHandlerError?: HandlerErrorSink;
 };
+
+export type LinkOptions = Omit<LinkDecl, "source" | "target">;
 
 export interface Tray extends Disposable {
   readonly storage: StorageAdapter;
@@ -43,11 +56,13 @@ export interface Tray extends Disposable {
   open(doc: Doc): SheetHandle | SlotHandle;
   host(doc: Doc): DurableEngine;
   documents(): readonly { doc: Doc; kind: EngineKind }[];
-  link(source: Endpoint, target: Endpoint, options?: { id?: string; transform?: string; enabled?: boolean }): Promise<Settlement>;
+  link(source: Endpoint, target: Endpoint, options?: LinkOptions): Promise<TrayStatus>;
   unlink(id: string): Promise<void>;
-  install(spec: { links: readonly LinkDecl[] }): Promise<Settlement>;
-  settle(): Promise<Settlement>;
-  status(): Promise<Settlement>;
+  install(spec: { links: readonly LinkDecl[] }): Promise<TrayStatus>;
+  settle(): Promise<TrayStatus>;
+  status(): Promise<TrayStatus>;
+  canPublish(targetDoc?: Doc, profile?: PublicationProfile): Promise<boolean>;
+  handle(filter: HandlerFilter, handler: TrayHandler): { unsubscribe(): void };
   subscribe(listener: (event: TrayEvent) => void | Promise<void>, options?: { signal?: AbortSignal }): TraySubscription;
   registry(): LinkRegistry;
   close(): void;
@@ -68,9 +83,14 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
   const brain = createBrain({ wasm: options.wasm.brain });
   const link = createLink({ wasm: options.wasm.link });
   const coordinator = options.coordinator ?? createMemoryCoordinator();
+  if (coordinator.protocol !== "mayotray.tray.cas/2" || coordinator.saveRegistry.length === 1) {
+    throw new TrayError("UnsupportedCoordinator");
+  }
+  let previewed: Ctx | undefined;
   const fence = fencedStore(storage, () => coordinator.version());
   const store: AdapterStore = {
-    storage: fence.adapter, actor, brain, requireBuild, build, authorize, sampleContext,
+    storage: fence.adapter, actor, brain, requireBuild, build, authorize,
+    sampleContext: () => previewed ?? sampleContext(),
     ...(authorizeV2 !== undefined && { authorizeV2 }), authorizationContext: { origin: "tray" },
   };
   const adapters = new Map<EngineKind, EngineAdapter>();
@@ -83,12 +103,25 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
   const deniedRetries = new Map<Doc, PendingSetup>();
   const feeds = new Map<Doc, ReturnType<DurableEngine["subscribe"]>>();
   const listeners = new Map<TraySubscription, (event: TrayEvent) => void | Promise<void>>();
+  const handlers: { filter: HandlerFilter; handler: TrayHandler }[] = [];
+  const batches: { cause: Cause; events: HandlerEvent[] }[] = [];
+  const reviewed = new Map<string, string>();
+  let pendingHandlerEvents: HandlerEvent[] = [];
+  let dispatching = false;
+  let mutationCause = independent;
   let busy = Promise.resolve();
   let closed = false;
 
-  function emit(event: TrayEvent) {
-    for (const listener of listeners.values()) {
-      void Promise.resolve().then(() => listener(structuredClone(event))).catch(() => undefined);
+  function emit(event: TrayEvent, cause = mutationCause) {
+    if (event.type === "failed") pendingHandlerEvents.push({ type: "deliveryFailed", failure: event.failure });
+    for (const listener of [...listeners.values()]) {
+      const failed = (error: unknown) => handlerError(options.onHandlerError, error, event, cause);
+      if (looping(cause, listener)) {
+        void failed(new TrayError("HandlerLoop"));
+        continue;
+      }
+      const notify = async () => runCaused(causedBy(cause, listener), () => listener(immutable(event)));
+      void (event.type === "settled" ? notify() : Promise.resolve().then(notify)).catch(failed);
     }
   }
 
@@ -105,6 +138,8 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
   function close() {
     closed = true;
     deniedRetries.clear();
+    handlers.length = 0;
+    batches.length = 0;
     for (const subscription of listeners.keys()) subscription.unsubscribe();
     for (const feed of feeds.values()) feed.unsubscribe();
     feeds.clear();
@@ -132,46 +167,110 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
   }
 
   function exclusive<T>(run: () => Promise<T>): Promise<T> {
-    const job = busy.then(() => {
+    const cause = currentCause();
+    const job = busy.then(async () => {
       if (closed) throw new TrayError("Closed");
-      return run();
+      mutationCause = cause;
+      try {
+        return await run();
+      } finally {
+        mutationCause = independent;
+      }
     });
     busy = job.then(() => {}, () => {});
     return job;
   }
 
-  async function status(): Promise<Settlement> {
+  async function snapshot(target?: Doc, profile?: PublicationProfile) {
     if (closed) throw new TrayError("Closed");
-    const snapshot = coordinator.read();
-    const docs = new Set(snapshot.registry.links.filter(item => item.enabled).flatMap(item => [item.source.doc, item.target.doc]));
-    const members = [];
-    const withheld = new Set<Doc>();
-    for (const doc of docs) {
-      try {
-        const pin = await engine(doc).host.pin();
-        members.push({ doc, tx: pin.tx, digest: pin.stateDigest });
-      } catch (error) {
-        if (codeOf(error) !== "Forbidden") throw error;
-        withheld.add(doc);
-      }
-    }
-    const cut = link.checkCut({ state: snapshot.registry, members });
-    const pending = snapshot.pending.map(row => row.actor !== actor || withheld.has(row.sourceDoc) || withheld.has(row.targetDoc)
-      ? { ...row, command: "" } : row);
-    const initializing = snapshot.initializing.map(({ doc, kind }) => ({ doc, kind }));
-    for (const { doc, kind } of deniedRetries.values()) {
-      if (!snapshot.documents.some(d => d.doc === doc) && !initializing.some(d => d.doc === doc)) initializing.push({ doc, kind });
-    }
-    const settled = !pending.length && !snapshot.failures.length && !initializing.length &&
-      cut.settled && cut.consistent && snapshot.version === coordinator.version();
-    return { settled, initializing, pending, failed: snapshot.failures, cut };
+    const status = await inspect(coordinator, link, engine, actor, target, profile);
+    if (target !== undefined || !deniedRetries.size) return status;
+    const extra = [...deniedRetries.values()]
+      .filter(item => !status.initializing.some(row => row.doc === item.doc) &&
+        !coordinator.documents().some(row => row.doc === item.doc))
+      .map(({ doc, kind }) => ({ doc, kind }));
+    if (!extra.length) return status;
+    return { ...status, initializing: [...status.initializing, ...extra], settled: false, publishable: false };
   }
 
-  async function drain(): Promise<Settlement> {
-    await deliver({ coordinator, actor, link, storage, sampleContext, engine, emit, apply: fence.apply });
-    const result = await status();
-    if (result.settled) emit({ type: "settled", status: result });
-    return result;
+  async function afterExclusive<T>(status: T): Promise<T> {
+    if (dispatching) return status;
+    dispatching = true;
+    try {
+      while (batches.length && !closed) {
+        const { cause, events } = batches.shift()!;
+        const settled = events.at(-1);
+        if (settled?.type === "settled") emit(settled, cause);
+        await dispatchHandlers([...handlers], events, cause, attributed, options.onHandlerError);
+      }
+    } finally {
+      dispatching = false;
+    }
+    return status;
+  }
+
+  function mutate<T>(run: () => Promise<T>): Promise<T> {
+    return exclusive(run).then(afterExclusive);
+  }
+
+  /** The same tray, with every edit made through it attributed to `cause`. */
+  function attributed(cause: Cause): Tray {
+    const bind = <A extends unknown[], R>(call: (...args: A) => R) => (...args: A) => runCaused(cause, () => call(...args));
+    const handle = <H extends SheetHandle | SlotHandle>(opened: H): H =>
+      opened.kind === "sheet" ? { ...opened, set: bind(opened.set) } : opened;
+    return {
+      ...tray, settle: bind(tray.settle), link: bind(tray.link), unlink: bind(tray.unlink), install: bind(tray.install),
+      open: doc => handle(tray.open(doc)),
+      create: (async (kind: EngineKind, doc: Doc, init?: CreateInit) =>
+        handle(await bind(tray.create)(kind, doc, init))) as Tray["create"],
+      subscribe(listener, options) {
+        const subscription = tray.subscribe(listener, options);
+        return { ...subscription, poll: bind(subscription.poll) };
+      },
+    };
+  }
+
+  /** Compares findings only where both audits saw them, so one incomplete document does not hide the others. */
+  function findingChanges(status: TrayStatus, prior: readonly Finding[], links: readonly LinkSpec[]) {
+    const complete = (doc?: Doc) => doc !== undefined && status.coverage[doc]?.kind === "complete";
+    const comparable = (item: Finding) => {
+      const spec = item.issuer === "mayotray.tray" ? links.find(link => link.id === item.detail) : undefined;
+      return complete(item.origin.doc) && (!spec || complete(spec.source.doc)) &&
+        (item.via ?? []).every(hop => complete(hop.sourcePin.doc) && complete(hop.targetPin.doc));
+    };
+    const current = (status.findings as readonly Finding[]).filter(comparable);
+    const kept = [...prior.filter(item => !comparable(item)), ...current];
+    return {
+      changes: diffFindings(prior.filter(comparable), current),
+      findings: wireBytes(kept) > findingBytes ? current : kept,
+    };
+  }
+
+  async function report(): Promise<TrayStatus> {
+    const status = await snapshot();
+    const current = coordinator.read();
+    const { changes, findings } = current.version === status.version
+      ? findingChanges(status, current.overlay.findings, current.registry.links) : { changes: [], findings: [] };
+    if (changes.length) {
+      coordinator.saveRegistry(current.registry, current.version, { overlay: { ...current.overlay, findings } });
+      status.version++;
+    }
+    const events: HandlerEvent[] = [...changes, ...pendingHandlerEvents];
+    pendingHandlerEvents = [];
+    if (status.settled) events.push({ type: "settled", status });
+    if (events.length && (handlers.length || listeners.size)) {
+      batches.push({ cause: mutationCause, events: immutable(events) });
+    }
+    return immutable(status);
+  }
+
+  async function drain(): Promise<TrayStatus> {
+    pendingHandlerEvents = [];
+    await deliver({
+      coordinator, actor, link, storage, sampleContext, engine, emit, apply: fence.apply, reviewed,
+      onStale(linkId) { pendingHandlerEvents.push({ type: "valueStale", linkId }); },
+    });
+    return report();
   }
 
   async function specOf(source: Endpoint, target: Endpoint, options: Pick<LinkDecl, "id" | "transform" | "enabled">): Promise<LinkSpec> {
@@ -182,17 +281,20 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
     return { id: await linkId(source, target, options.id), source, target, enabled: options.enabled ?? true, mode: "push", transform };
   }
 
-  async function addLinks(specs: LinkSpec[]): Promise<Settlement> {
+  async function addLinks(
+    specs: LinkSpec[],
+    extras: readonly PolicyOptions[],
+  ): Promise<TrayStatus> {
     if (!storage.supportsCommitGuard) throw new TrayError("CommitGuardUnavailable");
-    const { registry, version } = coordinator.read();
+    const { registry, version, overlay: prior } = coordinator.read();
     if (registry.links.length + specs.length > 1024) throw new LinkRefusal("LimitExceeded");
     const all = [...registry.links, ...specs];
     const owners = new Map<string, string>();
     for (const { id, enabled, target } of all) {
       if (!enabled) continue;
       const key = canonical(target);
-      const prior = owners.get(key);
-      if (prior && prior !== id) throw new TrayError("DuplicateTarget", { target, links: [prior, id] });
+      const priorOwner = owners.get(key);
+      if (priorOwner && priorOwner !== id) throw new TrayError("DuplicateTarget", { target, links: [priorOwner, id] });
       owners.set(key, id);
     }
     const graph = await scheduler(all, engine)();
@@ -220,8 +322,13 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
       }
       assertMapping(spec.transform, sourceHints, targetHints);
     }
+    const overlay = overlayOf(prior);
+    for (const [index, spec] of specs.entries()) {
+      const policy = linkPolicy(link, documentPolicy(overlay, spec.target.doc), extras[index]!);
+      overlay.bindings = { ...overlay.bindings, [spec.id]: bindingFor(spec, policy) };
+    }
     const next = link.add(registry, specs, graph.dependencies);
-    coordinator.saveRegistry(next, version);
+    coordinator.saveRegistry(next, version, { overlay });
     return drain();
   }
 
@@ -232,14 +339,22 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
         kind: "sheet", doc, host, cell: ref => opened.endpoint(ref),
         async set(ref, input, requestId) {
           const addr = addrOf(ref);
-          return exclusive(async () => {
+          return mutate(async () => {
             const head = await host.head();
             const prior = requestId === undefined ? null : await storage.receipt(doc, requestId);
             const baseTx = prior && prior.tx !== "0" ? String(BigInt(prior.tx) - 1n) : head.tx;
-            await host.apply({
-              requestId: requestId ?? `set_${crypto.randomUUID()}`, baseTx,
-              edits: [{ op: "set", ...addr, input }], txMeta: { cause: "event" },
-            });
+            const edits = [{ op: "set", ...addr, input }];
+            const policy = documentPolicy(coordinator.read().overlay, opened.doc);
+            if (policy.refuseOnError && !prior) {
+              const ctx = structuredClone(await sampleContext());
+              await guardEdits(opened, head, edits, ctx, policy.refuseOnError);
+              previewed = ctx;
+            }
+            try {
+              await host.apply({ requestId: requestId ?? `set_${crypto.randomUUID()}`, baseTx, edits, txMeta: { cause: "event" } });
+            } finally {
+              previewed = undefined;
+            }
             return drain();
           });
         },
@@ -254,11 +369,11 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
 
   async function initialize(opened: OpenedEngine, mode: "restore" | "create" | "named") {
     const { doc, kind } = opened;
-    const { registry, version, initializing } = coordinator.read();
+    const { registry, version, initializing, overlay } = coordinator.read();
     const intent = initializing.find(item => item.doc === doc);
     if (!intent || intent.kind !== kind) throw new TrayError("CoordinatorConflict");
     if (intent.actor !== actor) throw new TrayError("WorkerMismatch");
-    const { requestId, setup } = intent;
+    const { requestId, setup, policy } = intent;
     watch(opened);
     let created = false;
     try {
@@ -283,7 +398,9 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
       }
       throw error;
     }
-    coordinator.saveRegistry(registry, version, { ready: { doc, kind } });
+    coordinator.saveRegistry(registry, version, {
+      ready: { doc, kind }, ...(policy && { overlay: withDocumentPolicy(overlay, doc, policy) }),
+    });
     return handleFor(mount(opened));
   }
 
@@ -293,6 +410,15 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
     const pending = snapshot.initializing.find(item => item.doc === doc);
     const existing = prior ?? pending;
     if (existing && existing.kind !== kind) throw new TrayError("EngineMismatch", { doc, expected: existing.kind, actual: kind });
+    const overlay = overlayOf(snapshot.overlay);
+    const denied = pending ? undefined : deniedRetries.get(doc);
+    let policy = pending?.policy ?? denied?.policy;
+    if (init.policy !== undefined) {
+      if (kind !== "sheet" && init.policy.refuseOnError !== undefined) throw new TrayError("InvalidRequest");
+      const stored = pending?.policy ?? documentPolicy(overlay, doc);
+      policy = mergePolicy(overlay.defaults, init.policy);
+      if (existing && canonical(policy) !== canonical(stored)) throw new TrayError("PolicyMismatch");
+    }
     if (prior) return handleFor(engine(doc));
     if (pending && pending.actor !== actor) throw new TrayError("WorkerMismatch");
     const opened = open(kind, doc);
@@ -301,31 +427,46 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
     if (pending && (head?.tx !== "0" || !init.edits)) {
       return initialize(opened, mode);
     }
-    const denied = deniedRetries.get(doc);
-    const edits = !pending && denied && denied.requestId === init.requestId && denied.kind === kind
+    const edits = denied && denied.requestId === init.requestId && denied.kind === kind
       ? denied.setup?.edits : init.edits;
     if (head && (head.tx !== "0" || !edits?.length)) {
       await opened.host.head();
-      coordinator.saveRegistry(snapshot.registry, snapshot.version, { ready: { doc, kind } });
+      coordinator.saveRegistry(snapshot.registry, snapshot.version, {
+        ready: { doc, kind }, overlay: withDocumentPolicy(overlay, doc, policy),
+      });
       deniedRetries.delete(doc);
       return handleFor(mount(opened));
     }
     const requestId = init.requestId ?? await sanitizeId(`create_${doc}`);
     const intent: PendingSetup = { state: "pending_setup", doc, kind, actor, requestId };
     if (head) intent.existing = true;
+    if (policy) intent.policy = policy;
     if (edits?.length) {
       intent.setup = {
         requestId: await sanitizeId(`setup_${canonical([doc, requestId])}`), baseTx: "0",
         edits, txMeta: { cause: "event" },
       };
     }
-    coordinator.saveRegistry(snapshot.registry, snapshot.version, { ...(pending && { cancelSetup: doc }), initialize: intent });
+    coordinator.saveRegistry(snapshot.registry, snapshot.version, {
+      ...(pending && { cancelSetup: doc }), initialize: intent,
+    });
     deniedRetries.delete(doc);
     return initialize(opened, mode);
   }
 
   try {
     const snapshot = coordinator.read();
+    const overlay = overlayOf(snapshot.overlay);
+    if (options.policy !== undefined) {
+      const defaults = mergePolicy(options.policy);
+      if (canonical(defaults) !== canonical(overlay.defaults)) {
+        if (snapshot.version !== 0) throw new TrayError("PolicyMismatch");
+        coordinator.saveRegistry(snapshot.registry, snapshot.version, { overlay: { ...overlay, defaults } });
+      }
+    }
+    if (snapshot.pending.some(item => !item.policyResult || item.policyResult.schema !== 1)) {
+      throw new TrayError("UnsupportedCoordinatorSchema");
+    }
     if (snapshot.pending.some(row => row.actor !== undefined && row.actor !== actor)) throw new TrayError("WorkerMismatch");
     for (const { kind, doc } of snapshot.documents) mount(open(kind, doc));
     if (!snapshot.documents.length && snapshot.initializing.length && snapshot.initializing.every(item => item.actor !== actor)) {
@@ -355,25 +496,45 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
     }) as Tray["create"],
     link(source, target, options = {}) {
       const copy = structuredClone({ source, target, options });
-      return exclusive(async () => addLinks([await specOf(copy.source, copy.target, copy.options)]));
+      return mutate(async () => addLinks([await specOf(copy.source, copy.target, copy.options)], [copy.options]));
     },
     unlink(id) {
-      return exclusive(async () => {
-        const { registry, version } = coordinator.read();
-        coordinator.saveRegistry(link.remove(registry, id), version);
+      return mutate(async () => {
+        const { registry, version, overlay } = coordinator.read();
+        coordinator.saveRegistry(link.remove(registry, id), version, { clearFailure: id, dropPending: id });
+        const inherited = Object.entries(overlay.decisions).some(([linkId, decision]) => linkId !== id &&
+          decision.findings.some(item => item.via?.some(hop => hop.linkId === id)));
+        if (inherited) {
+          await drain();
+          return;
+        }
+        pendingHandlerEvents = [];
+        await report();
       });
     },
     install({ links }) {
       const copy = structuredClone(links);
-      return exclusive(async () => {
+      return mutate(async () => {
         const kindOf = (doc: Doc) => engine(doc).kind;
         const specs = await Promise.all(copy.map(decl =>
           specOf(resolveDecl(decl.source, kindOf), resolveDecl(decl.target, kindOf), decl)));
-        return specs.length ? addLinks(specs) : drain();
+        return specs.length ? addLinks(specs, copy) : drain();
       });
     },
-    settle: () => exclusive(drain),
-    status,
+    handle(filter, handler) {
+      if (closed) throw new TrayError("Closed");
+      const entry = { filter: copyFilter(filter), handler };
+      handlers.push(entry);
+      return {
+        unsubscribe() {
+          const index = handlers.indexOf(entry);
+          if (index >= 0) handlers.splice(index, 1);
+        },
+      };
+    },
+    settle: () => mutate(drain),
+    status: async () => immutable(await snapshot()),
+    canPublish: async (doc, profile) => (await snapshot(doc, profile)).publishable,
     subscribe(listener, { signal } = {}) {
       if (closed) throw new TrayError("Closed");
       if (signal?.aborted) return { ready: Promise.resolve(), async poll() {}, unsubscribe() {} };
@@ -381,7 +542,7 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
         ready: Promise.all([...feeds.values()].map(feed => feed.ready)).then(() => {}),
         async poll() {
           if (!listeners.has(subscription)) return;
-          await exclusive(drain);
+          await mutate(drain);
           await Promise.all([...feeds.values()].map(feed => feed.poll()));
         },
         unsubscribe() {

@@ -1,0 +1,37 @@
+namespace mayotray.doc
+
+test "slot diagnostics follow typed fallbacks and provenance for each occurrence" {
+    let date = Binding { expected: .Date, slot_key: "metric", fallback: .Some(.Text { value: "2024-02-29" }) }
+    let absent = apply(init(), 0, [sample(date)])?.state
+    let blank = apply(absent, 1, [input(.Blank)])?.state
+    let report = findings(absent)?
+    assert report == findings(blank)?
+    assert mayotray.abi.valid_findings_report(report)
+    assert report.coverage.kind == .Complete && report.findings.len() == 1
+    assert report.findings[0].code == "FallbackUsed" && report.findings[0].severity == .Notice
+    assert report.findings[0].affected_selectors == [.Named { r#namespace: "mayotray.doc", key: "slot/metric" }]
+    let bound = apply(blank, 2, [input(.Text { value: "2024-01-01" }, "2")])?.state
+    assert findings(bound)?.findings.is_empty()
+    let required: Part = .Slot { slot: Binding { expected: .Text, slot_key: "metric" } }
+    blank.doc_nodes[0].blocks[0].rows[0].push(required)
+    let mixed = findings(blank)?
+    assert mayotray.abi.valid_findings_report(mixed)
+    assert mixed.findings.len() == 2 && mixed.findings[1].code == "UnboundSlot"
+    assert mixed.findings[0].subject != mixed.findings[1].subject
+    assert (try render_resolved_ast(blank)) is .Err(.UnboundSlot { .. })
+}
+
+test "draft slots retain strict renderer diagnostics without committing invalid scalars" {
+    let state = apply(init(), 0, [sample(Binding { expected: .CurrencyMinor, slot_key: "metric" }),
+        input(.I64Decimal { value: "0" })])?.state
+    state.doc_slots[0].value = .I64Decimal { value: "01" }
+    assert findings(state)?.findings[0].code == "InvalidFormat"
+    assert (try validate(state)) is .Err(.InvalidRequest)
+    state.doc_slots[0].value = .ErrorCode { value: "#DIV/0!" }
+    let blocked = findings(state)?.findings[0]
+    assert blocked.code == "ErrorValue" && blocked.detail == .Some("#DIV/0!")
+    assert (try render_resolved_ast(state)) is .Err(.ErrorValueBlocked { .. })
+    state.doc_slots[0].value = .Text { value: "0" }
+    assert findings(state)?.findings[0].code == "TypeMismatch"
+    assert (try render_resolved_ast(state)) is .Err(.TypeMismatch { .. })
+}

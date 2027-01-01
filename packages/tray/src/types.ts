@@ -1,8 +1,11 @@
 import type {
-  AuthorizationContext, AuthorizationV2, BrainPort, CommitPin, Ctx, Doc, Revision, StorageAdapter, Tx, TxMeta,
+  AuthorizationContext, AuthorizationV2, BrainPort, CommitPin, Coverage, Ctx, Doc, Finding, FindingsReport, Health,
+  Revision, StorageAdapter, Tx, TxMeta,
 } from "@mayotray/host";
 import type { Change, CutCheck, ElementRef, Endpoint, LinkRegistry, LinkSpec, Scalar } from "@mayotray/link";
 import type { FailureClass } from "./failures.js";
+import type { PolicyResult } from "./overlay.js";
+import type { DeliveryPolicy, PolicyOptions } from "./policies.js";
 import type { SlotExpectation, TargetHints } from "./values.js";
 
 export type WasmSource = WebAssembly.Module | BufferSource;
@@ -12,7 +15,7 @@ export type CellRef = string | { sheetId?: number; row: number; col: number };
 export type EndpointDecl =
   | { doc: Doc; cell: CellRef; slot?: never }
   | { doc: Doc; slot: string; cell?: never };
-export type LinkDecl = {
+export type LinkDecl = PolicyOptions & {
   id?: string;
   source: EndpointDecl;
   target: EndpointDecl;
@@ -62,6 +65,10 @@ export type OpenedEngine = {
   readScalar(element: ElementRef, at?: Tx): Promise<Scalar>;
   writeEdits(element: ElementRef, value: Scalar, sourceDoc: Doc, sourceRev: Revision, rebind?: boolean): unknown[];
   targetHints?(element: ElementRef, at?: Tx): Promise<TargetHints>;
+  audit?(at: Tx): Promise<FindingsReport>;
+  previewEdits?(head: Revision, edits: readonly unknown[], ctx: Ctx): Promise<{
+    base: FindingsReport; candidate: FindingsReport; standing?: readonly string[];
+  }>;
 };
 
 export type DependencyProjection = {
@@ -98,6 +105,7 @@ export type StagedDelivery = {
   targetDoc: Doc;
   targetBase: Revision;
   command: string;
+  policyResult?: PolicyResult;
 };
 
 export type DeliveryFailure = {
@@ -110,18 +118,30 @@ export type DeliveryFailure = {
   attempts?: number;
 };
 
-export type Settlement = {
+export type Frozen<T> = T extends object ? { readonly [P in keyof T]: Frozen<T[P]> } : T;
+export type PublicationProfile = "allowWarnings" | "strict";
+export type Settlement = Frozen<{
   settled: boolean;
   initializing: readonly { doc: Doc; kind: EngineKind }[];
   pending: readonly StagedDelivery[];
   failed: readonly DeliveryFailure[];
   cut: CutCheck;
-};
+}>;
+
+export type TrayStatus = Settlement & Frozen<{
+  version: number;
+  pins: CommitPin[];
+  coverage: Record<Doc, Coverage>;
+  health: Health;
+  publishable: boolean;
+  findings: readonly Finding[];
+  stale: readonly string[];
+}>;
 
 export type TrayEvent =
   | { type: "delivery"; linkId: string; sourceRev: Revision; targetRev: Revision }
   | { type: "failed"; failure: DeliveryFailure }
-  | { type: "settled"; status: Settlement }
+  | { type: "settled"; status: TrayStatus }
   | { type: "revision"; doc: Doc; revision: Revision };
 
 export type TraySubscription = {
@@ -130,7 +150,7 @@ export type TraySubscription = {
   unsubscribe(): void;
 };
 
-export type CreateInit = { requestId?: string; edits?: readonly unknown[] };
+export type CreateInit = { requestId?: string; edits?: readonly unknown[]; policy?: DeliveryPolicy };
 
 export type EngineHandle = {
   kind: EngineKind;
@@ -141,7 +161,7 @@ export type EngineHandle = {
 export type SheetHandle = EngineHandle & {
   kind: "sheet";
   cell(ref: CellRef): Endpoint;
-  set(ref: CellRef, input: string, requestId?: string): Promise<Settlement>;
+  set(ref: CellRef, input: string, requestId?: string): Promise<TrayStatus>;
   read(ref: CellRef): Promise<Scalar>;
 };
 
@@ -160,3 +180,4 @@ export function isSlotHandle(handle: EngineHandle): handle is SlotHandle {
 }
 
 export type { Change, CutCheck, ElementRef, Endpoint, LinkRegistry, LinkSpec, Scalar, SlotExpectation, TargetHints };
+export type { DeliveryPolicy, ValueExpectation } from "./policies.js";

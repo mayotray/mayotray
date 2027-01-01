@@ -1,0 +1,77 @@
+namespace mayotray.link
+
+priv fn target_subject(target: ElementRef) -> mayotray.abi.Subject {
+    match target {
+        .SheetCell { col, row, sheet_id } => .SheetCell { col, row, sheet_id }
+        .SheetRange { c1, c2, r1, r2, sheet_id } => .SheetRange { c1, c2, r1, r2, sheet_id }
+        .SheetName { name } => .SheetName { name: name.clone() }
+        .Named { key, r#namespace: ns } => {
+            let segments = std.text.splitn(key, "/", 2)
+            if segments.any({ segment => !valid_text(segment, 1024) }) { segments = [key.clone()] }
+            .Resource { r#namespace: ns.clone(), segments }
+        }
+    }
+}
+
+priv fn target_selector(target: ElementRef) -> mayotray.abi.FindingElement {
+    match target {
+        .SheetCell { col, row, sheet_id } => .SheetCell { col, row, sheet_id }
+        .SheetRange { c1, c2, r1, r2, sheet_id } => .SheetRange { c1, c2, r1, r2, sheet_id }
+        .SheetName { name } => .SheetName { name: name.clone() }
+        .Named { key, r#namespace: ns } => .Named { key: key.clone(), r#namespace: ns.clone() }
+    }
+}
+
+priv fn source_selector(selector: mayotray.abi.FindingElement) -> ElementRef {
+    match selector {
+        .SheetCell { col, row, sheet_id } => .SheetCell { col, row, sheet_id }
+        .SheetRange { c1, c2, r1, r2, sheet_id } => .SheetRange { c1, c2, r1, r2, sheet_id }
+        .SheetName { name } => .SheetName { name: name.clone() }
+        .Named { key, r#namespace: ns } => .Named { key: key.clone(), r#namespace: ns.clone() }
+    }
+}
+
+priv fn watched_selectors(source: Endpoint, dependencies: Vec<Dependency>) -> Vec<ElementRef> fails { LinkRefusal } {
+    if dependencies.len() > LINK_LIMIT { fail .LimitExceeded }
+    let local: Vec<Dependency> = []
+    for dep in dependencies {
+        if !valid_doc(dep.doc) || !valid_element(dep.input) || !valid_element(dep.output) { fail .InvalidRequest }
+        if dep.doc == source.doc {
+            local.push(Dependency { doc: dep.doc.clone(), input: canonical_element(dep.input), output: canonical_element(dep.output) })
+        }
+    }
+    let watched: Vec<ElementRef> = [canonical_element(source.element)]
+    let seen = std.Vec.filled(local.len(), false)
+    let at: u64 = 0
+    while at < watched.len() {
+        for i in 0..local.len() {
+            if !seen[i] && canonical_overlaps(watched[at], local[i].output) {
+                seen[i] = true
+                watched.push(local[i].input.clone())
+            }
+        }
+        at += 1
+    }
+    watched
+}
+
+priv fn touches(watched: Vec<ElementRef>, element: ElementRef) -> bool {
+    let canonical = canonical_element(element)
+    watched.any { selector => canonical_overlaps(selector, canonical) }
+}
+
+priv fn routes_to(watched: Vec<ElementRef>, finding: mayotray.abi.LocalFinding) -> bool {
+    for selector in finding.affected_selectors {
+        if touches(watched, source_selector(selector)) { return true }
+    }
+    match finding.subject {
+        .Document { .. } => finding.affected_selectors.is_empty()
+        .SheetCell { col, row, sheet_id } => touches(watched, .SheetCell { col, row, sheet_id })
+        .SheetRange { c1, c2, r1, r2, sheet_id } => touches(watched, .SheetRange { c1, c2, r1, r2, sheet_id })
+        .SheetName { name, .. } => touches(watched, .SheetName { name: name.clone() })
+        .Resource { r#namespace: ns, segments, .. } => {
+            finding.affected_selectors.is_empty() &&
+                touches(watched, .Named { key: std.text.join(segments, "/"), r#namespace: ns.clone() })
+        }
+    }
+}

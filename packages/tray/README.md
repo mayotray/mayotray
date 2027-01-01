@@ -8,8 +8,9 @@ does not ship Wasm of its own.
 
 ## Install
 
-Use a coordinated release newer than 0.3.0. The 0.3.0 Host and Sheet lack
-the commit guard and compiled dependency graph required by Tray.
+Use matching SDKs and guest builds from a coordinated release newer than
+0.3.0. The 0.3.0 packages lack the commit guard, compiled dependency graph,
+guest findings and Link policy operations required by Tray.
 
 ```sh
 pnpm add @mayotray/tray @mayotray/host @mayotray/link @mayotray/brain
@@ -32,7 +33,7 @@ const deck = await tray.create("slides", "q1", { edits: [setDeck] });
 await tray.link(model.cell("B4"), deck.slot("revenue"));
 await model.set("B2", "1200");
 const status = await tray.status();
-console.log(status.settled); // true once every enabled link has caught up
+console.log(status.settled, status.health, status.publishable);
 ```
 
 `model.set` applies the sheet edit and drains deliveries. `tray.install({ links })`
@@ -61,7 +62,8 @@ await tray.install({
 
 Sheet cells, Slides slots and Doc slots can be sources or targets. The
 document, tab or physical slot and its engine namespace must exist at
-installation. `unlink` leaves the domain value intact. To repoint a slot
+installation. `unlink` leaves the domain value intact and re-evaluates links
+that inherited findings through the removed one. To repoint a slot
 within the same workbook, unlink it and install the new link. At an unchanged
 source revision Tray sends `unbind` and `bind` in one atomic target edit.
 To switch a bound slot to another document, unlink it, apply
@@ -81,7 +83,8 @@ to zero or text.
 | `i64` | exact integer as `{ kind: "i64Decimal" }` |
 | `minor` / `minor:N` | integer minor units at scale `N` (default 2) |
 
-Non-finite numbers become `{ kind: "errorCode", value: "#NUM!" }`. Unknown
+Policy evaluation refuses non-finite float bits. The standalone transform
+helpers map them to `{ kind: "errorCode", value: "#NUM!" }`. Unknown
 names refuse with `InvalidTransform` **when the link is declared**, not later
 in the delivery loop.
 
@@ -103,6 +106,128 @@ represent exactly as a double. All text inputs use Sheet's literal apostrophe
 prefix, including empty text, leading apostrophes and formula-like strings.
 A transform that cannot produce the slot’s kind is `IncompatibleLink` at
 create time. Two enabled links may not share a target (`DuplicateTarget`).
+
+## Findings, health and policies
+
+`status()` pins every ready document once. Link checks the cut at those
+revisions and the Sheet, Doc and Slides guests audit those same revisions.
+The result includes `pins`, coordinator `version`, `coverage` by document,
+`cut`, `pending`, `failed`, `settled`, `findings`, `stale` link IDs,
+global `health` and `publishable`. Render or export **those pins**, not a
+fresh head. The result is evidence about a snapshot, not a lock. For example:
+
+```ts
+const report = await tray.status();
+const pin = report.pins.find(item => item.doc === "q1");
+if (report.publishable && pin) {
+  const { state } = await tray.host("q1").read({ at: pin.tx });
+  console.log(state);
+}
+```
+
+- `settled` means the Link cut is consistent and covered, with no pending
+  deliveries, setup, failures or competing coordinator change. It does not
+  assert that someone has not edited a target.
+- Errors, terminal failures and unavailable, denied, invalid or truncated
+  audits mean `failed` health. Warnings, stale values and other delivery
+  failures mean at least `degraded`. Notices alone are `ok`.
+- Global `publishable` requires settlement, no stale values and `ok` health.
+  `canPublish()` checks the same rule at a new snapshot. `canPublish("q1")`
+  checks only that document and all enabled upstream **documents**, including
+  other findings in them, not unrelated documents or downstream consumers.
+  The optional second argument is `"strict"` (default) or `"allowWarnings"`.
+  Allowing warnings never waives missing evidence, errors or stale data.
+  This convenience method returns a boolean, not a reservation of the heads.
+
+Link routes local and inherited findings to each target selector using the
+source audit, the compiled endpoint dependencies and the actual source pin.
+The target owns the displayed `subject`; `via` records each link ID,
+generation and source/target pins. Unverified provenance or missing decisions
+prevent publication (`ExpectationUnchecked`). The coordinator records the
+evaluated policy, source scalar, output and slot units, mapping version and
+pins. Status compares the actual pinned target and its binding to this record;
+it never remaps an old source with a new template to bless an existing value.
+After manual target changes, deliver a new source observation or deliberately
+remove and reinstall the binding.
+
+```ts
+await tray.link(model.cell("B4"), memo.slot("revenue"), {
+  transform: "currency:USD",
+  expect: { required: true, type: "number", min: "0" },
+  expectOutput: { type: "text" },
+  policy: { onError: "hold", onWarning: "pass" },
+});
+```
+
+`expect` checks the **source** before transforming or coercing it.
+`expectOutput` checks the mapped value in target units. Types are `number`,
+`integer`, `text`, `bool` and `error`. Optional blanks skip checks. Empty
+text is text. `required` rejects blank, empty text and errors. Tagged errors
+always count as errors. Bounds imply a numeric type; use inclusive plain
+decimal strings (96-bit magnitude, at most 28 decimal places), especially
+outside the safe integer range. Tray also accepts finite number shorthand
+when it converts to this notation without unsafe integers or negative zero.
+Link compares integers exactly and other Sheet numbers by their shortest
+round-tripping decimal, the rule transforms use, so `max: 0.1` accepts `0.1`.
+
+Actions are fixed at installation: link overrides target document overrides
+tray defaults. If both severities apply, `block` wins over `hold` over `pass`.
+
+| `onError` / `onWarning` | Effect |
+| --- | --- |
+| `pass` (default) | attempt delivery, retaining findings even after a successful write. Passed warnings can be good; passed errors cannot. |
+| `hold` | do not write. Keep the actual last-good scalar and provenance, advance only the observed cursor, and report `ValueStale`. Without a verified good target, also dead-letter `PolicyBlocked` as unavailable. |
+| `block` | do not write; dead-letter `PolicyBlocked` once for that incarnation and source revision. |
+
+A decision depends on the source audit and upstream decisions as well as the
+value. Each drain re-evaluates a link when any of them changes, even if the
+value does not, so the same documents give the same answer whatever order the
+edits arrived in. A hold or block can start or end this way without a target
+write, and cleared upstream findings leave the target.
+
+`pass` clears a previous hold even when this new pass itself carries errors.
+A held observation records `observedBadRev` separately; it does not advance
+`lastApplied`. The target may still refuse a passed value. A newer source
+revision can recover a dead letter. Change a binding by unlinking and
+reinstalling it. Tray defaults and document policies survive reopen; a
+conflicting explicit setting on reopen is a `PolicyMismatch`.
+
+For Sheet, set `policy: { refuseOnError: true }` on `openTray` or document
+creation. `true` or `"delta"` rejects **new** error cause keys, allowing
+unrelated work and partial repairs. `"clean"` requires zero candidate errors;
+`false` is the default. Tray previews `sheet.set` and derived writes on a
+branch at the actual base revision, passing the same sampled context to
+preview and commit. The candidate audit must be complete; an incomplete base
+does not prevent a repair, but its formula cycles cannot be told from new ones.
+`EditRefused` leaves that Sheet unchanged. `init.edits`
+imports the baseline, even if dirty. Direct `tray.host(doc).apply` is a
+lower-level escape hatch, not a guarded Tray operation.
+
+`tray.handle(filter, handler)` runs outside the mutation lock and may await
+`tray.status()` or another edit. Nested edits return after delivery, with
+events queued behind the current batch. Dispatch is best effort, **not**
+durable delivery: the coordinator saves the finding baseline before calling
+handlers. A crash can lose callbacks. Finding events compare each document
+whose audit is complete, along with the upstream documents a finding came
+through. An incomplete audit elsewhere does not hide them. Events and returned statuses,
+including nested pending commands and findings, are detached and frozen.
+Filters are conjunctive; absent fields never satisfy a constraint. For
+example, a `docs` filter excludes `settled` and `deliveryFailed`. Set
+`onHandlerError(error, event)` on open to observe rejected callbacks and
+`HandlerLoop`. The fallback is `console.error`.
+
+After 16 nested batches, a handler that took part in causing them is skipped
+with `HandlerLoop`; other handlers still receive every event. Only edits a
+handler starts count as nested. Handlers also receive a second argument, the
+same tray with its edits attributed to that handler. Node attributes edits
+made through any reference to the tray. In browsers, use the argument for
+edits made after an `await`.
+
+```ts
+tray.handle({ types: ["findingRaised"], severities: ["error"] }, event => {
+  if (event.type === "findingRaised") console.warn(event.finding.code);
+});
+```
 
 ## Settlement and subscriptions
 
@@ -134,6 +259,8 @@ at each exact revision, even for empty projections. Edits made through
 `create("sheet", doc)` returns a `SheetHandle` (no cast). Recreating an
 ready document reopens it and does **not** replay `init.edits`. Tray persists
 setup before genesis and retries interrupted work at base `"0"` on cold open.
+A document policy takes effect when the setup completes, so a failed `create`
+leaves none behind.
 If recovery fails, the document stays in `initializing` and other documents
 still open. Only ready documents appear in `documents()`.
 
@@ -143,11 +270,12 @@ transaction `"0"`; this can also replace an interrupted setup. A named
 authorization denial remains visible on that handle for a same-`requestId`
 retry with the original edits. Use a new ID to replace those edits. Tray does
 not replay denied requests on restart.
-Replay an explicit `set` request ID with the identical input; keep Host
+Replay an explicit `set` request ID with the identical input, including after
+its history is compacted; keep Host
 receipts for as long as callers or deliveries may retry.
 A1 strings address sheet 1. Use `{ sheetId, row, col }` for other tabs.
 Tray rejects qualified strings such as `Other!A1`.
-`subscribe` listeners run after commit; a throwing listener is ignored.
+`subscribe` listener errors go to the same error sink.
 
 Sheet's `formulaGraph({ at })` returns compiled references, scoped names,
 spill ownership, uncertainty and local cycle groups from one revision.
@@ -178,7 +306,7 @@ up to three retries. Apply errors are classified and **isolated per link**:
 
 | Class | Codes | Link outcome |
 | --- | --- | --- |
-| terminal | `ErrorValueBlocked`, `TypeMismatch`, `InvalidRequest`, `RequestMismatch`, `StaleRevision`, … | `deadLetter` for that source revision |
+| terminal | `ErrorValueBlocked`, `TypeMismatch`, `LimitExceeded`, `ProvenanceLimit`, `InvalidRequest`, `RequestMismatch`, `StaleRevision`, … | `deadLetter` for that source revision |
 | authorization | `Forbidden` | graph access blocks affected links until restored; delivery denial dead-letters that revision |
 | transient | `Conflict`, `ResourceExhausted`, `ChangesUnavailable`, unknown | `deferred`; Link caps retries at 5 |
 
@@ -188,8 +316,18 @@ registry persistence threw; the outbox row stays pending and the same
 on a source `set` still throws; `Forbidden` on a **delivery** does not wedge
 the tray.
 
-Coordinator changes compare a monotonic version. Registry, failure and
-outbox changes commit together, including unlink. A Host commit guard
+Coordinator changes compare a monotonic version. Registry, policy overlay,
+failure and outbox changes commit together, including unlink. A custom
+`TrayCoordinator` must implement `protocol: "mayotray.tray.cas/2"` and
+`saveRegistry(state, version, transition)` including `transition.overlay`
+(`TrayOverlay`, schema 2). Do not open legacy coordinator files or reuse
+unversioned outboxes: these are refused, not implicitly migrated. Recreate
+bindings against verified domain state in a fresh coordinator instead.
+Tray reserves 24 MiB for policy evidence, including space for each staged
+decision, its final provenance hops and a last-good copy before applying it.
+The event baseline has an independent 8 MiB budget. Exceeding the report
+budget produces `truncated` coverage and prevents publication.
+A Host commit guard
 checks the version and dependency heads again inside target publication.
 A competing writer may get `CoordinatorConflict`: inspect the registry
 and call `settle()` again rather than blindly repeating a source edit.

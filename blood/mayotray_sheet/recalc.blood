@@ -50,7 +50,7 @@ priv struct Continuation<S> {
 }
 
 priv struct Calculation {
-    pass: RecalcPass = RecalcPass { remaining: SNAPSHOT_LIMIT }
+    pass: RecalcPass
     values: Map<Addr, Value>
     candidates: Map<Addr, Spill>
     active: Map<Addr, u64>
@@ -135,6 +135,15 @@ priv fn recalculate<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S: std.
     e: E, sources: Map<Addr, Source<P>>, mut state: Snapshot, dirty: Option<Set<Addr>>, mut work: u64,
     staged: Vec<Addr> = []
 ) fails { Refusal } {
+    let (calc, layout) = evaluate_cells(e, sources, state, dirty, mut work, staged, false)?
+    state.cells = settled_cells(sources, layout, calc)?
+    state.spills = move layout.spills
+}
+
+priv fn evaluate_cells<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S: std.Storable>(
+    e: E, sources: Map<Addr, Source<P>>, state: Snapshot, dirty: Option<Set<Addr>>, mut work: u64,
+    staged: Vec<Addr>, tracing: bool
+) -> (Calculation, Footprints) fails { Refusal } {
     let roots = sources.keys()
     roots.sort()
     let book = BookInfo { sheets: state.sheets.clone() }
@@ -158,6 +167,7 @@ priv fn recalculate<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S: std.
             occupied.sort()
         }
         let calc = Calculation {
+            pass: RecalcPass { tracing, remaining: SNAPSHOT_LIMIT },
             values: Map.new(), candidates: Map.new(), active: Map.new(), pinned: Set.new()
         }
         if incremental && dirty is .Some(changed) {
@@ -172,11 +182,7 @@ priv fn recalculate<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S: std.
             }
         }
         let next = allocate_spills(sources, priority, calc.candidates, mut work)?
-        if layout.spills == next.spills {
-            state.cells = settled_cells(sources, layout, calc)?
-            state.spills = move next.spills
-            return
-        }
+        if layout.spills == next.spills { return (move calc, move layout) }
         incremental = false
         layout = move next
     }

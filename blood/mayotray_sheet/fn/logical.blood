@@ -5,8 +5,10 @@ priv fn logical_function(name: str, args: Vec<Arg>) -> Arg {
     let result = name == "AND"
     let any = false
     for arg in args {
-        for v in arg.values {
+        for i in 0..arg.values.len() {
+            let v = arg.values[i]
             if name != "NOT" && (arg.ranged || arg.reference.is_some()) && v is .Blank | .Text(_) { continue }
+            if v is .Error(_) { return selected_arg(arg, i) }
             let flag = to_bool(v)
             let .Bool(b) = flag else { return scalar_arg(flag) }
             if name == "NOT" { return scalar_arg(.Bool(!b)) }

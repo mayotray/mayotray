@@ -1,6 +1,6 @@
 # @mayotray/link
 
-Use Link when the hard question is **which revision should cross this boundary?** Keep units, error policy and the authority to write in the host. Start with a dry run against local snapshots: a Link plan is a recommendation, not permission to deliver it.
+Use Link when the hard question is **which revision should cross this boundary?** The host chooses units and error policy; Link can evaluate that policy without writing anything. A Link plan is a recommendation, not permission to deliver it.
 
 **Role:** Link is a coordination primitive (`kind: "primitive"` in the MIT npm package manifest), not a composed domain application or a storage adapter.
 
@@ -83,6 +83,44 @@ const updated = link.recordDeliveries({
 Order entries by nondecreasing source tx **per source document**, even across different links. A repeated link sees its earlier results. Pins at the same document and tx must agree. One refusal rejects the entire registry update; it does not roll back external writes. Persist the returned registry atomically and retain pending commands for reconciliation. To compare SDK timings and registry bytes against serial acknowledgements on a synthetic 1,024-link fixture, run `pnpm --filter @mayotray/link bench --serial` after building the workspace.
 
 `link.checkCut({ state, members })` takes `{ doc, tx, digest }` pins and returns `consistent`, `settled` and a typed list of blockers. Settlement covers all enabled links in the supplied registry. The host still verifies the pins, persists the registry, and serializes deliveries and observations.
+
+## Check a delivery before writing
+
+Use matching Host, Link and Wasm builds for these additions. Validate declarations **before** installing the edge. Pass the original scalar as `source` and the host's actual mapped scalar as `output`. `expect` checks source units; only `expectOutput` checks the post-transform representation.
+
+```ts
+const policy = link.validatePolicy({
+  expect: { type: "number", required: true, min: "0", max: "9007199254740992" },
+  expectOutput: { type: "text" },
+  onError: "hold",
+});
+const decision = link.evaluatePolicy({
+  policy,
+  link: {
+    id: "price", enabled: true, mode: "push", transform: "currency:USD",
+    source: { doc: "quote", element: { sheetCell: { sheetId: 1, row: 1, col: 1 } } },
+    target: { doc: "memo", element: { named: { namespace: "mayotray.doc", key: "slot/price" } } },
+  },
+  source: { kind: "i64Decimal", value: "9007199254740993" },
+  output: { kind: "text", value: "USD 9007199254740993.00" },
+  findings: [],
+});
+console.log(decision.action, decision.findings[0]?.code);
+```
+
+This returns `hold`, `OutOfRange`, and `good: false`. Bounds are inclusive, plain decimal **strings** (96-bit magnitude, up to 28 fractional digits). No exponent, leading `+`, redundant leading zero or negative zero. A bound implies a numeric type. Link compares integers exactly, and a binary64 value by its shortest round-tripping decimal: a cell holding `0.1` satisfies both `min: "0.1"` and `max: "0.1"`, while the next double above it does not satisfy the maximum. `validateScalar` preserves all transport bits, but policy evaluation refuses NaN and infinity at either stage, even with no bounds.
+
+Use `type: "number" | "integer" | "text" | "bool" | "error"`. Integer includes whole finite floats. An optional blank skips checks; empty text is text. `required` rejects blank, empty text and tagged errors, so it cannot be combined with `type: "error"`. An error tag always counts as an error even when the type matches. Missing scalars, unknown rules, inverted bounds and incompatible declarations are refusals.
+
+Supply **complete** local and inherited `LocalFinding` rows for the pinned source document, plus any pinned `dependencies` (`{ doc, input, output }`). Link traces formula inputs, matches overlapping selectors, and projects each relevant cause onto the **target** subject and selector. Each hop derives a fixed-size `causeKey` and keeps only the immediate cause in `parents`, so a finding stays within bounds on long chains; `root` still names the original cause. `sourceIndexes[i]` points into the input rows for an inherited cause or is `null` for a new Link finding. Preserve each prior path and append the actual link ID, generation and verified source/target pins at finalization; do not invent a target receipt for a refusal. The guest refuses invalid or duplicate causes, more than 1,024 findings or dependencies, and projections beyond the diagnostic bounds (4,096 bytes per finding). Do not turn incomplete coverage or a refusal into an empty list.
+
+`onError` and `onWarning` default to `pass`. The strongest applicable action wins: `block`, then `hold`, then `pass`. Notices do not change it.
+
+- **Pass:** deliver and retain the decision, including failures. `good` means a pass without errors; a passed warning can be good.
+- **Hold:** after verifying the prior good target is still present, use `link.ackHeld({ state, linkId, sourceRev })`. It advances `observedThrough` to the evaluated revision without rewriting the target or `lastApplied`. Record the held observation separately. The cut can settle while the value remains stale. Without a prior good value, record an unavailable delivery, not a fictitious application.
+- **Block:** do not write. Record a `deadLetter` for the source revision; ordinary planning suppresses that revision until a newer source change.
+
+A decision also depends on inherited findings, which can change while the source revision stays the same. When a new evaluation of the revision you last held or blocked gives another action, call `link.reopen({ state, linkId, sourceRev })` and plan again. It withdraws only that exact observation or dead letter and keeps `lastApplied`. Every other revision, and a retry that is still deferred, is an `InvalidRequest`.
 
 ## Durable coordination and replay
 

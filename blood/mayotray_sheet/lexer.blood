@@ -79,6 +79,12 @@ priv fn decimal_end(input: str, start: u64) -> u64 {
     at
 }
 
+priv fn decimal_literal(text: str) -> bool {
+    let signed = text.starts_with("+") || text.starts_with("-")
+    let start: u64 = if signed { 1 } else { 0 }
+    text.len() > start && decimal_end(text, start) == text.len()
+}
+
 priv fn cell_literal(input: str) -> Option<Value> fails { SyntaxIssue } {
     if input.is_empty() { return .Some(.Blank) }
     if input.starts_with("=") { return .None }
@@ -86,9 +92,7 @@ priv fn cell_literal(input: str) -> Option<Value> fails { SyntaxIssue } {
         return .Some(formula_text(input[1..].clone())?)
     }
     let text = input.trim_view()
-    let signed = text.starts_with("+") || text.starts_with("-")
-    let start: u64 = if signed { 1 } else { 0 }
-    if text.len() > start && decimal_end(text, start) == text.len() {
+    if decimal_literal(text) {
         return .Some(formula_number(text)?)
     }
     if input.starts_with("+") || input.starts_with("-") { return .None }

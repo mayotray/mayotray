@@ -1,6 +1,6 @@
 import { canonical, createRecordHost, EngineError, HostError, loadEngine } from "@mayotray/host";
-import type { Doc, RecordHostOptions, Revision, Tx } from "@mayotray/host";
-import { cutCheck, cutReasons, event, fields, list, plan, registry, spec, stale } from "./protocol.js";
+import type { Doc, LocalFinding, RecordHostOptions, Revision, Tx } from "@mayotray/host";
+import { cutCheck, cutReasons, event, fields, list, plan, policyDecision, registry, spec, stale } from "./protocol.js";
 import { linkModel, type LinkEdit, type LinkState } from "./records.js";
 export * from "./records.js";
 
@@ -49,6 +49,7 @@ export type AckObservedInput = {
   changes: readonly Change[];
   gap?: boolean;
 };
+export type AckHeldInput = { state: LinkRegistry; linkId: string; sourceRev: Revision };
 export type CutMember = { doc: Doc; tx: Tx; digest: string };
 export type CutReason = typeof cutReasons[number];
 export type CutBlocker = { linkId: string; reason: CutReason };
@@ -62,6 +63,34 @@ export type Scalar =
   | { kind: "blank" }
   | { [Kind in StringScalarKind]: { kind: Kind; value: string } }[StringScalarKind]
   | { kind: "bool"; value: boolean };
+
+export type DeliveryAction = "pass" | "hold" | "block";
+export type ValueExpectation = {
+  type?: "number" | "integer" | "text" | "bool" | "error";
+  required?: boolean;
+  min?: string;
+  max?: string;
+};
+export type LinkPolicy = {
+  expect?: ValueExpectation;
+  expectOutput?: ValueExpectation;
+  onError?: DeliveryAction;
+  onWarning?: DeliveryAction;
+};
+export type EvaluatePolicyInput = {
+  policy: LinkPolicy;
+  link: LinkSpec;
+  source: Scalar;
+  output: Scalar;
+  findings: readonly LocalFinding[];
+  dependencies?: readonly Dependency[];
+};
+export type PolicyDecision = {
+  action: DeliveryAction;
+  good: boolean;
+  findings: LocalFinding[];
+  sourceIndexes: (number | null)[];
+};
 
 export class LinkRefusal extends HostError {
   constructor(code: string, details: Record<string, unknown> = {}, options?: ErrorOptions) {
@@ -82,10 +111,14 @@ export interface LinkClient {
   linksTo(state: LinkRegistry, doc: Doc): LinkSpec[];
   selectorOverlaps(subscription: ElementRef, changed: ElementRef): boolean;
   validateScalar<S extends Scalar>(scalar: S): S;
+  validatePolicy(policy: LinkPolicy): LinkPolicy;
+  evaluatePolicy(input: EvaluatePolicyInput): PolicyDecision;
   plan(input: SourceChanges & { state: LinkRegistry; gap?: boolean }): Plan;
   recordDelivery(input: DeliveryRecord & { state: LinkRegistry }): LinkRegistry;
   recordDeliveries(input: { state: LinkRegistry; deliveries: readonly DeliveryRecord[] }): LinkRegistry;
   ackObserved(input: AckObservedInput): LinkRegistry;
+  ackHeld(input: AckHeldInput): LinkRegistry;
+  reopen(input: AckHeldInput): LinkRegistry;
   checkCut(input: { state: LinkRegistry; members: readonly CutMember[] }): CutCheck;
   staleTargets(state: LinkRegistry, sourceHeads: readonly SourceHead[]): StaleTarget[];
   projectSearchEvents(input: SourceChanges): SearchEvent[];
@@ -141,6 +174,16 @@ export function createLink(source: WasmSource | { wasm: WasmSource }): LinkClien
       if (canonical(value) !== canonical(scalar)) throw new EngineError("EngineProtocol");
       return value as typeof scalar;
     },
+    validatePolicy: policy => {
+      const value = call("validatePolicy", { policy });
+      if (canonical(value) !== canonical(policy)) throw new EngineError("EngineProtocol");
+      return value as LinkPolicy;
+    },
+    evaluatePolicy: input => {
+      const value = call("evaluatePolicy", input);
+      if (!policyDecision(value, input.findings.length)) throw new EngineError("EngineProtocol");
+      return value;
+    },
     plan: ({ gap = false, ...input }) => {
       const value = result("plan", { ...input, gap }, plan);
       if (value.sourceDoc !== input.sourceDoc || canonical(value.sourceRev) !== canonical(input.sourceRev)) {
@@ -151,6 +194,8 @@ export function createLink(source: WasmSource | { wasm: WasmSource }): LinkClien
     recordDelivery: input => result("recordDelivery", input, registry),
     recordDeliveries: input => result("recordDeliveries", input, registry),
     ackObserved: ({ gap = false, ...input }) => result("ackObserved", { ...input, gap }, registry),
+    ackHeld: input => result("ackHeld", input, registry),
+    reopen: input => result("reopen", input, registry),
     checkCut: input => result("checkCut", input, cutCheck),
     staleTargets: (state, sourceHeads) =>
       result("staleTargets", { state, sourceHeads }, (value): value is StaleTarget[] => list(value, stale)),
