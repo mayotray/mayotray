@@ -1,6 +1,6 @@
 import { createBrain } from "@mayotray/brain";
 import {
-  bindStore, canonical, MemoryStorage, type AuthorizationV2, type Ctx, type Doc, type Finding, type Revision,
+  bindStore, canonical, MemoryStorage, type AuthorizationV2, type CommitPin, type Ctx, type Doc, type Finding, type Revision,
   type StorageAdapter,
 } from "@mayotray/host";
 import { createLink, LinkRefusal, type Endpoint, type LinkClient, type LinkRegistry, type LinkSpec } from "@mayotray/link";
@@ -20,6 +20,7 @@ import { fencedStore } from "./host.js";
 import { bindingFor, documentPolicy, overlayOf, withDocumentPolicy } from "./overlay.js";
 import { guardEdits, linkPolicy, mergePolicy, type DeliveryPolicy, type PolicyOptions } from "./policies.js";
 import { scheduler } from "./schedule.js";
+import { memorySelections, namedSelections, type NamedSelections, type SelectionLog, type SelectionRunner } from "./selections.js";
 import { inspect } from "./status.js";
 import { createMemoryCoordinator, findingBytes, wireBytes, type PendingSetup, type TrayCoordinator } from "./store.js";
 import { assertMapping, parseTransform } from "./transforms.js";
@@ -43,6 +44,9 @@ export type TrayOptions = {
   build?: string;
   policy?: DeliveryPolicy;
   onHandlerError?: HandlerErrorSink;
+  selectionLog?: SelectionLog;
+  runSelection?: SelectionRunner;
+  guardSelectionInput?: (doc: Doc, pin: CommitPin) => boolean;
 };
 
 export type LinkOptions = Omit<LinkDecl, "source" | "target">;
@@ -50,6 +54,7 @@ export type LinkOptions = Omit<LinkDecl, "source" | "target">;
 export interface Tray extends Disposable {
   readonly storage: StorageAdapter;
   readonly planner: LinkClient;
+  readonly selections: NamedSelections;
   create(kind: "sheet", doc: Doc, init?: CreateInit): Promise<SheetHandle>;
   create(kind: "slides" | "doc", doc: Doc, init?: CreateInit): Promise<SlotHandle>;
   create(kind: EngineKind, doc: Doc, init?: CreateInit): Promise<SheetHandle | SlotHandle>;
@@ -111,6 +116,16 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
   let mutationCause = independent;
   let busy = Promise.resolve();
   let closed = false;
+  const live = namedSelections({
+    store, engine, exclusive, checkOpen, emit,
+    log: options.selectionLog ?? memorySelections(coordinator), run: options.runSelection,
+    guard: options.guardSelectionInput ?? (storage instanceof MemoryStorage
+      ? (doc, pin) => storage.headCommitDigest(doc) === pin.commitDigest : undefined),
+  });
+
+  function checkOpen() {
+    if (closed) throw new TrayError("Closed");
+  }
 
   function emit(event: TrayEvent, cause = mutationCause) {
     if (event.type === "failed") pendingHandlerEvents.push({ type: "deliveryFailed", failure: event.failure });
@@ -158,7 +173,7 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
   }
 
   function engine(doc: Doc): OpenedEngine {
-    if (closed) throw new TrayError("Closed");
+    checkOpen();
     const opened = engines.get(doc);
     if (opened) return opened;
     const record = coordinator.documents().find(item => item.doc === doc);
@@ -169,7 +184,7 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
   function exclusive<T>(run: () => Promise<T>): Promise<T> {
     const cause = currentCause();
     const job = busy.then(async () => {
-      if (closed) throw new TrayError("Closed");
+      checkOpen();
       mutationCause = cause;
       try {
         return await run();
@@ -182,7 +197,7 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
   }
 
   async function snapshot(target?: Doc, profile?: PublicationProfile) {
-    if (closed) throw new TrayError("Closed");
+    checkOpen();
     const status = await inspect(coordinator, link, engine, actor, target, profile);
     if (target !== undefined || !deniedRetries.size) return status;
     const extra = [...deniedRetries.values()]
@@ -191,6 +206,38 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
       .map(({ doc, kind }) => ({ doc, kind }));
     if (!extra.length) return status;
     return { ...status, initializing: [...status.initializing, ...extra], settled: false, publishable: false };
+  }
+
+  async function selectionSnapshot() {
+    const status = await snapshot();
+    try {
+      const pins = new Map(status.pins.map(pin => [pin.doc, pin]));
+      const selection = await live.inspect(pins);
+      const sourceStable = selection.epoch === "0" || (await Promise.all(status.pins.map(async pin => {
+        if (storage.headCommitDigest) return await storage.headCommitDigest(pin.doc) === pin.commitDigest;
+        const head = await storage.head(pin.doc);
+        return head?.tx === pin.tx && head.digest === pin.stateDigest && head.engine === pin.engine;
+      }))).every(Boolean);
+      return { status, selection, sourceStable };
+    } catch {
+      return { status, selection: null, sourceStable: false };
+    }
+  }
+
+  function completeStatus({ status, selection, sourceStable }: Awaited<ReturnType<typeof selectionSnapshot>>) {
+    checkOpen();
+    const current = coordinator.version() === status.version;
+    const consistent = current && sourceStable && selection?.consistent === true && selection.epoch === live.epoch();
+    const staleSelections = consistent ? selection.staleSelections : [];
+    const withheldSelections = selection?.withheld ?? 0;
+    const selectionCoverage = !consistent ? {
+      kind: "incomplete" as const, reason: selection ? "SelectionChanged" : "SelectionUnavailable",
+    } : withheldSelections ? { kind: "incomplete" as const, reason: "Withheld" } : { kind: "complete" as const };
+    return {
+      ...status, staleSelections, withheldSelections, selectionCoverage,
+      publishable: current && status.publishable,
+      settled: current && status.settled && consistent && !withheldSelections && !staleSelections.length,
+    };
   }
 
   async function afterExclusive<T>(status: T): Promise<T> {
@@ -220,6 +267,9 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
       opened.kind === "sheet" ? { ...opened, set: bind(opened.set) } : opened;
     return {
       ...tray, settle: bind(tray.settle), link: bind(tray.link), unlink: bind(tray.unlink), install: bind(tray.install),
+      selections: {
+        define: bind(tray.selections.define), refresh: bind(tray.selections.refresh), read: tray.selections.read,
+      },
       open: doc => handle(tray.open(doc)),
       create: (async (kind: EngineKind, doc: Doc, init?: CreateInit) =>
         handle(await bind(tray.create)(kind, doc, init))) as Tray["create"],
@@ -247,7 +297,7 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
   }
 
   async function report(): Promise<TrayStatus> {
-    const status = await snapshot();
+    const status = completeStatus(await selectionSnapshot());
     const current = coordinator.read();
     const { changes, findings } = current.version === status.version
       ? findingChanges(status, current.overlay.findings, current.registry.links) : { changes: [], findings: [] };
@@ -270,6 +320,7 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
       coordinator, actor, link, storage, sampleContext, engine, emit, apply: fence.apply, reviewed,
       onStale(linkId) { pendingHandlerEvents.push({ type: "valueStale", linkId }); },
     });
+    await live.reconcileLocked(true, { onBehalfOf: actor }).catch(() => {});
     return report();
   }
 
@@ -486,6 +537,7 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
 
   const tray: Tray = {
     storage, planner: link, close, [Symbol.dispose]: close,
+    selections: live.api,
     documents: () => coordinator.documents(),
     registry: () => coordinator.registry(),
     host: doc => engine(doc).host,
@@ -533,7 +585,7 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
       };
     },
     settle: () => mutate(drain),
-    status: async () => immutable(await snapshot()),
+    status: async () => immutable(completeStatus(await selectionSnapshot())),
     canPublish: async (doc, profile) => (await snapshot(doc, profile)).publishable,
     subscribe(listener, { signal } = {}) {
       if (closed) throw new TrayError("Closed");

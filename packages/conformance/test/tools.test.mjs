@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import Ajv2020 from "ajv/dist/2020.js";
 import { describe, expect, it } from "vitest";
+import { requiresToolCatalog } from "../../../scripts/check-fast.contracts.mjs";
 
 const domains = {
   allocations: { getSchedule: "read", toLedgerPostings: "export" },
@@ -77,10 +78,10 @@ for (const file of readdirSync(directory).filter(name => /^tool-fixtures-.+\.mjs
 const names = Object.entries(catalog).flatMap(([kit, verbs]) =>
   Object.keys(verbs).map(verb => `mayotray.${kit.replace("/", ".")}.${verb}`));
 
-it("declares every public SDK and exercises exactly the published verbs", () => {
+it("declares every public SDK tool catalog and exercises exactly the published verbs", () => {
   const published = readdirSync(packages, { withFileTypes: true }).filter(entry => entry.isDirectory())
     .map(entry => new URL(`${entry.name}/package.json`, packages)).filter(existsSync).map(parse)
-    .filter(pkg => !pkg.private && !["@mayotray/cloudflare", "@mayotray/cli", "@mayotray/kv", "@mayotray/tray"].includes(pkg.name))
+    .filter(pkg => !pkg.private && requiresToolCatalog(pkg))
     .map(pkg => pkg.name.split("/")[1]);
   expect(Object.keys(catalog).filter(kit => !kit.includes("/")).sort()).toEqual(published.sort());
   expect([...fixtures.keys()].sort()).toEqual(names.sort());

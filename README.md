@@ -96,7 +96,7 @@ The [engine mode audit](docs/mayotray.engine-modes.md) compares stateless execut
 The [composition guide](docs/mayotray.composition.md) connects Sheet, Brain, Link, Palette and History in a runnable finance review.
 The [persistence guide](docs/mayotray.persistence.md) covers KV adapters, recovery and integration order.
 
-The workspace has 39 public packages. Check the [release tag](https://github.com/mayotray/mayotray/tags) matching your installed version for availability in the [`@mayotray` npm scope](https://www.npmjs.com/org/mayotray).
+The workspace has 40 public packages. Check the [release tag](https://github.com/mayotray/mayotray/tags) matching your installed version for availability in the [`@mayotray` npm scope](https://www.npmjs.com/org/mayotray).
 
 #### Substrate
 
@@ -111,6 +111,7 @@ The [worked scenarios](docs/mayotray.scenarios.md) combine History, TimeTravel a
 | [`@mayotray/history`](packages/history) | [`mayotray.history`](blood/mayotray_history) | Align, compare and tag revisions across independent applications. |
 | [`@mayotray/brain`](packages/brain) | [`mayotray.brain`](blood/mayotray_brain) | Revision history, commit planning and retained history verification. |
 | [`@mayotray/link`](packages/link) | [`mayotray.link`](blood/mayotray_link) | Cross-primitive bindings, propagation planning and Cut settlement. |
+| [`@mayotray/selection`](packages/selection) | — | Saves named rules and ordered reference membership with Brain history. |
 | [`@mayotray/tray`](packages/tray) | — | Delivers linked Sheet, Slides and Doc values through Host and Link. The root runs in memory; `@mayotray/tray/sqlite` adds local persistence on Node. Requires a coordinated Host and Sheet release newer than 0.3.0. |
 | [`@mayotray/cloudflare`](packages/cloudflare) | — | Durable Object storage, delivery outbox, search projection and realtime catch-up. |
 

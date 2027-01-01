@@ -9,7 +9,7 @@ import { RUNTIME_MODULE_ID, rolldown } from "rolldown";
 import { parseAst } from "rolldown/parseAst";
 import { transformSync } from "rolldown/utils";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { interchangeSubpaths } from "../../../scripts/check-fast.contracts.mjs";
+import { interchangeSubpaths, requiresToolCatalog } from "../../../scripts/check-fast.contracts.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const workspace = join(root, "packages");
@@ -43,12 +43,14 @@ const infrastructureSubpaths = new Map([
   ["@mayotray/kv", new Set(["./sqlite"])],
   ["@mayotray/host", new Set(["./testing", "./sqlite"])],
   ["@mayotray/cloudflare", new Set(["./outbox", "./realtime", "./search"])],
+  ["@mayotray/selection", new Set(["./sqlite", "./sqlite/node"])],
   ["@mayotray/tray", new Set(["./sqlite"])],
 ]);
 const infrastructureBlood = new Map([
   ["@mayotray/kv", []],
   ["@mayotray/host", ["mayotray.brain"]],
   ["@mayotray/cloudflare", ["mayotray.sheet.xlsx"]],
+  ["@mayotray/selection", ["mayotray.brain"]],
   ["@mayotray/tray", ["mayotray.link"]],
 ]);
 const sheetTiers = ["tier0_calc", "tier1_table", "tier2_finance", "tier3_full"];
@@ -253,6 +255,18 @@ async function browserBundle(staging, specifier, manifest) {
   }
 }
 
+function installOffline(staging, cwd, dirs) {
+  const tarballs = dirs.map(dir => join(staging, `${dir}.tgz`));
+  execFileSync("npm", ["install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund",
+    "--cache", join(cwd, "cache"), ...tarballs], { cwd });
+}
+
+function emitConsumerDeclarations(cwd) {
+  execFileSync("tsc", ["--ignoreConfig", "--module", "NodeNext", "--target", "ES2024", "--strict",
+    "--skipLibCheck", "false", "--types", "node", "--typeRoots", join(root, "node_modules/@types"),
+    "--exactOptionalPropertyTypes", "--declaration", "--emitDeclarationOnly", "consumer.mts"], { cwd, stdio: "inherit" });
+}
+
 it("discovers public packages", () => {
   expect(publicPackages.length).toBeGreaterThan(0);
   expect(new Set(publicPackages.map(({ manifest }) => manifest.name)).size).toBe(publicPackages.length);
@@ -388,20 +402,78 @@ describe("packed public packages", () => {
       "--exactOptionalPropertyTypes", "--declaration", "--emitDeclarationOnly", "session.mts"], { cwd: staging });
   });
 
+  it("installs Selection without Tray and runs a strict consumer through both Node-only SQLite entries", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "mayotray-selection-consumer-"));
+    try {
+      const closure = ["brain", "host", "selection"];
+      installOffline(staging, cwd, closure);
+      expect(readdirSync(join(cwd, "node_modules/@mayotray")).sort()).toEqual(closure);
+      const pkg = json(join(cwd, "node_modules/@mayotray/selection/package.json"));
+      expect(pkg.dependencies).toEqual({ "@mayotray/host": `^${pkg.version}` });
+      writeFileSync(join(cwd, "consumer.mts"), `
+        import assert from "node:assert/strict";
+        import { createBrain } from "@mayotray/brain";
+        import { loadBrainWasm } from "@mayotray/brain/node";
+        import { createSqliteStore } from "@mayotray/host/sqlite";
+        import * as sdk from "@mayotray/selection";
+        import { createSqliteSelectionLog } from "@mayotray/selection/sqlite";
+        import { createSqliteSelectionLog as reopen } from "@mayotray/selection/sqlite/node";
+
+        assert(!("createSqliteSelectionLog" in sdk));
+        const options = {
+          actor: "editor", brain: createBrain({ wasm: loadBrainWasm() }), authorize: () => true,
+          head: async () => ({ tx: "1", engine: "board/1", digest: "a".repeat(64) }),
+        };
+        export const memory = sdk.createSelections({
+          ...options, log: sdk.createMemorySelectionLog<string>(), resolve: () => [true, false, true],
+        });
+        const key = { doc: "board", name: "Available" };
+        const rule = { ...key, inputs: ["C3", "A1", "B2"], block: { runtime: "cells/1", source: "available" } };
+        assert.deepEqual((await memory.define(rule, null)).result?.refs, ["C3", "B2"]);
+        const path = "selection.sqlite";
+        async function seed() {
+          using store = createSqliteStore({ path });
+          const selection = sdk.createSelections({
+            ...options, log: createSqliteSelectionLog<string>(store), resolve: () => [false, true, false],
+          });
+          const first = await selection.define(rule, null);
+          const latest = await selection.define({ ...rule, inputs: ["B2", "D4", "A1"] }, first.revision.tx);
+          assert.deepEqual(first.result?.refs, ["A1"]);
+          assert.deepEqual(latest.result?.refs, ["D4"]);
+          assert.deepEqual(latest.base, first.revision);
+          return { first, latest };
+        }
+        const { first, latest } = await seed();
+        using store = createSqliteStore({ path });
+        export const reopened = sdk.createSelections({
+          ...options, log: reopen<string>(store), resolve: () => assert.fail("history ran the resolver"),
+        });
+        assert.deepEqual(await reopened.read(key, first.revision.tx), first);
+        assert.deepEqual(await reopened.read(key), latest);
+      `);
+      emitConsumerDeclarations(cwd);
+      execFileSync(process.execPath, ["consumer.mts"], { cwd });
+      await browserBundle(cwd, "@mayotray/selection");
+      for (const key of ["./sqlite", "./sqlite/node"]) {
+        expect(pkg.exports[key].browser).toBeNull();
+        const specifier = `@mayotray/selection${key.slice(1)}`;
+        await expect(browserBundle(cwd, specifier)).rejects.toThrow(specifier);
+      }
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   it("installs Tray offline and runs a strict consumer through both Node-only SQLite entries", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "mayotray-tray-consumer-"));
     try {
-      const tarballs = ["host", "brain", "link", "sheet", "doc", "slides", "tray"].map(dir => join(staging, `${dir}.tgz`));
-      execFileSync("npm", ["install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund",
-        "--cache", join(cwd, "cache"), ...tarballs], { cwd });
+      installOffline(staging, cwd, ["host", "brain", "link", "sheet", "doc", "slides", "selection", "tray"]);
       const pkg = json(join(cwd, "node_modules/@mayotray/tray/package.json"));
-      for (const name of ["@mayotray/host", "@mayotray/sheet"]) {
+      for (const name of ["@mayotray/host", "@mayotray/selection", "@mayotray/sheet"]) {
         expect(pkg.dependencies[name]).toBe(`^${pkg.version}`);
       }
       copyFileSync(join(import.meta.dirname, "tray-consumer.mts"), join(cwd, "consumer.mts"));
-      execFileSync("tsc", ["--ignoreConfig", "--module", "NodeNext", "--target", "ES2024", "--strict",
-        "--skipLibCheck", "false", "--types", "node", "--typeRoots", join(root, "node_modules/@types"),
-        "--exactOptionalPropertyTypes", "--declaration", "--emitDeclarationOnly", "consumer.mts"], { cwd, stdio: "inherit" });
+      emitConsumerDeclarations(cwd);
       execFileSync(process.execPath, ["consumer.mts"], { cwd });
       for (const specifier of ["@mayotray/tray/sqlite", "@mayotray/tray/sqlite/node"]) {
         await expect(browserBundle(cwd, specifier)).rejects.toThrow(specifier);
@@ -513,7 +585,7 @@ describe("packed public packages", () => {
       expect(violations, violations.join("\n")).toEqual([]);
     });
 
-    if (!["cli", "cloudflare", "kv", "tray"].includes(dir)) {
+    if (requiresToolCatalog(manifest)) {
       it("packs plain JSON tool catalogs and bundles them without SDK or Node code", async () => {
         const { exports, dependencies, optionalDependencies, peerDependencies } = json(join(packedPath(), "package.json"));
         const catalogs = Object.keys(exports).filter(key => key === "./tools.json" || key.endsWith("/tools.json"));

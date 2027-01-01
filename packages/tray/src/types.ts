@@ -6,6 +6,7 @@ import type { Change, CutCheck, ElementRef, Endpoint, LinkRegistry, LinkSpec, Sc
 import type { FailureClass } from "./failures.js";
 import type { PolicyResult } from "./overlay.js";
 import type { DeliveryPolicy, PolicyOptions } from "./policies.js";
+import type { SelectionChange, SelectionKey } from "./selections.js";
 import type { SlotExpectation, TargetHints } from "./values.js";
 
 export type WasmSource = WebAssembly.Module | BufferSource;
@@ -136,13 +137,17 @@ export type TrayStatus = Settlement & Frozen<{
   publishable: boolean;
   findings: readonly Finding[];
   stale: readonly string[];
+  staleSelections: readonly SelectionKey[];
+  selectionCoverage: Coverage;
+  withheldSelections: number;
 }>;
 
 export type TrayEvent =
   | { type: "delivery"; linkId: string; sourceRev: Revision; targetRev: Revision }
   | { type: "failed"; failure: DeliveryFailure }
   | { type: "settled"; status: TrayStatus }
-  | { type: "revision"; doc: Doc; revision: Revision };
+  | { type: "revision"; doc: Doc; revision: Revision }
+  | ({ type: "selection" } & SelectionChange);
 
 export type TraySubscription = {
   ready: Promise<void>;

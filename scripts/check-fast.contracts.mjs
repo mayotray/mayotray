@@ -7,7 +7,7 @@ import { parseAst } from "rolldown/parseAst";
 import { nodes, propertyName } from "./check-fast.source.mjs";
 
 const sdk = "@mayotray/";
-const infra = new Set(["host", "cloudflare", "kv", "tray"]);
+const infra = new Set(["host", "cloudflare", "kv", "selection", "tray"]);
 const kinds = new Set(["primitive", "composed", "cli"]);
 const runtime = /\.[cm]?jsx?$/;
 const declaration = /\.d\.[cm]?ts$/;
@@ -267,6 +267,10 @@ function cliRegistry(ws) {
 const descriptorKeys = ["name", "description", "inputSchema", "outputSchema", "mode"];
 const toolModes = new Set(["read", "inspect", "mutate", "export"]);
 const renderers = new Set(["@mayotray/diagram/codecs", "@mayotray/video/ffmpeg"]);
+
+export function requiresToolCatalog(pkg) {
+  return pkg.kind === "primitive" || pkg.kind === "composed" || pkg.name === "@mayotray/host";
+}
 
 export function interchangeSubpaths(pkg) {
   if (pkg.kind !== "primitive" && pkg.kind !== "composed") return [];
@@ -598,7 +602,7 @@ export function checkContracts(ws, packages) {
         }
       }
     }
-    checkTools(ws, pkg, domain || dir === "host");
+    checkTools(ws, pkg, requiresToolCatalog(data));
   }
   return Object.values(root?.data?.scripts ?? {}).join("\n");
 }
