@@ -119,7 +119,9 @@ priv fn check_definitions<E: CellEvaluator<P, S>, P, S>(e: E, sheets: Vec<Sheet>
 pub fn store_init<E: CellEvaluator<P, S>, P, S>(e: E, names: Vec<Name>, ctx: Ctx) -> Snapshot fails { Refusal } {
     check_book_context(ctx, e.admits_zone(ctx.time_zone))?
     let tabs: Vec<Sheet> = [Sheet { sheet_id: 1, name: "Sheet1" }]
-    let definitions = names.clone()
+    let definitions = names.map({ item =>
+        Name { name: item.name.clone(), formula: qualify_refs(item.formula, tabs, item.scope ?? 1)?, scope: item.scope }
+    })
     definitions.sort_by(name_cmp)
     check_definitions(e, tabs, definitions)?
     let state = Snapshot {
@@ -400,6 +402,12 @@ priv fn stage_axis_edit<E: CellEvaluator<P, S>, P, S>(
         at.to_u64() + count.to_u64() - 1 > max_coord.to_u64() {
         fail .InvalidRequest
     }
+    // An anchor cleared or overwritten earlier in the batch no longer holds its area.
+    let live: Vec<Spill> = []
+    for s in batch.state.spills {
+        if batch.sources.get_view(spill_key(s)) is .Some(source) && source.program.kind == .Formula { live.push(s) }
+    }
+    batch.state.spills = move live
     spill_split_check(batch.state.spills, sheet_id, at, count, is_insert, is_row)?
     let del_end = at.to_u64() + count.to_u64() - 1
     // Guard against dataOffSheet on insert (both cells and non-General formats).
@@ -479,6 +487,10 @@ priv fn stage_axis_edit<E: CellEvaluator<P, S>, P, S>(
         }
     }
     batch.state.spills = shift_spills(batch.state.spills, sheet_id, at, count, is_insert, is_row)
+    let staged = batch.priority.map({ key =>
+        Spill { sheet_id: key.sheet_id, row: key.row, col: key.col, height: 1, width: 1 }
+    })
+    batch.priority = shift_spills(staged, sheet_id, at, count, is_insert, is_row).map(spill_key)
     batch.structure.push(if is_row {
         if is_insert { .InsertRows { sheet_id, at, count } } else { .DeleteRows { sheet_id, at, count } }
     } else {
@@ -660,7 +672,8 @@ priv fn stage_edit<E: CellEvaluator<P, S>, P, S>(
                     next_names.push(item.clone())
                 }
             }
-            next_names.push(Name { name: name.clone(), formula: formula.clone(), scope })
+            let bound = qualify_refs(formula, batch.state.sheets, scope ?? batch.state.sheets[0].sheet_id)?
+            next_names.push(Name { name: name.clone(), formula: move bound, scope })
             next_names.sort_by(name_cmp)
             batch.state.names = move next_names
             batch.structural = true

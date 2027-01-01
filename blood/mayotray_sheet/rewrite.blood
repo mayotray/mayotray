@@ -186,10 +186,7 @@ priv fn shift_range_axis(a: u32, b: u32, at: u32, count: u32, max_val: u32, is_i
             if lo.to_u64() + count.to_u64() > max_val.to_u64() { return .None }
             lo + count
         } else { lo }
-        let new_hi = if at <= hi {
-            if hi.to_u64() + count.to_u64() > max_val.to_u64() { return .None }
-            hi + count
-        } else { hi }
+        let new_hi = if at <= hi { std.num.min(hi.to_u64() + count.to_u64(), max_val.to_u64()).to_u32() } else { hi }
         return .Some(if swapped { (new_hi, new_lo) } else { (new_lo, new_hi) })
     }
     // Delete [at, at + count - 1]
@@ -231,7 +228,11 @@ priv fn rewrite_axis(
         let explicit_sheet: Option<u32> = .None
         let has_sheet_prefix = false
         let ref_start = i
-        if b == '\'' {
+        if b == '#' && error_prefix(formula, i) is .Some(code) {
+            // `#REF!A5` is a deleted-sheet reference, not one on a tab titled REF.
+            has_sheet_prefix = true
+            ref_start = i + code.len()
+        } else if b == '\'' {
             let qend = rw_quoted_end(formula, i)
             let after = rw_after_space(formula, qend)
             if rw_at_byte(formula, after, '!') {
@@ -391,6 +392,10 @@ priv fn rewrite_sheet_prefix_token(formula: str, old_name: str, replacement_pref
             i = rw_quoted_end(formula, i)
             continue
         }
+        if b == '#' && error_prefix(formula, i) is .Some(code) {
+            i += code.len()
+            continue
+        }
         let start = i
         if b == '\'' {
             let qend = rw_quoted_end(formula, i)
@@ -425,6 +430,66 @@ priv fn rewrite_sheet_prefix_token(formula: str, old_name: str, replacement_pref
             continue
         }
         i = wend
+    }
+    out.push(formula[copied..formula.len()])
+    out
+}
+
+priv fn endpoint_token(tokens: Vec<Lexeme>, at: u64, locals: Set<str>) -> Option<Addr> {
+    if at < tokens.len() && tokens[at] is .Word(word) | .Decimal(word) && !locals.contains(word) &&
+        formula_endpoint(word, .Some(1)) is .Some(point) { return .Some(point.addr) }
+    .None
+}
+
+// Binds the unqualified references in a defined name to one tab. It reads tokens as the evaluator does,
+// so LET and LAMBDA locals stay local and `A1:Two!B2` stays on Two.
+priv fn qualify_refs(formula: str, sheets: Vec<Sheet>, sheet_id: u32) -> str fails { Refusal } {
+    let home = ""
+    for tab in sheets {
+        if tab.sheet_id == sheet_id { home = format_sheet_prefix(tab.name) }
+    }
+    let tokens: Vec<Lexeme> = []
+    let starts: Vec<u64> = []
+    let at = skip_formula_space(formula, if formula.starts_with("=") { 1 } else { 0 })
+    while at < formula.len() {
+        starts.push(at)
+        tokens.push(formula_token(formula, mut at))
+        at = skip_formula_space(formula, at)
+    }
+    let scoped = tokens.clone()
+    admit_calls(mut scoped, 3, .None)?
+    let locals: Set<str> = Set.new()
+    for token in scoped {
+        if token is .Local(name) { let _ = locals.insert(name.clone()) }
+    }
+    let out = ""
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < tokens.len() {
+        let qualified = tokens[i] is .Sheet(_) | .Error("#REF!")
+        let next = if qualified { i + 2 } else { i + 1 }
+        let .Some(first) = endpoint_token(tokens, next - 1, locals) else {
+            i += 1
+            continue
+        }
+        let prefix = home.clone()
+        let reference = first.row != 0 && first.col != 0
+        if next + 1 < tokens.len() && tokens[next] is .Op(":") {
+            if endpoint_token(tokens, next + 1, locals).is_some() {
+                reference = true
+                next += 2
+            } else if tokens[next + 1] is .Sheet(_) && endpoint_token(tokens, next + 2, locals).is_some() {
+                prefix = formula[starts[next + 1]..starts[next + 2]].clone()
+                reference = true
+                next += 3
+            }
+        }
+        if reference && !qualified {
+            out.push(formula[copied..starts[i]])
+            out.push(prefix)
+            copied = starts[i]
+        }
+        i = next
     }
     out.push(formula[copied..formula.len()])
     out

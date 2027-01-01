@@ -1,0 +1,207 @@
+namespace mayotray.sheet
+
+@derive(Copy)
+priv struct Full {}
+
+impl CellEvaluator<CompiledPlan, EvalFrame> for Full {
+    fn compile_cell(
+        _e: Full, input: str, addr: Addr, sheets: Vec<Sheet>, names: Vec<Name>
+    ) -> CellProgram<CompiledPlan> fails { Refusal } {
+        Linked { tier: "tier3_full" }.compile_cell(input, addr, sheets, names)?
+    }
+
+    fn start_cell(_e: Full, move plan: CompiledPlan, addr: Addr, ctx: Ctx, calc_tx: u64) -> EvalFrame {
+        Linked { tier: "tier3_full" }.start_cell(move plan, addr, ctx, calc_tx)
+    }
+
+    fn step_cell(
+        _e: Full, mut frame: EvalFrame, answer: Option<Value>, spills: Vec<Spill>, occupied: Vec<Addr>
+    ) -> Step fails { Refusal } {
+        advance_eval(FullSet {}, mut frame, answer, spills, occupied, true, BookInfo {})?
+    }
+}
+
+priv fn full_apply(state: Snapshot, edits: Vec<Edit>) -> Snapshot fails { Refusal } {
+    store_apply(Full {}, state, state.tx, state.ctx, edits)?.state
+}
+
+priv fn full_book(edits: Vec<Edit>) -> Snapshot fails { Refusal } {
+    full_apply(init([], probe_ctx())?, edits)?
+}
+
+priv fn row_insert(sheet_id: u32, at: u32) -> Edit {
+    .InsertRows { sheet_id, at, count: 1 }
+}
+
+priv fn define(name: str, formula: str, scope: Option<u32> = .None) -> Edit {
+    .DefineName { name: name.clone(), scope, formula: formula.clone() }
+}
+
+priv fn expect_input(state: Snapshot, row: u32, col: u32, input: str, value: Value) needs { std.r#test.Asserts } {
+    std.r#test.assert_eq("input", authored_input(state, probe_addr(row, col)) ?? "", input.clone())
+    check_scalar(input, stored_value(state, probe_addr(row, col)), value)
+}
+
+priv fn expect_reopens(state: Snapshot) needs { std.r#test.Asserts } fails { Refusal } {
+    let again = full_apply(state, [])?
+    assert again.spills == state.spills && again.cells.len() == state.cells.len()
+    for i in 0..state.cells.len() { assert same_value(again.cells[i].value, state.cells[i].value) }
+}
+
+test "a workbook name keeps its value through inserts, tab moves, tab titles and deletion" {
+    let book = full_book([
+        .AddSheet { sheet_id: 2, name: "Two" }, define("Rate", r"=$B$1"),
+        probe_set(1, 2, "10"), .Set { sheet_id: 2, row: 1, col: 2, input: "20" },
+        probe_set(3, 1, "=Rate"), .Set { sheet_id: 2, row: 3, col: 1, input: "=Rate" }
+    ])?
+    assert book.names[0].formula == r"=Sheet1!$B$1"
+    let reader = Addr { sheet_id: 2, row: 3, col: 1 }
+    check_scalar("defined", stored_value(book, reader), .Number(10.0))
+    let first = full_apply(book, [row_insert(1, 1)])?
+    assert first.names[0].formula == r"=Sheet1!$B$2"
+    check_scalar("insert on the bound tab", stored_value(first, reader), .Number(10.0))
+    let second = full_apply(book, [row_insert(2, 1)])?
+    assert second.names[0].formula == r"=Sheet1!$B$1"
+    check_scalar("insert on the reading tab", stored_value(second, Addr { sheet_id: 2, row: 4, col: 1 }), .Number(10.0))
+    let moved = full_apply(book, [.MoveSheet { sheet_id: 2, index: 0 }, row_insert(2, 1)])?
+    assert moved.names[0].formula == r"=Sheet1!$B$1"
+    check_scalar("tab order", stored_value(moved, probe_addr(3, 1)), .Number(10.0))
+    let renamed = full_apply(book, [.RenameSheet { sheet_id: 1, name: "Q1 Inputs" }])?
+    assert renamed.names[0].formula == r"='Q1 Inputs'!$B$1"
+    let deleted = full_apply(book, [.DeleteSheet { sheet_id: 1 }])?
+    assert deleted.names[0].formula == r"=#REF!$B$1"
+    check_scalar("deleted tab", stored_value(deleted, reader), .Error("#REF!"))
+}
+
+test "names bind to the first tab or their own scope, including names given at creation" {
+    let state = init([Name { name: "Seed", formula: "A1*2" }], probe_ctx())?
+    assert state.names[0].formula == "Sheet1!A1*2"
+    let book = full_apply(state, [
+        .AddSheet { sheet_id: 2, name: "Ops Data", index: .Some(0) },
+        define("Book", "=C3"), define("Local", "=C3", .Some(1))
+    ])?
+    assert book.names[0].formula == "='Ops Data'!C3"
+    assert book.names[1].formula == "=Sheet1!C3"
+    assert book.names[2].formula == "Sheet1!A1*2"
+}
+
+test "binding reads a name as the evaluator does" {
+    let tabs: Vec<Sheet> = [Sheet { sheet_id: 1, name: "Sheet1" }, Sheet { sheet_id: 2, name: "Two" }]
+    for (formula, expected) in [
+        ("=A1+b2:C3", "=Sheet1!A1+Sheet1!b2:C3"),
+        (r"=SUM(A:A, $1:3, B2#)", r"=SUM(Sheet1!A:A, Sheet1!$1:3, Sheet1!B2#)"),
+        ("=Two!A1:B2+Two!A1:Two!B2", "=Two!A1:B2+Two!A1:Two!B2"),
+        ("=SUM(A1:Two!B2)", "=SUM(Two!A1:Two!B2)"),
+        ("=A1:INDEX(B1:B3,2)", "=Sheet1!A1:INDEX(Sheet1!B1:B3,2)"),
+        ("=LAMBDA(a,b,SUM(a:b)+A1)", "=LAMBDA(a,b,SUM(a:b)+Sheet1!A1)"),
+        ("=LET(x,A1,x)", "=LET(x,Sheet1!A1,x)"),
+        ("=LOG10 (100)+Tax*1E5+TRUE", "=LOG10 (100)+Tax*1E5+TRUE"),
+        ("=\"A1\"&INDIRECT(\"A1\")", "=\"A1\"&INDIRECT(\"A1\")"),
+        ("=IFERROR(#VALUE!,#REF!A1)+#REF!", "=IFERROR(#VALUE!,#REF!A1)+#REF!"),
+        ("={1,2;3,4}+2.5", "={1,2;3,4}+2.5"),
+    ] { std.r#test.assert_eq(formula, qualify_refs(formula, tabs, 1)?, expected.clone()) }
+}
+
+test "ranges that reach the last row or column keep it on insert and lose only a pushed-off start" {
+    let tabs: Vec<Sheet> = [Sheet { sheet_id: 1, name: "Sheet1" }]
+    for (formula, at, count, expected) in [
+        ("=SUM(A2:A1048576)", 3u32, 1u32, "=SUM(A2:A1048576)"),
+        ("=SUM(A2:A1048576)", 1, 5, "=SUM(A7:A1048576)"),
+        ("=SUM(A2:A1048570)", 3, 9, "=SUM(A2:A1048576)"),
+        (r"=SUM($A$1048576:A2)", 3, 1, r"=SUM($A$1048576:A2)"),
+        ("=SUM(2:1048576)", 2, 1, "=SUM(3:1048576)"),
+        ("=SUM(A1048570:A1048576)", 1, 7, "=SUM(#REF!)"),
+        ("=A1048576", 1, 1, "=#REF!"),
+    ] { std.r#test.assert_eq(formula, rewrite_rows(formula, 1, 1, tabs, at, count, true), expected.clone()) }
+    for (formula, at, expected) in [
+        ("=SUM(A2:XFD2)", 2u32, "=SUM(A2:XFD2)"), ("=SUM(B:XFD)", 1, "=SUM(C:XFD)"),
+        ("=SUM(XFD1:XFD9)", 3, "=SUM(#REF!)"),
+    ] { std.r#test.assert_eq(formula, rewrite_cols(formula, 1, 1, tabs, at, 1, true), expected.clone()) }
+    let book = full_book([probe_set(2, 1, "1"), probe_set(3, 1, "2"), probe_set(1, 3, "=SUM(A2:A1048576)")])?
+    expect_input(full_apply(book, [row_insert(1, 3)])?, 1, 3, "=SUM(A2:A1048576)", .Number(3.0))
+}
+
+test "competing spills keep edit order when the same batch moves them" {
+    let rivals: Vec<Edit> = [probe_set(2, 1, "=SEQUENCE(1,3)"), probe_set(1, 2, "=SEQUENCE(3,1)")]
+    for (edit, row, col) in [
+        (row_insert(1, 1), 3u32, 1u32), (Edit.InsertColumns { sheet_id: 1, at: 1, count: 2 }, 2, 3),
+    ] {
+        let edits = rivals.clone()
+        edits.push(edit.clone())
+        let one = full_book(edits)?
+        expect_input(one, row, col, "=SEQUENCE(1,3)", .Number(1.0))
+        let two = full_apply(full_book(rivals)?, [edit.clone()])?
+        assert one.spills == two.spills
+    }
+    let deleted = full_book([
+        probe_set(3, 1, "=SEQUENCE(1,3)"), probe_set(2, 2, "=SEQUENCE(3,1)"), .DeleteRows { sheet_id: 1, at: 1, count: 1 }
+    ])?
+    expect_input(deleted, 2, 1, "=SEQUENCE(1,3)", .Number(1.0))
+}
+
+test "tabs titled like error codes never capture error literals" {
+    for (title, formula) in [
+        ("Value", "=IFERROR(#VALUE!,7)"), ("Num", "=IFERROR(#NUM!,7)"), ("Ref", "=IFERROR(#REF!,7)"),
+        ("Spill", "=IFERROR(#SPILL!,7)"), ("Null", "=IFERROR(#null!,7)"), ("Calc", "=IFERROR(#CALC!,7)"),
+        ("Circ", "=IFERROR(#CIRC!,7)"), ("Error", "=IFERROR(#ERROR!,7)"), ("0", "=IFERROR(#DIV/0!,7)"),
+        ("IMPL", "=IFERROR(#N/IMPL!,7)"),
+    ] {
+        let book = full_book([
+            .AddSheet { sheet_id: 2, name: title.clone() }, probe_set(1, 1, formula), define("Spare", formula)
+        ])?
+        let edits: Vec<Edit> = [
+            .RenameSheet { sheet_id: 2, name: "Data" }, .DeleteSheet { sheet_id: 2 }, row_insert(2, 1)
+        ]
+        for edit in edits {
+            let next = full_apply(book, [edit.clone()])?
+            expect_input(next, 1, 1, formula, .Number(7.0))
+            assert next.names[0].formula == formula
+        }
+    }
+    let prefix = rewrite_rename_sheet("=Value!A1+#VALUE!+'Value'!B2", "Value", "Data")
+    assert prefix == "=Data!A1+#VALUE!+Data!B2"
+    let tabs: Vec<Sheet> = [Sheet { sheet_id: 1, name: "Sheet1" }, Sheet { sheet_id: 2, name: "Ref" }]
+    assert rewrite_rows("=#REF!A5+Ref!A5", 1, 2, tabs, 1, 1, true) == "=#REF!A5+Ref!A6"
+}
+
+test "a spill that reads its own area is circular and the rest of the batch commits" {
+    let own = full_book([probe_set(1, 1, "=IF(COUNT(A2:A3)=0,SEQUENCE(3),1)"), probe_set(1, 5, "4")])?
+    expect_input(own, 1, 1, "=IF(COUNT(A2:A3)=0,SEQUENCE(3),1)", .Error("#CIRC!"))
+    check_scalar("unrelated edit", stored_value(own, probe_addr(1, 5)), .Number(4.0))
+    assert own.spills.is_empty()
+    expect_reopens(own)?
+    let gated = "=IF(AND(B5=2,COUNT(A2:A3)=0),SEQUENCE(3),1)"
+    let before = full_book([probe_set(5, 2, "1"), probe_set(1, 1, gated)])?
+    expect_input(before, 1, 1, gated, .Number(1.0))
+    let after = full_apply(before, [probe_set(5, 2, "2")])?
+    expect_input(after, 5, 2, "2", .Number(2.0))
+    expect_input(after, 1, 1, gated, .Error("#CIRC!"))
+    expect_input(full_apply(after, [probe_set(5, 2, "1")])?, 1, 1, gated, .Number(1.0))
+    let growing = full_book([probe_set(1, 1, "=SEQUENCE(COUNT(A2:A100)+2)")])?
+    check_scalar("growing", stored_value(growing, probe_addr(1, 1)), .Error("#CIRC!"))
+}
+
+test "a spill competing with an oscillating one still publishes, and the stored cells survive reopening" {
+    let text = "=IF({1;1;1},\"x\")"
+    let book = full_book([probe_set(4, 1, "=IF(COUNT(B4:C4)=0,SEQUENCE(1,3),1)"), probe_set(2, 2, text)])?
+    expect_input(book, 2, 2, text, .Text("x"))
+    check_scalar("child", stored_value(book, probe_addr(4, 2)), .Text("x"))
+    check_scalar("blocked", stored_value(book, probe_addr(4, 1)), .Error("#SPILL!"))
+    expect_reopens(book)?
+    let tangled = full_book([
+        probe_set(1, 2, "=IF(COUNT(E5:B4)=0,SEQUENCE(3),1)"), probe_set(2, 5, "=SEQUENCE(COUNT(C5:A3)+1)"),
+        probe_set(6, 4, "=SEQUENCE(COUNT(C1:B3)+1)"), probe_set(3, 4, "=SEQUENCE(COUNT(B4:E6)+1)"),
+        probe_set(3, 5, "=SEQUENCE(IFERROR(E4,2)+1)")
+    ])?
+    expect_reopens(tangled)?
+}
+
+test "an insert ignores the area of a spill removed earlier in the batch" {
+    let book = full_book([probe_set(1, 1, "=SEQUENCE(3)")])?
+    assert full_apply(book, [probe_set(1, 1, ""), row_insert(1, 2)])?.cells.is_empty()
+    let replaced = full_apply(book, [probe_set(1, 1, "5"), row_insert(1, 2)])?
+    assert replaced.cells.len() == 1 && replaced.spills.is_empty()
+    assert full_apply(book, [probe_set(1, 1, ""), .DeleteRows { sheet_id: 1, at: 2, count: 1 }])?.cells.is_empty()
+    assert (try full_apply(book, [row_insert(1, 2)])) is .Err(.InvalidEdit { edit_index: 0 })
+    assert (try full_apply(book, [probe_set(5, 1, ""), row_insert(1, 2)])) is .Err(.InvalidEdit { edit_index: 1 })
+}

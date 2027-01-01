@@ -184,7 +184,10 @@ modules; compatibility aliases count as separate names.
 
 `apply` admits edits in order, including overwritten inputs, then recalculates
 the final sources once. Existing spill anchors take priority over new ones;
-new competing anchors follow edit order. Within a pass, resolved ranges,
+new competing anchors follow edit order, including when the same batch moves
+them. If a spill's size depends on its own area, so that no layout settles,
+its anchor shows `#CIRC!`, or `#SPILL!` when another spill holds that area.
+The rest of the batch still commits. Within a pass, resolved ranges,
 single-criterion masks, exact-match indexes and grouped criteria totals share
 a bounded scratch budget. Large repeated table references borrow the cached
 range. An exact lookup pays for building its index once, then for each probe
@@ -195,6 +198,18 @@ To compare two builds, run `node packages/sheet/scripts/lookup-bench.mjs
 before/tier3_full.wasm after/tier3_full.wasm` from the repository root.
 It checks byte-identical replies and stable memory after warmup, then
 reports median time for a 1,000-row recalculation and peak 64 KiB pages.
+
+A defined name binds when you define it. `init` and `defineName` store an
+unqualified reference with its tab: the name's `scope`, or the first tab at
+that moment for a workbook name. Defining `Rate` as `=$B$1` stores
+`=Sheet1!$B$1`, so `=Rate` reads the same cell from every tab, and inserts or
+tab moves don't change which cell that is. Write `=Two!$B$1` to bind to another
+tab. Text passed to `INDIRECT` is not bound. Names in snapshots written by
+earlier versions, or imported without a tab, are read relative to the cell using
+them until you define them again.
+
+Inserting rows or columns keeps the end of a range at the last row or column:
+`A2:A1048576` stays open-ended. Only a start pushed off the grid becomes `#REF!`.
 
 Grouped static references such as `SUM((A1:A2,A4:A5))` retain area order
 and count overlaps. They work in `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
