@@ -1,8 +1,9 @@
 import { DurableObject, RpcTarget } from "cloudflare:workers";
-import { facetDocuments, readThroughExport } from "@mayotray/cloudflare";
+import { facetDocuments, readThroughExport, routedStorage } from "@mayotray/cloudflare";
 import { drainOutbox } from "@mayotray/cloudflare/outbox";
-import { PatchRoom } from "@mayotray/cloudflare/realtime";
+import { PatchRoom, verifiedCatchUp } from "@mayotray/cloudflare/realtime";
 import { canonical } from "@mayotray/host";
+import { createBrainPort } from "@mayotray/sheet";
 import board from "./board.txt";
 import link from "./link.wasm";
 import sheet from "./sheet.wasm";
@@ -87,6 +88,7 @@ export class Supervisor extends DurableObject {
           acknowledge: receipt => src.acknowledge(source, receipt),
         }, delivery => dst.receive(delivery), limit);
       case "ack": return src.acknowledge(source, receipt);
+      case "rebase": return src.rebase(source, id, options);
       case "register": await src.register(link); return true;
       case "observe": return src.observe(source, observation);
       case "cut": return src.cut(source, members);
@@ -103,6 +105,17 @@ export class Supervisor extends DurableObject {
       case "damage-search": await board.damageSearch(which); return true;
       case "rebuild": return board.rebuild(which);
       case "catchup": return board.catchUp(which, after, limit);
+      case "catchup-compacting": {
+        const storage = routedStorage(() => ({
+          head: doc => board.head(doc),
+          floor: doc => board.floor(doc),
+          range: async (doc, from, through) => {
+            await board.compactHead(doc);
+            return board.range(doc, from, through);
+          },
+        }));
+        return verifiedCatchUp(storage, createBrainPort(sheet), which, after);
+      }
       case "boot": return this.boot;
       case "export": {
         const { head, rows } = await board.state(which);

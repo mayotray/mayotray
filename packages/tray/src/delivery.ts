@@ -12,7 +12,7 @@ import {
 } from "./overlay.js";
 import { guardEdits } from "./policies.js";
 import { scheduler, type Schedule } from "./schedule.js";
-import { matchesOutput, retainsGood, revisionOfPin } from "./status.js";
+import { matchesOutput, retainsGood, retainsPin, revisionOfPin } from "./status.js";
 import type { CoordinatorSnapshot, Transition, TrayCoordinator } from "./store.js";
 import type { DeliveryFailure, HostApply, OpenedEngine, StagedDelivery, TrayEvent } from "./types.js";
 
@@ -179,6 +179,10 @@ export async function deliver(runtime: DeliveryRuntime) {
     save(snapshot.registry, { failure });
     emit({ type: "failed", failure });
   }
+  function unfinished(linkId: string, error: unknown, sourceRev: Revision) {
+    unchecked.add(linkId);
+    blocked(linkId, failureCode(error), sourceRev);
+  }
   function report(failure: DeliveryFailure) {
     skip.add(failure.linkId);
     emit({ type: "failed", failure });
@@ -310,7 +314,7 @@ export async function deliver(runtime: DeliveryRuntime) {
           const target = engine(spec.target.doc);
           if (applied?.output && canonical(applied.output) === canonical(result.output) &&
               canonical(applied.sourcePin) === canonical(sourcePin) &&
-              canonical(applied.targetPin) === canonical(await target.host.pin(applied.targetPin.tx)) &&
+              await retainsPin(target, applied.targetPin, cursor) &&
               await matchesOutput(spec, target, targetPin.tx, applied.output, applied.targetHints,
                 revisionOfPin(applied.sourcePin))) {
             renew(spec, result, snapshot.registry, { sourcePin, targetPin });
@@ -399,7 +403,8 @@ export async function deliver(runtime: DeliveryRuntime) {
           graph = await validate();
           continue;
         }
-        failed(linkId, sourceRev, error, staged);
+        if (codeOf(error) === "Forbidden") unfinished(linkId, error, sourceRev);
+        else failed(linkId, sourceRev, error, staged);
         return false;
       }
       if (prepared) {
@@ -433,11 +438,19 @@ export async function deliver(runtime: DeliveryRuntime) {
           graph = await validate();
           continue;
         }
-        failed(linkId, staged.sourceRev, error, staged);
+        if (codeOf(error) === "Forbidden" && await storage.receipt(target.doc, staged.requestId)) {
+          unfinished(linkId, error, staged.sourceRev);
+        } else failed(linkId, staged.sourceRev, error, staged);
         return false;
       }
       const targetRev = revisionOf(receipt);
-      const targetPin = await target.host.pin(targetRev.tx);
+      let targetPin: CommitPin;
+      try {
+        targetPin = await target.host.pin(targetRev.tx);
+      } catch (error) {
+        unfinished(linkId, error, staged.sourceRev);
+        return false;
+      }
       let state: LinkRegistry;
       try {
         state = link.recordDelivery({

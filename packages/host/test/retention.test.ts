@@ -216,6 +216,30 @@ it("refreshes an overtaken snapshot but rejects a persistently impossible floor"
   await expect(open({ ...a, floor: async () => "2" }).snapshot()).rejects.toThrow("CorruptHistory");
 });
 
+it("resamples history bounds when compaction repeatedly overtakes the sampled head", async () => {
+  using dir = mkdtempDisposableSync(join(tmpdir(), "host-"));
+  const path = join(dir.path, "counter.sqlite");
+  using a = createSqliteStore({ path });
+  using b = createSqliteStore({ path });
+  const writer = open(b);
+  await writer.create({ requestId: "create" });
+  let next = 1;
+  const reader = open({ ...a, floor: async doc => {
+    if (next <= 2) {
+      const tx = next++;
+      await writer.append(tx);
+      await writer.seal(String(tx));
+      await writer.compact(String(tx));
+    }
+    return a.floor(doc);
+  } });
+  const bounds = await reader.historyBounds();
+  expect(bounds).toEqual({ doc, head: await writer.head(), floor: "2" });
+  await expect(reader.revisionAt(bounds.head.tx)).resolves.toMatchObject({ revision: bounds.head });
+  await expect(reader.revisionAt("1")).rejects.toMatchObject({ code: "BelowFloor", details: { floor: "2" } });
+  await expect(open({ ...a, floor: async () => "3" }).historyBounds()).rejects.toThrow("CorruptHistory");
+});
+
 it("retries the failed delivery before advancing to subsequent revisions", async () => {
   using storage = createSqliteStore({ path: ":memory:" });
   const writer = open(storage);

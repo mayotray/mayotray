@@ -103,6 +103,48 @@ function failSecond() {
 const stored = "SELECT (SELECT count(*) FROM mayotray_link_outbox) AS envelopes, (SELECT count(*) FROM mayotray_link_command) AS chunks";
 const nothing = { envelopes: 0, chunks: 0 };
 
+it("atomically replaces a pending envelope and all its command chunks without advancing the cursor", () => {
+  const { db, backend } = nodeSqlite();
+  let failWrite = false;
+  const storage: SqliteBackend = {
+    ...backend, sql: {
+      exec<T extends Record<string, ArrayBuffer | string | number | null>>(query: string, ...bindings: (ArrayBuffer | string | number | null)[]) {
+        if (failWrite && query.startsWith("INSERT INTO mayotray_link_command")) throw new Error("command write failed");
+        return backend.sql.exec<T>(query, ...bindings);
+      },
+    },
+  };
+  const outbox = openOutbox(storage);
+  const input = { changes: [{ element }], freeze };
+  const [first, other] = outbox.stage("board", base, input);
+  const requestId = first!.requestId;
+  const command = (targetBase: Revision, id = requestId) => ({
+    targetBase, command: canonical({ requestId: id, baseTx: targetBase.tx, edits: [] }),
+  });
+  const registry = outbox.registry("board");
+  expect(() => outbox.rebase("other-board", requestId, command(targetRev))).toThrow(expect.objectContaining({ code: "UnknownDelivery" }));
+  for (const prior of [base, { ...base, tx: "0" }, { ...targetRev, engine: "another/1" }]) {
+    expect(() => outbox.rebase("board", requestId, command(prior))).toThrow(expect.objectContaining({ code: "DeliveryMismatch" }));
+  }
+  expect(() => outbox.rebase("board", requestId, command(targetRev, "wrong"))).toThrow(expect.objectContaining({ code: "InvalidDelivery" }));
+  failWrite = true;
+  expect(() => outbox.rebase("board", requestId, command(targetRev))).toThrow("command write failed");
+  expect(outbox.pending("board")).toEqual([first, other]);
+  failWrite = false;
+  const revised = outbox.rebase("board", requestId, command(targetRev));
+  expect(revised).toEqual({ ...first, ...command(targetRev) });
+  const reopened = new SqliteLinkOutbox(backend, link);
+  expect(reopened.pending("board")).toEqual([revised, other]);
+  expect(reopened.stage("board", base, { ...input, freeze: vi.fn(() => { throw new Error("already frozen"); }) }))
+    .toEqual([revised, other]);
+  expect(reopened.registry("board")).toEqual(registry);
+  const applied = { ...targetRev, tx: "3", digest: "e".repeat(64) };
+  expect(reopened.acknowledge("board", { ...receipt, requestId, tx: applied.tx, result: resultAt(applied) })).toBe("acknowledged");
+  expect(() => reopened.rebase("board", requestId, command(applied))).toThrow(expect.objectContaining({ code: "DeliveryMismatch" }));
+  expect(reopened.pending("board")).toEqual([other]);
+  db.close();
+});
+
 it("refuses unknown, missing, gapped and overlapping observations without advancing a Link", () => {
   const { db, backend } = nodeSqlite();
   const outbox = openOutbox(backend);
