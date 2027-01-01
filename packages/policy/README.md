@@ -185,7 +185,7 @@ Text is bounded to 1,024 UTF-8 bytes. A vocabulary supports 32 enums of
 16 predicates and 8 obligations each. Quorums range from 1 to 65,535.
 Batch at most 129 edits or 128 requests at a time.
 
-From your Blood 0.0.29 project, run:
+From your Blood 0.0.30 project, run:
 
 ```sh
 blood pkg add --path blood/mayotray_policy --name mayotray.policy github:mayotray/mayotray@v0.3.0

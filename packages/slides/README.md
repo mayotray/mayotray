@@ -320,7 +320,7 @@ Read back sealed history before compaction.
 
 ## Install the Blood libraries
 
-From your Blood 0.0.29 project, run the following commands. The second package is optional.
+From your Blood 0.0.30 project, run the following commands. The second package is optional.
 
 ```sh
 blood pkg add --path blood/mayotray_slides --name mayotray.slides github:mayotray/mayotray@v0.3.0

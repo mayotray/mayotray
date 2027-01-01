@@ -138,7 +138,7 @@ Keep the original render profile for recompilation. Media references are `sha256
 
 `@mayotray/video/tools.json` describes inspect, audit, trace, impact, preview and compile. The CLI accepts `--kind video`, `--target` queries for trace/impact, and a profile via `--query` on audit/preview. History uses the shared log, diff, replay, verify and lineage commands.
 
-From your Blood 0.0.29 project, run:
+From your Blood 0.0.30 project, run:
 
 ```sh
 blood pkg add --path blood/mayotray_video --name mayotray.video github:mayotray/mayotray@v0.3.0

@@ -76,7 +76,7 @@ See the [host recording contract](../host/PROVENANCE.md).
 
 ## Blood
 
-From your Blood 0.0.29 project, run:
+From your Blood 0.0.30 project, run:
 
 ```sh
 blood pkg add --path blood/mayotray_abi --name mayotray.abi github:mayotray/mayotray@v0.3.0

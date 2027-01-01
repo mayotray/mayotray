@@ -396,7 +396,7 @@ settings. Finish polls and unsubscribes before `close()`.
 ## Blood counterparts
 
 There is no `mayotray.tray` Blood package. Link is the pure planner; sheet,
-slides and doc remain their own guests. From your Blood 0.0.29 project, run:
+slides and doc remain their own guests. From your Blood 0.0.30 project, run:
 
 ```sh
 blood pkg add --path blood/mayotray_link --name mayotray.link github:mayotray/mayotray@v0.3.0

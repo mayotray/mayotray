@@ -48,7 +48,7 @@ const catalog = {
 export const expectedPaths = Object.entries(catalog).flatMap(([pkg, stems]) =>
   stems.map(stem => `packages/${pkg}/dist/wasm/${stem}.wasm`));
 export const toolchain = {
-  blood: "0.0.29",
+  blood: "0.0.30",
   bloodCommit: "0a10e4f8",
   lld: "18.1.3",
   node: "24.22.3",

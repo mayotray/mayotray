@@ -98,7 +98,7 @@ function sectionAt(bytes, offset) {
 }
 
 checkVersion("blood", /^blood (.+)$/,
-  `${toolchain.blood} (#60aab0c7, store vintage #${toolchain.bloodCommit})`);
+  `${toolchain.blood} (#b47e811c, store vintage #${toolchain.bloodCommit})`);
 checkVersion("wasm-ld", /\bLLD (\d+\.\d+\.\d+)(?:\s|$)/, toolchain.lld);
 assert.equal(process.versions.node, toolchain.node, "Unexpected Node version");
 checkVersion("pnpm", /^(\S+)$/, toolchain.pnpm);

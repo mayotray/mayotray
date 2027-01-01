@@ -1,6 +1,6 @@
 # mayotray.markdown
 
-Pure `caps: []` Markdown engine for Blood `0.0.29`. The public `md` event stream
+Pure `caps: []` Markdown engine for Blood `0.0.30`. The public `md` event stream
 provides GFM block spans and resolved inline tokens. `yaml` reads bounded metadata;
 `html` supplies text and attribute escaping. No host imports or storage calls.
 

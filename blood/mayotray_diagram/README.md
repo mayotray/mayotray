@@ -1,6 +1,6 @@
 # mayotray.diagram
 
-Experimental Blood 0.0.29 primitive for editing a measured diagram. The public
+Experimental Blood 0.0.30 primitive for editing a measured diagram. The public
 `init`, `validate`, `fork`, `apply`, `inverse_edits` and `transition` functions
 operate on values. `dispatch` accepts ABI v1 frames, including `preview`, which
 uses the same pure `apply` operation. Each mutation returns the entire candidate

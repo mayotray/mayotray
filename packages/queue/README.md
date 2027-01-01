@@ -61,7 +61,7 @@ The browser/Worker root accepts bytes or a compiled module. Resolve `queueWasmUr
 
 `createDurableQueue({ wasm, store })` forwards durable host options, including build pins, archive and replay. Use `compileBuild(bytes)` with `requireBuild: true`. Create an empty queue, then `apply` configuration and intake edits. Reads accept historical `at` transactions. `toRows`/`fromRows` store one canonical row per entity plus metadata; validate untrusted reconstructed snapshots. Diff selectors name `mayotray.queue.agent`, `.calendar`, `.item`, `.policy`, `.cursor` and dependent `.report` keys. Keep Link delivery cursors outside state.
 
-The Blood package uses `caps: []` and ABI v1. From your Blood 0.0.29 project, run:
+The Blood package uses `caps: []` and ABI v1. From your Blood 0.0.30 project, run:
 
 ```sh
 blood pkg add --path blood/mayotray_queue --name mayotray.queue github:mayotray/mayotray@v0.3.0

@@ -1,6 +1,6 @@
 # mayotray.config
 
-MIT, Blood 0.0.29, `caps: []`. A configuration primitive over explicit data,
+MIT, Blood 0.0.30, `caps: []`. A configuration primitive over explicit data,
 not a file or environment loader. See the [SDK example](../../packages/config)
 for the wire shapes, precedence rules and Link selectors.
 
