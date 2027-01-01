@@ -1,0 +1,37 @@
+namespace mayotray.sheet
+
+test "formula graph shares scoped mentions and cycle groups with the evaluator" {
+    let state = init([Name { name: "Rate", formula: "=A1" }], probe_ctx())?
+    let result = apply(state, 0, state.ctx, [
+        .AddSheet { sheet_id: 2, name: "North" },
+        .DefineName { name: "Rate", scope: .Some(2), formula: "=B1" },
+        probe_set(1, 1, "=C1"), probe_set(1, 2, "=1E3"), probe_set(1, 3, "=Rate+A1"),
+        .Set { sheet_id: 2, row: 1, col: 3, input: "=Rate" },
+    ])?
+    let report = formula_graph(result.state)?
+    let a = probe_addr(1, 1)
+    let c = probe_addr(1, 3)
+    let north = Addr { sheet_id: 2, row: 1, col: 2 }
+    let expected: Vec<FormulaEdge> = [
+        FormulaEdge { input: Mention { first: c, last: c }, output: a },
+        FormulaEdge { input: Mention { first: a, last: a }, output: c },
+        FormulaEdge { input: Mention { first: north, last: north }, output: Addr { sheet_id: 2, row: 1, col: 3 } },
+    ]
+    assert report.edges == expected
+    assert report.cycles == [[a, c]] && report.cycles == integrity(result.state)?
+    assert report.uncertain.is_empty() && !report.incomplete
+}
+
+test "uncertainty follows only the reachable compiled definitions" {
+    let evaluator = Linked { tier: "tier3_full" }
+    let names: Vec<Name> = [
+        Name { name: "IndirectRate", formula: "=INDIRECT(\"A1\")" },
+        Name { name: "Alias", formula: "=IndirectRate" },
+    ]
+    for input in ["=Alias", "=OFFSET(B1,0,-1)", "=LET(x,A1,x)", "=LAMBDA(x,x)(A1)", "=NOW()", "=SUM(A1:INDEX(B1:B3,2))"] {
+        assert uncertain_output(evaluator.compile_cell(input, probe_addr(1, 3), [], names)?)
+    }
+    for input in ["=1E3", "=SUM(A1:B3)", "=\"OFFSET(A1,0,0)\""] {
+        assert !uncertain_output(evaluator.compile_cell(input, probe_addr(1, 3), [], names)?)
+    }
+}

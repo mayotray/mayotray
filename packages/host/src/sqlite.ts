@@ -209,7 +209,7 @@ function initializeStore(database: DatabaseSync, path: string, busyTimeoutMs: nu
   }
 
   return {
-    database, close, [Symbol.dispose]: close, supportsReceiptPruning: true,
+    database, close, [Symbol.dispose]: close, supportsReceiptPruning: true, supportsCommitGuard: true,
     async historyIdentity(doc) {
       const lookup = sql("SELECT incarnation FROM mayotray_history_sources WHERE doc = ?");
       let row = lookup.get(doc);
@@ -251,7 +251,7 @@ function initializeStore(database: DatabaseSync, path: string, busyTimeoutMs: nu
         return { checkpoint, tail, at: last.revision, ...(anchorEntry.commit && { anchorEntry }) };
       });
     },
-    async commit(doc, proposal): Promise<Decision> {
+    async commit(doc, proposal, guard): Promise<Decision> {
       const staged = structuredClone(proposal);
       const { entry, receipt: next } = staged;
       const legacy = entry.commit && entry.base && document(doc)?.commitDigest === null
@@ -271,6 +271,7 @@ function initializeStore(database: DatabaseSync, path: string, busyTimeoutMs: nu
         }
         if (current?.commitDigest && !entry.commit) corrupt();
         checkProposal(head, staged);
+        if (guard && guard(key => document(key)?.head ?? null) !== true) return { kind: "conflict", head };
         const key = txKey(entry.revision.tx);
         sql(`INSERT INTO mayotray_documents(doc, head, commit_digest) VALUES (?, ?, ?)
           ON CONFLICT (doc) DO UPDATE SET head = excluded.head, commit_digest = excluded.commit_digest`)

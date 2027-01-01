@@ -39,6 +39,13 @@ pub fn next(mut frame: EvalFrame, answer: Option<Value>) -> Step fails { Refusal
 
 priv struct Linked { tier: str }
 
+priv fn dynamic_formula(plan: Plan) -> bool {
+    plan.nodes.any({ node =>
+        node is .Call { name: "RAND" | "RANDBETWEEN" | "RANDARRAY" | "NOW" | "TODAY" | "INFO" |
+            "INDIRECT" | "OFFSET", .. }
+    })
+}
+
 impl CellEvaluator<CompiledPlan, EvalFrame> for Linked {
     fn admits_zone(_e: Linked, name: str) -> bool { installed_zone(name) }
 
@@ -52,10 +59,7 @@ impl CellEvaluator<CompiledPlan, EvalFrame> for Linked {
                     "MAKEARRAY" | "TEXTSPLIT" | "EXPAND" | "HSTACK" | "VSTACK" | "INDIRECT" | "OFFSET" |
                     "FREQUENCY" | "LINEST" | "LOGEST" | "TRANSPOSE" | "TOCOL" | "TOROW" | "TRIMRANGE", .. }
         }) || plan.plan.mentions.any({ m => m.first != m.last })
-        let dynamic = plan.plan.nodes.any({ node =>
-            node is .Call { name: "RAND" | "RANDBETWEEN" | "RANDARRAY" | "NOW" | "TODAY" | "INFO" |
-                "INDIRECT" | "OFFSET", .. }
-        })
+        let dynamic = dynamic_formula(plan.plan)
         let reads_formulas = plan.plan.nodes.any({ node =>
             node is .Call { name: "FORMULATEXT" | "ISFORMULA", .. }
         }) || !plan.names.is_empty()
@@ -205,6 +209,36 @@ pub struct JsonIntegrity { cycles: Vec<Vec<JsonAddr>> }
 
 pub fn json_integrity(cycles: Vec<Vec<Addr>>) -> JsonIntegrity {
     JsonIntegrity { cycles: cycles.map { group => group.map(json_addr) } }
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct JsonFormulaRange { c1: u32, c2: u32, r1: u32, r2: u32, sheet_id: u32 }
+
+@derive(std.Json)
+priv struct JsonFormulaEdge { @std.Json(raw) input: str, output: JsonAddr }
+
+@derive(std.Json)
+pub struct JsonFormulaGraph {
+    cycles: Vec<Vec<JsonAddr>>
+    edges: Vec<JsonFormulaEdge>
+    incomplete: bool
+    uncertain: Vec<JsonAddr>
+}
+
+pub fn json_formula_graph(report: FormulaGraph) -> JsonFormulaGraph {
+    let edges = report.edges.map { edge =>
+        let a = edge.input.first
+        let b = edge.input.last
+        let input = if a == b { std.json.encode(json_addr(a)) } else {
+            std.json.encode(JsonFormulaRange { c1: a.col, c2: b.col, r1: a.row, r2: b.row, sheet_id: a.sheet_id })
+        }
+        JsonFormulaEdge { input, output: json_addr(edge.output) }
+    }
+    JsonFormulaGraph {
+        cycles: json_integrity(report.cycles).cycles, edges, incomplete: report.incomplete,
+        uncertain: report.uncertain.map(json_addr)
+    }
 }
 
 @derive(std.Json)

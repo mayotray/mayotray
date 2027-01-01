@@ -2,6 +2,7 @@ import { canonical, createWasmBrainPort, EngineError, HostError, isPortableTzVer
 import type { BrainPort, Ctx, Kit, Tx } from "@mayotray/host";
 import { fromRows, toRows } from "./codec.js";
 import type { Addr, CellError, Edit, MutationDiff, Name, Snapshot, Value } from "./codec.js";
+import type { FormulaGraph } from "./graph.js";
 import { timeZone } from "./snapshot.js";
 
 export type Tier = "tier0_calc" | "tier1_table" | "tier2_finance" | "tier3_full";
@@ -11,6 +12,7 @@ export type Info = { abi: 1; engine: "mayotray.sheet/1"; schema: 1; tier: Tier; 
 export interface SheetKit extends Kit<Snapshot, Edit, MutationDiff, Name> {
   info(): Info;
   integrity(input: { state: Snapshot }): { cycles: Addr[][] };
+  formulaGraph(input: { state: Snapshot }): FormulaGraph;
   read(input: Addr & { state: Snapshot; height: number; width: number; display?: boolean; formats?: boolean }): {
     tx: Tx;
     rows: Value[][];
@@ -54,13 +56,31 @@ function context(value: unknown): value is Ctx {
     isPortableTzVersion(value.tzVersion);
 }
 
-function positive(value: unknown, max: number): boolean {
+function positive(value: unknown, max: number): value is number {
   return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= max;
 }
 
 function address(value: unknown, ...extra: string[]): value is Addr & Record<string, unknown> {
   return fields(value, "sheetId", "row", "col", ...extra) && positive(value.sheetId, 4294967295) &&
     positive(value.row, 1048576) && positive(value.col, 16384);
+}
+
+function cycles(value: unknown): value is Addr[][] {
+  return Array.isArray(value) && value.every(group =>
+    Array.isArray(group) && group.length > 0 && group.every(item => address(item)));
+}
+
+function formulaRef(value: unknown): boolean {
+  return address(value) || (fields(value, "sheetId", "r1", "c1", "r2", "c2") &&
+    positive(value.sheetId, 4294967295) && positive(value.r2, 1048576) && positive(value.c2, 16384) &&
+    positive(value.r1, value.r2) && positive(value.c1, value.c2));
+}
+
+function formulaGraph(value: unknown): value is FormulaGraph {
+  return fields(value, "edges", "uncertain", "incomplete", "cycles") && cycles(value.cycles) &&
+    typeof value.incomplete === "boolean" && Array.isArray(value.uncertain) && value.uncertain.every(item => address(item)) &&
+    Array.isArray(value.edges) && value.edges.every(edge =>
+      fields(edge, "input", "output") && address(edge.output) && formulaRef(edge.input));
 }
 
 function hex(value: unknown): boolean {
@@ -237,9 +257,13 @@ export function createSheetKit(source: WasmSource | { wasm: WasmSource }): Sheet
     fork: input => genesis("fork", input),
     integrity(input) {
       const value = call(module, "integrity", input);
-      check(fields(value, "cycles") && Array.isArray(value.cycles) && value.cycles.every(group =>
-        Array.isArray(group) && group.length > 0 && group.every(item => address(item))));
+      check(fields(value, "cycles") && cycles(value.cycles));
       return { cycles: value.cycles };
+    },
+    formulaGraph(input) {
+      const value = call(module, "formulaGraph", input);
+      check(formulaGraph(value));
+      return value;
     },
     read(input) {
       const value = call(module, "read", input);

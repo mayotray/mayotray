@@ -5,7 +5,7 @@ import { legacyCommitDigest } from "./evidence.js";
 import { compareText, corrupt, orderedRows, patchRows, sameRevision } from "./history.js";
 import { checkProposal, validReceipt, validRequestId } from "./storage.js";
 import type {
-  Checkpoint, CompactOptions, Decision, Doc, Entry, Proposal, Receipt, Revision, Row, StorageAdapter, Tx,
+  Checkpoint, CommitGuard, CompactOptions, Decision, Doc, Entry, Proposal, Receipt, Revision, Row, StorageAdapter, Tx,
 } from "./types.js";
 
 type Document = {
@@ -56,6 +56,7 @@ function compareTx(a: Tx, b: Tx): number {
 
 export class MemoryStorage implements StorageAdapter {
   readonly supportsReceiptPruning = true;
+  readonly supportsCommitGuard = true;
   #documents = new Map<Doc, Document>();
   #staging = false;
   #generation = 0;
@@ -138,7 +139,7 @@ export class MemoryStorage implements StorageAdapter {
 
   protected beforePublish(): void {}
 
-  async commit(doc: Doc, proposal: Proposal): Promise<Decision> {
+  async commit(doc: Doc, proposal: Proposal, guard?: CommitGuard): Promise<Decision> {
     if (this.#staging) throw new Error("Reentrant memory commit");
     const document = this.#documents.get(doc);
     if (document?.prunedRequestIds.has(proposal.receipt.requestId)) return { kind: "mismatch" };
@@ -174,6 +175,9 @@ export class MemoryStorage implements StorageAdapter {
         checkpoints.set(entry.revision.tx, { revision: entry.revision, rows });
       }
       receipts.set(receipt.requestId, receipt);
+      if (guard && guard(key => structuredClone(this.#documents.get(key)?.head ?? null)) !== true) {
+        return { kind: "conflict", head: structuredClone(head) };
+      }
       this.#documents.set(doc, { head: entry.revision, rows, entries, checkpoints, receipts, floor: document?.floor ?? "0",
         prunedRequestIds: document?.prunedRequestIds ?? new Set() });
       return { kind: "committed", receipt: structuredClone(receipt) };

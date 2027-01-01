@@ -56,7 +56,8 @@ priv fn candidate(state: Snapshot, move tx: str, edits: Vec<Edit>, restore: bool
     let next = state.clone()
     next.tx = tx
     let touched: Set<str> = Set.new()
-    for edit in edits {
+    for index in 0..edits.len() {
+        let edit = edits[index]
         match edit {
             .SetDeck { deck, slides } => {
                 if !touched.insert("deck") { fail .InvalidRequest }
@@ -88,7 +89,13 @@ priv fn candidate(state: Snapshot, move tx: str, edits: Vec<Edit>, restore: bool
                 if !touched.insert("slot/$slot_key") { fail .InvalidRequest }
                 let i: u64 = 0
                 while i < next.slots.len() && next.slots[i].slot_key != slot_key { i += 1 }
-                let _ = next.slots.remove(i) catch { _ => fail .InvalidRequest }
+                let old = next.slots.remove(i) catch { _ => fail .InvalidRequest }
+                if index + 1 < edits.len() && edits[index + 1] is .Bind { slot } && slot.slot_key == slot_key {
+                    if old.source_doc != slot.source_doc || old.source_rev != slot.source_rev {
+                        fail .StaleRevision { slot_key: slot_key.clone() }
+                    }
+                    let _ = touched.remove("slot/$slot_key")
+                }
             }
         }
     }
@@ -110,6 +117,7 @@ priv fn inverse(state: Snapshot, next: Snapshot, edits: Vec<Edit>, legacy: bool)
     }
     if structural { result.push(.SetDeck { deck: state.deck.clone(), slides: state.slides.clone() }) }
     let seen: Set<str> = []
+    let restored: Set<str> = []
     for i in 0..edits.len() {
         let edit = edits[edits.len() - i - 1]
         if !structural && edit is .SetSlot { slide_id, slot_id, .. } && seen.insert("$slide_id/$slot_id") {
@@ -122,6 +130,7 @@ priv fn inverse(state: Snapshot, next: Snapshot, edits: Vec<Edit>, legacy: bool)
             .Unbind { slot_key } => slot_key.clone()
             _ => continue
         }
+        if !restored.insert(key.clone()) { continue }
         let prior: Edit = .Unbind { slot_key: key.clone() }
         for slot in state.slots {
             if slot.slot_key == key { prior = .Bind { slot: slot.clone() } }

@@ -101,7 +101,8 @@ pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Mutation fails 
     let tracking = state.doc_review.is_some()
     let template = false
     let touched: Set<str> = Set.new()
-    for edit in edits {
+    for index in 0..edits.len() {
+        let edit = edits[index]
         if review.reviewer.is_some() && edit is .SetTemplate { .. } | .Bind { .. } | .Unbind { .. } {
             fail .ProposalRequired
         }
@@ -121,7 +122,13 @@ pub fn apply(state: Snapshot, base_tx: u64, edits: Vec<Edit>) -> Mutation fails 
                 if !touched.insert(slot_key.clone()) { fail .InvalidRequest }
                 let i = slot_index(next.doc_slots, slot_key)
                 if i >= next.doc_slots.len() || next.doc_slots[i].slot_key != slot_key { fail .InvalidRequest }
-                let _ = next.doc_slots.remove(i) catch { _ => fail .InvalidRequest }
+                let old = next.doc_slots.remove(i) catch { _ => fail .InvalidRequest }
+                if index + 1 < edits.len() && edits[index + 1] is .Bind { slot } && slot.slot_key == slot_key {
+                    if old.source_doc != slot.source_doc || old.source_rev != slot.source_rev {
+                        fail .StaleRevision { slot_key: slot_key.clone() }
+                    }
+                    let _ = touched.remove(slot_key)
+                }
             }
             _ => {
                 if template {

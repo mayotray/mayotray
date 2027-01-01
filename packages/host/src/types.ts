@@ -94,6 +94,8 @@ export type Decision =
   | { kind: "conflict"; head: Revision | null }
   | { kind: "mismatch" };
 
+export type CommitGuard = (head: (doc: Doc) => Revision | null) => boolean;
+
 export interface StorageAdapter {
   head(doc: Doc): Promise<Revision | null>;
   readonly generation?: number;
@@ -105,7 +107,8 @@ export interface StorageAdapter {
   range(doc: Doc, after: Tx, through: Tx, includeCommit?: boolean): Promise<Entry[]>;
   readonly supportsReceiptPruning?: boolean;
   compact?(doc: Doc, floor: Tx, checkpoint: Checkpoint, commitDigest: string, options?: CompactOptions): Promise<void>;
-  commit(doc: Doc, proposal: Proposal): Promise<Decision>;
+  readonly supportsCommitGuard?: boolean;
+  commit(doc: Doc, proposal: Proposal, guard?: CommitGuard): Promise<Decision>;
 }
 
 export type PlanRequest = {
