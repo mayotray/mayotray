@@ -127,11 +127,15 @@ priv fn declaration(scope: BindingScope, name: str, pos: u64) -> bool {
     true
 }
 
-priv fn admit_calls(mut tokens: Vec<Lexeme>, level: u8, edit_index: Option<u64>) fails { Refusal } {
+priv fn admit_calls(mut tokens: Vec<Lexeme>, mut starts: Vec<u64>, level: u8, edit_index: Option<u64>) fails { Refusal } {
     if level == 3 && tokens.any({ t => t is .Op("[") }) {
         let normalized: Vec<Lexeme> = []
         let i: u64 = 0
         while i < tokens.len() {
+            if !starts.is_empty() {
+                let start = starts[i]
+                starts[normalized.len()] = start
+            }
             if i + 3 < tokens.len() && tokens[i] is .Op("[") && tokens[i + 1] is .Word(name) &&
                 tokens[i + 2] is .Op("]") && tokens[i + 3] is .Op(",") && !name.contains("$") {
                 normalized.push(.Word("_XLOP.$name"))
@@ -141,6 +145,7 @@ priv fn admit_calls(mut tokens: Vec<Lexeme>, level: u8, edit_index: Option<u64>)
                 i += 1
             }
         }
+        if !starts.is_empty() { starts.truncate(normalized.len()) }
         tokens = move normalized
     }
     let scopes: Vec<BindingScope> = []
@@ -191,8 +196,9 @@ priv fn parse_entry(input: str, catalog: Vec<Sheet>, tier: str, edit_index: Opti
         let value = cell_literal(input) catch { issue => fail syntax_refusal(issue, edit_index) }
         if value is .Some(literal) { return (literal_plan(literal.clone()), .Literal) }
     }
+    let starts: Vec<u64> = []
     let tokens = formula_tokens(input) catch { issue => fail syntax_refusal(issue, edit_index) }
-    admit_calls(mut tokens, level, edit_index)?
+    admit_calls(mut tokens, mut starts, level, edit_index)?
     let plan = parse_formula_tokens(tokens, catalog, level >= 2) catch {
         SyntaxIssue.Malformed => literal_plan(.Error("#ERROR!"))
         issue => fail syntax_refusal(issue, edit_index)
