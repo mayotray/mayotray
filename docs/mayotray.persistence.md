@@ -1,6 +1,6 @@
-# Persistence and integration plan
+# Persistence and integration
 
-**Proposal.** Give applications one way to open a document and multiple ways to store it. Keep the computation available without any host. The [composition guide](mayotray.composition.md) shows the APIs available now.
+The [shared session](mayotray.composition.md#shared-initialization) opens document engines with one set of services. [KV](../packages/kv) works independently. History can share the database with the documents or use a separate store. All three choices are explicit.
 
 ## Should everything merge first?
 
@@ -34,43 +34,20 @@ A generated mask can be expendable when the same pinned inputs and evaluator can
 
 ## KV and its adapters
 
-I would introduce `@mayotray/kv` as a small storage contract with memory and SQLite implementations. A process can use it directly without a Brain. The [SQLite example](../packages/conformance/examples/history-storage.mjs) proves the immutable subset. No new package is published or required for that example.
+| Entry point | Responsibility |
+|---|---|
+| `createMemoryKV()` from `@mayotray/kv` | Ordered tuple keys and detached byte values for one instance |
+| `createSqliteKV({ path })` from `@mayotray/kv/sqlite` | The same contract in a Node 24 SQLite file |
+| `createKvStorage(kv, namespace)` from `@mayotray/host` | Transactional KV → document [StorageAdapter](../packages/host/src/types.ts) |
+| `createKvSliceArchive(kv, namespace)` from `@mayotray/host` | Sealed revision windows and deduplicated Wasm bytes for compaction and replay |
+| `createKvHistory({ wasm, kv, namespace })` from `@mayotray/history` | Immutable KV → paired catalog and tag archive |
+| `createDurableTimeTravel({ wasm, store })` from `@mayotray/timetravel` | A clock document on any compatible Host storage |
 
-**Proposed interfaces, simplified**
+The [KV contract](../packages/kv/src/core.ts) has two levels. History needs `get` and atomic `putIfAbsent` returning the winning bytes. Host requires consistent snapshot reads and conditional batch writes. Snapshot callbacks execute synchronously. A backend with only independent key writes cannot safely store Host commits.
 
-```ts
-type Entry = { value: Uint8Array, version: string }
-type Key = readonly string[]
-type Check = { key: Key, version: string | null } // null requires absence
-type Write = { key: Key, value: Uint8Array } | { key: Key, delete: true }
+Use a stable namespace for each workspace. Protect that namespace, file and scope at the application boundary. Keep access checks on every source. A raw KV connection can read everything in its database.
 
-interface KeyValue {
-  get(key: Key): Promise<Entry | null>
-  putIfAbsent(key: Key, value: Uint8Array): Promise<Entry> // returns the winner
-}
-
-interface TransactionalKV extends KeyValue {
-  commit(checks: Check[], writes: Write[]): Promise<"committed" | "conflict">
-  read<T>(fn: (snapshot: SnapshotReader) => Promise<T>): Promise<T>
-}
-
-interface SnapshotReader {
-  get(key: Key): Promise<Entry | null>
-  scan(prefix: Key, after?: Key): AsyncIterable<[Key, Entry]>
-}
-```
-
-Keys must encode tuples without collisions. A namespace scopes a tenant and workspace. The host authorizes access before lookup. A version identifies one write, including across deletion and recreation. Conditional batches succeed or fail together. A snapshot scan sees a stable ordered view. Encode transaction numbers in numeric sort order so revision 10 follows 9.
-
-| Adapter | Direction | Minimum guarantees |
-|---|---|---|
-| Memory and SQLite | Backend → KV | Identical key, byte-copy, absence and conflict semantics |
-| History | KV → `CutStorage` and slice archive | Durable create-if-absent, immutable reads and conflict detection |
-| Resolution cache | KV → optional cache | Read and insert. Losing all entries must leave authoritative answers intact. |
-| Document host | Transactional KV → [`StorageAdapter`](../packages/host/src/types.ts) | Atomic conditional writes, consistent recovery reads, ordered ranges and receipts |
-| Editable KV document, optional later | Application → Brain-backed record model | Version a user's named key space only when edits need history. Keep this independent of storage infrastructure. |
-
-Keep the existing direct SQLite Host adapter. It is the baseline for behavioral parity. Table and Ledger can consume the new adapter like any other document engine. Neither can replace the adapter simply by storing a row.
+Host and History reserve distinct prefixes. By default, `createKvHistory` checks the document incarnation in the same database and namespace as the tags. To store documents separately, supply a trusted `workspace` function mapping each authorized document ID to its storage identity. With direct SQLite, use `workspace: doc => storage.historyIdentity(doc)`. The adapter keeps incarnation IDs in `mayotray_history_sources`; existing journals stay in place. Custom storage without `historyIdentity` is bound to its in-process adapter instance and generation.
 
 ### Protect the commit boundary
 
@@ -78,20 +55,39 @@ A document write must distinguish duplicate, mismatch, conflict and committed ou
 
 History can use the smaller interface. Store immutable slices under scoped commit digests, verify them and publish the tag manifest last. A crash before publication can leave unreachable slices. It must never expose a partially restorable tag. Track retention separately for action logs, exact state slices and the builds required for re-execution. A tag is an independently pinned set of observations unless a settlement proof says more.
 
-### Restore the newer engines
+### Retain actions through compaction
 
-1. **History.** Package the catalog and archive together. Test restarts, name conflicts, missing slices, access revocation and source compaction.
-2. **TimeTravel.** Add a hosted clock model. Commit the step, fractional remainder, rate, segment and receipt together. Include calendar versions and event inputs. Keep recording time independent of modeled time. Define pause-on-reopen behavior explicitly.
-3. **Selection.** Separate pure evaluation from declaration edits. Test a rename with no Sheet commit and a Sheet edit with no declaration commit. Make saved result history opt-in.
-4. **Link and Tray.** Keep one authoritative registry. Preserve atomic coordination between registry state and outbox work. Simulate a crash after the target commits, then retry the same request. Confirm historical forks send nothing.
-5. **Palette.** Keep definitions in their own document. Verify old authored marks after swatch changes. Make missing action coverage visible.
+A History tag keeps an endpoint for each member. For a question about changes between endpoints, seal the source log before compaction. This example uses a hosted clock and the same protected KV store.
 
-## Acceptance checks
+```ts
+import { createKvSliceArchive } from "@mayotray/host"
+import type { Clock } from "@mayotray/timetravel"
 
-- Run the [host adapter suite](../packages/host/test/adapter-suite.ts) against memory, SQLite and each proposed transactional backend.
-- Race two writers against one head. Require a single winning change.
-- Retry after a lost reply. Require identical receipt bytes.
-- Interrupt publication between slices and tag binding. Require either a complete tag or no tag.
-- Reopen a clock and retry a prior step. Require the original receipt and unchanged clock state.
-- Delete the resolution cache. Require identical authorized answers.
-- Reopen the [finance example](../packages/conformance/examples/finance-review.mjs) in a fresh process. Compare the old-owner and current-owner answers.
+const archive = createKvSliceArchive<Clock>(kv, namespace)
+const bounds = await clock.seal("12", archive)
+await clock.compact("12", archive)
+```
+
+Keep `bounds` in a trusted index for later lookup. Read the sealed window with `await archive.get(bounds.key)`. Use `clock.reexecute(saved.slice, bounds)` with the matching kit. Each build is stored once per namespace. A missing or changed build blocks compaction. Normal reads below the floor still report `BelowFloor`. The application selects archived windows explicitly.
+
+### Recovery behavior
+
+| After a restart | What the caller needs |
+|---|---|
+| Reopen a document | Same backend, namespace, ID, compatible engine build and current authorization |
+| Inspect a tag | Same History namespace, scope and name, plus authorized handles for every member |
+| Resume a clock | Same clock document. Supply explicit elapsed time for the next tick. |
+| Retry a step | Same request ID, expected step, command, events and calendar sample, while its receipt is retained |
+| Review historical highlights | Retained authored actions and source identities in addition to snapshots |
+| Restore an isolated workspace | `forkWorkspace` stages new journals in memory. The host owns durable publication and delivery bindings. |
+
+The clock's transaction number equals its step. A backward seek starts another segment. A fork starts a paused run. An application can use `execution(sample, seed)` to record the modeled position and clock identity on its own edits. Recording time remains independent. Shared time does not make several application commits atomic.
+
+Selection and Tray remain separate review work. Version the declaration and evaluate it against a pinned input. Cache membership only when useful. Preserve pending delivery and acknowledgment records separately from isolated forks.
+
+## Verification
+
+- [KV tests](../packages/conformance/test/kv.test.ts) cover both backends, the Host adapter suite, reader isolation and SQLite rollback.
+- [Session tests](../packages/conformance/test/kv-session.test.ts) cover interrupted publication, authorization, clock retries in another process, forks and compaction.
+- [Engine modes](../packages/conformance/test/engine-modes.test.mjs) compare direct and KV storage across 30 document engines.
+- [Finance review](../packages/conformance/examples/finance-review.mjs) reopens eight documents and historical tags in a fresh process.

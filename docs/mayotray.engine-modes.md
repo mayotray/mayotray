@@ -1,6 +1,6 @@
 # Engine state and persistence
 
-**28 engines on [main at f49474d](https://github.com/mayotray/mayotray/commit/f49474d7cda62d9cd1f30c3833a14c72e459aacb) passed all three modes.** The working branch at `cc85aa8` adds the Link registry and Palette definitions, bringing the count to 30. Each of those 30 also passed History inspection and an isolated fork. The main remaining work is making the same capabilities equally easy to use.
+**28 engines on [main at f49474d](https://github.com/mayotray/mayotray/commit/f49474d7cda62d9cd1f30c3833a14c72e459aacb) passed all three modes.** The working branch at `cc85aa8` adds the Link registry and Palette definitions, bringing the count to 30. Each of those 30 also passed History inspection and an isolated fork. The current branch also opens those 30 engines through a common session and reopens them on SQLite KV. TimeTravel adds a 31st document engine with a separate clock recovery suite.
 
 This audit covers 34 engine packages on the working branch. Main has 31 of those packages. History, Palette and TimeTravel are local additions. Link already exists on main with caller-owned state. The counts describe source revisions, independent of npm release status.
 
@@ -53,8 +53,8 @@ Every row passed all three modes. Each row links to the SDK and names the actual
 
 | Engine | Stateless | Memory and SQLite | Exercise |
 |---|---|---|---|
-| [link](../packages/link/src/records.ts) | `createLink` | `createRecordHost(store, linkModel(link))` | Add a relationship |
-| [palette](../packages/palette/src/records.ts) | `createPalette` | `createRecordHost(store, paletteModel(palette))` | Define a swatch |
+| [link](../packages/link/src/records.ts) | `createLink` | `createDurableLink({ wasm, store })` | Add a relationship |
+| [palette](../packages/palette/src/records.ts) | `createPalette` | `createDurablePalette({ wasm, store })` | Define a swatch |
 
 Link owns the relationship and cursor semantics. The host stores the registry once. A historical fork retains endpoint IDs and has no delivery bindings. Reverting a live registry in place raises `ForkRequired`. Palette owns swatches, background and lens definitions. Authored highlights stay in the source application's commits. The [independent state tests](../packages/conformance/test/independent-state.test.ts) cover these distinctions.
 
@@ -64,10 +64,10 @@ Link owns the relationship and cursor semantics. The host stores the registry on
 |---|---|---|---|---|
 | [Brain](../packages/brain/src/index.ts) | Plan and verify | Host owns the journal | Host owns the journal | Keep Brain stateless. A second journal would duplicate the host's work. |
 | [PDF](../packages/pdf/src/index.ts) | Inspect and render | Caller keeps output bytes | Caller stores the artifact | Keep rendering stateless. Preserve the document pin, fonts, renderer build and artifact when reproducibility matters. |
-| [History](../packages/history/src/index.ts) | Select, compare and query supplied sources | Default catalog and archive | Caller supplies both stores | Ship a paired SQLite catalog and archive. Keep tag retention distinct from source retention. |
-| [TimeTravel](../packages/timetravel/src/index.ts) | `transition(clock, command)` | `driver(clock)` | Caller can save clock data. No durable driver comes with the package. | Commit clock and request receipts together. Preserve exact step, segment, fractional remainder and relevant input evidence. |
+| [History](../packages/history/src/index.ts) | Select, compare and query supplied sources | Default catalog and archive | `createKvHistory` | Preserve the source logs for queries about actions between tags. |
+| [TimeTravel](../packages/timetravel/src/index.ts) | `transition(clock, command)` | `driver(clock)` or local session | `createDurableTimeTravel` | Use the document for durable retries and restart recovery. |
 
-**Two recovery boundaries were tested.** A fresh History instance could read the source workbook but could not find its named tag. A test-only SQLite catalog and archive recovered the tag after a restart. The source had advanced to transaction 1 and the tag still yielded transaction 0. A fresh TimeTravel driver recovered the sampled paused clock, then rejected the prior request with `Conflict`. The original driver returned its previous response. Starting from a running sample also has an explicit pause policy.
+The in-memory clock driver pauses on import and starts with an empty receipt map. Reopening a hosted clock preserves the committed mode and receipts. Time advances only on explicit input. The [session tests](../packages/conformance/test/kv-session.test.ts) exercise recovery in a new process, archive loss and replay after compaction.
 
 ## Open work outside the branch
 
@@ -80,22 +80,20 @@ Link owns the relationship and cursor semantics. The host stores the registry on
 
 The Selection and Tray checks ran against `fbb18e6`, including the standalone catalog, Tray selections and recovery suites. The health, Enumerable and Color proposals are outside the mode test matrix.
 
-## Changes that would make the APIs consistent
+## Common initialization
 
-1. **Make session setup common.** The 27 `createDurableX` factories accept a store with Brain, storage, identity, authorization and a context provider. Sheet supplies local defaults and flattens those options. Add one explicit local-session helper in Host. Give it an in-memory store, a reusable Brain port and a context provider. Keep persistent document identity, authorization and storage explicit. A persistent open failure must surface to the caller.
-2. **Standardize the two entry points for each document engine.** Keep stateless creation available. Accept a common hosted options shape in the SDK adapters. Normalize Sheet's flattened arguments and the two record model factories there. Preserve Plan's calendar, Workflow's blueprint and Emulate's initial world. Expose a common snapshot read because Sheet's `read` returns a range and record hosts currently use `read` for the whole document.
-3. **Finish durable recovery for History and TimeTravel.** A tag requires a durable name binding and its archived states. A clock requires its retry records. Test a fresh process, duplicate requests, missing archives and interrupted commits. Keep the current private in-memory staging behavior for forks unless a host supplies atomic publication.
-4. **Keep storage replaceable.** Test each backend against the [storage contract](../packages/host/src/types.ts) and [adapter suite](../packages/host/test/adapter-suite.ts). A KV implementation needs an atomic head check, revision writes, receipts, checkpoint recovery and ordered range reads. Table and Ledger model domain data and themselves use this contract. The [Cloudflare package](../packages/cloudflare) also provides Durable Object integrations. This matrix exercised local SQLite.
-5. **Keep mode checks in CI.** Require every new document engine to supply initialization and a representative edit. Identify compute-only engines and specialized services explicitly. A successful fork proves recoverable data, with no guarantee that live external effects can safely resume.
+[Session setup](mayotray.composition.md#shared-initialization) binds the shared services once. The application passes `session.open(id, createDurableX, { wasm, ...options })` for each document. Plan keeps its calendar, Workflow its blueprint and Emulate its initial world. Every handle supports `snapshot()`. Sheet retains range reads. History manages a separate catalog and archive. Brain and PDF remain stateless.
+
+**Keep mode checks in CI.** Require every new document engine to supply initialization and a representative edit. Identify compute-only engines and specialized services explicitly. A successful fork proves recoverable data, with no guarantee that live external effects can safely resume.
 
 ## Evidence and scope
 
 The [mode suite](../packages/conformance/test/engine-modes.test.mjs) uses the [public SDK fixtures](../packages/conformance/test/durable-fixtures.mjs). The separate build of main used the same 28 document cases through `snapshot({ at })`, omitting the branch-only History and record APIs. On the working branch, the tests also read through `revisionAt`, inspect an archived tag, and compare each isolated fork with the kit's own fork result.
 
-The matrix exercises one representative change per engine, with a fixed execution context. Closing and reopening SQLite tests persistence across connections. It does not simulate a power failure or certify every operation, codec, runtime or third-party storage backend. Host, Cloudflare, CLI, test tools and interchange codecs are infrastructure or entry points for the engines above.
+The matrix exercises one representative change per engine, with a fixed execution context. Closing and reopening SQLite tests persistence across connections. It does not simulate a power failure or certify every operation, codec, runtime or third-party storage backend. KV, Host, Cloudflare, CLI, test tools and interchange codecs are infrastructure or entry points for the engines above.
 
 ### Run the working branch checks
 
 1. Install dependencies with `pnpm install --frozen-lockfile`.
 2. Build the packages with `pnpm build`.
-3. Run `pnpm exec vitest run packages/conformance/test/engine-modes.test.mjs`.
+3. Run `pnpm exec vitest run packages/conformance/test/engine-modes.test.mjs packages/conformance/test/kv*.test.ts`.

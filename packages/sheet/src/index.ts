@@ -1,6 +1,7 @@
 export * from "./codec.js";
 export * from "./kit.js";
 export * from "./workbook.js";
+export { createSheetKit as createSheet } from "./kit.js";
 
 export const sheetCalcWasmUrl = (() => {
   try { return new URL("./wasm/tier0_calc.wasm", import.meta.url); } catch { return undefined; }

@@ -166,9 +166,9 @@ it("requires the standalone Brain identity, not a domain guest with embedded his
   }
 });
 
-it("classifies legacy Link as explicit registry orchestration rather than a document wrapper", async () => {
+it("retains explicit Link registry orchestration alongside the hosted factory", async () => {
   const sdk = await import("@mayotray/link");
-  expect(sdk.createDurableLink).toBeUndefined();
+  expect(typeof sdk.createDurableLink).toBe("function");
   const link = sdk.createLink(wasmBytes("link", "link.wasm"));
   const empty = link.init();
   const cell = col => ({ sheetCell: { sheetId: 1, row: 1, col } });

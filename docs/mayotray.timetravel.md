@@ -3,7 +3,7 @@
 **Specification and implementation status**
 
 The [SDK](../packages/timetravel) accepts explicit elapsed time, applies checked Blood time arithmetic, and supplies an execution context plus revision tags. The [tests](../packages/conformance/test/history-timetravel.test.ts) include a civil-day advance using a pinned Calendar TZif snapshot.
-The driver retains receipts in memory. Durable coordination, live time sampling, native simulation adapters and queue persistence remain host responsibilities.
+The local driver retains receipts in memory. `createDurableTimeTravel` persists clock state, command inputs and receipts in one Brain document. The [session tests](../packages/conformance/test/kv-session.test.ts) cover retries after restart and sealed replay. Live time sampling, coordination across applications and queue persistence remain host responsibilities.
 
 mayotray.timetravel controls the present that applications experience. A person can spend ten minutes today editing a model of 2024, pause it at quarter close, and run two independent scenarios from that point.
 
@@ -56,7 +56,7 @@ A clock has a stable ID. A run identifies one scenario. A segment identifies one
 
 Use canonical integer strings across the wire and checked integer arithmetic. Reject overflow without changing state. Convert Blood nanoseconds to milliseconds at explicit boundaries. Preserve fractional progress across ticks so one hundred small advances equal one combined advance at the same rate. Require an explicit mapping from custom units such as turns to calendar instants before supplying `clockMs`.
 
-The live monotonic anchor belongs to the driver session. Never persist it as an absolute timestamp or compare it across machines. After restart, resume from the last committed position in paused mode. Catch-up requires an explicit policy and elapsed input.
+The live monotonic anchor belongs to the driver session. Never persist it as an absolute timestamp or compare it across machines. Importing a sample into a local driver pauses it. A hosted document opens at its committed position and mode. A running clock stays still until a tick or pause supplies elapsed time. Use zero elapsed time to pause after restart without catch-up.
 
 ## Transitions
 

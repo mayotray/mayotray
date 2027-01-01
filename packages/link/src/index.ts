@@ -1,7 +1,14 @@
-import { canonical, EngineError, HostError, loadEngine } from "@mayotray/host";
-import type { Doc, Revision, Tx } from "@mayotray/host";
+import { canonical, createRecordHost, EngineError, HostError, loadEngine } from "@mayotray/host";
+import type { Doc, RecordHostOptions, Revision, Tx } from "@mayotray/host";
 import { cutCheck, cutReasons, event, fields, list, plan, registry, spec, stale } from "./protocol.js";
+import { linkModel, type LinkEdit, type LinkState } from "./records.js";
 export * from "./records.js";
+
+export function createDurableLink({ wasm, store }: {
+  wasm: WasmSource; store: RecordHostOptions<LinkState["records"][string], LinkEdit>;
+}) {
+  return createRecordHost(store, linkModel(createLink({ wasm })));
+}
 
 export const linkWasmUrl = (() => {
   try { return new URL("./wasm/link.wasm", import.meta.url); } catch { return undefined; }

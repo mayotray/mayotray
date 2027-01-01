@@ -17,6 +17,7 @@ export interface SqliteStore extends StorageAdapter, Disposable {
   readonly supportsReceiptPruning: true;
   close(): void;
   floor(doc: Doc): Promise<Tx>;
+  historyIdentity(doc: Doc): Promise<string>;
   headCommitDigest(doc: Doc): string | null;
   compact(doc: Doc, floor: Tx, checkpoint: Checkpoint, commitDigest: string, options?: CompactOptions): Promise<void>;
 }
@@ -24,6 +25,9 @@ export interface SqliteStore extends StorageAdapter, Disposable {
 const schema = `
   CREATE TABLE IF NOT EXISTS mayotray_documents (
     doc TEXT PRIMARY KEY, head TEXT NOT NULL, commit_digest TEXT, floor TEXT NOT NULL DEFAULT '0'
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS mayotray_history_sources (
+    doc TEXT PRIMARY KEY REFERENCES mayotray_documents ON DELETE CASCADE, incarnation TEXT NOT NULL
   ) STRICT;
   CREATE TABLE IF NOT EXISTS mayotray_journal (
     doc TEXT REFERENCES mayotray_documents, tx_key TEXT, entry TEXT NOT NULL, PRIMARY KEY (doc, tx_key)
@@ -205,6 +209,18 @@ function initializeStore(database: DatabaseSync, path: string, busyTimeoutMs: nu
 
   return {
     database, close, [Symbol.dispose]: close, supportsReceiptPruning: true,
+    async historyIdentity(doc) {
+      const lookup = sql("SELECT incarnation FROM mayotray_history_sources WHERE doc = ?");
+      let row = lookup.get(doc);
+      if (!row) {
+        sql(`INSERT OR IGNORE INTO mayotray_history_sources SELECT doc, ? FROM mayotray_documents WHERE doc = ?`)
+          .run(crypto.randomUUID(), doc);
+        row = lookup.get(doc);
+      }
+      if (!row) throw new HostError("SourceUnavailable", { doc });
+      if (typeof row.incarnation !== "string" || !row.incarnation) corrupt();
+      return canonical(["sqlite", doc, row.incarnation]);
+    },
     async head(doc) { return document(doc)?.head ?? null; },
     headCommitDigest(doc) { return document(doc)?.commitDigest ?? null; },
     async floor(doc) { return document(doc)?.floor ?? "0"; },

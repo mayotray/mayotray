@@ -25,7 +25,11 @@ export function createPipelineKit(options: PipelineOptions) {
   };
 }
 
-export function createDurablePipeline({ wasm, store }: DurablePipelineOptions) {
+export function createDurablePipeline(options: DurablePipelineOptions): DurablePipeline {
+  return openDurablePipeline(options);
+}
+
+function openDurablePipeline({ wasm, store }: DurablePipelineOptions) {
   const kit = createPipelineKit({ wasm });
   const { build = "@mayotray/pipeline@0.3.0", ...config } = store;
   const host = createDurableHost<Snapshot, Edit, MutationDiff, never>({ ...config, engine: engineId, tier: "full", build, kit });
@@ -53,4 +57,4 @@ export function createDurablePipeline({ wasm, store }: DurablePipelineOptions) {
   };
 }
 
-export type DurablePipeline = ReturnType<typeof createDurablePipeline>;
+export interface DurablePipeline extends ReturnType<typeof openDurablePipeline> {}

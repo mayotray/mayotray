@@ -8,8 +8,9 @@ import { createBrain } from "@mayotray/brain";
 import { loadBrainWasm } from "@mayotray/brain/node";
 import { createHistory } from "@mayotray/history";
 import { loadHistoryWasm } from "@mayotray/history/node";
-import { canonical, compileBuild, MemoryStorage } from "@mayotray/host";
+import { canonical, compileBuild, createKvStorage, createSession, MemoryStorage } from "@mayotray/host";
 import { createSqliteStore } from "@mayotray/host/sqlite";
+import { createSqliteKV } from "@mayotray/kv/sqlite";
 import { createPdf } from "@mayotray/pdf";
 import { loadPdfWasm } from "@mayotray/pdf/node";
 import { createTimeTravel } from "@mayotray/timetravel";
@@ -83,6 +84,29 @@ it.each(Object.entries({ ...durableFixtures, ...recordFixtures }))(
     }
 
     const memory = await run(open(new MemoryStorage()));
+    const kvPath = join(directory, name + "-kv.sqlite");
+    const sessionOpen = kv => {
+      const session = createSession({ storage: createKvStorage(kv, "app"), actor: "tester", brain,
+        authorize: () => true, sampleContext: () => ctx, sampleRecordedAtMs: () => "100", requireBuild: true });
+      const factory = sdk["createDurable" + name[0].toUpperCase() + name.slice(1)];
+      const config = ["plan", "workflow"].includes(name) ? fixture.statelessInit() : {};
+      return session.open(doc, factory, { wasm, ...config });
+    };
+    const kv = createSqliteKV({ path: kvPath });
+    try {
+      expect(await run(sessionOpen(kv))).toEqual(memory);
+    } finally {
+      kv.close();
+    }
+    const restoredKV = createSqliteKV({ path: kvPath });
+    try {
+      const host = sessionOpen(restoredKV);
+      expect((await host.snapshot()).state).toEqual(reference);
+      expect(await host.apply(request)).toEqual(memory.receipt);
+      expect(await host.pin()).toEqual(memory.pin);
+    } finally {
+      restoredKV.close();
+    }
     const path = join(directory, name + ".sqlite");
     const disk = createSqliteStore({ path });
     try {
@@ -144,8 +168,8 @@ it("TimeTravel restores a clock sample separately from driver receipts", () => {
 it("History can reopen a tag when the caller persists the catalog and the archive", async () => {
   const path = join(directory, "tags.sqlite");
   const { sdk, wasm } = await loadFixtureSdk("sheet");
-  const open = storage => sdk.createWorkbook({ wasm, storage, doc: "input", sampleContext: () => ctx });
-  const disk = createSqliteStore({ path });
+  const open = kv => sdk.createWorkbook({ wasm, storage: createKvStorage(kv, "finance"), doc: "input", sampleContext: () => ctx });
+  const disk = createSqliteKV({ path });
   let pin;
   try {
     const book = open(disk);
@@ -156,7 +180,7 @@ it("History can reopen a tag when the caller persists the catalog and the archiv
   } finally {
     disk.close();
   }
-  const reopened = createSqliteStore({ path });
+  const reopened = createSqliteKV({ path });
   try {
     const book = open(reopened);
     expect((await book.pin()).tx).toBe("1");

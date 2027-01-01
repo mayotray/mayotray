@@ -1,10 +1,15 @@
-import { createDurableHost, MemoryStorage, resolveBuild } from "@mayotray/host";
+import { createDurableHost, createSession, MemoryStorage, resolveBuild } from "@mayotray/host";
 import type { Ctx, DurableHostOptions, Tx } from "@mayotray/host";
 import type { Addr, Edit, MutationDiff, Name, Snapshot } from "./codec.js";
 import { createBrainPort, createSheetKit } from "./kit.js";
 import type { WasmSource } from "./kit.js";
 
 type HostOptions = DurableHostOptions<Snapshot, Edit, MutationDiff, Name>;
+type SheetStore = Omit<HostOptions, "kit" | "engine" | "tier" | "build"> & { build?: string };
+export function createDurableSheet({ wasm, store }: { wasm: WasmSource; store: SheetStore }) {
+  const services = createSession(store).store(store.doc);
+  return bindWorkbook(resolveBuild(wasm), services, store.build);
+}
 type WorkbookHostOptions = Partial<Omit<HostOptions, "kit" | "engine" | "tier">>;
 export type WorkbookOptions = { module: WasmSource } & WorkbookHostOptions;
 export type WorkbookWasmOptions = { wasm: WasmSource } & WorkbookHostOptions;
@@ -31,17 +36,20 @@ function openWorkbook(wasm: WasmSource, {
   actor = "local",
   authorize = () => true,
   sampleContext = sample,
-  build = "@mayotray/sheet@0.3.0",
+  build,
   brain: suppliedBrain,
   ...options
 }: WorkbookHostOptions) {
   const module = resolveBuild(wasm);
   const brain = suppliedBrain ?? createBrainPort({ wasm: module });
+  return bindWorkbook(module, { ...options, brain, storage, doc, actor, authorize, sampleContext }, build);
+}
+
+function bindWorkbook(module: WebAssembly.Module, store: SheetStore, build = "@mayotray/sheet@0.3.0") {
+  const { brain, storage } = store;
   const kit = createSheetKit({ wasm: module });
   const { engine, tier } = kit.info();
-  const host = createDurableHost({
-    ...options, kit, brain, storage, doc, actor, authorize, sampleContext, engine, tier, build,
-  });
+  const host = createDurableHost({ ...store, kit, engine, tier, build });
   return {
     ...host,
     info: kit.info,

@@ -121,10 +121,11 @@ export class CutCatalog {
     return { assurance, members: pins, proofDigest };
   }
 
-  async bind(scope: string, name: string, cut: Cut): Promise<string> {
+  async bind(scope: string, name: string, cut: Cut, beforePublish?: () => Promise<void>): Promise<string> {
     if (!text(scope) || !text(name)) throw new HostError("InvalidRequest");
     const manifest = canonical(await this.#verify(scope, JSON.parse(canonical(cut)) as Cut));
     const digest = await sha256(manifest);
+    if (beforePublish) await beforePublish();
     const stored = await this.#storage.createOrGet(scope, name, manifest);
     if (stored !== manifest) throw new HostError("NameConflict");
     return digest;

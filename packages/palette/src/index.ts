@@ -1,10 +1,17 @@
-import { canonical, HostError, loadEngine, type CommitPin, type TxMeta } from "@mayotray/host";
+import { canonical, createRecordHost, HostError, loadEngine, type CommitPin, type RecordHostOptions, type TxMeta } from "@mayotray/host";
+import { paletteModel, type PaletteEdit, type PaletteState } from "./records.js";
 import { query, type Gesture, type Mark, type Journal, validateGesture } from "./recall.js";
 export * from "./recall.js";
 export * from "./lenses.js";
 export * from "./relationships.js";
 export * from "./periods.js";
 export * from "./records.js";
+
+export function createDurablePalette({ wasm, store }: {
+  wasm: WebAssembly.Module | BufferSource; store: RecordHostOptions<PaletteState["records"][string], PaletteEdit>;
+}) {
+  return createRecordHost(store, paletteModel(createPalette({ wasm })));
+}
 
 export const paletteWasmUrl = (() => {
   try { return new URL("./wasm/mayotray_palette.wasm", import.meta.url); } catch { return undefined; }

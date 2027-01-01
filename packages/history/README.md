@@ -52,13 +52,33 @@ History fixes both heads before evaluating the rule. It checks a supplied pin ag
 The application supplies the evaluator and any required context. Results stay in memory.
 A missing declaration stops evaluation. An unavailable target revision has its own status, distinct from an empty result.
 
+## Durable tags
+
+```ts
+import { createKvHistory } from "@mayotray/history"
+import { createSqliteKV } from "@mayotray/kv/sqlite"
+
+using kv = createSqliteKV({ path: "workspace.sqlite" })
+const saved = createKvHistory({ wasm: loadHistoryWasm(), kv, namespace: "team" })
+await saved.tag("finance", "week-36", sources, cutoff)
+const states = await saved.inspect("finance", "week-36", sources)
+```
+
+Use sources opened with `createKvStorage(kv, "team")`. Reopen the same namespace with authorized handles for every member.
+For separate document storage, pass a trusted `workspace` resolver, for example
+`workspace: doc => storage.historyIdentity(doc)` for a direct SQLite store.
+History checks each document's incarnation, not just its ID or state. The name becomes visible after all slices verify.
+A tag preserves the selected states. To retain intermediate actions through compaction, seal the source logs with Host's `createKvSliceArchive`.
+
 ## Trust Boundary
 
 The host authorizes every read. The caller supplies trusted source adapters and scopes.
+History rechecks all members after archive verification and before binding a tag or returning states or a workspace.
+These checks are not a transaction with an external policy service. Use a policy lease if revocation must cover publication itself.
 A captured cut pins independent observations. A settled cut requires a configured Link proof.
 If the cut includes a Link registry, its pinned records must match the proof's
 graph and observation cursors, both when naming and when reopening the cut.
-Default storage lasts for the session. For persistence, supply a durable CutCatalog and archive.
+Default storage lasts for the session. Use `createKvHistory` or supply a durable CutCatalog and archive.
 Archive entries store verified snapshot slices. Keep the corresponding application kits available.
 Use `fork` for transaction-zero states. Use `forkWorkspace` to create separate journals in a private MemoryStorage.
 Open each destination with its application SDK, new ID and the returned storage.

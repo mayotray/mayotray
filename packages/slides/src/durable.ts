@@ -26,7 +26,11 @@ export function createSlidesKit(options: SlidesOptions) {
   };
 }
 
-export function createDurableSlides({ wasm, store }: DurableSlidesOptions) {
+export function createDurableSlides(options: DurableSlidesOptions): DurableSlides {
+  return openDurableSlides(options);
+}
+
+function openDurableSlides({ wasm, store }: DurableSlidesOptions) {
   const kit = createSlidesKit({ wasm });
   const { build = "@mayotray/slides@0.3.0", ...config } = store;
   const host = createDurableHost<Snapshot, Edit, MutationDiff, never>({ ...config, engine: engineId, tier: "full", build, kit });
@@ -69,4 +73,4 @@ export function createDurableSlides({ wasm, store }: DurableSlidesOptions) {
   };
 }
 
-export type DurableSlides = ReturnType<typeof createDurableSlides>;
+export interface DurableSlides extends ReturnType<typeof openDurableSlides> {}

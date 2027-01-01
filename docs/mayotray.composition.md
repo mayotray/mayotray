@@ -15,7 +15,7 @@ A Brain becomes part of a Sheet when you open the workbook. The host receives a 
 | Compare unrelated applications | History + authorized document handles | A named tag and durable archive for repeatability |
 | Revisit a simulation as understood yesterday | TimeTravel sample on commits | History selectors for modeled time and recording time |
 
-**Status.** The examples use the local History branch, including the Brain timestamp changes. The Selection and Tray examples use the separate [PR #70 stack](https://github.com/mayotray/mayotray/pull/70). The [initialization proposal](#proposed-initialization) is design work. See the [engine audit](mayotray.engine-modes.md) for availability on main.
+**Status.** The examples use the local History branch, including the Brain timestamp changes. The Selection and Tray examples use the separate [PR #70 stack](https://github.com/mayotray/mayotray/pull/70). [Shared initialization](#shared-initialization) works on this branch. See the [engine audit](mayotray.engine-modes.md) for availability on main.
 
 ## Run the complete investigation
 
@@ -31,7 +31,7 @@ db=$(node "$demo" seed)
 node "$demo" review "$db"
 ```
 
-The first process creates a new temporary SQLite file and two named tags. The second opens that file and answers the question. Keep the path to rerun the review. The [example storage adapter](../packages/conformance/examples/history-storage.mjs) persists the name bindings and archived slices in a small key-value table alongside the host's document tables.
+The first process creates a new temporary SQLite file and two named tags. The second opens that file and answers the question. Keep the path to rerun the review. The [History setup](../packages/conformance/examples/history-storage.mjs) uses the same SQLite KV connection and workspace namespace as the documents. Host and History use separate key prefixes.
 
 **One question has three defensible answers.** Fix the highlight period to December 21–27, 2026 UTC. Both flags originally pointed to North. Use the same two gestures and January 2027 forecast window in every row.
 
@@ -343,32 +343,56 @@ const first = await selections.define({ doc: "sales", name: "Answer",
 console.log(first.result.refs.length) // 1
 ```
 
-The application handles reference interpretation. The catalog owns the name and rule. The proposed split below makes evaluation available independently of saving a definition.
+The application handles reference interpretation. The catalog owns the name and rule. The remaining Selection and Tray design choices follow the session example.
 
-## Proposed initialization
+## Shared initialization
 
-These names are proposals. No additional runtime package is required for the examples above.
+The [Host session](../packages/host/src/session.ts) binds a Brain port, storage, actor, authorization and execution context. The application provides the Wasm modules, actor and policy in this example.
 
 ```ts
-const local = createSession({ storage: memory(), brain, actor, authorize, sampleContext })
-const durable = createSession({ storage: sqlite, brain, actor, authorize, sampleContext })
+import { createKvStorage, createLocalSession, createSession } from "@mayotray/host"
+import { createSqliteKV } from "@mayotray/kv/sqlite"
+import { createSheet, createDurableSheet } from "@mayotray/sheet"
+import { createDurableLink } from "@mayotray/link"
+import { createDurablePalette } from "@mayotray/palette"
+import { createDurableTimeTravel, execution } from "@mayotray/timetravel"
+import { createKvHistory } from "@mayotray/history"
 
 const pure = createSheet({ wasm: sheetWasm })
-const scratch = local.open(sheet({ wasm: sheetWasm }), "scratch")
-const accounts = durable.open(sheet({ wasm: sheetWasm }), "accounts")
-const selections = durable.open(selection({ resolve }), "rules")
-const colors = durable.open(palette({ wasm: paletteWasm }), "colors")
-const links = durable.open(link({ wasm: linkWasm }), "relationships")
+const local = createLocalSession({ brain })
+const scratch = local.open("preview", createDurableSheet, { wasm: sheetWasm })
 
-const rule = await selections.define({ id: "large", label: "Review",
-  evaluator: "invoice-minor/1", params: { minimum: "10000" } })
-const matches = await selections.resolve(rule.pin, await accounts.pin("17"))
-const view = colors.project("review", matches)
+using kv = createSqliteKV({ path: "app.sqlite" })
+const namespace = "finance"
+const session = createSession({
+  storage: createKvStorage(kv, namespace), brain, actor, authorize, sampleContext
+})
+const book = session.open("accounts", createDurableSheet, { wasm: sheetWasm })
+const colors = session.open("colors", createDurablePalette, { wasm: paletteWasm })
+const links = session.open("relationships", createDurableLink, { wasm: linkWasm })
+const clock = session.open("time", createDurableTimeTravel, { wasm: clockWasm })
+const history = createKvHistory({ wasm: historyWasm, kv, namespace })
 ```
 
-The proposal puts shared services on the session and document identity on `open`. Each engine supplies a typed descriptor. A session can open a single application without History, Link or Tray. Open retrieves a handle. Creation, importing a snapshot and forking a revision stay explicit. Retain native methods like Sheet's range read alongside a common `snapshot` method.
+Opening a handle performs no writes. Create each document once. Supply the same namespace and IDs after a restart.
 
-A document's revision stream belongs to the store and document ID. Giving a stateless calculator a new snapshot does not retroactively create a journal. A durable configuration error must surface to the caller. Never silently fall back to memory.
+```ts
+await clock.create({ requestId: "start", origin: {
+  clockId: "close", runId: "baseline", positionMs: "1704067200000",
+  timeZone: "UTC", tzVersion: "2026e"
+} })
+const sample = execution(await clock.sample(), "7")
+await book.create({ requestId: "start", ...sample })
+await colors.create({ requestId: "start", ...sample })
+await links.create({ requestId: "start", ...sample })
+const members = [book, colors, links, clock] as const
+await history.tag("quarter", "opening", members)
+const opening = await history.inspect("quarter", "opening", members)
+```
+
+Each document has its own transactions and request IDs. A tag can include any subset. The shared session establishes no reactive links. Use `snapshot()` for the complete document and Sheet's `read` for a range. Pass engine-specific options beside `wasm`. Existing factories can also accept `store: session.store("accounts")`.
+
+Keep the database open while handles use it. A direct SQLite Host store and a KV-backed store use different tables. Switching adapters requires an explicit data transfer. Use the original adapter to reopen existing documents.
 
 | Separate choices | Proposed semantics |
 |---|---|

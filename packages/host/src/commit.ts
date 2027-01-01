@@ -3,7 +3,7 @@ import { canonical, parseCanonical } from "./canonical.js";
 import { receiptPruneCutoff } from "./compaction.js";
 import { diffCodec, total } from "./diff.js";
 import { capture } from "./build.js";
-import { createCommit, legacyCommitDigest, pinOf, recordingTime, validMeta, verifyEntry } from "./evidence.js";
+import { createCommit, legacyCommitDigest, pinOf, recordingTime, validMeta, verifyEntry, verifyHeader } from "./evidence.js";
 import { notifyCommit, revisionFeed, type RevisionChange } from "./revisions.js";
 import { validRequestId } from "./storage.js";
 import type { MemoryStorage } from "./memory.js";
@@ -30,6 +30,12 @@ export type Continuation<S, E, D> = {
 
 type Action = PlanRequest["method"] | "head" | "read" | "changesSince" | "seal" | "compact";
 type Authorization = { doc: Doc; actor: string; action: Action };
+const storageIds = new WeakMap<StorageAdapter, string>();
+
+function localHistoryIdentity(storage: StorageAdapter, doc: Doc) {
+  if (!storageIds.has(storage)) storageIds.set(storage, crypto.randomUUID());
+  return canonical([storageIds.get(storage), doc, storage.generation ?? 0]);
+}
 
 export type DurableHostOptions<S, E, D extends BaseDiff, N = unknown> = {
   doc: Doc;
@@ -145,7 +151,7 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
     }
   }
 
-  async function resolvedCommit(target: Doc, proposal: Proposal, error: unknown): Promise<JsonText> {
+  async function resolvedCommit(target: Doc, proposal: Proposal, error: unknown): Promise<Receipt> {
     history.forget(target);
     const { receipt: proposed } = proposal;
     let winner: Receipt | null;
@@ -156,7 +162,7 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
     }
     if (!winner) throw new HostError("CommitUnknown", { requestId: proposed.requestId }, { cause: error });
     if (winner.fingerprint !== proposed.fingerprint) throw new HostError("RequestMismatch");
-    return receiptBytes(codec, engine, winner, proposed.requestId, proposed.fingerprint);
+    return winner;
   }
 
   async function evaluate(
@@ -205,13 +211,32 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
         (prior && (!isDigest(prior.fingerprint) || !isTx(prior.tx)))) corrupt();
     const retryFingerprint = prior && head?.engine === engine && prior.fingerprint !== fingerprint &&
       prior.fingerprint === await sha256(canonical(request)) ? prior.fingerprint : fingerprint;
+    async function reuse(receipt: Receipt, expectedTx?: Tx) {
+      const bytes = receiptBytes(codec, engine, receipt, requestId, retryFingerprint, expectedTx);
+      if (!kit.receiptState || mutation.method !== "apply") return bytes;
+      const { value } = parseCanonical(bytes) as { value: Revision & { changes: D | null } };
+      const { baseTx, edits, diffLimit } = mutation.input;
+      if (!isTx(baseTx) || BigInt(baseTx) + 1n !== BigInt(value.tx)) corrupt();
+      const floor = await storage.floor?.(target) ?? "0";
+      if (!isTx(floor)) corrupt();
+      const commit = BigInt(value.tx) < BigInt(floor) ? receipt.commit
+        : (await history.recover(target, value.tx, await current(), floor)).commit;
+      if (!commit) corrupt();
+      await verifyHeader(commit, target, value);
+      if (commit.header.opDigest !== await sha256(canonical({ op: "apply", edits }))) corrupt();
+      if (value.changes === null) {
+        if (diffLimit === undefined) corrupt();
+      } else if (await sha256(canonical(kit.receiptState(value.changes))) !== value.digest ||
+          await sha256(canonical(value.changes)) !== commit.header.diffDigest) corrupt();
+      return bytes;
+    }
     const plan = brain.plan({
       method, head, baseTx, at, sourceHead: sourceHead?.tx ?? null, fingerprint: retryFingerprint,
       prior: prior && { fingerprint: prior.fingerprint, tx: prior.tx },
     });
     if (plan.action === "reuse") {
       if (!prior) corrupt();
-      return receiptBytes(codec, engine, prior, requestId, retryFingerprint, plan.tx);
+      return reuse(prior, plan.tx);
     }
     if (plan.baseTx !== baseTx || plan.at !== at || !isTx(plan.tx) ||
         (head === null ? plan.tx !== "0" || !plan.checkpoint : head.tx !== baseTx)) {
@@ -265,7 +290,9 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
         if (source.revision.tx !== plan.at) invalid();
         sourceTx = source.revision.tx;
         operation = { op: "fork", source: doc, revision: source.revision };
-        ({ state } = execute(() => kit.fork({ state: source.state })));
+        ({ state } = execute(() => kit.forkTo
+          ? kit.forkTo({ state: source.state, target })
+          : kit.fork({ state: source.state })));
         break;
       }
     }
@@ -291,7 +318,8 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
       },
     });
     if (byteLength(result) > responseLimit) throw new HostError("LimitExceeded");
-    const receipt: Receipt = { requestId, fingerprint, tx: revision.tx, result };
+    const receipt: Receipt = { requestId, fingerprint, tx: revision.tx, result,
+      ...(kit.receiptState && method === "apply" && { commit: entry.commit }) };
     const proposal: Proposal = { entry, receipt, ...(plan.checkpoint ? { checkpoint: { revision, rows } } : {}) };
 
     const generation = storage.generation;
@@ -303,10 +331,10 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
         history.remember(target, revision, rows, text, entry.commit, generation, entry.context);
         return result;
       }
-      if (decision.kind === "duplicate") return receiptBytes(codec, engine, decision.receipt, requestId, fingerprint);
+      if (decision.kind === "duplicate") return reuse(decision.receipt);
       if (decision.kind !== "conflict" && decision.kind !== "mismatch") corrupt();
     } catch (error) {
-      return resolvedCommit(target, proposal, error);
+      return reuse(await resolvedCommit(target, proposal, error));
     }
     if (decision.kind === "conflict") conflict(decision.head);
     throw new HostError("RequestMismatch");
@@ -506,6 +534,17 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
     },
     async pin(at?: Tx) {
       return pinOf((await recoverAt(at)).commit);
+    },
+    async historyAccess(target?: Doc) {
+      await authorize("read");
+      await current();
+      const identity = storage.historyIdentity ? await storage.historyIdentity(doc) : localHistoryIdentity(storage, doc);
+      if (target !== undefined) {
+        await authorize("fork");
+        await authorize("fork", target);
+      }
+      await authorize("read");
+      return { doc, engine, identity };
     },
     async historyBounds() {
       await authorize("read");

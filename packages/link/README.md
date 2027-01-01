@@ -12,6 +12,12 @@ pnpm add @mayotray/link
 npm install @mayotray/link
 ```
 
+## Session setup
+
+Use `session.open("relationships", createDurableLink, { wasm })` to store a registry in a Host session.
+Call `create({ requestId })` once. Read the saved definitions with `snapshot()`.
+Use `createLink({ wasm })` to plan against caller-owned state. The application controls delivery.
+
 ## First checkable answer
 
 ```ts

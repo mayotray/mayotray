@@ -279,6 +279,9 @@ it("uses pinned Calendar TZif rules for a 23-hour civil day", () => {
     scheduleNextAfterCompletion: input => kit.scheduleNextAfterCompletion({ state, ...input }) } });
   const saturday = travel.create({ ...origin, timeZone: zone, tzVersion: ctx.tzVersion, positionMs: ms("2027-03-13T18:00Z") });
   expect(travel.transition(saturday, { op: "advanceCalendar", days: 1 }).clock.positionMs).toBe(ms("2027-03-14T17:00Z"));
+  expect(travel.sampleCalendar(saturday, { op: "advanceCalendar", days: 1 })).toEqual({
+    positionMs: ms("2027-03-14T17:00Z"), tzVersion: ctx.tzVersion,
+  });
   expect(travel.transition(saturday, { op: "advanceBy", elapsedMs: "86400000" }).clock.positionMs).toBe(ms("2027-03-14T18:00Z"));
 });
 

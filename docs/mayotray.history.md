@@ -4,7 +4,7 @@
 
 The [SDK](../packages/history) implements alignment, revision scans, endpoint diffs, transitions, named cuts, inspection, replay and isolated forks.
 The [tests](../packages/conformance/test/history-timetravel.test.ts) exercise unrelated workbooks and a mixed Sheet and Table workspace.
-Storage defaults to memory. Persistent archives, a protected build repository, reference remapping and cross-process publication belong to the deploying host.
+Storage defaults to memory. `createKvHistory` pairs a persistent catalog and tag archive on SQLite KV. Host's `createKvSliceArchive` separately preserves sealed logs and their Wasm builds. The [persistence guide](mayotray.persistence.md) covers retention. The application owns protected storage, reference remapping and fork publication.
 
 Given any set of independently revisioned documents, recover what each contained at a chosen time. Preserve that selection under a name. Let people inspect it or continue working in independent copies.
 

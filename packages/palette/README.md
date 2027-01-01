@@ -7,6 +7,12 @@ npm install @mayotray/palette
 blood pkg add --path blood/mayotray_palette --name mayotray.palette github:mayotray/mayotray@v0.3.0
 ```
 
+## Session setup
+
+Use `session.open("colors", createDurablePalette, { wasm })` to store definitions in a Host session.
+Call `create({ requestId })` once. Read the definitions with `snapshot()`.
+Keep authored highlights on the source commits. Compute temporary overlays with `createPalette({ wasm })`.
+
 ## Example
 
 ```ts

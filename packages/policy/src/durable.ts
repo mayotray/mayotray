@@ -25,7 +25,11 @@ export function createPolicyKit(options: PolicyOptions) {
   };
 }
 
-export function createDurablePolicy({ wasm, store }: DurablePolicyOptions) {
+export function createDurablePolicy(options: DurablePolicyOptions): DurablePolicy {
+  return openDurablePolicy(options);
+}
+
+function openDurablePolicy({ wasm, store }: DurablePolicyOptions) {
   const kit = createPolicyKit({ wasm });
   const { build = "@mayotray/policy@0.3.0", ...config } = store;
   const host = createDurableHost<Snapshot, Edit, MutationDiff, never>({ ...config, engine: engineId, tier: "full", build, kit });
@@ -54,4 +58,4 @@ export function createDurablePolicy({ wasm, store }: DurablePolicyOptions) {
   };
 }
 
-export type DurablePolicy = ReturnType<typeof createDurablePolicy>;
+export interface DurablePolicy extends ReturnType<typeof openDurablePolicy> {}

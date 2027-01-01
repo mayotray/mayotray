@@ -32,6 +32,14 @@ pnpm add @mayotray/sheet
 npm install @mayotray/sheet
 ```
 
+## Session setup
+
+Use `createSheet({ wasm })` for a stateless kit. It aliases `createSheetKit`.
+Use `session.open("accounts", createDurableSheet, { wasm })` for a workbook on a Host session.
+The direct equivalent is `createDurableSheet({ wasm, store: session.store("accounts") })`.
+Use `snapshot()` for the whole workbook and `read(range)` for cells.
+`createWorkbook` continues to support standalone use with local defaults.
+
 ## Calculate a workbook
 
 ```ts

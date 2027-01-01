@@ -23,13 +23,13 @@ export interface ImmutableStore {
   get(key: Key): Promise<{ value: Uint8Array } | null>;
   putIfAbsent(key: Key, value: Uint8Array): Promise<{ value: Uint8Array }>;
 }
-type Meta = { head: Revision; floor: string; digest: string | null };
+type Meta = { head: Revision; floor: string; digest: string | null; incarnation?: string };
 const encode = new TextEncoder();
 const decode = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const slot = (tx: string) => tx.padStart(20, "0");
 const put = (key: Key, data: unknown): Write => ({ key, value: encode.encode(canonical(data)) });
 const remove = (key: Key): Write => ({ key, delete: true });
-function unpack<T>(value: Value | null): T {
+function unpack<T>(value: Pick<Value, "value"> | null): T {
   if (!value) corrupt();
   try { return parseCanonical(decode.decode(value.value), value.value.byteLength) as T; }
   catch { return corrupt(); }
@@ -75,12 +75,19 @@ export function createKvSliceArchive<S>(kv: ImmutableStore, namespace: string): 
   };
 }
 
-function metadata(raw: Value | null) {
+function metadata(raw: Pick<Value, "value"> | null) {
   if (!raw) return null;
   const meta = unpack<Meta>(raw);
   if (!isRevision(meta?.head) || (meta.digest !== null && !isDigest(meta.digest)) ||
-      !isTx(meta.floor) || BigInt(meta.floor) > BigInt(meta.head.tx)) corrupt();
+      !isTx(meta.floor) || BigInt(meta.floor) > BigInt(meta.head.tx) ||
+      (meta.incarnation !== undefined && (typeof meta.incarnation !== "string" || !meta.incarnation))) corrupt();
   return meta;
+}
+
+export async function kvHistoryIdentity(kv: ImmutableStore, namespace: string, doc: string) {
+  const meta = metadata(await kv.get(["mayotray.host/1", namespace, doc, "meta"]));
+  if (!meta?.incarnation) throw new HostError("Forbidden");
+  return canonical([namespace, doc, meta.incarnation]);
 }
 
 function bounds(meta: Meta, after: string, through: string) {
@@ -136,6 +143,19 @@ export function createKvStorage(kv: TransactionalStore, namespace: string): Stor
 
   return {
     supportsReceiptPruning: true,
+    async historyIdentity(doc) {
+      const id = key(doc, "meta");
+      for (;;) {
+        const raw = await kv.read(r => r.get(id));
+        const meta = metadata(raw);
+        if (!meta || !raw) throw new HostError("SourceUnavailable", { doc });
+        if (meta.incarnation) return canonical([namespace, doc, meta.incarnation]);
+        const incarnation = crypto.randomUUID();
+        if (await kv.commit([{ key: id, version: raw.version }], [put(id, { ...meta, incarnation })]) === "committed") {
+          return canonical([namespace, doc, incarnation]);
+        }
+      }
+    },
     head: doc => kv.read(r => metaAt(r, doc)?.head ?? null),
     floor: doc => kv.read(r => metaAt(r, doc)?.floor ?? "0"),
     headCommitDigest: doc => kv.read(r => metaAt(r, doc)?.digest ?? null),
@@ -177,7 +197,8 @@ export function createKvStorage(kv: TransactionalStore, namespace: string): Stor
           const tx = slot(entry.revision.tx);
           if (r.get(key(doc, "entry", tx))) corrupt();
           const writes = [
-            put(metaKey, { head: entry.revision, floor: meta?.floor ?? "0", digest: entry.commit?.commitDigest ?? null }),
+            put(metaKey, { head: entry.revision, floor: meta?.floor ?? "0", digest: entry.commit?.commitDigest ?? null,
+              incarnation: meta?.incarnation ?? crypto.randomUUID() }),
             put(key(doc, "entry", tx), entry), put(receiptKey, receipt),
             put(key(doc, "issued", tx, receipt.requestId), true),
           ];

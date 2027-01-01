@@ -99,5 +99,5 @@ export function createRecordHost<T, E>(store: RecordHostOptions<T, E>, model: Re
     },
   };
   const host = createDurableHost({ ...store, engine, build, tier: "full", kit, requireBuild: true });
-  return { ...host, kit };
+  return { ...host, snapshot: host.read, kit };
 }

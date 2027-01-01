@@ -57,7 +57,7 @@ export type Entry = {
   commit?: Commit;
   targetState?: JsonText;
 };
-export type Receipt = { requestId: string; fingerprint: string; tx: Tx; result: JsonText };
+export type Receipt = { requestId: string; fingerprint: string; tx: Tx; result: JsonText; commit?: Commit };
 export type CompactOptions = { pruneReceiptsBeforeTx?: Tx };
 export type Proposal = { entry: Entry; receipt: Receipt; checkpoint?: Checkpoint };
 export type Decision =
@@ -68,6 +68,7 @@ export type Decision =
 export interface StorageAdapter {
   head(doc: Doc): Promise<Revision | null>;
   readonly generation?: number;
+  historyIdentity?(doc: Doc): Promise<string>;
   headCommitDigest?(doc: Doc): string | null | Promise<string | null>;
   floor?(doc: Doc): Promise<Tx>;
   receipt(doc: Doc, requestId: string): Promise<Receipt | null>;
@@ -119,9 +120,11 @@ export interface Kit<S, E, D, N = unknown> {
   apply(input: { state: S; baseTx: Tx; ctx: Ctx; edits: E[] }): { state: S; diff: D };
   transition(input: { state: S; baseTx: Tx; ctx: Ctx; target: S }): { state: S; diff: D };
   fork(input: { state: S }): { state: S };
+  forkTo?(input: { state: S; target: Doc }): { state: S };
   toRows(state: S): Row[];
   fromRows(rows: Row[]): S;
   validateDiff?(diff: unknown, baseTx: Tx, tx: Tx): boolean;
+  receiptState?(diff: D): S;
   countDiff?(diff: D): number;
   projectPatch?(input: { before: S; state: S; diff: D }): Patch[] | undefined;
 }

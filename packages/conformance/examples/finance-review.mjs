@@ -4,13 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createBrain } from "@mayotray/brain";
 import { loadBrainWasm } from "@mayotray/brain/node";
-import { compileBuild, createRecordHost } from "@mayotray/host";
-import { createSqliteStore } from "@mayotray/host/sqlite";
-import { createLink, linkModel, registryAt } from "@mayotray/link";
+import { compileBuild, createKvStorage, createSession } from "@mayotray/host";
+import { createSqliteKV } from "@mayotray/kv/sqlite";
+import { createLink, createDurableLink, registryAt } from "@mayotray/link";
 import { loadLinkWasm } from "@mayotray/link/node";
-import { createPalette, paletteModel, groupByCustomer, investigate, project, resolveLens, reviewPeriods } from "@mayotray/palette";
+import { createPalette, createDurablePalette, groupByCustomer, investigate, project, resolveLens, reviewPeriods } from "@mayotray/palette";
 import { loadPaletteWasm } from "@mayotray/palette/node";
-import { createWorkbook } from "@mayotray/sheet";
+import { createDurableSheet } from "@mayotray/sheet";
 import { loadSheetWasm } from "@mayotray/sheet/node";
 import { createDurableTable } from "@mayotray/table";
 import { loadTableWasm } from "@mayotray/table/node";
@@ -45,21 +45,22 @@ const relationship = (doc, customer) => ({
 });
 const swatch = { id: "review", version: "1", value: "#ff0" };
 
-function open(storage) {
+function open(kv) {
   let now = ms("2026-12-20");
-  const store = doc => ({ doc, actor, brain, storage, sampleContext: () => sample.ctx,
-    sampleRecordedAtMs: () => now, authorize: input => input.actor === actor && input.doc === doc });
-  const book = doc => createWorkbook({ wasm: sheet, ...store(doc) });
+  const session = createSession({ actor, brain, storage: createKvStorage(kv, "finance"),
+    sampleContext: () => sample.ctx, sampleRecordedAtMs: () => now,
+    authorize: input => input.actor === actor && Object.hasOwn(apps, input.doc) });
+  const book = doc => session.open(doc, createDurableSheet, { wasm: sheet });
   const apps = {
     sales: book("sales"), support: book("support"), accounts: book("accounts"),
     calls: book("calls"), forecast: book("forecast"),
-    links: createRecordHost(store("links"), linkModel(link)),
-    colors: createRecordHost(store("colors"), paletteModel(palette)),
+    links: session.open("links", createDurableLink, { wasm: loadLinkWasm() }),
+    colors: session.open("colors", createDurablePalette, { wasm: loadPaletteWasm() }),
     // A Table holds the declaration so the example works independently of the Selection PR.
-    rules: createDurableTable({ wasm: loadTableWasm(), store: store("rules") }),
+    rules: session.open("rules", createDurableTable, { wasm: loadTableWasm() }),
   };
   const members = Object.values(apps);
-  const history = openHistory(storage);
+  const history = openHistory(kv);
 
   // Deterministic fixtures with one writer. Each edit has a fixed base revision and request ID.
   async function seed() {
@@ -186,7 +187,7 @@ if (command !== "seed" && !(command === "review" && file && existsSync(file))) {
   throw new Error("Use seed or review <database from seed>");
 }
 const path = command === "seed" ? join(mkdtempSync(join(tmpdir(), "mayotray-finance-")), "review.sqlite") : file;
-const storage = createSqliteStore({ path });
+const storage = createSqliteKV({ path });
 try {
   const review = open(storage);
   if (command === "seed") {

@@ -1,5 +1,5 @@
-import { canonical, CutCatalog, HostError, loadEngine, MemoryStorage, restoreSlice } from "@mayotray/host";
-import type { CommitPin, ExecutableSlice, Revision, Row, SliceBounds, TxMeta } from "@mayotray/host";
+import { canonical, CutCatalog, HostError, kvHistoryIdentity, loadEngine, MemoryStorage, parseCanonical, restoreSlice } from "@mayotray/host";
+import type { CommitPin, ExecutableSlice, ImmutableStore, Revision, Row, SliceBounds, TxMeta } from "@mayotray/host";
 
 export const historyWasmUrl = (() => {
   try { return new URL("./wasm/mayotray_history.wasm", import.meta.url); } catch { return undefined; }
@@ -14,13 +14,18 @@ export interface Source<S> {
   recording(tx: string): Promise<{ recordedAtMs: string | null }>;
   revisionAt(tx: string): Promise<Point<S>>;
 }
-export interface Recoverable<S> extends Source<S> {
+type Access = { doc: string; engine: string; identity: string };
+interface Member {
+  historyAccess(target?: string): Promise<Access>;
+}
+export interface Recoverable<S> extends Source<S>, Member {
   pin(tx: string): Promise<CommitPin>;
   slice(from: string, to: string, end: CommitPin): Promise<ExecutableSlice<S>>;
   kit: {
     toRows(state: S): Row[];
     fromRows(rows: Row[]): S;
     fork(input: { state: S }): { state: S };
+    forkTo?(input: { state: S; target: string }): { state: S };
   };
 }
 export type Selector = { head: true } | { tx: string } | { recordedAtMs: string } | {
@@ -32,15 +37,56 @@ export type Selection<S> = Bounds & (Miss | { status: "Found"; point: Point<S> }
 type Unavailable = { status: "SourceUnavailable"; doc: string; head: null; floor: null };
 export type Window = { startMs: string; endMs: string };
 type Change<S> = { before: Point<S> | null; after: Point<S> };
-type Archive = {
-  put(scope: string, key: string, value: ExecutableSlice<unknown>): Promise<void>;
-  get(scope: string, key: string): Promise<ExecutableSlice<unknown> | undefined>;
+type ArchivedSlice = ExecutableSlice<unknown> & { sourceId: string };
+export type Archive = {
+  put(scope: string, key: string, value: ArchivedSlice): Promise<void>;
+  get(scope: string, key: string): Promise<ArchivedSlice | undefined>;
 };
 
+/** Publish immutable member slices before exposing the tag name. The caller owns the KV lifetime. */
+export function createKvHistory({ wasm, kv, namespace, link, workspace }: {
+  wasm: WebAssembly.Module | BufferSource;
+  kv: ImmutableStore;
+  namespace: string;
+  workspace?(doc: string): Promise<string>;
+  link?: NonNullable<ConstructorParameters<typeof CutCatalog>[0]>["link"];
+}) {
+  if (typeof namespace !== "string" || !namespace || !namespace.isWellFormed() ||
+      typeof kv?.putIfAbsent !== "function" || typeof kv.get !== "function") throw new HostError("InvalidRequest");
+  const encode = new TextEncoder();
+  const decode = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  const key = (scope: string, kind: string, id: string) => ["mayotray.history/1", namespace, scope, kind, id];
+  async function write(id: string[], value: string) {
+    return decode.decode((await kv.putIfAbsent(id, encode.encode(value))).value);
+  }
+  async function read(id: string[]) {
+    const stored = await kv.get(id);
+    return stored ? decode.decode(stored.value) : null;
+  }
+  const catalog = new CutCatalog({ ...(link && { link }), storage: {
+    createOrGet: (scope, name, manifest) => write(key(scope, "tag", name), manifest),
+    get: (scope, name) => read(key(scope, "tag", name)),
+  } });
+  return createHistory({ wasm, catalog, workspace: workspace ?? (doc => kvHistoryIdentity(kv, namespace, doc)), archive: {
+    async put(scope, id, slice) {
+      const text = canonical(slice);
+      if (await write(key(scope, "slice", id), text) !== text) throw new HostError("ArchiveConflict");
+    },
+    async get(scope, id) {
+      const text = await read(key(scope, "slice", id));
+      return text === null ? undefined : parseCanonical(text) as ArchivedSlice;
+    },
+  } });
+}
+
 function memoryArchive(): Archive {
-  const data = new Map<string, ExecutableSlice<unknown>>();
+  const data = new Map<string, ArchivedSlice>();
   return {
-    async put(scope, key, value) { data.set(canonical([scope, key]), structuredClone(value)); },
+    async put(scope, key, value) {
+      const id = canonical([scope, key]);
+      if (!data.has(id)) data.set(id, structuredClone(value));
+      else if (canonical(data.get(id)) !== canonical(value)) throw new HostError("ArchiveConflict");
+    },
     async get(scope, key) { return structuredClone(data.get(canonical([scope, key]))); },
   };
 }
@@ -97,8 +143,9 @@ export function diff<T>(before: ReadonlyMap<string, T>, after: ReadonlyMap<strin
   return changes;
 }
 
-export function createHistory({ wasm, catalog = new CutCatalog(), archive = memoryArchive() }: {
+export function createHistory({ wasm, catalog = new CutCatalog(), archive = memoryArchive(), workspace }: {
   wasm: WebAssembly.Module | BufferSource; catalog?: CutCatalog; archive?: Archive;
+  workspace?(doc: string): Promise<string>;
 }) {
   const engine = loadEngine(wasm, { kit: "mayotray.history" });
   function select(input: { times: string[]; cutoff: string }) {
@@ -244,39 +291,84 @@ export function createHistory({ wasm, catalog = new CutCatalog(), archive = memo
     return results;
   }
 
+  async function identify<T extends Member>(source: T) {
+    if (typeof source.historyAccess !== "function") throw new HostError("Forbidden");
+    const access = await source.historyAccess();
+    if (!access.identity || (workspace && access.identity !== await workspace(access.doc))) throw new HostError("Forbidden");
+    return { source, access };
+  }
+
+  async function recheck(readers: readonly { source: Member; access: Access }[], targets?: ReadonlyMap<string, string>) {
+    if (workspace) await Promise.all(readers.map(async ({ access }) => {
+      if (access.identity !== await workspace(access.doc)) throw new HostError("Forbidden");
+    }));
+    await Promise.all(readers.map(async ({ source, access }) => {
+      const current = await source.historyAccess(targets?.get(access.doc));
+      if (current.doc !== access.doc || current.engine !== access.engine || current.identity !== access.identity) {
+        throw new HostError("Forbidden");
+      }
+    }));
+  }
+
+  async function archived(scope: string, pin: CommitPin, access: Access) {
+    if (access.doc !== pin.doc || access.engine !== pin.engine) throw new HostError("Forbidden");
+    const copy = await archive.get(scope, pin.commitDigest);
+    if (!copy) throw new HostError("ArchiveRequired");
+    if (copy.sourceId !== access.identity) throw new HostError("Forbidden");
+    return copy;
+  }
+
+  async function readersFor<T extends Member>(sources: readonly T[], members: readonly CommitPin[]) {
+    const readers = new Map<string, { source: T; access: Access }>();
+    for (const reader of await Promise.all(sources.map(identify))) {
+      if (readers.has(reader.access.doc)) throw new HostError("Forbidden");
+      readers.set(reader.access.doc, reader);
+    }
+    return members.map(pin => {
+      const reader = readers.get(pin.doc);
+      if (!reader) throw new HostError("Forbidden");
+      return { ...reader, pin };
+    });
+  }
+
   async function tag(scope: string, name: string, sources: readonly Recoverable<unknown>[], query: Selector = { head: true },
     assurance: { assurance: "captured" } | { assurance: "settled"; proofDigest: string } = { assurance: "captured" }) {
     const handles = [...sources], requested = selector(query), claim = structuredClone(assurance);
     const bounds = await Promise.all(handles.map(source => source.historyBounds()));
-    const members = await Promise.all(handles.map(async (source, index) => {
+    const readers = await Promise.all(handles.map(identify));
+    const members = await Promise.all(readers.map(async ({ source, access }, index) => {
       const result = await resolve(source, bounds[index]!, requested);
       if (result.status !== "Found") throw new HostError(result.status);
       const tx = result.point.revision.tx;
       const pin = await source.pin(tx);
-      if (pin.doc !== result.doc || pin.stateDigest !== result.point.revision.digest) throw new HostError("Conflict");
+      if (pin.doc !== result.doc || pin.tx !== tx || pin.doc !== access.doc || pin.engine !== access.engine ||
+          pin.stateDigest !== result.point.revision.digest) throw new HostError("Conflict");
       const slice = await source.slice(tx, tx, pin);
-      await archive.put(scope, pin.commitDigest, slice);
-      const copy = await archive.get(scope, pin.commitDigest);
-      if (!copy) throw new HostError("ArchiveRequired");
+      await archive.put(scope, pin.commitDigest, { ...slice, sourceId: access.identity });
+      const copy = await archived(scope, pin, access);
       await restoreSlice(copy, pin, source.kit);
       return pin;
     }));
-    return catalog.bind(scope, name, { ...claim, members });
+    return catalog.bind(scope, name, { ...claim, members }, () => recheck(readers));
   }
 
-  async function inspect<const Sources extends readonly Recoverable<unknown>[]>(scope: string, name: string, sources: Sources) {
+  async function restoreMembers<const Sources extends readonly Recoverable<unknown>[]>(scope: string, name: string, sources: Sources) {
     type S = Awaited<ReturnType<Sources[number]["revisionAt"]>>["state"];
+    const handles = [...sources];
     const cut = await catalog.resolve(scope, name);
-    const readers = new Map<string, Recoverable<unknown>>();
-    for (const source of sources) readers.set((await source.historyBounds()).doc, source);
-    return Promise.all(cut.members.map(async pin => {
-      const source = readers.get(pin.doc);
-      if (!source) throw new HostError("Forbidden");
-      const copy = await archive.get(scope, pin.commitDigest);
-      if (!copy) throw new HostError("ArchiveRequired");
+    const readers = await readersFor(handles, cut.members);
+    const results = await Promise.all(readers.map(async ({ pin, source, access }) => {
+      const copy = await archived(scope, pin, access);
       const result = await restoreSlice(copy, pin, source.kit);
       return { ...result, state: result.state as S, pin, assurance: cut.assurance };
     }));
+    return { readers, results };
+  }
+
+  async function inspect<const Sources extends readonly Recoverable<unknown>[]>(scope: string, name: string, sources: Sources) {
+    const { readers, results } = await restoreMembers(scope, name, sources);
+    await recheck(readers);
+    return results;
   }
 
   function destinationMap(members: readonly CommitPin[], destinations: ReadonlyMap<string, string>) {
@@ -288,32 +380,31 @@ export function createHistory({ wasm, catalog = new CutCatalog(), archive = memo
 
   async function fork<S>(scope: string, name: string, sources: readonly Recoverable<S>[],
     destinations: ReadonlyMap<string, string>) {
-    const originals = await inspect(scope, name, sources);
+    const { readers, results: originals } = await restoreMembers(scope, name, sources);
     const ids = destinationMap(originals.map(item => item.pin), destinations);
-    const kits = new Map<string, Recoverable<S>["kit"]>();
-    for (const source of sources) kits.set((await source.historyBounds()).doc, source.kit);
-    return originals.map(({ pin, state }) => ({
-      doc: ids.get(pin.doc)!, source: pin, state: kits.get(pin.doc)!.fork({ state }).state,
-    }));
+    const copies = originals.map(({ pin, state }, index) => {
+      const doc = ids.get(pin.doc)!, kit = readers[index]!.source.kit;
+      const copy = kit.forkTo ? kit.forkTo({ state, target: doc }) : kit.fork({ state });
+      return { doc, source: pin, state: copy.state };
+    });
+    await recheck(readers);
+    return copies;
   }
 
   /** No caller can open a partially restored collection. The copied storage has no live delivery bindings. */
-  async function forkWorkspace(scope: string, name: string, sources: readonly {
-    historyBounds(): Promise<Bounds>;
+  async function forkWorkspace(scope: string, name: string, sources: readonly (Member & {
     stageFork(slice: ExecutableSlice<unknown>, pin: CommitPin, target: string, destination: MemoryStorage): Promise<void>;
-  }[], destinations: ReadonlyMap<string, string>) {
+  })[], destinations: ReadonlyMap<string, string>) {
+    const handles = [...sources];
     const { members } = await catalog.resolve(scope, name);
     const ids = destinationMap(members, destinations);
     const storage = new MemoryStorage();
-    const readers = new Map<string, typeof sources[number]>();
-    for (const source of sources) readers.set((await source.historyBounds()).doc, source);
-    for (const pin of members) {
-      const source = readers.get(pin.doc);
-      if (!source) throw new HostError("Forbidden");
-      const copy = await archive.get(scope, pin.commitDigest);
-      if (!copy) throw new HostError("ArchiveRequired");
+    const readers = await readersFor(handles, members);
+    for (const { pin, source, access } of readers) {
+      const copy = await archived(scope, pin, access);
       await source.stageFork(copy, pin, ids.get(pin.doc)!, storage);
     }
+    await recheck(readers, ids);
     return { storage, ids, members };
   }
 
