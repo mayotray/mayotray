@@ -29,6 +29,7 @@ export async function runPacked(bytes) {
   const store = {
     storage, doc: "orders", actor: "dispatcher", requireBuild: true, brain: createWasmBrainPort(new WebAssembly.Module(bytes.brain)),
     authorize: () => true, sampleContext: () => ctx,
+    sampleRecordedAtMs: () => ctx.clockMs,
   };
   const pipeline = createDurablePipeline({ wasm, store });
   await pipeline.create({ requestId: "init" });

@@ -15,6 +15,7 @@ export type Catalog = {
 type Location = { source: Source; offset: number; pin: CommitPin };
 
 const sha = (s: unknown) => typeof s === "string" && /^[0-9a-f]{64}$/.test(s);
+const unsigned = (s: unknown) => typeof s === "string" && /^(0|[1-9]\d{0,19})$/.test(s) && BigInt(s) <= 0xffffffffffffffffn;
 const string = (s: unknown) => typeof s === "string" && s.length > 0;
 const same = (a: unknown, b: unknown) => canonical(a) === canonical(b);
 const revision = ({ engine, tx, stateDigest: digest }: CommitPin) => ({ engine, tx, digest });
@@ -28,12 +29,18 @@ function validMeta(meta: TxMeta) {
     Object.keys(meta).every(k => ["actor", "cause", "outcomeId", "inputTags", "reason", "evidenceRefs"].includes(k));
 }
 
-function header(commit: Commit, previous: CommitPin | undefined, refusal: string): CommitPin {
+function header(commit: Commit, prior: Location | undefined, refusal: string): CommitPin {
+  const previous = prior?.pin;
+  const previousTime = prior?.source.commits[prior.offset]?.header.recordedAtMs;
   const h = commit.header;
-  const { doc, engine, tx, buildDigest, stateDigest } = h;
-  requireDomain(h.schema === "mayotray.commit/1" && Object.keys(h).length === 14 &&
+  const { doc, engine, tx, buildDigest, stateDigest, recordedAtMs, observedAtMs } = h;
+  requireDomain(h.schema === "mayotray.commit/1" &&
+    Object.keys(h).length === 14 + Number(recordedAtMs !== undefined) + Number(observedAtMs !== undefined) &&
+    (recordedAtMs === undefined || unsigned(recordedAtMs)) &&
+    (observedAtMs === undefined || (tx !== "0" && unsigned(observedAtMs) && recordedAtMs !== undefined &&
+      BigInt(observedAtMs) < BigInt(recordedAtMs) && (!prior || previousTime === recordedAtMs))) &&
     Object.keys(commit).length === 2 && string(doc) && string(engine) && string(h.build) && string(h.tier) &&
-    typeof tx === "string" && /^(0|[1-9]\d{0,19})$/.test(tx) && BigInt(tx) <= 0xffffffffffffffffn &&
+    unsigned(tx) &&
     (tx === "0" ? h.parentCommitDigest === null : sha(h.parentCommitDigest)) &&
     (!previous || (previous.doc === doc && previous.engine === engine && previous.commitDigest === h.parentCommitDigest)) &&
     buildDigest && [buildDigest, stateDigest, h.opDigest, h.ctxDigest, h.diffDigest, h.patchDigest].every(sha) &&
@@ -54,7 +61,7 @@ export function history(sources: Source[], bounds: SliceBounds[]) {
     const { start, end } = bounds[i]!;
     const chain: Location[] = [];
     for (const [offset, commit] of source.commits.entries()) {
-      const pin = header(commit, chain.at(-1)?.pin, source.slice ? "CorruptHistory" : "Broken Commit Header chain");
+      const pin = header(commit, chain.at(-1), source.slice ? "CorruptHistory" : "Broken Commit Header chain");
       const location = { pin, source, offset };
       chain.push(location);
       commits.set(pin.commitDigest, location);
@@ -64,7 +71,10 @@ export function history(sources: Source[], bounds: SliceBounds[]) {
       (!source.slice || same(source.slice.end, end)), "CorruptHistory");
     requireDomain(!docs.has(start.doc), "Duplicate document history");
     docs.set(start.doc, chain);
-    const revisions = chain.map(({ pin }) => revision(pin));
+    const revisions = chain.map(({ pin, offset }) => {
+      const { recordedAtMs } = source.commits[offset]!.header;
+      return { ...revision(pin), ...(recordedAtMs !== undefined && { recordedAtMs }) };
+    });
     for (let j = 0; j < revisions.length; j += 128) {
       const links = revisions.slice(j + 1, j + 129).map((revision, k) => ({ base: revisions[j + k]!, revision }));
       brain!.verify({ start: revisions[j]!, links, end: revisions[j + links.length]! });

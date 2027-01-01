@@ -63,6 +63,7 @@ export async function runScenario() {
     doc, actor, brain, storage: new MemoryStorage(), requireBuild: true,
     authorize: request => request.doc === doc && request.actor === actor,
     sampleContext: () => ctx,
+    sampleRecordedAtMs: () => ctx.clockMs,
   });
   const { kit } = calendar;
   await calendar.create({ requestId: "genesis" });

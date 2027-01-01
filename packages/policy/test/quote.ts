@@ -47,7 +47,7 @@ export async function runQuote(bytes: Record<"policy" | "sheet" | "link", Buffer
   const storage = new MemoryStorage();
   const options = {
     actor: "reviewer", storage, brain: createWasmBrainPort(module), requireBuild: true,
-    authorize: () => true, sampleContext: () => ctx,
+    authorize: () => true, sampleContext: () => ctx, sampleRecordedAtMs: () => ctx.clockMs,
   };
   const store = { doc: "approvals", ...options };
   const policy = createDurablePolicy({ wasm, store });

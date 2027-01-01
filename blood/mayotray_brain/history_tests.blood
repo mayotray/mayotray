@@ -2,6 +2,43 @@ namespace mayotray.brain
 
 priv fn revision(tx: u64) -> Revision { Revision { tx, digest: "$tx", engine: "1" } }
 
+test "native host uses the supplied Blood clock and holds the previous time across rollback" {
+    provide { std.sys.Clock.Test } {
+        assert recording_ms(std.sys.Clock.wall(), .None)? == 0
+        std.sys.Clock.Test.advance(std.time.millis(37))
+        assert recording_ms(std.sys.Clock.wall(), .Some(0))? == 37
+        std.sys.Clock.Test.reset()
+        assert recording_ms(std.sys.Clock.wall(), .Some(37))? == 37
+    }
+}
+
+test "recording time permits ties, chooses the last tx and rejects a decreasing or missing successor" {
+    let a = Revision { tx: 0, digest: "a", engine: "1", recorded_at_ms: .Some(0) }
+    let b = Revision { tx: 1, digest: "b", engine: "1", recorded_at_ms: .Some(0) }
+    let c = Revision { tx: 2, digest: "c", engine: "1", recorded_at_ms: .Some(12) }
+    let first = HistoryEntry { base: .None, revision: a.clone() }
+    let second = HistoryEntry { base: .Some(a.clone()), revision: b.clone() }
+    let third = HistoryEntry { base: .Some(b.clone()), revision: c.clone() }
+    let h = verify_retained(a, [first, second.clone(), third.clone()], c)?
+    assert h.at_time(0)? == .Some(second.clone())
+    assert h.at_time(11)? == .Some(second.clone())
+    assert h.at_time(12)? == .Some(third.clone())
+    let kept = verify_retained(c, [third], c)?
+    assert (try kept.at_time(11)) is .Err(.BelowFloor { floor: 2 })
+    let earlier = Revision { tx: 3, digest: "d", engine: "1", recorded_at_ms: .Some(11) }
+    assert (try verify(c, [Link { base: c.clone(), revision: earlier.clone() }], earlier)) is .Err(.CorruptHistory)
+    assert (try verify(c, [Link { base: c.clone(), revision: revision(3) }], revision(3))) is .Err(.CorruptHistory)
+}
+
+test "undated history differs from a cutoff before genesis" {
+    let old = revision(0)
+    let known = Revision { tx: 0, digest: "d", engine: "1", recorded_at_ms: .Some(12) }
+    let old_history = verify_retained(old, [HistoryEntry { base: .None, revision: old.clone() }], old)?
+    let known_history = verify_retained(known, [HistoryEntry { base: .None, revision: known.clone() }], known)?
+    assert (try old_history.at_time(0)) is .Err(.TimeUnavailable)
+    assert known_history.at_time(0)?.is_none()
+}
+
 test "verify accepts 4096 links and rejects larger arrays before walking them" {
     let links: Vec<Link> = []
     for i in 0..VERIFY_LIMIT {

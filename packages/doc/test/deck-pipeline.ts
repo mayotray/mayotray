@@ -51,7 +51,10 @@ export async function runDeckPipeline(modules: Record<"doc" | "ledger" | "link" 
   const brain = createBrainPort(modules.sheet);
   const link = createLink(modules.link);
   let storage = new MemoryStorage();
-  const store = (doc: string) => ({ doc, actor: "publisher", brain, storage, authorize: () => true, sampleContext: () => ctx });
+  const store = (doc: string) => ({
+    doc, actor: "publisher", brain, storage, authorize: () => true,
+    sampleContext: () => ctx, sampleRecordedAtMs: () => ctx.clockMs,
+  });
   const open = (id: string) => createDurableDoc({ wasm: modules.doc, store: store(id) });
   const sheet = createWorkbook({ module: modules.sheet, ...store(sheetDoc) });
   const ledger = createDurableLedger({ wasm: modules.ledger, store: store(ledgerDoc) });

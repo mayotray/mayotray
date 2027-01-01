@@ -6,7 +6,7 @@ export async function replay(bytes: Uint8Array<ArrayBuffer>, brainWasm: WebAssem
   const brain = createWasmBrainPort(brainWasm);
   const ctx = { clockMs: "0", seed: "1", timeZone: "UTC", tzVersion: "2026e" };
   const open = (storage: MemoryStorage) => createDurableQueue({
-    wasm, store: { storage, brain, doc: "desk", actor: "dispatcher", sampleContext: () => ctx, authorize: () => true, requireBuild: true },
+    wasm, store: { storage, brain, doc: "desk", actor: "dispatcher", sampleContext: () => ctx, sampleRecordedAtMs: () => ctx.clockMs, authorize: () => true, requireBuild: true },
   });
   const storage = new MemoryStorage();
   const live = open(storage);

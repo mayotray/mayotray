@@ -3,7 +3,7 @@ import { canonical, parseCanonical } from "./canonical.js";
 import { receiptPruneCutoff } from "./compaction.js";
 import { diffCodec, total } from "./diff.js";
 import { capture } from "./build.js";
-import { createCommit, legacyCommitDigest, pinOf, validMeta, verifyEntry } from "./evidence.js";
+import { createCommit, legacyCommitDigest, pinOf, recordingTime, validMeta, verifyEntry } from "./evidence.js";
 import { notifyCommit, revisionFeed, type RevisionChange } from "./revisions.js";
 import { validRequestId } from "./storage.js";
 import {
@@ -44,6 +44,8 @@ export type DurableHostOptions<S, E, D extends BaseDiff, N = unknown> = {
   tier: string;
   authorize(input: Authorization): boolean | Promise<boolean>;
   sampleContext(): Ctx | Promise<Ctx>;
+  /** Canonical unsigned Unix milliseconds from the recording host. Independent of ctx.clockMs. */
+  sampleRecordedAtMs?(): string | Promise<string>;
 };
 
 type Request = { requestId: string; txMeta?: Partial<TxMeta> };
@@ -270,8 +272,11 @@ export function createDurableHost<S, E, D extends BaseDiff, N>(options: DurableH
     const buildDigest = await measured?.digest ?? null;
     if (!buildDigest && (options.requireBuild || previous?.commit?.header.buildDigest)) throw new HostError("BuildUnavailable");
     const parent = previous?.commit?.commitDigest ?? (head && await legacyCommitDigest(target, head));
-    entry.commit = await createCommit(target, entry, parent, buildDigest, txMeta);
-    if (head) verifyEntries(brain, head, [entry], revision);
+    const observed = options.sampleRecordedAtMs ? await options.sampleRecordedAtMs() : String(Date.now());
+    const time = recordingTime(observed, previous?.commit);
+    entry.commit = await createCommit(target, entry, parent, buildDigest, txMeta, time);
+    if (head) verifyEntries(brain, head, [entry], revision, undefined, previous?.commit);
+    else verifyEntries(brain, revision, [], revision, undefined, entry.commit);
     const result = canonical({
       ok: true, value: {
         ...revision, changes: truncated ? null : diff, counts, truncated,
@@ -368,7 +373,7 @@ export function createDurableHost<S, E, D extends BaseDiff, N>(options: DurableH
     const end = pinOf(last?.commit ?? start.commit);
     const final = last?.revision ?? start.revision;
     if (final.tx !== through || (through === head.tx && !sameRevision(final, head))) corrupt();
-    verifyEntries(brain, start.revision, tail, final);
+    verifyEntries(brain, start.revision, tail, final, undefined, start.commit);
     const result: ExecutableSlice<S> = {
       schema: "mayotray.slice/1", anchor: { state: start.state, commit: start.commit }, tail, end,
     };
@@ -396,7 +401,7 @@ export function createDurableHost<S, E, D extends BaseDiff, N>(options: DurableH
     }
     const end = entries.at(-1)?.revision;
     if (entries.length !== window.count || end?.tx !== through) corrupt();
-    verifyEntries(brain, start.revision, entries, through === head.tx ? head : end);
+    verifyEntries(brain, start.revision, entries, through === head.tx ? head : end, undefined, start.commit);
     let parent = start.commit;
     const events: RevisionChange<D>[] = [];
     for (const entry of entries) {
@@ -490,6 +495,37 @@ export function createDurableHost<S, E, D extends BaseDiff, N>(options: DurableH
     },
     async pin(at?: Tx) {
       return pinOf((await recoverAt(at)).commit);
+    },
+    async recording(at?: Tx) {
+      const { revision, commit } = await recoverAt(at);
+      const { recordedAtMs, observedAtMs } = commit?.header ?? {};
+      return { revision, recordedAtMs: recordedAtMs ?? null, observedAtMs: observedAtMs ?? recordedAtMs ?? null };
+    },
+    async readAtTime(cutoffMs: string) {
+      await authorize("read");
+      if (!isTx(cutoffMs)) invalid();
+      const head = await current();
+      const floor = await history.checkRead(doc, head.tx, head.tx);
+      let low = BigInt(floor);
+      let high = BigInt(head.tx) + 1n;
+      let match: Recovered<S> | undefined;
+      // Search the retained, ordered suffix. Legacy commits precede every dated commit.
+      while (low < high) {
+        const mid = (low + high) / 2n;
+        const candidate = await history.recover(doc, String(mid), head, floor);
+        const time = candidate.commit?.header.recordedAtMs;
+        if (time === undefined || BigInt(time) <= BigInt(cutoffMs)) {
+          match = candidate;
+          low = mid + 1n;
+        } else high = mid;
+      }
+      if (!match) {
+        if (floor !== "0") throw new HostError("BelowFloor", { floor });
+        return null;
+      }
+      const recordedAtMs = match.commit?.header.recordedAtMs;
+      if (recordedAtMs === undefined) throw new HostError("TimeUnavailable");
+      return { revision: match.revision, state: match.state, recordedAtMs };
     },
     async branchAt(revision: Revision) {
       const anchor = userCopy(revision);

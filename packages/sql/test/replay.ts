@@ -7,7 +7,7 @@ const int = (value: string) => ({ kind: "i64Decimal", value } as const);
 export async function replay(wasm: WebAssembly.Module, brainWasm: WebAssembly.Module): Promise<string> {
   const brain = createWasmBrainPort(brainWasm);
   const open = (storage: MemoryStorage) => createDurableSql({
-    wasm, store: { doc: "sales", actor: "reader", brain, storage, authorize: () => true, sampleContext: () => ctx },
+    wasm, store: { doc: "sales", actor: "reader", brain, storage, authorize: () => true, sampleContext: () => ctx, sampleRecordedAtMs: () => ctx.clockMs },
   });
   const storage = new MemoryStorage();
   const db = open(storage);

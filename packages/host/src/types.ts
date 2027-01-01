@@ -2,6 +2,9 @@ export type Tx = string;
 export type Doc = string;
 export type JsonText = string;
 export type Revision = { tx: Tx; digest: string; engine: string };
+/** Time belongs to commit evidence. State references keep their original shape. */
+export type BrainRevision = Revision & { recordedAtMs?: string };
+export type RecordingTime = { recordedAtMs: string; observedAtMs?: string };
 export type TxMeta = {
   actor: string;
   cause: "event" | "decision" | "derived" | "revert";
@@ -15,6 +18,8 @@ export type CommitPin = {
 };
 export type CommitHeader = {
   schema: "mayotray.commit/1";
+  recordedAtMs?: string;
+  observedAtMs?: string;
   doc: Doc;
   engine: string;
   tx: Tx;
@@ -37,7 +42,7 @@ export type Patch = {
   before: JsonText | null;
   after: JsonText | null;
 };
-export type HistoryEntry = { base: Revision | null; revision: Revision; receiptId?: string; actor?: string };
+export type HistoryEntry = { base: BrainRevision | null; revision: BrainRevision; receiptId?: string; actor?: string };
 export type Checkpoint = { revision: Revision; rows: Row[]; header?: HistoryEntry };
 export type Entry = {
   base: Revision | null;
@@ -75,7 +80,7 @@ export interface StorageAdapter {
 
 export type PlanRequest = {
   method: "create" | "apply" | "revertTo" | "fork";
-  head: Revision | null;
+  head: BrainRevision | null;
   baseTx: Tx | null;
   at: Tx | null;
   sourceHead: Tx | null;
@@ -85,14 +90,14 @@ export type PlanRequest = {
 export type Plan =
   | { action: "reuse"; tx: Tx }
   | { action: "stage"; baseTx: Tx | null; tx: Tx; at: Tx | null; checkpoint: boolean };
-export type Link = { base: Revision; revision: Revision };
+export type Link = { base: BrainRevision; revision: BrainRevision };
 
 export interface BrainPort {
   plan(input: PlanRequest): Plan;
   window(input: { after: Tx; through: Tx }): { after: Tx; through: Tx; count: number };
-  verify(input: { start: Revision; links: Link[]; end: Revision }): { tx: Tx };
+  verify(input: { start: BrainRevision; links: Link[]; end: BrainRevision }): { tx: Tx };
   checkRead?(input: { floor: Tx; at: Tx; head: Tx }): { tx: Tx };
-  verifyRetained?(input: { anchor: Revision; entries: HistoryEntry[]; end: Revision }): { tx: Tx };
+  verifyRetained?(input: { anchor: BrainRevision; entries: HistoryEntry[]; end: BrainRevision }): { tx: Tx };
 }
 
 export type Ctx = { clockMs: string; seed: string; timeZone: string; tzVersion: string };

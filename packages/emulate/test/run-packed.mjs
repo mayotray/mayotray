@@ -15,6 +15,7 @@ export async function runPacked(bytes) {
   const store = {
     storage, doc: "payments", actor: "tester", requireBuild: true, brain: createBrain({ wasm: bytes.brain }),
     authorize: () => true, sampleContext: () => ctx,
+    sampleRecordedAtMs: () => ctx.clockMs,
   };
   const emulator = createDurableEmulate({ wasm, store });
   await emulator.create({ requestId: "init", names: [{ blueprint: stripeBlueprint, seed: stripeSeed }] });

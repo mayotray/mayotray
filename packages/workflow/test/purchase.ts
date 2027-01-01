@@ -59,7 +59,7 @@ export function scxmlPurchase(bytes: BufferSource) {
 export function options(brain: WebAssembly.Module): WorkflowStoreOptions {
   return {
     brain: createWasmBrainPort(brain), storage: new MemoryStorage(), doc: "purchases", actor: "operator",
-    authorize: ({ actor }) => actor === "operator", sampleContext: () => ctx, requireBuild: true,
+    authorize: ({ actor }) => actor === "operator", sampleContext: () => ctx, sampleRecordedAtMs: () => ctx.clockMs, requireBuild: true,
   };
 }
 

@@ -41,7 +41,7 @@ export async function replay(
 ): Promise<string> {
   const brain = createWasmBrainPort(brainWasm);
   const open = (storage: MemoryStorage) => createDurableSearch({
-    wasm, store: { brain, storage, doc: "parts", actor: "fixture", authorize: () => true, sampleContext: () => ctx },
+    wasm, store: { brain, storage, doc: "parts", actor: "fixture", authorize: () => true, sampleContext: () => ctx, sampleRecordedAtMs: () => ctx.clockMs },
   });
   const storage = new MemoryStorage();
   const index = open(storage);

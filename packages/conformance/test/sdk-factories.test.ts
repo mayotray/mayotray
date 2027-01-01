@@ -58,6 +58,7 @@ it("preserves strict host options and legacy durable factory calls", async () =>
     doc: "factory/parity",
     requireBuild: true,
     sampleContext: () => ctx,
+    sampleRecordedAtMs: () => "0",
     storage: new MemoryStorage(),
   });
   const facts = compileBuild(loadFactsWasm());

@@ -4,7 +4,7 @@ import { buildDigest, canonical, compileBuild, HostError } from "@mayotray/host"
 export async function scenario(bytes) {
   const wasm = compileBuild(bytes);
   const brain = createBrain({ wasm });
-  const start = { tx: "9007199254740993", engine: "mayotray.table/1", digest: "a".repeat(64) };
+  const start = { tx: "9007199254740993", engine: "mayotray.table/1", digest: "a".repeat(64), recordedAtMs: "0" };
   const end = { ...start, tx: "9007199254740994", digest: "b".repeat(64) };
   const links = [{ base: start, revision: end }];
   const request = {

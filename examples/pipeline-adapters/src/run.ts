@@ -42,6 +42,7 @@ export async function runScenario() {
   const open = (storage: MemoryStorage) => createDurablePipeline({
     wasm, store: {
       doc, actor: "operator", brain, storage, requireBuild: true, sampleContext: () => ctx,
+      sampleRecordedAtMs: () => String(atUtc),
       authorize: request => request.doc === doc && request.actor === "operator",
     },
   });

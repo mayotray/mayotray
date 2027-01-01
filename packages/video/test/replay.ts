@@ -16,7 +16,7 @@ export async function replay(bytes: Uint8Array<ArrayBuffer>, brainWasm: WebAssem
   const brain = createWasmBrainPort(brainWasm);
   const open = (storage: MemoryStorage) => createDurableVideo({
     wasm, store: {
-      storage, brain, doc: "edit", actor: "editor", authorize: () => true, sampleContext: () => ctx, requireBuild: true,
+      storage, brain, doc: "edit", actor: "editor", authorize: () => true, sampleContext: () => ctx, sampleRecordedAtMs: () => ctx.clockMs, requireBuild: true,
     },
   });
   const storage = new MemoryStorage();

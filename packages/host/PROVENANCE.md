@@ -6,6 +6,35 @@ engine, transaction, parent commit, state, exact build, build label, tier,
 operation, context, patch, diff and transaction metadata. Neither the revision
 wire format nor the retry receipt changes.
 
+## Recording time
+
+New durable commits include `header.recordedAtMs`, including genesis, forks
+and reverts. The host samples its clock during staging after evaluation.
+This records a host observation, with no guarantee of global order or exact
+storage publication time. A duplicate request reuses the winning commit.
+Replay uses the original header and execution context.
+
+The default clock uses `Date.now()`. A host can supply
+`sampleRecordedAtMs(): string | Promise<string>` for another clock.
+Samples must be canonical unsigned 64-bit Unix millisecond strings.
+The host holds the previous recording time when its clock moves backward.
+In that case, `header.observedAtMs` retains the lower sample. Each document
+has its own ordering. Changing `ctx.clockMs` never sets recording time.
+
+- `host.recording(tx?)` returns the revision, recording time and original sample.
+  Both times are null for undated history.
+- `host.readAtTime(ms)` searches a fixed head through the retained journal.
+  It returns `{ revision, state, recordedAtMs }` for the last qualifying
+  transaction. The cutoff is inclusive. A known later genesis returns null.
+  Undated or pruned history can raise `TimeUnavailable` or `BelowFloor`.
+- `host.read({ at: tx })` still selects an exact transaction within a tie.
+
+The lookup uses binary search with verified recovery at each probe.
+It does not search archived slices. Commit digests change when recording
+evidence differs, even when application state is identical. The standalone
+Brain and embedded Sheet guests must support dated revision evidence before
+they can verify new journals.
+
 ## Capture evidence at execution
 
 ```ts

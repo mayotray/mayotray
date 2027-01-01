@@ -1,6 +1,6 @@
 import { createWasmBrainPort, EngineError, loadEngine, resolveBuild, type BrainPort } from "@mayotray/host";
 
-export type { BrainPort } from "@mayotray/host";
+export type { BrainPort, BrainRevision } from "@mayotray/host";
 
 export const brainWasmUrl = (() => {
   try { return new URL("./wasm/mayotray_brain.wasm", import.meta.url); } catch { return undefined; }

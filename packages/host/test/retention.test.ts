@@ -3,9 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { observe } from "../src/build.js";
+import { sha256 } from "../src/integrity.js";
 import {
   canonical, compileBuild, createDurableHost, HostError, type BaseDiff, type BrainPort,
-  type Kit, type SealedSlice, type SliceArchive, type StorageAdapter,
+  MemoryStorage, type Kit, type SealedSlice, type SliceArchive, type StorageAdapter,
 } from "../src/index.js";
 import { createSqliteStore } from "../src/sqlite.js";
 
@@ -45,7 +46,7 @@ const brain: BrainPort = {
   verifyRetained: ({ end }) => end,
 };
 
-function open(storage: StorageAdapter) {
+function open(storage: StorageAdapter, sampleRecordedAtMs: () => string = () => String(Date.now())) {
   const seals = new Map<string, SealedSlice<State>>();
   const archive: SliceArchive<State> = {
     async put(key, value) { seals.set(key, value); },
@@ -53,7 +54,7 @@ function open(storage: StorageAdapter) {
   };
   const host = createDurableHost({
     doc, storage, archive, kit, brain, requireBuild: true, actor: "local", engine: "counter/1", tier: "full",
-    build: "test", authorize: () => true,
+    build: "test", authorize: () => true, sampleRecordedAtMs,
     sampleContext: () => ({ clockMs: "0", seed: "1", timeZone: "UTC", tzVersion: "2026e" }),
   });
   return {
@@ -61,6 +62,79 @@ function open(storage: StorageAdapter) {
     append: (tx: number) => host.apply({ requestId: `apply-${tx}`, baseTx: String(tx - 1), edits: [] }),
   };
 }
+
+it("keeps undated history readable without inventing a recording time", async () => {
+  const store = new MemoryStorage();
+  await open(store).create({ requestId: "create" });
+  const data = JSON.parse(new TextDecoder().decode(store.exportBytes()));
+  const { commit } = data.documents[0].entries[0];
+  delete commit.header.recordedAtMs;
+  commit.commitDigest = await sha256(canonical(commit.header));
+  store.importBytes(new TextEncoder().encode(canonical(data)));
+  const host = open(store, () => "15");
+  expect(await host.recording()).toMatchObject({ recordedAtMs: null, observedAtMs: null });
+  await host.append(1);
+  await expect(host.readAtTime("14")).rejects.toThrow("TimeUnavailable");
+  expect((await host.readAtTime("15"))?.revision.tx).toBe("1");
+  expect((await host.read({ at: "0" })).state.tx).toBe("0");
+});
+
+it.each(["recordedAtMs", "observedAtMs"])("rejects explicit null %s even on a rehashed header", async field => {
+  const storage = new MemoryStorage();
+  const host = open(storage, () => "10");
+  await host.create({ requestId: "create" });
+  await host.append(1);
+  const data = JSON.parse(new TextDecoder().decode(storage.exportBytes()));
+  const { commit } = data.documents[0].entries[1];
+  commit.header[field] = null;
+  commit.commitDigest = await sha256(canonical(commit.header));
+  storage.importBytes(new TextEncoder().encode(canonical(data)));
+  await expect(open(storage).recording()).rejects.toMatchObject({ code: "CorruptHistory" });
+});
+
+it("checks the predecessor of a checkpoint when verifying across it, not on isolated probes", async () => {
+  const storage = new MemoryStorage();
+  const host = open(storage, () => "100");
+  await host.create({ requestId: "create" });
+  for (let i = 1; i <= 62; i++) await host.append(i);
+  const divergent = MemoryStorage.importBytes(storage.exportBytes());
+  await open(divergent, () => "500").append(63);
+  for (let i = 63; i <= 65; i++) await host.append(i);
+  expect((await host.readAtTime("100"))?.revision.tx).toBe("65");
+  expect((await host.slice("63")).end.tx).toBe("65");
+
+  const data = JSON.parse(new TextDecoder().decode(storage.exportBytes()));
+  const [other] = await divergent.range(doc, "62", "63");
+  expect(other!.revision).toEqual(data.documents[0].entries[63].revision);
+  data.documents[0].entries[63] = other;
+  storage.importBytes(new TextEncoder().encode(canonical(data)));
+  const cold = open(storage);
+  expect((await cold.recording("63")).recordedAtMs).toBe("500");
+  expect((await cold.recording("64")).recordedAtMs).toBe("100");
+  await expect(cold.changesSince({ tx: "63" })).rejects.toMatchObject({ code: "CorruptHistory" });
+  await expect(cold.slice("63")).rejects.toMatchObject({ code: "CorruptHistory" });
+});
+
+it("keeps recording time through SQLite recovery, replay and compaction", async () => {
+  using storage = createSqliteStore({ path: ":memory:" });
+  const times = ["5", "12", "10", "20"];
+  const host = open(storage, () => times.shift()!);
+  await host.create({ requestId: "create" });
+  for (let i = 1; i <= 3; i++) await host.append(i);
+  const slice = await host.slice("0");
+  const bounds = { start: await host.pin("0"), end: slice.end };
+  expect((await host.reexecute(slice, bounds)).revision.tx).toBe("3");
+  slice.tail[1]!.commit.header.recordedAtMs = "13";
+  await expect(host.reexecute(slice, bounds)).rejects.toThrow("CorruptHistory");
+  await host.sealAndCompactThrough("2");
+  const cold = open(storage);
+  expect(await cold.recording("2")).toMatchObject({ recordedAtMs: "12", observedAtMs: "10" });
+  await expect(cold.readAtTime("11")).rejects.toThrow("BelowFloor");
+  await expect(cold.readAtTime("0")).rejects.toMatchObject({ code: "BelowFloor", details: { floor: "2" } });
+  expect((await cold.readAtTime("12"))?.revision.tx).toBe("2");
+  expect((await cold.readAtTime("19"))?.revision.tx).toBe("2");
+  expect((await cold.readAtTime("20"))?.revision.tx).toBe("3");
+});
 
 it("resyncs a subscription opened before creation when another connection prunes genesis", async () => {
   using dir = mkdtempDisposableSync(join(tmpdir(), "host-"));

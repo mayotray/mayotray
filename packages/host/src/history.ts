@@ -2,7 +2,7 @@ import { HostError, fields, isRevision, isTx } from "./brain.js";
 import { canonical, parseCanonical } from "./canonical.js";
 import { verifyEntry } from "./evidence.js";
 import { corrupt, sha256 } from "./integrity.js";
-import type { BrainPort, Checkpoint, Commit, Doc, Entry, HistoryEntry, Link, Patch, Revision, Row, StorageAdapter, Tx } from "./types.js";
+import type { BrainPort, BrainRevision, Checkpoint, Commit, Doc, Entry, HistoryEntry, Link, Patch, Revision, Row, StorageAdapter, Tx } from "./types.js";
 import { EngineError } from "./wasm.js";
 
 const encoder = new TextEncoder();
@@ -163,15 +163,22 @@ function applyVerifiedPatch(rows: readonly Readonly<Row>[], patch: Patch[]): Row
   return next;
 }
 
-export function verifyEntries(brain: BrainPort, start: Revision, entries: Entry[], end: Revision, header?: HistoryEntry): void {
+function stamped(revision: Revision, recordedAtMs?: string): BrainRevision {
+  return recordedAtMs === undefined ? revision : { ...revision, recordedAtMs };
+}
+
+export function verifyEntries(brain: BrainPort, start: Revision, entries: Entry[], end: Revision,
+  header?: HistoryEntry, anchor?: Commit): void {
   if (!Array.isArray(entries) || !isRevision(start) || !isRevision(end)) corrupt();
-  let previous = start;
+  let time = anchor?.header?.recordedAtMs;
+  let previous = stamped(start, time);
   let links: Link[] = [];
-  function verifyPage(through: Revision) {
+  function verifyPage(through: BrainRevision) {
     if (header !== undefined) {
       if (!brain.verifyRetained) throw new HostError("CapabilityNotInstalled");
       if (!isRevision(header?.revision) || (header.base !== null && !isRevision(header.base))) corrupt();
-      if (brain.verifyRetained({ anchor: previous, entries: [header, ...links], end: through }).tx !== through.tx) corrupt();
+      const first = { ...header, revision: stamped(header.revision, previous.recordedAtMs) };
+      if (brain.verifyRetained({ anchor: previous, entries: [first, ...links], end: through }).tx !== through.tx) corrupt();
       header = undefined;
     } else if (brain.verify({ start: previous, links, end: through }).tx !== through.tx) corrupt();
     previous = through;
@@ -179,10 +186,13 @@ export function verifyEntries(brain: BrainPort, start: Revision, entries: Entry[
   }
   for (const entry of entries) {
     if (!entry || !isRevision(entry.base) || !isRevision(entry.revision)) corrupt();
-    links.push({ base: entry.base, revision: entry.revision });
-    if (links.length === linkPageSize) verifyPage(entry.revision);
+    const base = stamped(entry.base, time);
+    time = entry.commit?.header?.recordedAtMs;
+    const revision = stamped(entry.revision, time);
+    links.push({ base, revision });
+    if (links.length === linkPageSize) verifyPage(revision);
   }
-  verifyPage(end);
+  verifyPage(stamped(end, time));
 }
 
 export type Recovered<S> = { revision: Revision; rows: readonly Readonly<Row>[]; state: S; commit?: Commit };
@@ -326,7 +336,7 @@ export function createHistory<S>(storage: StorageAdapter, brain: BrainPort, kit:
         return stored(() => { throw error; });
       }
     }
-    verifyEntries(brain, checkpoint.revision, tail, at, checkpoint.header);
+    verifyEntries(brain, checkpoint.revision, tail, at, checkpoint.header, anchorEntry?.commit);
     if (anchorEntry) {
       if (!sameRevision(anchorEntry.revision, checkpoint.revision)) corrupt();
       await verifyEntry(doc, anchorEntry);

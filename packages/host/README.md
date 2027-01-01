@@ -291,6 +291,30 @@ once at a newer head if compaction overtakes it. An explicit transaction
 never moves: an expired pin still returns `BelowFloor`. A floor persistently
 above the head is `CorruptHistory`.
 
+`readAtTime(ms)` returns the last retained transaction recorded at or before
+the cutoff, breaking ties by highest tx. A cutoff before a dated genesis
+returns `null`. Without a qualifying dated transaction, an undated prefix
+means `TimeUnavailable`; a later dated, nonzero floor means `BelowFloor`.
+See [recording time](PROVENANCE.md#recording-time) for clock rollback and
+the distinction from `ctx.clockMs`.
+
+**Checkpoint trust boundary.** Time lookup assumes the adapter serves one
+contiguous history in nondecreasing recording order. Each binary-search probe
+verifies its checkpoint and the tail it reads, not the link from the preceding
+commit into that checkpoint. Two histories can have identical state digests
+but different commit digests and times. Splicing them at a checkpoint can
+therefore give a wrong answer, including `null`. For an audit, verify contiguous
+slices from a trusted floor pin through a trusted head pin, matching each end
+pin to the next start pin, and select from the verified headers. A point read
+alone does not prove continuity.
+
+Upgrade the Host and its standalone Brain or embedded Sheet guest together.
+Before creating a document or fork, the Host verifies the stamped tx 0 with
+the configured port. A 0.3.0 guest rejects it with `InvalidRequest` before any
+write. Existing undated entries and retry receipts need no migration. Keep
+their original measured builds for strict replay and retire old readers and
+writers before appending dated commits.
+
 `changesSince({ tx })` reads through the head. For a longer backlog, capture
 a fixed end and call `changesRange({ after, through })` for each page. Both
 verify at most 1,000 successors per call, with an 8 MiB response limit. The
