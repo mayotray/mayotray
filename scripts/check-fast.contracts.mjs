@@ -243,6 +243,9 @@ function cliRegistry(ws) {
     property.value?.type === "CallExpression" && property.value.callee.name === "adapter").map(propertyName));
   for (const [source, file, kit, factory] of [
     [registry, "registry.ts", "brain", "createBrain"],
+    [ws.read("packages/cli/src/coordinates.ts"), "coordinates.ts", "palette", "createPalette"],
+    [ws.read("packages/cli/src/coordinates.ts"), "coordinates.ts", "timetravel", "createTimeTravel"],
+    [ws.read("packages/cli/src/coordinates.ts"), "coordinates.ts", "history", "createHistory"],
     [ws.read("packages/cli/src/proof.ts"), "proof.ts", "link", "createLink"],
     [ws.read("packages/cli/src/pdf.ts"), "pdf.ts", "pdf", "createPdf"],
   ]) {

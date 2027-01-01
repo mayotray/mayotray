@@ -29,6 +29,15 @@ npm install @mayotray/host
   CSV types. For a ready-to-use codec, use `@mayotray/table/csv` or
   `@mayotray/sheet/csv` with that kit's CSV Wasm.
 
+## Small documents
+
+`createRecordHost(store, model)` adapts a keyed record collection to the durable host.
+The store supplies a document ID, Brain port, storage, actor, authorization and execution context.
+The model supplies deterministic edits and validates each candidate with its registered Wasm build.
+Each changed key yields a row patch. The host records the operation, context and revision once.
+The normal read, retry, subscription, slice and fork APIs apply.
+Models that track external deliveries can disable in-place revert with `allowRevert: false`.
+
 ## Shared context
 
 For a `Ctx` shared across kits, use `timeZone: "UTC"` and `tzVersion` of

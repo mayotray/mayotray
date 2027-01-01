@@ -1,0 +1,52 @@
+namespace mayotray.history
+
+/// Count the inclusive prefix in one forward segment. Equal observations retain journal order.
+pub fn select(times: [i64], cutoff: i64) -> u64 fails { mayotray.abi.QueryError } {
+    if times.len() == 0 { return 0 }
+    for i in 1..times.len() {
+        if times[i] < times[i - 1] { fail .InvalidRequest }
+    }
+    std.slice.partition_point(times, |t| t <= cutoff)
+}
+
+@derive(Copy, std.Json)
+priv struct Prefix { count: u64 }
+
+test "a tie includes every transaction and a rewind requires another segment" {
+    assert select([0, 0, 0, 0, 1], 0)? == 4
+    assert select([], 1)? == 0
+    assert (try select([0, -1], 0)) is .Err(.InvalidRequest)
+}
+
+pub fn describe() -> mayotray.abi.Info {
+    mayotray.abi.Info { kit: "mayotray.history", schema: 1, capabilities: ["history.select"] }
+}
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all_fields: "camelCase", deny_unknown_fields)
+priv enum Request {
+    @std.Json(rename: "info")
+    Info { v: u32 }
+    @std.Json(rename: "history.select")
+    Evaluate { v: u32, times: Vec<str>, cutoff: str }
+}
+
+priv fn frame(input: [u8]) -> str fails { mayotray.abi.QueryError, std.json.Bad } {
+    let request = mayotray.abi.query<Request>(input)?
+    match move request {
+        .Info { .. } => mayotray.abi.success(describe())
+        .Evaluate { times, cutoff, .. } => {
+            let values: Vec<i64> = []
+            for t in times { values.push(mayotray.abi.signed(t)?) }
+            mayotray.abi.success(Prefix { count: select(values, mayotray.abi.signed(cutoff)?)? })
+        }
+    }
+}
+
+pub fn dispatch(input: [u8]) -> str {
+    frame(input) catch {
+        mayotray.abi.QueryError.UnsupportedVersion => mayotray.abi.unsupported()
+        mayotray.abi.QueryError.LimitExceeded => mayotray.abi.limited()
+        mayotray.abi.QueryError.InvalidRequest | std.json.Bad { .. } => mayotray.abi.rejected()
+    }
+}

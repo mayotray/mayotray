@@ -175,7 +175,9 @@ const result = await reexecuteSlice(bundle.slice, { start, end }, digest =>
   local tag has one member. `captured` makes no settlement claim. `settled`
   requires a trusted Link module and `loadProof(scope, digest)` providing
   `cutProofDigest({ members, state })` evidence for exactly those pins. The
-  catalog runs `link.checkCut`; the caller selects the applicable Link state.
+  catalog runs `link.checkCut`. On bind and resolve, the graph and ordered
+  cursors must reproduce the state digest of every Link registry member at
+  its pinned transaction. With no registry member the caller selects the graph.
 - `UseLog.publish({ report, inputPins }, render)` returns output only after
   recording its digest, builds, checks and pins. Render from the supplied pins,
   not current heads, and supply every directly used build digest. Output is

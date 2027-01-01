@@ -195,7 +195,7 @@ export function verifyEntries(brain: BrainPort, start: Revision, entries: Entry[
   verifyPage(stamped(end, time));
 }
 
-export type Recovered<S> = { revision: Revision; rows: readonly Readonly<Row>[]; state: S; commit?: Commit };
+export type Recovered<S> = { revision: Revision; rows: readonly Readonly<Row>[]; state: S; commit?: Commit; context?: string };
 type Codec<S> = {
   toRows(state: S): Row[];
   fromRows(rows: Row[]): S;
@@ -203,7 +203,7 @@ type Codec<S> = {
 };
 
 export function createHistory<S>(storage: StorageAdapter, brain: BrainPort, kit: Codec<S>, engine: string) {
-  type Snapshot = { revision: Revision; rows: Row[]; text: string; commit?: Commit };
+  type Snapshot = { revision: Revision; rows: Row[]; text: string; commit?: Commit; context?: string };
   type Cached = Snapshot & { generation: number | undefined };
   const cache = new Map<Doc, Cached>();
 
@@ -212,13 +212,13 @@ export function createHistory<S>(storage: StorageAdapter, brain: BrainPort, kit:
     if (revision.engine !== engine) throw new HostError("EngineMismatch");
   }
 
-  function materialize({ revision, rows, text, commit }: Snapshot): Recovered<S> {
-    return { revision: { ...revision }, rows, state: JSON.parse(text) as S, ...(commit && { commit }) };
+  function materialize({ revision, rows, text, commit, context }: Snapshot): Recovered<S> {
+    return { revision: { ...revision }, rows, state: JSON.parse(text) as S, ...(commit && { commit }), ...(context && { context }) };
   }
 
-  function remember(doc: Doc, revision: Revision, rows: Row[], text: string, commit: Commit | undefined, generation: number | undefined) {
+  function remember(doc: Doc, revision: Revision, rows: Row[], text: string, commit: Commit | undefined, generation: number | undefined, context?: string) {
     if (commit && storage.generation === generation) {
-      cache.set(doc, { revision: { ...revision }, rows, text, commit, generation });
+      cache.set(doc, { revision: { ...revision }, rows, text, commit, generation, ...(context && { context }) });
     }
   }
 
@@ -352,8 +352,9 @@ export function createHistory<S>(storage: StorageAdapter, brain: BrainPort, kit:
     stored(() => {
       if (kit.validate({ state }).tx !== at.tx || canonical(state) !== text) corrupt();
     });
-    if (expected) remember(doc, at, rows, text, commit, generation);
-    return materialize({ revision: at, rows, text, ...(commit && { commit }) });
+    const context = (tail.at(-1) ?? anchorEntry)?.context;
+    if (expected) remember(doc, at, rows, text, commit, generation, context);
+    return materialize({ revision: at, rows, text, ...(commit && { commit }), ...(context && { context }) });
   }
 
   return { recover, range, remember, checkRead, checkEngine, forget: (doc: Doc) => cache.delete(doc) };

@@ -1,0 +1,33 @@
+namespace mayotray.abi
+
+/// Shared wire boundary for stateless, bounded queries.
+@derive(Copy)
+pub enum QueryError { InvalidRequest, UnsupportedVersion, LimitExceeded }
+
+@derive(Copy, std.Json)
+priv struct Success<T> { ok: bool, v: u32, value: T }
+
+pub fn success<T: std.Json>(move value: T) -> str {
+    std.json.encode(Success { ok: true, v: VERSION, value })
+}
+
+priv fn bound(_key: str, _depth: u64) -> u64 { 4096 }
+
+pub fn query<T: std.Json>(input: [u8]) -> T fails { QueryError, std.json.Bad } {
+    preflight(input, Limits { max_fields: 8, numbers: .Raw, array_limit: bound }) catch {
+        FrameError.LimitExceeded { .. } => fail .LimitExceeded
+        _ => fail .InvalidRequest
+    }
+    if std.json.Cursor.new(input).field("v")?.as_u64()? != VERSION.to_u64() { fail .UnsupportedVersion }
+    std.json.decode_bytes<T>(input)?
+}
+
+pub fn signed(text: str) -> i64 fails { QueryError } {
+    let n = std.num.parse_i64(text) catch { _ => fail .InvalidRequest }
+    if "$n" != text { fail .InvalidRequest }
+    n
+}
+
+pub fn rejected() -> str { r#"{"code":"InvalidRequest","details":{},"ok":false,"v":1}"# }
+pub fn unsupported() -> str { r#"{"code":"UnsupportedVersion","details":{},"ok":false,"v":1}"# }
+pub fn limited() -> str { r#"{"code":"LimitExceeded","details":{},"ok":false,"v":1}"# }

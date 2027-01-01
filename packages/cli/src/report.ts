@@ -10,8 +10,9 @@ import { n8n } from "./pipeline.js";
 import { kindOf, primitive, primitiveKinds } from "./registry.js";
 import { pptx } from "./slides.js";
 import { vtodo } from "./todos.js";
+import { coordinates, coordinateKinds } from "./coordinates.js";
 
-const codecKinds = ["brain", "csv", "docx", "ics", "n8n", "pdf", "pptx", "sheet.csv", "slice", "table.csv", "xlsx"];
+const codecKinds = [...coordinateKinds, "brain", "csv", "docx", "ics", "n8n", "pdf", "pptx", "sheet.csv", "slice", "table.csv", "xlsx"];
 const kinds = [...primitiveKinds, ...codecKinds].sort().join(", ");
 
 function archiveKind(bytes: Buffer, hint?: string) {
@@ -57,6 +58,11 @@ async function run(args: Options): Promise<Report> {
   const workflow = (value: Record<string, unknown>) => !("engine" in value) && !("schema" in value) &&
     "nodes" in value && "connections" in value;
   const data = zip || isIcs ? {} : json(decoded, workflow);
+  if (args.kind && coordinateKinds.includes(args.kind)) {
+    requireInput(!args.partial, "--partial requires CSV, XLSX, PPTX, DOCX, ICS or n8n");
+    requireInput(!zip && !isIcs, "Expected JSON");
+    return coordinates(data, args);
+  }
   const kind = zip ? archiveKind(bytes, args.kind) : isIcs ? "ics" : workflow(data) ? "n8n" : data.schema === "mayotray.slice/1" ? "slice" :
     ["slice", "slices", "commits", "cut", "uses", "outcomes", "catalog"].some(key => key in data) ? "brain" : kindOf(data);
   if (!kind && ("head" in data || "revision" in data) && data.state && typeof data.state === "object") {

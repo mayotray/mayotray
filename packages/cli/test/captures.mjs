@@ -334,6 +334,15 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
       assert.deepEqual(clean.items, []);
     }
     if (group === "inputs") {
+      for (const [kind, input] of [
+        ["history", { times: ["0", "1"], cutoff: "0" }],
+        ["timetravel", { positionMs: "0", elapsedMs: "1", numerator: "1", denominator: "3", remainder: "0" }],
+        ["palette", { value: "#ff0", background: "#fff" }],
+      ]) {
+        const args = ["inspect", "-", "--kind", kind];
+        run(args, input);
+        check([...args, "--partial"], input, 1, { summary: "--partial requires CSV, XLSX, PPTX, DOCX, ICS or n8n" });
+      }
       const missing = join(dir, "absent");
       check(["inspect", missing], "", 1, { summary: `I/O ENOENT: ${missing}` });
       check(["inspect", missing], "", 1, `error: I/O ENOENT: ${missing}\n`, true);

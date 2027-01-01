@@ -1,5 +1,29 @@
+import { createRecordHost } from "@mayotray/host";
+
 const positional = factory => (sdk, wasm, store) => sdk[factory](wasm, store);
 const options = (factory, extra) => (sdk, wasm, store) => sdk[factory]({ wasm, store, ...extra });
+
+const plan = { calendar: { start: { year: 2026, month: 3, day: 6 } } };
+const workflow = {
+  blueprint: {
+    id: "purchase",
+    states: [{ id: "draft", kind: "initial" }, { id: "paid", kind: "terminal" }],
+    transitions: [{ id: "pay", from: "draft", to: "paid" }],
+  },
+};
+
+const endpoint = doc => ({ doc, element: { named: { namespace: "account", key: "number" } } });
+const record = (model, edits, wasm) => ({
+  model, edits, wasm,
+  open: (sdk, module, store) => createRecordHost(store, model(sdk, module)),
+});
+export const recordFixtures = {
+  link: record((sdk, wasm) => sdk.linkModel(sdk.createLink({ wasm })),
+    () => [{ op: "add", links: [{ id: "l1", mode: "push", enabled: true, transform: "",
+      source: endpoint("source"), target: endpoint("destination") }] }], "link.wasm"),
+  palette: record((sdk, wasm) => sdk.paletteModel(sdk.createPalette({ wasm })),
+    () => [{ op: "swatch", swatch: { id: "attention", value: "#ff0", version: "1" } }], "mayotray_palette.wasm"),
+};
 
 export const durableFixtures = {
   allocations: {
@@ -50,6 +74,7 @@ export const durableFixtures = {
   emulate: {
     wasm: "mayotray_emulate.wasm",
     open: options("createDurableEmulate"),
+    statelessInit: ({ stripeBlueprint, stripeSeed }) => ({ blueprint: stripeBlueprint, seed: stripeSeed }),
     init: ({ stripeBlueprint, stripeSeed }) => ({ names: [{ blueprint: stripeBlueprint, seed: stripeSeed }] }),
     edits: () => [{ op: "bindInput", service: "stripe", name: "price", value: { kind: "i64Decimal", value: "5400" } }],
   },
@@ -88,7 +113,8 @@ export const durableFixtures = {
     ],
   },
   plan: {
-    open: options("createDurablePlan", { calendar: { start: { year: 2026, month: 3, day: 6 } } }),
+    open: options("createDurablePlan", plan),
+    statelessInit: () => plan,
     edits: () => [{ op: "upsertTask", task: { id: "release", durationHours: 4 } }],
   },
   policy: {
@@ -158,6 +184,7 @@ export const durableFixtures = {
   },
   sheet: {
     wasm: "tier3_full.wasm",
+    statelessInit: () => ({ names: [] }),
     open: (sdk, module, store) => sdk.createWorkbook({ module, ...store }),
     edits: () => [{ op: "set", sheetId: 1, row: 1, col: 1, input: "42" }],
   },
@@ -211,13 +238,48 @@ export const durableFixtures = {
     },
   },
   workflow: {
-    open: options("createDurableWorkflow", {
-      blueprint: {
-        id: "purchase",
-        states: [{ id: "draft", kind: "initial" }, { id: "paid", kind: "terminal" }],
-        transitions: [{ id: "pay", from: "draft", to: "paid" }],
-      },
-    }),
+    open: options("createDurableWorkflow", workflow),
+    statelessInit: () => workflow,
     edits: () => [{ op: "start", id: "purchase-1", atUtc: 0, requester: "buyer" }],
   },
 };
+
+const loadSdk = {
+  allocations: () => Promise.all([import("@mayotray/allocations"), import("@mayotray/allocations/node")]),
+  calendar: () => Promise.all([import("@mayotray/calendar"), import("@mayotray/calendar/node")]),
+  commitments: () => Promise.all([import("@mayotray/commitments"), import("@mayotray/commitments/node")]),
+  config: () => Promise.all([import("@mayotray/config"), import("@mayotray/config/node")]),
+  diagram: () => Promise.all([import("@mayotray/diagram"), import("@mayotray/diagram/node")]),
+  doc: () => Promise.all([import("@mayotray/doc"), import("@mayotray/doc/node")]),
+  emulate: () => Promise.all([import("@mayotray/emulate"), import("@mayotray/emulate/node")]),
+  facts: () => Promise.all([import("@mayotray/facts"), import("@mayotray/facts/node")]),
+  graph: () => Promise.all([import("@mayotray/graph"), import("@mayotray/graph/node")]),
+  inventory: () => Promise.all([import("@mayotray/inventory"), import("@mayotray/inventory/node")]),
+  ledger: () => Promise.all([import("@mayotray/ledger"), import("@mayotray/ledger/node")]),
+  link: () => Promise.all([import("@mayotray/link"), import("@mayotray/link/node")]),
+  palette: () => Promise.all([import("@mayotray/palette"), import("@mayotray/palette/node")]),
+  markdown: () => Promise.all([import("@mayotray/markdown"), import("@mayotray/markdown/node")]),
+  pipeline: () => Promise.all([import("@mayotray/pipeline"), import("@mayotray/pipeline/node")]),
+  plan: () => Promise.all([import("@mayotray/plan"), import("@mayotray/plan/node")]),
+  policy: () => Promise.all([import("@mayotray/policy"), import("@mayotray/policy/node")]),
+  queue: () => Promise.all([import("@mayotray/queue"), import("@mayotray/queue/node")]),
+  rates: () => Promise.all([import("@mayotray/rates"), import("@mayotray/rates/node")]),
+  reconcile: () => Promise.all([import("@mayotray/reconcile"), import("@mayotray/reconcile/node")]),
+  schedule: () => Promise.all([import("@mayotray/schedule"), import("@mayotray/schedule/node")]),
+  search: () => Promise.all([import("@mayotray/search"), import("@mayotray/search/node")]),
+  sheet: () => Promise.all([import("@mayotray/sheet"), import("@mayotray/sheet/node")]),
+  slides: () => Promise.all([import("@mayotray/slides"), import("@mayotray/slides/node")]),
+  sql: () => Promise.all([import("@mayotray/sql"), import("@mayotray/sql/node")]),
+  table: () => Promise.all([import("@mayotray/table"), import("@mayotray/table/node")]),
+  timesheets: () => Promise.all([import("@mayotray/timesheets"), import("@mayotray/timesheets/node")]),
+  todos: () => Promise.all([import("@mayotray/todos"), import("@mayotray/todos/node")]),
+  video: () => Promise.all([import("@mayotray/video"), import("@mayotray/video/node")]),
+  workflow: () => Promise.all([import("@mayotray/workflow"), import("@mayotray/workflow/node")]),
+};
+
+export async function loadFixtureSdk(name) {
+  const [sdk, node] = await loadSdk[name]();
+  const loader = `load${name[0].toUpperCase()}${name.slice(1)}Wasm`;
+  const wasm = new Uint8Array(node[loader](...(name === "sheet" ? ["tier3_full"] : [])));
+  return { sdk, wasm };
+}

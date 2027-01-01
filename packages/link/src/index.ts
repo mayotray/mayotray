@@ -1,6 +1,7 @@
 import { canonical, EngineError, HostError, loadEngine } from "@mayotray/host";
 import type { Doc, Revision, Tx } from "@mayotray/host";
 import { cutCheck, cutReasons, event, fields, list, plan, registry, spec, stale } from "./protocol.js";
+export * from "./records.js";
 
 export const linkWasmUrl = (() => {
   try { return new URL("./wasm/link.wasm", import.meta.url); } catch { return undefined; }

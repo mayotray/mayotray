@@ -1,0 +1,64 @@
+namespace mayotray.timetravel
+
+@derive(Copy, std.Eq)
+pub struct Step { pub position_ms: i64, pub remainder: i64 }
+
+/// Bound both inputs before conversion to Blood nanoseconds.
+pub fn advance(position_ms: i64, elapsed_ms: i64, numerator: i64, denominator: i64, remainder: i64)
+    -> Step fails { mayotray.abi.QueryError, std.Overflow } {
+    if elapsed_ms < 0 || numerator <= 0 || denominator <= 0 || remainder < 0 || remainder >= denominator {
+        fail .InvalidRequest
+    }
+    let scaled = elapsed_ms.checked_mul(numerator)?.checked_add(remainder)?
+    let delta = scaled / denominator
+    let limit = std.i64.MAX / 1000000
+    if position_ms < -limit || position_ms > limit || delta > limit { fail .InvalidRequest }
+    let start = std.time.Timestamp { ns: std.time.millis(position_ms).ns }
+    let end = std.time.add(start, std.time.millis(delta))?
+    Step { position_ms: end.ns / 1000000, remainder: scaled % denominator }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WireStep { position_ms: str, remainder: str }
+
+test "fractional ticks conserve time and refuse overflow" {
+    let first = advance(-1, 2, 1, 3, 0)?
+    assert advance(first.position_ms, 1, 1, 3, first.remainder)? == advance(-1, 3, 1, 3, 0)?
+    assert advance(0, 1000, 86400, 1, 0)?.position_ms == 86400000
+    let overflow: Option<Step> = try advance(9223372036854, 1, 1, 1, 0)
+    assert overflow is .None
+}
+
+pub fn describe() -> mayotray.abi.Info {
+    mayotray.abi.Info { kit: "mayotray.timetravel", schema: 1, capabilities: ["timetravel.advance"] }
+}
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all_fields: "camelCase", deny_unknown_fields)
+priv enum Request {
+    @std.Json(rename: "info")
+    Info { v: u32 }
+    @std.Json(rename: "timetravel.advance")
+    Evaluate { v: u32, position_ms: str, elapsed_ms: str, numerator: str, denominator: str, remainder: str }
+}
+
+priv fn frame(input: [u8]) -> str fails { mayotray.abi.QueryError, std.json.Bad, std.Overflow } {
+    let request = mayotray.abi.query<Request>(input)?
+    match move request {
+        .Info { .. } => mayotray.abi.success(describe())
+        .Evaluate { position_ms, elapsed_ms, numerator, denominator, remainder, .. } => {
+            let step = advance(mayotray.abi.signed(position_ms)?, mayotray.abi.signed(elapsed_ms)?,
+                mayotray.abi.signed(numerator)?, mayotray.abi.signed(denominator)?, mayotray.abi.signed(remainder)?)?
+            mayotray.abi.success(WireStep { position_ms: "${step.position_ms}", remainder: "${step.remainder}" })
+        }
+    }
+}
+
+pub fn dispatch(input: [u8]) -> str {
+    frame(input) catch {
+        mayotray.abi.QueryError.UnsupportedVersion => mayotray.abi.unsupported()
+        mayotray.abi.QueryError.LimitExceeded => mayotray.abi.limited()
+        mayotray.abi.QueryError.InvalidRequest | std.json.Bad { .. } | std.Overflow => mayotray.abi.rejected()
+    }
+}

@@ -11,6 +11,8 @@ export * from "./sortable-key.js";
 export { runRevisionHooks } from "./revision-hooks.js";
 export { createWasmBrainPort, HostError } from "./brain.js";
 export { createDurableHost } from "./commit.js";
+export { createRecordHost } from "./records.js";
+export type { RecordHostOptions, RecordDiff, RecordModel, RecordState } from "./records.js";
 export { receiptPruneCutoff, receiptPruneLimit } from "./compaction.js";
 export type { Continuation, DurableHostOptions } from "./commit.js";
 export type { ResyncRequired, RevisionChange, RevisionEvent, RevisionSubscription, SubscribeOptions } from "./revisions.js";

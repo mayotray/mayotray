@@ -1,0 +1,78 @@
+namespace mayotray.palette
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Reading {
+    pub contrast_milli: Option<u32>
+    pub family: str
+    pub rgba: u32
+}
+
+priv fn parse(value: str) -> u32 fails { mayotray.abi.QueryError } {
+    if value.len() > 128 { fail .InvalidRequest }
+    if color.parse_hex(value) is .Some(bits) { return bits }
+    if color.parse_oklch(value) is .Some(bits) { return bits }
+    fail .InvalidRequest
+}
+
+/// Conservative sRGB family bands. Leave near-neutral and borderline colors unclassified.
+priv fn classify(bits: u32) -> str {
+    let r = bits >> 24
+    let g = (bits >> 16) & 255
+    let b = (bits >> 8) & 255
+    if (bits & 255) == 0 { return "unknown" }
+    if r >= b + 32 && g >= b + 32 && r <= g + 32 && g <= r + 32 { return "yellow" }
+    if r >= g + 48 && g >= b + 48 { return "orange" }
+    if r >= g + 48 && r >= b + 48 { return "red" }
+    if g >= r + 48 && g >= b + 48 { return "green" }
+    if b >= r + 48 && b >= g + 48 { return "blue" }
+    "unknown"
+}
+
+pub fn inspect(value: str, background: str) -> Reading fails { mayotray.abi.QueryError } {
+    let rgba = parse(value)?
+    let surface = parse(background)?
+    let contrast_milli: Option<u32> = if (rgba & 255) == 255 && (surface & 255) == 255 {
+        let ratio = color.contrast_ratio(color.from_rgba_u32(rgba).rgb(), color.from_rgba_u32(surface).rgb())
+        .Some((ratio * 1000.0).to_u32())
+    } else { .None }
+    Reading { rgba, contrast_milli, family: classify(rgba) }
+}
+
+test "distinguish deliberate yellow, uncertain colors and unknown compositions" {
+    assert inspect("#ff0", "#fff")?.family == "yellow"
+    assert inspect("#fff", "#000")?.contrast_milli == .Some(21000)
+    assert inspect("#fff8", "#000")?.contrast_milli == .None
+    assert inspect("#eee", "#000")?.family == "unknown"
+}
+
+pub fn describe() -> mayotray.abi.Info {
+    mayotray.abi.Info { kit: "mayotray.palette", schema: 1, capabilities: ["palette.inspect"] }
+}
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all_fields: "camelCase", deny_unknown_fields)
+priv enum Request {
+    @std.Json(rename: "info")
+    Info { v: u32 }
+    @std.Json(rename: "palette.inspect")
+    Evaluate { v: u32, value: str, background: str }
+}
+
+priv fn frame(input: [u8]) -> str fails { mayotray.abi.QueryError, std.json.Bad } {
+    let request = mayotray.abi.query<Request>(input)?
+    match move request {
+        .Info { .. } => mayotray.abi.success(describe())
+        .Evaluate { value, background, .. } => {
+            mayotray.abi.success(inspect(value, background)?)
+        }
+    }
+}
+
+pub fn dispatch(input: [u8]) -> str {
+    frame(input) catch {
+        mayotray.abi.QueryError.UnsupportedVersion => mayotray.abi.unsupported()
+        mayotray.abi.QueryError.LimitExceeded => mayotray.abi.limited()
+        mayotray.abi.QueryError.InvalidRequest | std.json.Bad { .. } => mayotray.abi.rejected()
+    }
+}

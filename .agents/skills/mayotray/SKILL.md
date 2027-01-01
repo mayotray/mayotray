@@ -27,6 +27,9 @@ types and `exports` before writing an adapter; never import its internals.
 | Group | Package | Use it for |
 | --- | --- | --- |
 | Substrate | `@mayotray/host` | Wasm execution, storage adapters, durable edits, receipts, subscriptions and replay |
+| Substrate | `@mayotray/palette` | Recall authored highlights and render temporary review lenses |
+| Substrate | `@mayotray/timetravel` | Advance and fork modeled clocks independently of recording time |
+| Substrate | `@mayotray/history` | Align, compare and tag revisions across independent applications |
 | Substrate | `@mayotray/brain` | Plan transactions and verify revision chains and retained reads |
 | Substrate | `@mayotray/link` | Route selector changes between documents and check settlement |
 | Substrate | `@mayotray/cloudflare` | Durable Object SQLite storage, delivery outbox and realtime catch-up |

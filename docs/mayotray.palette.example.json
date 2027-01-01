@@ -1,0 +1,71 @@
+{
+  "description": "Illustrative projection of committed actions. Each row represents one distinct gesture and event. All times are UTC. Color names stand for unambiguous families recorded at action time.",
+  "question": "Show me everything I highlighted in yellow last week.",
+  "context": {
+    "actor": "alex",
+    "now": "2026-12-31T15:00:00Z",
+    "zone": "America/New_York",
+    "weekStartsOn": "Monday",
+    "authorizedSources": ["receivables", "calls", "renewals"],
+    "mayReadRetainedDeletionReferences": true,
+    "historyStarts": {
+      "receivables": "2026-01-01T00:00:00Z",
+      "calls": "2026-01-01T00:00:00Z",
+      "renewals": "2026-12-23T05:00:00Z"
+    },
+    "synchronizedThrough": "2026-12-31T15:00:00Z"
+  },
+  "targets": {
+    "i17": { "source": "receivables", "original": "Open!B8", "current": "Open!B23", "customer": "North" },
+    "i18": { "source": "receivables", "original": "Open!B9", "current": "Open!B24", "customer": "North" },
+    "i19": { "source": "receivables", "original": "Open!B10", "current": "Open!B8", "customer": "Coast" },
+    "c7": { "source": "calls", "original": "Plan!D7", "current": "Plan!D7", "customer": "North" },
+    "r9": { "source": "renewals", "original": "January!A9", "current": null, "customer": null }
+  },
+  "actionColumns": ["id", "occurredAt", "actor", "origin", "operation", "channel", "afterFamily", "targetIds"],
+  "actions": [
+    ["a0", "2026-12-21T04:59:59Z", "alex", "manual", "apply", "highlight", "yellow", ["i19"]],
+    ["a1", "2026-12-21T05:00:00Z", "alex", "manual", "apply", "highlight", "yellow", ["i17", "i18"]],
+    ["a2", "2026-12-21T15:30:00Z", "sam", "manual", "replace", "highlight", "green", ["i17"]],
+    ["a3", "2026-12-22T16:00:00Z", "alex", "manual", "clear", "highlight", null, ["i18"]],
+    ["a4", "2026-12-22T17:45:00Z", "alex", "manual", "apply", "highlight", "yellow", ["i18"]],
+    ["a5", "2026-12-23T14:00:00Z", "alex", "manual", "apply", "highlight", "yellow", ["c7"]],
+    ["a6", "2026-12-23T15:00:00Z", "alex", "rule", "apply", "fill", "yellow", ["i17"]],
+    ["a7", "2026-12-24T19:00:00Z", "alex", "manual", "apply", "fill", "yellow", ["c7"]],
+    ["a8", "2026-12-25T18:00:00Z", "alex", "manual", "apply", "highlight", "yellow", ["r9"]],
+    ["a9", "2026-12-26T20:00:00Z", "sam", "manual", "replace", "highlight", "yellow", ["i17"]],
+    ["a10", "2026-12-27T18:00:00Z", "sam", "manual", "replace", "highlight", "green", ["i17"]],
+    ["a11", "2026-12-28T05:00:00Z", "alex", "manual", "replace", "highlight", "yellow", ["i17"]],
+    ["a12", "2026-12-29T12:00:00Z", "sam", "manual", "replace", "highlight", "green", ["i17"]],
+    ["a13", "2026-12-30T12:00:00Z", "alex", "manual", "clear", "highlight", null, ["i18"]]
+  ],
+  "sourceChanges": [
+    { "at": "2026-12-28T14:00:00Z", "source": "receivables", "change": "sort", "locations": "See current locations in targets" },
+    { "at": "2026-12-29T14:00:00Z", "source": "renewals", "change": "delete", "target": "r9" }
+  ],
+  "expected": {
+    "startInclusive": "2026-12-21T05:00:00Z",
+    "endExclusive": "2026-12-28T05:00:00Z",
+    "matchingGestures": ["a1", "a4", "a5", "a8"],
+    "gestureCount": 4,
+    "targetMatchCount": 5,
+    "distinctTargetCount": 4,
+    "results": [
+      { "target": "i17", "evidence": ["a1"], "state": "green", "open": "Open!B23" },
+      { "target": "i18", "evidence": ["a1", "a4"], "state": "cleared", "open": "Open!B24" },
+      { "target": "c7", "evidence": ["a5"], "state": "yellow", "open": "Plan!D7" },
+      { "target": "r9", "evidence": ["a8"], "state": "deleted", "open": null }
+    ],
+    "coverage": "partial",
+    "gaps": [
+      { "source": "renewals", "startInclusive": "2026-12-21T05:00:00Z", "endExclusive": "2026-12-23T05:00:00Z" }
+    ],
+    "reviewLens": { "outline": ["i17", "i18", "c7"], "historyOnly": ["r9"], "documentWrites": 0 },
+    "optionalLinkGrouping": { "North": ["i17", "i18", "c7"], "unresolved": ["r9"] }
+  },
+  "variants": [
+    { "change": "Redeliver a1", "expected": "Identical results and counts" },
+    { "change": "Disable Link", "expected": "Keep all direct results. Omit customer grouping." },
+    { "change": "Revoke access to renewals", "expected": "Three gestures, four target matches, three targets. No renewal metadata, coverage gap, or deletion reference." }
+  ]
+}

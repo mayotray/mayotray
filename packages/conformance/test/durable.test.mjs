@@ -3,8 +3,9 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { createBrain } from "@mayotray/brain";
 import { buildDigest, canonical, compileBuild, MemoryStorage, parseCanonical } from "@mayotray/host";
 import { expect, it } from "vitest";
-import { durableFixtures } from "./durable-fixtures.mjs";
+import { durableFixtures, recordFixtures } from "./durable-fixtures.mjs";
 
+const strictFixtures = { ...durableFixtures, ...recordFixtures };
 const scope = "@mayotray/";
 const ctx = { clockMs: "0", seed: "1", timeZone: "UTC", tzVersion: "2026e" };
 const hash = input => createHash("sha256").update(input).digest("hex");
@@ -25,14 +26,15 @@ it("classifies every public Wasm SDK, with no missing or stale durable fixtures"
     const shipsWasm = existsSync(dist) && readdirSync(dist, { recursive: true }).some(file => file.endsWith(".wasm"));
     if (wasm.length === 0 && !shipsWasm) continue;
     const kit = manifest.name.slice(scope.length);
-    if (kit === "cloudflare" || kit === "link" || kit === "brain" || kit === "pdf") exceptions.set(kit, wasm);
+    if (["cloudflare", "brain", "pdf", "history", "timetravel"].includes(kit)) exceptions.set(kit, wasm);
     else discovered.push(kit);
   }
-  expect(discovered.sort()).toEqual(Object.keys(durableFixtures).sort());
+  expect(discovered.sort()).toEqual(Object.keys(strictFixtures).sort());
   expect(exceptions).toEqual(new Map([
     ["brain", ["./wasm/*.wasm"]],
     ["cloudflare", ["./wasm/sheet_xlsx.wasm"]],
-    ["link", ["./wasm/*.wasm"]],
+    ["history", ["./wasm/*.wasm"]],
+    ["timetravel", ["./wasm/*.wasm"]],
     ["pdf", ["./wasm/*.wasm"]],
   ]));
 });
@@ -58,7 +60,7 @@ for (const tzVersion of ["2026e", "2026f"]) {
   });
 }
 
-it.each(Object.entries(durableFixtures))("%s commits measured builds and reexecutes a detached slice", async (kit, fixture) => {
+it.each(Object.entries(strictFixtures))("%s commits measured builds and reexecutes a detached slice", async (kit, fixture) => {
   const sdk = await import(`${scope}${kit}`);
   const bytes = wasmBytes(kit, fixture.wasm ?? `${kit}.wasm`);
   const digest = hash(bytes);
@@ -76,7 +78,8 @@ it.each(Object.entries(durableFixtures))("%s commits measured builds and reexecu
     },
   };
   const store = {
-    storage, doc: `conformance/${kit}`, actor: "runner", build: "strict-fixture", requireBuild: true, archive,
+    storage, doc: `conformance/${kit}`, actor: "runner", requireBuild: true, archive,
+    build: fixture.model ? fixture.model(sdk, wasm).build : "strict-fixture",
     brain: createBrain({ wasm: wasmBytes("brain", "mayotray_brain.wasm") }),
     sampleContext: () => ctx, authorize: () => true,
   };
@@ -95,7 +98,7 @@ it.each(Object.entries(durableFixtures))("%s commits measured builds and reexecu
   const edits = fixture.edits(sdk);
   const applied = parseCanonical(await live.apply({ requestId: "edit", baseTx: "0", edits, txMeta: { cause: "event" } }));
   const end = await live.pin();
-  const snapshot = await live.snapshot();
+  const snapshot = fixture.model ? await live.read() : await live.snapshot();
   expect(applied).toMatchObject({
     ok: true, value: { tx: "1", digest: end.stateDigest, truncated: false, changes: { v: 1, baseTx: "0", tx: "1" } },
   });

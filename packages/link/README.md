@@ -47,7 +47,7 @@ Use a batch for initial setup. A refusal leaves the supplied registry untouched.
 
 **Do not turn `#DIV/0!` into zero.** Sheet's `["error", "#DIV/0!"]` maps to `{ kind: "errorCode", value: "#DIV/0!" }`, distinct from literal text. If policy expects an integer, record a `deadLetter` for that source revision and leave the target untouched. For a lost reply, persist the exact pending command and retry it under the same `plan` request ID before recording `applied`. A feed gap is different: `plan({ ...input, gap: true })` produces `fullResync` actions for eligible subscriptions. To undo a bad price, commit a compensating **new** source revision rather than rewinding a Link cursor.
 
-**On Friday, keep more than a watermark.** Supply `targetRev`, `requestId` and `mappingVersion` when calling `recordDelivery`. Copy the resulting source/target revision pair into a durable journal, then follow exact revisions and each target's committed diff to find cells and facts affected by a bad revision. The current cursor alone cannot answer that question after it advances.
+**Trace a past delivery.** Supply `targetRev`, `requestId` and `mappingVersion` with the outcome. Read the registry revision for that delivery and follow the target's committed diff. The current cursor alone cannot answer that question after it advances.
 
 **Acknowledge a non-overlapping change without writing the target.** Call `link.ackObserved({ state, linkId, sourceRev, changes })` with the complete, next source diff for that link. Persist the returned registry: `observedThrough` advances, but `lastApplied` still names the most recent delivery. `ackObserved` refuses an overlap, gap or pending delivery. `plan`, `ackObserved` and `projectSearchEvents` accept up to 65,536 changes within the 500,000-node request and 8 MiB request/reply limits. Include changed inputs and recomputed dependents together; never truncate the diff. If a diff exceeds the limits, request a full resync with `gap: true, changes: []` instead of acknowledging a partial observation.
 
@@ -80,7 +80,23 @@ Order entries by nondecreasing source tx **per source document**, even across di
 
 ## Durable coordination and replay
 
-Link transforms a caller-owned registry and supplied revisions; it does not expose a Brain journal kit or a `createDurableLink` wrapper. Persist the registry, outstanding commands and observation cursors separately from revertible domain rows. Cloudflare users can use `@mayotray/cloudflare/outbox` for the SQLite delivery path.
+Link works with plain caller-owned state. For versioned state, give the registry its own Brain-backed document.
+
+```ts
+import { createRecordHost } from "@mayotray/host"
+import { linkModel, registryAt } from "@mayotray/link"
+
+const registry = createRecordHost(store, linkModel(link))
+await registry.create({ requestId: "init" })
+await registry.apply({ requestId: "connect", baseTx: "0", edits: [{ op: "add", links }] })
+const graph = registryAt((await registry.revisionAt("1")).state)
+```
+
+Submit changes through this document once. The host persists definitions and cursors together.
+`recordDeliveries` and `ackObserved` can advance the registry while both endpoints stay unchanged.
+History can tag the registry alongside its endpoints. A tag alone does not prove settlement.
+In-place revert fails with `ForkRequired`. A fork retains original endpoint IDs and has no dispatch bindings.
+Keep outstanding commands in the live delivery system. Cloudflare users can use `@mayotray/cloudflare/outbox`.
 
 Use the participating domain's durable wrapper (or `createDurableHost` from `@mayotray/host`) with its own `compileBuild(bytes)`, `requireBuild: true`, `archive`, and `resolveKit` as needed. Re-execute a participant's slice with `reexecute(slice, { start, end })` and trusted pins, then pass verified revisions to Link planning or `checkCut`. Detached replay does not send deliveries or acknowledge registry cursors.
 
