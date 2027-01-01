@@ -75,7 +75,7 @@ test "external cell formulas with or without the optional equals recalculate fro
     }
     let empty = fixture("<c><f>=</f></c>", "")?
     assert (try import_xlsx(empty.to_bytes(), context())) is .Err(.InvalidCell)
-    assert decode_fixture("<c><f>==1</f></c>")?.cells[0].input == .Some("==1")
+    assert decode_fixture("<c><f>==1</f><v>0</v></c>")?.cells[0].input == .Some("==1")
 }
 
 test "an unrelated edit repairs missing formula caches even when the import retains a calculation revision" {
@@ -150,8 +150,8 @@ test "shared formula scanner preserves text, names, errors, calls, exponents and
         ("@a1+B2#+LOG10 (A2)+[1]Q1!A2", "=@C4+D5#+LOG10 (C5)+[1]Q1!C5")
     ]
     for (source, expected) in cases {
-        let rows = "<row><c r=\"B2\"><f t=\"shared\" si=\"1\" ref=\"B2:D5\">$source</f></c></row>"
-        rows.push("<row><c r=\"D5\"><f t=\"shared\" si=\"1\"></f></c></row>")
+        let rows = "<row><c r=\"B2\"><f t=\"shared\" si=\"1\" ref=\"B2:D5\">$source</f><v>0</v></c></row>"
+        rows.push("<row><c r=\"D5\"><f t=\"shared\" si=\"1\"></f><v>0</v></c></row>")
         let book = import_xlsx(sheet_fixture(rows)?.to_bytes(), context())?
         assert book.cells.len() == 2 && book.cells[0].input == .Some("=$source")
         assert book.cells[1].input == .Some(expected.clone())
@@ -160,17 +160,17 @@ test "shared formula scanner preserves text, names, errors, calls, exponents and
 
 test "shared formulas replace entire out-of-grid ranges and preserve anchored edges" {
     let source = r"SUM(XFC1048575,XFD1,A1048576,$XFD$1048576,A1:XFD2,A1048576:B2,XFD:XFD,1:1048576)"
-    let rows = "<row><c r=\"A1\"><f t=\"shared\" ref=\"A1:B2\" si=\"1\">$source</f></c></row>"
-    rows.push("<row><c r=\"B2\"><f t=\"shared\" si=\"1\"/></c></row>")
+    let rows = "<row><c r=\"A1\"><f t=\"shared\" ref=\"A1:B2\" si=\"1\">$source</f><v>0</v></c></row>"
+    rows.push("<row><c r=\"B2\"><f t=\"shared\" si=\"1\"/><v>0</v></c></row>")
     let book = import_xlsx(sheet_fixture(rows)?.to_bytes(), context())?
     assert book.cells[1].input == .Some(r"=SUM(XFD1048576,#REF!,#REF!,$XFD$1048576,#REF!,#REF!,#REF!,#REF!)")
 }
 
 test "shared formulas resolve out of order without materializing absent cells or overriding ordinary formulas" {
     let archive = sheet_fixture("""
-        <row r="1048576"><c r="XFD1048576"><f t="shared" si="4294967295"/></c></row>
-        <row r="1"><c r="C1"><f>7</f></c><c r="B1"><f t="shared" si="4294967295"/></c>
-        <c r="A1"><f t="shared" si="4294967295" ref="A1:XFD1048576">A1</f></c></row>
+        <row r="1048576"><c r="XFD1048576"><f t="shared" si="4294967295"/><v>0</v></c></row>
+        <row r="1"><c r="C1"><f>7</f><v>7</v></c><c r="B1"><f t="shared" si="4294967295"/><v>0</v></c>
+        <c r="A1"><f t="shared" si="4294967295" ref="A1:XFD1048576">A1</f><v>0</v></c></row>
     """)?
     let book = import_xlsx(archive.to_bytes(), context())?
     assert book.cells.len() == 4 && book.spills.is_empty()
@@ -183,8 +183,8 @@ test "shared indexes are worksheet-local and single-cell groups need no follower
     book.sheets.push(mayotray.sheet.Sheet { sheet_id: 20, name: "Other" })
     let archive = zip.Archive.from_bytes(export_xlsx(book)?)?
     for i in 1..3 {
-        let cells = "<c><f t=\"shared\" si=\"0\" ref=\"A1:B1\">C1+$i</f></c><c><f t=\"shared\" si=\"0\"/></c>"
-        cells.push("<c><f t=\"shared\" si=\"1\" ref=\"C1\">1</f></c>")
+        let cells = "<c><f t=\"shared\" si=\"0\" ref=\"A1:B1\">C1+$i</f><v>${1 + i}</v></c><c><f t=\"shared\" si=\"0\"/><v>$i</v></c>"
+        cells.push("<c><f t=\"shared\" si=\"1\" ref=\"C1\">1</f><v>1</v></c>")
         archive.put("xl/worksheets/sheet$i.xml", "<worksheet xmlns=\"$MAIN\"><sheetData><row>$cells</row></sheetData></worksheet>", .Stored)?
     }
     let result = import_xlsx(archive.to_bytes(), context())?
@@ -249,13 +249,13 @@ test "malformed shared groups refuse invalid indexes, orphaned or conflicting fo
 
 test "shared ranges cannot overlap even where no followers are stored" {
     let rows = """
-        <row r="1"><c r="B1"><f t="shared" si="0" ref="B1:XFD2">1</f></c></row>
-        <row r="2"><c r="A2"><f t="shared" si="1" ref="A2:B9">2</f></c></row>
+        <row r="1"><c r="B1"><f t="shared" si="0" ref="B1:XFD2">1</f><v>1</v></c></row>
+        <row r="2"><c r="A2"><f t="shared" si="1" ref="A2:B9">2</f><v>2</v></c></row>
     """
     let bytes = sheet_fixture(rows)?.to_bytes()
     assert (try import_xlsx(bytes, context())) is .Err(.InvalidReference)
     let adjacent = rows.replace("A2:B9", "A2:A9")
-    adjacent.push("<row r=\"3\"><c r=\"B3\"><f t=\"shared\" si=\"2\" ref=\"B3:XFD9\">3</f></c></row>")
+    adjacent.push("<row r=\"3\"><c r=\"B3\"><f t=\"shared\" si=\"2\" ref=\"B3:XFD9\">3</f><v>3</v></c></row>")
     assert import_xlsx(sheet_fixture(adjacent)?.to_bytes(), context())?.cells.len() == 3
 }
 
@@ -291,8 +291,24 @@ test "missing and stale caches are flagged by address, not mistaken for zero or 
     assert pending.stale_caches.len() == 1 && pending.snapshot.cells[0].value is .Blank
 }
 
+test "the legacy blank extension cannot hide a missing formula cache" {
+    let archive = fixture("", "")?
+    archive.put("xl/worksheets/custom.xml", """
+        <worksheet xmlns="$MAIN" xmlns:m="$EXT"><sheetData><row>
+          <c m:blank="1"><f>42</f><v/></c>
+        </row></sheetData></worksheet>
+    """, .Stored)?
+    let bytes = archive.to_bytes()
+    assert (try import_xlsx(bytes, context())) is .Err(.StaleFormulaCache)
+    assert import_xlsx_with_status(bytes, context())?.missing_caches == [address(std.u32.MAX, 1, 1)?]
+}
+
 test "sparse array children are restored after parsing, never authored" {
-    let book = decode_fixture("<c r=\"B1\"><v>2</v></c><c r=\"A1\"><f t=\"array\" ref=\"A1:B2\">{1,2;3,4}</f><v>1</v></c>")?
+    let bytes = fixture("<c r=\"B1\"><v>2</v></c><c r=\"A1\"><f t=\"array\" ref=\"A1:B2\">{1,2;3,4}</f><v>1</v></c>", "")?.to_bytes()
+    assert (try import_xlsx(bytes, context())) is .Err(.StaleFormulaCache)
+    let result = import_xlsx_with_status(bytes, context())?
+    assert result.missing_caches == [address(std.u32.MAX, 2, 1)?, address(std.u32.MAX, 2, 2)?]
+    let book = result.snapshot
     assert book.spills.len() == 1 && book.cells.len() == 4
     assert book.cells[0].kind is .Formula && book.cells[0].input == .Some("={1,2;3,4}")
     assert same_value(book.cells[1].value, .Number(2.0))
@@ -301,7 +317,8 @@ test "sparse array children are restored after parsing, never authored" {
         assert book.cells[i].kind is .Spill && book.cells[i].input.is_none()
         assert book.cells[i].anchor == .Some(cell_addr(book.cells[0]))
     }
-    round_trip(book)?
+    let bytes = export_xlsx_with_status(book, true)?.bytes
+    assert import_xlsx_with_status(bytes, context())?.missing_caches == result.missing_caches
 }
 
 test "import refuses duplicate and ASCII case-colliding paths before decoding parts" {

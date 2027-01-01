@@ -93,6 +93,33 @@ it("parses handwritten DOT, including comments, concatenation, defaults, implici
   expect(importDot('digraph { a [label="one\\\r\ntwo"] }').nodes).toEqual([node("a", "node", [label("onetwo")])]);
 });
 
+it("decodes DOT label escapes after string lexing and re-encodes the visible labels once", () => {
+  const graph = importDot(String.raw`digraph {
+    node [label="Line 1\nLine 2\lLine 3\rLine 4 \"quote\" \\n \q \🙂", tooltip="Literal\n\\N"];
+    b [label="Joined " + "ends in \\\""];
+    a -> b [label="Edge\rnext\\"];
+  }`);
+  const tooltip: Property = { key: "tooltip", value: { kind: "text", value: String.raw`Literal\n\\N` } };
+  expect(graph.nodes).toEqual([
+    node("a", "node", [label('Line 1\nLine 2\nLine 3\nLine 4 "quote" \\n q 🙂'), tooltip]),
+    node("b", "node", [label('Joined ends in \\"'), tooltip]),
+  ]);
+  expect(graph.edges[0]?.properties).toEqual([label("Edge\nnext\\")]);
+  const dot = exportDot(graph);
+  expect(dot).toContain(String.raw`label="Line 1\nLine 2\nLine 3\nLine 4 \"quote\" \\n q 🙂"`);
+  expect(dot).toContain(String.raw`label="Edge\nnext\\"`);
+  expect(importDot(dot)).toEqual(graph);
+  expect(exportDot(importDot(dot))).toBe(dot);
+});
+
+it("keeps the exact property payload authoritative over a DOT display label", () => {
+  const nodes = [node("a", "node", [label("Literal \\N and \\n\r\nnext\t")])];
+  const dot = exportDot({ nodes, edges: [] });
+  expect(dot).toContain(String.raw`label="Literal \\N and \\n\nnext�"`);
+  const changedDisplay = dot.replace(String.raw`label="Literal \\N and \\n\nnext�"`, String.raw`label="\N"`);
+  expect(importDot(changedDisplay).nodes).toEqual(nodes);
+});
+
 it("preserves undirected data without manufacturing directed edges", () => {
   const input = importDot('graph "plain" { b -- a [weight=3]; a -- b }');
   expect(input.directed).toBe(false);
@@ -129,6 +156,12 @@ it.each([
   ["digraph { 123x }", "InvalidSyntax"],
   ["digraph {} digraph {}", "InvalidSyntax"],
   ["digraph { a [label=<<b>html</b>>] }", "UnsupportedFeature"],
+  [String.raw`digraph { a [label="\N"] }`, "UnsupportedFeature"],
+  [String.raw`digraph G { node [label="\G"]; a }`, "UnsupportedFeature"],
+  [String.raw`digraph { a [label="\L"] }`, "UnsupportedFeature"],
+  [String.raw`digraph { a -> b [label="\E"] }`, "UnsupportedFeature"],
+  [String.raw`digraph { a -> b [label="\T"] }`, "UnsupportedFeature"],
+  [String.raw`digraph { a -> b [label="\H"] }`, "UnsupportedFeature"],
   ["digraph { subgraph cluster_q { b } }", "UnsupportedFeature"],
   ["digraph { a:p -> b }", "UnsupportedFeature"],
   ["strict graph { a -- b; b -- a }", "UnsupportedFeature"],

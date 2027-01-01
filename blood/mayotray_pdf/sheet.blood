@@ -105,6 +105,12 @@ priv fn sheet_snapshot(snapshot: str) -> mayotray.sheet.Snapshot fails { Error }
     book
 }
 
+priv fn formatted_text(value: mayotray.sheet.Value, raw: str, format: str) -> str fails { Error } {
+    let text = mayotray.sheet.format_display(value, format)
+    if (text.is_empty() && !raw.is_empty()) || (text.trim().is_empty() && !raw.trim().is_empty()) { fail .Unsupported }
+    text
+}
+
 priv fn sheet_table(book: mayotray.sheet.Snapshot, id: u32, mut remaining: u64) -> Block fails { Error } {
     let height: u64 = 0
     let width: u64 = 0
@@ -128,29 +134,29 @@ priv fn sheet_table(book: mayotray.sheet.Snapshot, id: u32, mut remaining: u64) 
         if cell.sheet_id != id { continue }
         let col = cell.col.to_u64() - 1
         let row = cell.row.to_u64()
+        let addr = mayotray.sheet.Addr { sheet_id: id, row: cell.row, col: cell.col }
         if row < first {
             let .Text(s) = cell.value else { fail .InvalidSnapshot }
-            headers[col] = s.clone()
+            headers[col] = formatted_text(cell.value, s, mayotray.sheet.stored_format(book, addr))?
             continue
         }
         rows[row - first][col] = match cell.value {
             .Blank => {
-                if cell.kind == .Formula { fail .InvalidSnapshot }
+                if cell.kind != .Literal { fail .InvalidSnapshot }
                 ""
             }
             .Number(n) => {
                 numeric[col] = true
-                let addr = mayotray.sheet.Addr { sheet_id: id, row: cell.row, col: cell.col }
                 let format = mayotray.sheet.stored_format(book, addr)
                 let text = ""
                 if format == "General" { std.text.push_f64_shortest_compact(mut text, n) }
                 else { text = mayotray.sheet.format_display(cell.value, format) }
-                if text.trim().is_empty() { fail .Unsupported }
+                if text.trim().is_empty() || text == "###" { fail .Unsupported }
                 text
             }
             .Text(s) => {
                 mixed[col] = true
-                s.clone()
+                formatted_text(cell.value, s, mayotray.sheet.stored_format(book, addr))?
             }
             .Bool(b) => {
                 mixed[col] = true

@@ -4,7 +4,7 @@ namespace mayotray.sheet.xlsx_wasm
 @std.Json(tag: "op", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
 priv enum Request {
     Info { v: u32 }
-    Export { v: u32, snapshot: WireSnapshot }
+    Export { v: u32, snapshot: WireSnapshot, partial: bool = false }
     Import { v: u32, xlsx_base64: str, ctx: mayotray.sheet.JsonContext }
 }
 
@@ -44,18 +44,26 @@ priv struct Success<T> { ok: bool, v: u32, value: T }
 priv struct Info { abi: u32, engine: str }
 
 @derive(std.Json)
-priv struct Exported { @std.Json(rename: "xlsxBase64") xlsx_base64: str }
+@std.Json(rename_all: "camelCase")
+priv struct Exported {
+    @std.Json(omit_empty) stale_formula_cells: Vec<WireAddr>
+    xlsx_base64: str
+}
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 priv struct Imported {
     @std.Json(raw) snapshot: str
     stale_formula_cells: Vec<WireAddr>
+    @std.Json(omit_empty) unknown_formats: Vec<WireFormat>
 }
 
 @derive(Copy, std.Json)
 @std.Json(rename_all: "camelCase")
 priv struct WireAddr { col: u32, row: u32, sheet_id: u32 }
+
+@derive(std.Json)
+priv struct WireFormat { addr: WireAddr, id: str }
 
 @derive(Copy)
 priv enum Invalid { Frame, Version, Context, Limit }
@@ -81,6 +89,8 @@ priv fn codec_error(e: mayotray.sheet.xlsx.XlsxError) -> str {
         .InvalidReference => "InvalidReference"
         .InvalidSharedString => "InvalidSharedString"
         .InvalidSpill => "InvalidSpill"
+        .StaleFormulaCache => "StaleFormulaCache"
+        .UnknownNumberFormat => "UnknownNumberFormat"
         .Unsupported => "Unsupported"
     }
 }
@@ -153,11 +163,15 @@ priv fn route(input: [u8]) -> str fails { Invalid, std.Malformed, std.json.Bad, 
             if v != mayotray.abi.VERSION { fail .Version }
             success(Info { abi: v, engine: "mayotray.sheet.xlsx/1" })
         }
-        .Export { v, snapshot } => {
+        .Export { v, snapshot, partial } => {
             if v != mayotray.abi.VERSION { fail .Version }
-            let bytes = mayotray.sheet.xlsx.export_xlsx(from_wire(move snapshot)?)?
+            let exported = mayotray.sheet.xlsx.export_xlsx_with_status(from_wire(move snapshot)?, partial)?
+            let bytes = exported.bytes
             if std.enc.base64_encoded_len(bytes.len(), .Standard) > mayotray.abi.FRAME_LIMIT { fail .Limit }
-            success(Exported { xlsx_base64: std.enc.base64_str(bytes, .Standard) })
+            success(Exported {
+                stale_formula_cells: exported.missing_caches.map { a => WireAddr { col: a.col, row: a.row, sheet_id: a.sheet_id } },
+                xlsx_base64: std.enc.base64_str(bytes, .Standard)
+            })
         }
         .Import { v, xlsx_base64, ctx } => {
             if v != mayotray.abi.VERSION { fail .Version }
@@ -171,7 +185,10 @@ priv fn route(input: [u8]) -> str fails { Invalid, std.Malformed, std.json.Bad, 
             addresses.sort()
             success(Imported {
                 snapshot: std.text.from_utf8_slice(snapshot)?,
-                stale_formula_cells: addresses.map { a => WireAddr { col: a.col, row: a.row, sheet_id: a.sheet_id } }
+                stale_formula_cells: addresses.map { a => WireAddr { col: a.col, row: a.row, sheet_id: a.sheet_id } },
+                unknown_formats: imported.unknown_formats.map { f =>
+                    WireFormat { addr: WireAddr { col: f.addr.col, row: f.addr.row, sheet_id: f.addr.sheet_id }, id: "${f.id}" }
+                }
             })
         }
     }

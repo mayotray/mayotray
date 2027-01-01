@@ -18,7 +18,7 @@ const entrypoint = "mayotray_sheet_xlsx_run";
 const refusalCodes = new Set([
   "InvalidRequest", "UnsupportedVersion", "InvalidContext", "InvalidZip", "InvalidPath", "LimitExceeded",
   "MissingPart", "InvalidXml", "InvalidWorkbook", "InvalidSheet", "InvalidCell", "InvalidReference",
-  "InvalidSharedString", "InvalidSpill", "Unsupported",
+  "InvalidSharedString", "InvalidSpill", "StaleFormulaCache", "UnknownNumberFormat", "Unsupported",
 ]);
 
 export class XlsxRefusal extends HostError {
@@ -29,7 +29,7 @@ export class XlsxRefusal extends HostError {
 }
 
 export type XlsxOptions = { partial?: boolean };
-export type XlsxLoss = { code: "StaleFormulaCache"; location: string; detail: string };
+export type XlsxLoss = { code: "StaleFormulaCache" | "UnknownNumberFormat"; location: string; detail: string };
 type XlsxBytes = ArrayBuffer | Uint8Array;
 export type XlsxImportInput = XlsxOptions & { bytes: XlsxBytes; ctx: Ctx };
 export type XlsxImportResult = { snapshot: Snapshot; staleFormulaCells: Addr[] };
@@ -49,6 +49,18 @@ export interface XlsxCodec {
 
 function check(valid: unknown): asserts valid {
   if (!valid) throw new EngineError("EngineProtocol");
+}
+
+function cellLocation({ sheetId, row, col }: Addr): string {
+  return `sheet:${sheetId}/R${row}C${col}`;
+}
+
+function staleCache(addr: Addr): XlsxLoss {
+  return {
+    code: "StaleFormulaCache",
+    location: cellLocation(addr),
+    detail: "Formula or array result cache missing or stale; the cached result was kept blank.",
+  };
 }
 
 function allowPartial(options: XlsxOptions | undefined): boolean {
@@ -111,12 +123,15 @@ export function createXlsxCodec(source: WebAssembly.Module | { wasm: WasmSource 
   function exportWorkbook(snapshot: Snapshot, options: XlsxOptions): XlsxExportResult;
   function exportWorkbook(snapshot: Snapshot, options: XlsxOptions | undefined): ArrayBuffer | XlsxExportResult;
   function exportWorkbook(snapshot: Snapshot, options?: XlsxOptions): ArrayBuffer | XlsxExportResult {
-    allowPartial(options);
-    const bytes = call({ op: "export", snapshot }, value => {
-      check(fields(value, "xlsxBase64"));
-      return decodeZip(value.xlsxBase64);
+    const partial = allowPartial(options);
+    const exported = call({ op: "export", snapshot, ...(partial && { partial }) }, value => {
+      check(fields(value, "xlsxBase64") || fields(value, "xlsxBase64", "staleFormulaCells"));
+      const stale = "staleFormulaCells" in value ? value.staleFormulaCells : [];
+      check(Array.isArray(stale) && stale.every(addr => address(addr)));
+      if (stale.length && !partial) throw new XlsxRefusal("StaleFormulaCache");
+      return { bytes: decodeZip(value.xlsxBase64), losses: stale.map(staleCache) };
     });
-    return options === undefined ? bytes : { bytes, losses: [] };
+    return options === undefined ? exported.bytes : exported;
   }
 
   function importWorkbook(input: XlsxImportInput): XlsxImportReport;
@@ -143,19 +158,23 @@ export function createXlsxCodec(source: WebAssembly.Module | { wasm: WasmSource 
     const partial = allowPartial(options);
     const xlsxBase64 = encodeZip(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
     const imported = call({ op: "import", xlsxBase64, ctx }, value => {
-      check(fields(value, "snapshot", "staleFormulaCells") && snapshot(value.snapshot) &&
+      check((fields(value, "snapshot", "staleFormulaCells") || fields(value, "snapshot", "staleFormulaCells", "unknownFormats")) &&
+        snapshot(value.snapshot) &&
         Array.isArray(value.staleFormulaCells) && value.staleFormulaCells.every(addr => address(addr)));
-      return { snapshot: value.snapshot, staleFormulaCells: value.staleFormulaCells };
+      const formats = "unknownFormats" in value ? value.unknownFormats : [];
+      check(Array.isArray(formats));
+      const formatLosses = formats.map((format): XlsxLoss => {
+        check(fields(format, "addr", "id") && address(format.addr) &&
+          typeof format.id === "string" && /^(0|[1-9]\d{0,19})$/.test(format.id));
+        return { code: "UnknownNumberFormat", location: cellLocation(format.addr),
+          detail: `Number format ID ${format.id} is not defined or supported; the cell uses General.` };
+      });
+      if (formatLosses.length && !partial) throw new XlsxRefusal("UnknownNumberFormat");
+      if (value.staleFormulaCells.length && !partial) throw new XlsxRefusal("StaleFormulaCache");
+      return { snapshot: value.snapshot, staleFormulaCells: value.staleFormulaCells,
+        losses: [...value.staleFormulaCells.map(staleCache), ...formatLosses] };
     });
-    if (imported.staleFormulaCells.length > 0 && !partial) throw new XlsxRefusal("StaleFormulaCache");
-    return options === undefined ? imported : {
-      ...imported,
-      losses: imported.staleFormulaCells.map(({ sheetId, row, col }) => ({
-        code: "StaleFormulaCache",
-        location: `sheet:${sheetId}/R${row}C${col}`,
-        detail: "Formula cache missing or stale; the formula was kept with a blank cache.",
-      })),
-    };
+    return options === undefined ? { snapshot: imported.snapshot, staleFormulaCells: imported.staleFormulaCells } : imported;
   }
 
   return {

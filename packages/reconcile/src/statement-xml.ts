@@ -1,4 +1,4 @@
-import { byteLength, check, field, invalidXml, maxBytes, StatementError } from "./statement.js";
+import { byteLength, check, field, invalidXml, maxBytes, StatementError, type StatementLoss } from "./statement.js";
 
 export type Element = {
   name: string;
@@ -250,6 +250,33 @@ export function optional(parent: Element | undefined, name: string): string | un
   const element = child(parent, name);
   if (element) return leaf(element);
   return undefined;
+}
+
+export function trackFields() {
+  const used = new Set<Element>();
+  const mark = <T extends Element | undefined>(element: T): T => {
+    if (element) used.add(element);
+    return element;
+  };
+  const find = (parent: Element | undefined, name: string) => mark(child(parent, name));
+  const need = (parent: Element | undefined, name: string) => mark(required(parent, name));
+  function report(parent: Element, location: string, losses: StatementLoss[]): void {
+    for (const element of parent.children) {
+      if (!used.has(element)) losses.push({ location, field: element.name });
+      else if (element.children.length) report(element, `${location}/${element.name}`, losses);
+    }
+  }
+  return {
+    child: find,
+    required: need,
+    leaf: (element: Element) => leaf(mark(element)),
+    text: (parent: Element | undefined, name: string) => leaf(need(parent, name)),
+    optional: (parent: Element | undefined, name: string) => {
+      const element = find(parent, name);
+      return element && leaf(element);
+    },
+    report,
+  };
 }
 
 export function tag(name: string, value: string, max?: number): string {

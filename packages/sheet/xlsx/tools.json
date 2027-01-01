@@ -1,7 +1,7 @@
 [
   {
     "name": "mayotray.sheet.xlsx.importXlsx",
-    "description": "Resolve bytesRef to XLSX bytes and call XlsxCodec.import({ bytes, ctx, partial }) from @mayotray/sheet/xlsx. Store the detached native snapshot under snapshotRef. Strict import refuses missing or stale formula caches; partial keeps formulas with blank caches, without recalculation. Page only the structured losses; never salvage guest refusals for malformed, unsupported, or over-limit workbooks.",
+    "description": "Resolve bytesRef to XLSX bytes and call XlsxCodec.import({ bytes, ctx, partial }) from @mayotray/sheet/xlsx. Store the detached native snapshot under snapshotRef. Strict import refuses missing or stale formula and array result caches and unknown number formats; partial keeps blank caches and falls back to General for unknown formats, without recalculation. Page only the structured losses; never salvage guest refusals for malformed, unsupported, or over-limit workbooks.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -106,12 +106,12 @@
         "total": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 100000
+          "maximum": 200000
         },
         "omitted": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 100000
+          "maximum": 200000
         }
       },
       "$defs": {
@@ -131,7 +131,8 @@
           "properties": {
             "code": {
               "enum": [
-                "StaleFormulaCache"
+                "StaleFormulaCache",
+                "UnknownNumberFormat"
               ]
             },
             "location": {
@@ -151,7 +152,7 @@
   },
   {
     "name": "mayotray.sheet.xlsx.exportXlsx",
-    "description": "Resolve source to a detached native Sheet snapshot and call XlsxCodec.export(snapshot, options) from @mayotray/sheet/xlsx with an options object. Store the returned bytes under bytesRef and page only the structured losses. Unsupported, malformed, or over-limit snapshots still refuse in partial mode.",
+    "description": "Resolve source to a detached native Sheet snapshot and call XlsxCodec.export(snapshot, options) from @mayotray/sheet/xlsx with an options object. Store the returned bytes under bytesRef and page only the structured losses. Strict export refuses missing formula and array result caches; partial omits those caches and reports the affected addresses. Unsupported, malformed, or over-limit snapshots still refuse in partial mode.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",

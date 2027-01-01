@@ -139,27 +139,33 @@ are filled, even if the XML lists them first. For example, copying `=$A2*B$1`
 from B2 to C3 gives `=$A3*C$1`. A reference or range shifted past the grid
 becomes `#REF!`. Export writes the expanded formulas individually.
 
-By default import refuses a missing or stale formula cache (`XlsxRefusal` with code
-`StaleFormulaCache`). With `{ partial: true }`, it retains the formula with a
-blank cache, reports the address in `staleFormulaCells`, and returns a loss
+By default import refuses a missing or stale formula or array result cache
+(`XlsxRefusal` with code `StaleFormulaCache`). With `{ partial: true }`, it
+retains the formula or spill cell with a blank cache, reports its address in
+`staleFormulaCells`, and returns a loss
 with `code`, `location` (`sheet:<id>/R<row>C<col>`, one-based), and `detail`.
 Use `kit.transition({ state, baseTx: state.tx, ctx, target: imported })` to
 recalculate the imported sources rather than relying on cached values.
 If you edit the imported snapshot directly, `kit.apply` recalculates the whole
-workbook when `calcTx` is `"0"` or any formula lacks a cached result.
+workbook when `calcTx` is `"0"` or any formula or spill cell lacks a cached result.
 Malformed archives, invalid shared groups (including a missing or duplicate
 master, a master outside the top-left corner, or a follower outside `ref`),
 resource-limit failures and unsupported constructs such as the 1904 date
 system are never salvaged. Workbook presentation and embedded artifacts are outside
 this calculation snapshot projection, while cell number formats (`styles.xml`
-built-in and custom `numFmt` entries) and worksheet-scoped defined names
-(`localSheetId`) round-trip cleanly. The guest does not expose an inventory
+built-in formats with known IDs and defined custom `numFmt` entries) and
+worksheet-scoped defined names (`localSheetId`) round-trip cleanly. A cell
+using an unknown number format ID refuses strict import (`UnknownNumberFormat`);
+partial import uses General and reports a loss at that cell. The guest does not expose an inventory
 of ignored presentation parts to the SDK, so `losses`
 cannot report them. This boundary is not a lossless workbook archive.
 
 The existing `export(snapshot)` returns an `ArrayBuffer`;
 `export(snapshot, {})` or `export(snapshot, { partial: true })` returns
-`{ bytes, losses }`. Export does not salvage any refusals today. A clean
+`{ bytes, losses }`. Strict export refuses a blank formula or spill cache.
+Partial export omits the missing cache from the file and reports the affected
+addresses; strict re-import still refuses it. Explicit cached empty strings
+are values and round-trip without losses. A clean
 `import(bytes, ctx)` retains its original return shape. Both
 `import({ bytes, ctx, partial? })` and `import(bytes, ctx, { partial? })`
 return structured `losses` and default to strict mode.

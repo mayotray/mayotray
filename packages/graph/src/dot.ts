@@ -129,7 +129,18 @@ function original(physical: string, attrs: Attrs, key: "id" | "kind"): string {
   return value;
 }
 
-function properties(attrs: Attrs, edge: boolean): Property[] {
+function decodeLabel(value: string, labels: Map<string, string>): string {
+  const cached = labels.get(value);
+  if (cached !== undefined) return cached;
+  const decoded = value.replace(/\\(.)/gsu, (_, escape: string) => {
+    if ("NGLETH".includes(escape)) unsupported("DOT label substitutions are not supported");
+    return "nlr".includes(escape) ? "\n" : escape;
+  });
+  labels.set(value, decoded);
+  return decoded;
+}
+
+function properties(attrs: Attrs, edge: boolean, labels: Map<string, string>): Property[] {
   const payload = attrs.get("mayotray_properties");
   let entries: [string, unknown][] = [];
   if (payload !== undefined) {
@@ -144,7 +155,7 @@ function properties(attrs: Attrs, edge: boolean): Property[] {
   for (const [key, value] of attrs) {
     if (key === "kind" || key === "mayotray_kind" || key === "mayotray_id" || key === "mayotray_properties" ||
       edge && (key === "id" || key === "weight") || key === "label" && storedLabel) continue;
-    entries.push([key, value]);
+    entries.push([key, key === "label" ? decodeLabel(value, labels) : value]);
   }
   return scalarProperties(entries);
 }
@@ -268,10 +279,11 @@ export function importDot(text: string): GraphInterchange {
   if (token.kind !== "end") fail("Unexpected content after DOT graph");
 
   const ids = new Map<string, string>();
+  const labels = new Map<string, string>();
   const nodeRecords = Array.from(nodes, ([physical, attrs]) => {
     const id = identifier(original(physical, attrs, "id"), "Node ID");
     ids.set(physical, id);
-    return { id, kind: original(attrs.get("kind") ?? "node", attrs, "kind"), properties: properties(attrs, false) };
+    return { id, kind: original(attrs.get("kind") ?? "node", attrs, "kind"), properties: properties(attrs, false, labels) };
   });
   return finishGraph(directed, nodeRecords, edges.map(({ from, to, attrs }) => {
     const id = attrs.get("id");
@@ -279,6 +291,6 @@ export function importDot(text: string): GraphInterchange {
     const rawWeight = attrs.get("weight");
     const edgeWeight: Edge["weight"] = rawWeight === undefined ? null : weight(exactInteger(rawWeight));
     return { id: id === undefined ? undefined : original(id, attrs, "id"), from: ids.get(from)!, to: ids.get(to)!,
-      kind: original(attrs.get("kind") ?? "edge", attrs, "kind"), weight: edgeWeight, properties: properties(attrs, true) };
+      kind: original(attrs.get("kind") ?? "edge", attrs, "kind"), weight: edgeWeight, properties: properties(attrs, true, labels) };
   }));
 }

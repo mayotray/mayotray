@@ -29,7 +29,7 @@ export function storedZip(parts: Record<string, string>) {
   return Buffer.concat([...locals, central, footer]);
 }
 
-export function externalXlsx({ date1904 = false, formulaType = "normal", rows = "" } = {}) {
+export function externalXlsx({ date1904 = false, formulaType = "normal", rows = "", styles = "" } = {}) {
   const main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
   const rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
   const pkg = "http://schemas.openxmlformats.org/package/2006/relationships";
@@ -38,9 +38,12 @@ export function externalXlsx({ date1904 = false, formulaType = "normal", rows = 
     "[Content_Types].xml": `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
       <Override PartName="/xl/workbook.xml" ContentType="${mime}.sheet.main+xml"/>
       <Override PartName="/xl/worksheets/sheet1.xml" ContentType="${mime}.worksheet+xml"/>
+      ${styles ? `<Override PartName="/xl/styles.xml" ContentType="${mime}.styles+xml"/>` : ""}
     </Types>`,
     "_rels/.rels": `<Relationships xmlns="${pkg}"><Relationship Type="${rel}/officeDocument" Id="book" Target="xl/workbook.xml"/></Relationships>`,
-    "xl/_rels/workbook.xml.rels": `<Relationships xmlns="${pkg}"><Relationship Type="${rel}/worksheet" Id="tab" Target="worksheets/sheet1.xml"/></Relationships>`,
+    "xl/_rels/workbook.xml.rels": `<Relationships xmlns="${pkg}"><Relationship Type="${rel}/worksheet" Id="tab" Target="worksheets/sheet1.xml"/>
+      ${styles ? `<Relationship Id="style" Type="${rel}/styles" Target="styles.xml"/>` : ""}</Relationships>`,
+    ...(styles && { "xl/styles.xml": `<styleSheet xmlns="${main}">${styles}</styleSheet>` }),
     "xl/workbook.xml": `<workbook xmlns="${main}" xmlns:r="${rel}">
       <workbookPr date1904="${date1904 ? "1" : "0"}"/><sheets><sheet r:id="tab" sheetId="7" name="External"/></sheets>
     </workbook>`,

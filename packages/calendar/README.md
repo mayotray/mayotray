@@ -222,7 +222,12 @@ No caller clock, locale, or zone is inferred from the machine.
   changes, paired annual month/weekday rules. Arbitrary transition programs
   are not compiled. Unknown or conflicting zones never default to UTC.
 - The native RRULE subset below applies; date-only `UNTIL` is inclusive.
-  Repeated and comma-separated `RDATE`/`EXDATE` are sorted. Detached
+  Repeated and comma-separated `RDATE`/`EXDATE` are sorted. If a wall-time
+  event uses `gap: "skip"`, an explicit `RDATE` in a daylight-saving gap
+  refuses strict import; partial import drops only that value and reports
+  an `InvalidDate` loss on its source line. `RRULE`-generated dates
+  still skip gaps without spending `COUNT`. `X-MAYOTRAY-GAP:SHIFT` and
+  solar timing retain the nominal `RDATE`. Detached
   `RECURRENCE-ID` moves or cancellations can precede their master. The
   guest verifies original instance membership. Distinct override metadata,
   `RANGE=THISANDFUTURE` and period-valued dates are not representable.

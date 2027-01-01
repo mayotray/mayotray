@@ -35,6 +35,7 @@ it.each(isoExceptions)("uses ISO 4217 minor units for OFX and CAMT.053 imports o
 describe("OFX", () => {
   it("reads unclosed SGML fields, preserves text and emits fully closed bank XML", () => {
     const statement = importOfx("\uFEFF" + bank.replaceAll("\n", "\r\n"));
+    expect(statement).not.toHaveProperty("losses");
     expect(statement).toMatchObject({
       kind: "bank", bankId: "123456789", accountId: "00001234", accountType: "CHECKING",
       currency: "USD", exponent: 2, startMs: ms("2026-12-01T00:00:00Z"), endMs: ms("2027-01-01T04:59:59.999Z"),
@@ -52,6 +53,38 @@ describe("OFX", () => {
     expect(xml).toContain("<NAME>Parts &amp; Tools</NAME>");
     expect(importOfx(xml)).toEqual(statement);
     expect(exportOfx(importOfx(xml))).toBe(xml);
+  });
+
+  it("reports unclosed OFX reference, category and extension fields without changing the statement", () => {
+    const source = bank.replace("<MEMO>Restock &amp; freight", "$&\n<REFNUM>R-9\n<SIC>5411")
+      .replace("<NAME>Office", "$&<BANKNOTE>Needs review");
+    const { losses, ...statement } = importOfx(source);
+    expect(statement).toEqual(importOfx(bank));
+    expect(losses).toEqual([
+      { location: "STMTTRN[1]", field: "REFNUM" },
+      { location: "STMTTRN[1]", field: "SIC" },
+      { location: "STMTTRN[2]", field: "BANKNOTE" },
+    ]);
+  });
+
+  it("reports unread fields inside OFX payee and currency aggregates and in bypassed name alternatives", () => {
+    const source = card.replace(/<NAME>(.*?)<\/NAME>/,
+      "<PAYEE><NAME>$1</NAME><CITY>Example</CITY></PAYEE>")
+      .replace("</STMTTRN>", "<CURRENCY><CURRATE>1.0</CURRATE><CURSYM>KWD</CURSYM></CURRENCY></STMTTRN>");
+    const { losses, ...statement } = importOfx(source);
+    expect(statement).toEqual(importOfx(card));
+    expect(losses).toEqual([
+      { location: "STMTTRN[1]/PAYEE", field: "CITY" },
+      { location: "STMTTRN[1]/CURRENCY", field: "CURRATE" },
+    ]);
+    const preferred = importOfx(source.replace("<PAYEE>", "<NAME>Primary</NAME><EXTDNAME>Secondary</EXTDNAME><PAYEE>"));
+    expect(preferred.items[0].counterparty).toBe("Primary");
+    expect(preferred.losses).toEqual([
+      { location: "STMTTRN[1]", field: "EXTDNAME" },
+      { location: "STMTTRN[1]", field: "PAYEE" },
+      { location: "STMTTRN[1]/CURRENCY", field: "CURRATE" },
+    ]);
+    refused(() => importOfx(source.replace("<CURSYM>KWD", "<CURSYM>EUR")), "InvalidCurrency");
   });
 
   it("keeps a stable account-scoped ID and rejects duplicate normalized references", () => {
@@ -133,6 +166,7 @@ describe("OFX", () => {
 describe("camt.053", () => {
   it("reads booked balance signs, service references, parties and both date choices", () => {
     const statement = importCamt053(camt);
+    expect(statement).not.toHaveProperty("losses");
     expect(statement).toMatchObject({
       currency: "EUR", accountScheme: "IBAN", openingBalance: { amountMinor: "-2000" },
       closingBalance: { amountMinor: "3525" }, endMs: ms("2026-12-31T23:59:59.999Z"),
@@ -151,6 +185,32 @@ describe("camt.053", () => {
     expect(exported).toContain("<Sts><Cd>BOOK</Cd></Sts>");
     expect(importCamt053(exported)).toEqual(statement);
     expect(exportCamt053(importCamt053(exported))).toBe(exported);
+  });
+
+  it("reports CAMT entry and transaction losses without changing projected amounts or references", () => {
+    const charges = '<Chrgs><Rcrd><Amt Ccy="EUR">5.00</Amt><CdtDbtInd>DBIT</CdtDbtInd></Rcrd></Chrgs>';
+    const source = camt.replace("</BkTxCd>", "$&" + charges)
+      .replace("</Refs>", "<TxId>bank-tx-1</TxId>$&")
+      .replace("<Dbtr><Nm>Müller &amp; Co</Nm></Dbtr>",
+        "<Dbtr><Pty><Nm>Müller &amp; Co</Nm><PstlAdr><TwnNm>Example</TwnNm></PstlAdr></Pty></Dbtr>")
+      .replace("</RmtInf>", `$&${charges}<RtrInf><Rsn><Cd>AC04</Cd></Rsn></RtrInf><AddtlTxInf>Bank note</AddtlTxInf>`)
+      .replace("</NtryDtls></Ntry>", "</NtryDtls><AddtlNtryInf>RETURNED: account closed</AddtlNtryInf></Ntry>")
+      .replace("</Ntry>\n</Stmt>", "<AddtlNtryInf>More details</AddtlNtryInf>$&");
+    const imported = importCamt053(source);
+    const { losses, ...statement } = imported;
+    const tx = "Ntry[1]/NtryDtls/TxDtls";
+    expect(statement).toEqual(importCamt053(camt));
+    expect(losses).toEqual([
+      { location: "Ntry[1]", field: "Chrgs" },
+      { location: `${tx}/Refs`, field: "TxId" },
+      { location: `${tx}/RltdPties/Dbtr/Pty`, field: "PstlAdr" },
+      { location: tx, field: "Chrgs" },
+      { location: tx, field: "RtrInf" },
+      { location: tx, field: "AddtlTxInf" },
+      { location: "Ntry[1]", field: "AddtlNtryInf" },
+      { location: "Ntry[2]", field: "AddtlNtryInf" },
+    ]);
+    expect(importCamt053(exportCamt053(imported))).toEqual(statement);
   });
 
   it("supports .02–.08 namespace prefixes, other accounts and extra balance types", () => {

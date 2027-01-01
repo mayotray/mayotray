@@ -3,6 +3,7 @@ import type { Item, Period } from "./types.js";
 
 export type StatementOptions = { exponent?: number };
 export type StatementBalance = { amountMinor: string; dateMs: string };
+export type StatementLoss = { location: string; field: string };
 export type Statement = {
   currency: string;
   exponent: number;
@@ -10,6 +11,7 @@ export type Statement = {
   endMs: string;
   items: readonly Item[];
   period: Required<Period>;
+  losses?: readonly StatementLoss[];
 };
 
 export type StatementErrorCode = "InvalidXml" | "InvalidStatement" | "InvalidAmount" | "InvalidDate" |

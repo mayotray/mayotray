@@ -68,6 +68,21 @@ test "iCalendar uses pinned offsets, resolves elapsed DST time and rejects a con
     assert partial.losses.len() == 2 && partial.losses[0].code == "ZoneMismatch"
 }
 
+test "iCalendar reports each skipped RDATE value and keeps other dates on the same line" {
+    let block = meeting("gap", "DTSTART;TZID=America/Chicago:20270313T023000\nDURATION:PT1H\nRDATE;TZID=America/Chicago:20270314T021500,20270316T023000,20270314T023000")
+    let source = feed(block)
+    let first = ics_error(7, "InvalidDate", "Dropped RDATE 20270314T021500 in a local time gap")
+    assert (try import_ics(source, query_context())) == .Err(first)
+    let result = import_ics(source, query_context(), true)?
+    assert result.losses.len() == 2
+    assert result.losses.contains(IcsLoss { code: "InvalidDate", location: "/lines/7",
+        detail: "Dropped RDATE 20270314T021500 in a local time gap" })
+    assert result.losses.contains(IcsLoss { code: "InvalidDate", location: "/lines/7",
+        detail: "Dropped RDATE 20270314T023000 in a local time gap" })
+    assert result.snapshot.events.len() == 1
+    assert result.snapshot.events[0].rdates == [query_local(2027, 3, 16, 2, 30)]
+}
+
 test "iCalendar fixed zones, solar extension and state metadata survive rule export" {
     let zone = "A\";B:bad"
     let event = query_event("a,b;c\\d", query_local(2027, 3, 1), .Some("FREQ=DAILY;COUNT=3"), zone)
