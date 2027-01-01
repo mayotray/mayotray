@@ -210,10 +210,31 @@ priv fn shift_range_axis(a: u32, b: u32, at: u32, count: u32, max_val: u32, is_i
     .Some(if swapped { (new_hi, new_lo) } else { (new_lo, new_hi) })
 }
 
+priv fn scoped_formula_tokens(formula: str, mut starts: Vec<u64>) -> Vec<Lexeme> fails { Refusal } {
+    let tokens = lex_formula(formula, mut starts, true) catch { issue => fail syntax_refusal(issue, .None) }
+    admit_calls(mut tokens, mut starts, 3, .None)?
+    tokens
+}
+
+priv fn local_starts(formula: str) -> Set<u64> fails { Refusal } {
+    let starts: Vec<u64> = []
+    let tokens = scoped_formula_tokens(formula, mut starts)?
+    let locals: Set<u64> = []
+    for i in 0..tokens.len() {
+        if tokens[i] is .Local(_) { let _ = locals.insert(starts[i]) }
+    }
+    locals
+}
+
 priv fn rewrite_axis(
     formula: str, owner_sheet_id: u32, target_sheet_id: u32, sheets: Vec<Sheet>,
     at: u32, count: u32, is_insert: bool, is_row: bool
 ) -> str {
+    let locals: Set<u64> = []
+    if !is_row && formula.contains(":") {
+        let .Ok(scoped) = try local_starts(formula) else { return formula.clone() }
+        locals = move scoped
+    }
     let out = ""
     let copied: u64 = 0
     let i: u64 = 0
@@ -263,6 +284,10 @@ priv fn rewrite_axis(
 
         // Parse first endpoint starting at ref_start.
         let p1_end = rw_word_end(formula, ref_start)
+        if locals.contains(ref_start) {
+            i = p1_end
+            continue
+        }
         let .Some(first) = parse_ref_point(formula, ref_start, p1_end) else {
             i = if p1_end > ref_start { p1_end } else if has_sheet_prefix { ref_start } else { i + 1 }
             continue
@@ -285,7 +310,7 @@ priv fn rewrite_axis(
             let rstart = rw_after_space(formula, next + 1)
             let rend = rw_word_end(formula, rstart)
             let after2 = rw_after_space(formula, rend)
-            if !rw_at_byte(formula, after2, '(') && !rw_at_byte(formula, after2, '[') &&
+            if !locals.contains(rstart) && !rw_at_byte(formula, after2, '(') && !rw_at_byte(formula, after2, '[') &&
                 parse_ref_point(formula, rstart, rend) is .Some(pt2) &&
                 (first.row == 0) == (pt2.row == 0) && (first.col == 0) == (pt2.col == 0) {
                 second = .Some(pt2)
@@ -435,8 +460,8 @@ priv fn rewrite_sheet_prefix_token(formula: str, old_name: str, replacement_pref
     out
 }
 
-priv fn endpoint_token(tokens: Vec<Lexeme>, at: u64, locals: Set<str>) -> Option<Addr> {
-    if at < tokens.len() && tokens[at] is .Word(word) | .Decimal(word) && !locals.contains(word) &&
+priv fn endpoint_token(tokens: Vec<Lexeme>, at: u64) -> Option<Addr> {
+    if at < tokens.len() && tokens[at] is .Word(word) | .Decimal(word) &&
         formula_endpoint(word, .Some(1)) is .Some(point) { return .Some(point.addr) }
     .None
 }
@@ -448,37 +473,25 @@ priv fn qualify_refs(formula: str, sheets: Vec<Sheet>, sheet_id: u32) -> str fai
     for tab in sheets {
         if tab.sheet_id == sheet_id { home = format_sheet_prefix(tab.name) }
     }
-    let tokens: Vec<Lexeme> = []
     let starts: Vec<u64> = []
-    let at = skip_formula_space(formula, if formula.starts_with("=") { 1 } else { 0 })
-    while at < formula.len() {
-        starts.push(at)
-        tokens.push(formula_token(formula, mut at))
-        at = skip_formula_space(formula, at)
-    }
-    let scoped = tokens.clone()
-    admit_calls(mut scoped, 3, .None)?
-    let locals: Set<str> = Set.new()
-    for token in scoped {
-        if token is .Local(name) { let _ = locals.insert(name.clone()) }
-    }
+    let tokens = scoped_formula_tokens(formula, mut starts)?
     let out = ""
     let copied: u64 = 0
     let i: u64 = 0
     while i < tokens.len() {
         let qualified = tokens[i] is .Sheet(_) | .Error("#REF!")
         let next = if qualified { i + 2 } else { i + 1 }
-        let .Some(first) = endpoint_token(tokens, next - 1, locals) else {
+        let .Some(first) = endpoint_token(tokens, next - 1) else {
             i += 1
             continue
         }
         let prefix = home.clone()
         let reference = first.row != 0 && first.col != 0
         if next + 1 < tokens.len() && tokens[next] is .Op(":") {
-            if endpoint_token(tokens, next + 1, locals).is_some() {
+            if endpoint_token(tokens, next + 1).is_some() {
                 reference = true
                 next += 2
-            } else if tokens[next + 1] is .Sheet(_) && endpoint_token(tokens, next + 2, locals).is_some() {
+            } else if tokens[next + 1] is .Sheet(_) && endpoint_token(tokens, next + 2).is_some() {
                 prefix = formula[starts[next + 1]..starts[next + 2]].clone()
                 reference = true
                 next += 3

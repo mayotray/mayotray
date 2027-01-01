@@ -71,6 +71,59 @@ describe.each(tiers)("structural edits on %s", tier => {
   });
 });
 
+describe.each(tiers.slice(2))("local ranges during structural edits on %s", tier => {
+  const { apply, book, cell } = open(tier);
+
+  it.each([
+    { op: "insertColumns", at: 1, col: 5, refs: "=LET(a,B1,b,B3,SUM(a:b))", columns: "=SUM(B:C)" },
+    { op: "deleteColumns", at: 2, col: 3, refs: "=LET(a,A1,b,A3,SUM(a:b))", columns: "=SUM(A:A)" },
+  ] as const)("keeps the exact LET range on $op", ({ op, at, col, refs, columns }) => {
+    const input = "=LET(a,A1,b,A3,SUM(a:b))";
+    const state = book([
+      set(1, 1, "2"), set(2, 1, "3"), set(3, 1, "5"), set(1, 4, input), set(1, 5, "=SUM(A:B)"),
+    ]);
+    expect(cell(state, 1, 4)).toEqual([input, number(10)]);
+    const edited = apply(state, [{ op, sheetId: 1, at, count: 1 }]);
+    expect(cell(edited, 1, col)).toEqual([refs, number(10)]);
+    expect(cell(edited, 1, col + 1)).toEqual([columns, number(10)]);
+  });
+
+  it("rewrites only actual references in nested LAMBDA and mixed ranges", () => {
+    const nested = "=LET(x,A1,aa,A3,LAMBDA(x,c,SUM(X:c)+SUM(x:AA))(A2,A3)+SUM(x:aa))";
+    const mixed = "=LET(a, A1, SUM(a:B3)+SUM(B1:a))";
+    const state = book([
+      set(1, 1, "2"), set(2, 1, "3"), set(3, 1, "5"), set(3, 2, "7"), set(1, 4, nested), set(1, 5, mixed),
+    ]);
+    expect(cell(state, 1, 4)).toEqual([nested, number(26)]);
+    expect(cell(state, 1, 5)).toEqual([mixed, number(19)]);
+    const inserted = apply(state, [insertColumn(1)]);
+    expect(cell(inserted, 1, 5)).toEqual([
+      "=LET(x,B1,aa,B3,LAMBDA(x,c,SUM(X:c)+SUM(x:AA))(B2,B3)+SUM(x:aa))", number(26),
+    ]);
+    expect(cell(inserted, 1, 6)).toEqual(["=LET(a, B1, SUM(a:C3)+SUM(C1:a))", number(19)]);
+    const deleted = apply(inserted, [{ op: "deleteColumns", sheetId: 1, at: 1, count: 1 }]);
+    expect(cell(deleted, 1, 4)).toEqual([nested, number(26)]);
+    expect(cell(deleted, 1, 5)).toEqual([mixed, number(19)]);
+  });
+
+  it("keeps LAMBDA locals when referenced tabs are renamed or deleted", () => {
+    const input = "=LAMBDA(a,b,IFERROR(SUM(a:b),7))(a!A1,a!A3)";
+    const state = book([
+      { op: "addSheet", sheetId: 2, name: "a" }, set(1, 1, input),
+      set(1, 1, "2", 2), set(2, 1, "3", 2), set(3, 1, "5", 2),
+    ]);
+    expect(cell(state, 1, 1)).toEqual([input, number(10)]);
+    const inserted = apply(state, [insertRow(2, 2)]);
+    expect(cell(inserted, 1, 1)).toEqual(["=LAMBDA(a,b,IFERROR(SUM(a:b),7))(a!A1,a!A4)", number(10)]);
+    const rows = apply(inserted, [{ op: "deleteRows", sheetId: 2, at: 2, count: 1 }]);
+    expect(cell(rows, 1, 1)).toEqual([input, number(10)]);
+    const renamed = apply(rows, [{ op: "renameSheet", sheetId: 2, name: "New Data" }]);
+    expect(cell(renamed, 1, 1)).toEqual(["=LAMBDA(a,b,IFERROR(SUM(a:b),7))('New Data'!A1,'New Data'!A3)", number(10)]);
+    const deleted = apply(renamed, [{ op: "deleteSheet", sheetId: 2 }]);
+    expect(cell(deleted, 1, 1)).toEqual(["=LAMBDA(a,b,IFERROR(SUM(a:b),7))(#REF!A1,#REF!A3)", number(7)]);
+  });
+});
+
 describe("spills in structural batches", () => {
   const { kit, apply, book, cell, expectStable } = open("tier3_full");
 

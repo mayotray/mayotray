@@ -187,14 +187,20 @@ priv fn formula_token(input: str, mut at: u64) -> Lexeme {
     .Op(input[start..at].clone())
 }
 
-priv fn formula_tokens(input: str) -> Vec<Lexeme> fails { SyntaxIssue } {
+priv fn lex_formula(input: str, mut starts: Vec<u64>, track_starts: bool) -> Vec<Lexeme> fails { SyntaxIssue } {
     let tokens: Vec<Lexeme> = []
     let at: u64 = if input.starts_with("=") { 1 } else { 0 }
     while at < input.len() {
         at = skip_formula_space(input, at)
         if at == input.len() { break }
         if tokens.len() >= FORMULA_NODE_LIMIT { fail .Limit }
+        if track_starts { starts.push(at) }
         tokens.push(formula_token(input, mut at))
     }
     tokens
+}
+
+priv fn formula_tokens(input: str) -> Vec<Lexeme> fails { SyntaxIssue } {
+    let starts: Vec<u64> = []
+    lex_formula(input, mut starts, false)?
 }
