@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { canonical, loadEngine } from "@mayotray/host";
 import {
-  createEmulate, emulateRef, githubBlueprint, githubSeed, selectEmulate, stripeBlueprint, stripeSeed,
+  createEmulate, createEmulateKit, emulateRef, githubBlueprint, githubSeed, selectEmulate, stripeBlueprint, stripeSeed,
   type Blueprint, type Edit, type Field, type Request, type Scalar, type Snapshot,
 } from "@mayotray/emulate";
 import { loadEmulateWasm } from "@mayotray/emulate/node";
@@ -52,6 +52,89 @@ describe("REST and webhook state transitions", () => {
     expect(expired.response.status).toBe(201);
     expect(expired.state.world.idempotency).toHaveLength(1);
     expect(expired.state.world.collections).toHaveLength(2);
+  });
+
+  it("round-trips Pipeline keys without rewriting separators and bounds keys at 255 visible ASCII characters", () => {
+    const kit = createEmulateKit({ wasm });
+    const initial = stripe();
+    for (const key of ["inv1/charge/1/action", `${"a".repeat(96)}/payment.create/1/action`, "k".repeat(255)]) {
+      const request = charge("inv1", key);
+      const first = send(initial, request);
+      expect(first.response.status).toBe(201);
+      const saved = kit.fromRows(kit.toRows(first.state));
+      expect(api.validate({ state: saved })).toEqual({ tx: "1" });
+      expect(saved.world.idempotency[0]?.key).toBe(key);
+      const hit = send(saved, request);
+      expect(hit.response).toEqual(first.response);
+      expect(hit.state).toEqual(saved);
+      expect(hit.events).toEqual([]);
+    }
+    for (const key of ["", "a b", "a\tb", "é", "k".repeat(256)]) {
+      const refused = send(initial, charge("inv1", key));
+      expect(refused.response).toMatchObject({ status: 400, error: "IdempotencyKeyRequired" });
+      expect(refused.state).toEqual(initial);
+    }
+  });
+
+  it("authenticates rotated credentials before replaying new and legacy fingerprints", () => {
+    const token = stripeSeed.tokens![0]!;
+    const initial = api.init({ ctx, blueprint: stripeBlueprint, seed: { tokens: [
+      { ...token, expiresAtUtc: "101" }, { ...token, id: "next", opaqueValue: "mock-next" },
+      { ...token, id: "limited", opaqueValue: "mock-limited", scopes: [] },
+    ] } }).state;
+    const original = charge("inv", "payment", "900");
+    const first = send(initial, original);
+    expect(first.response.status).toBe(201);
+    expect(first.state.world.idempotency[0]!.fingerprint).not.toContain("authorization");
+    const legacy = structuredClone(first.state);
+    legacy.world.idempotency[0]!.fingerprint = canonical({
+      ...original, query: [], attestation: null, body: [minor("900"), text("currency", "USD"), text("id", "inv")],
+      headers: original.headers!.map(pair => ({ ...pair, key: pair.key.toLowerCase() })),
+    });
+    const retry = (credential: string, amount = "900") => ({
+      ...charge("inv", "payment", amount), headers: [auth(credential), original.headers![1]!],
+    });
+    for (const state of [first.state, legacy]) {
+      const before = canonical(state);
+      expect(api.validate({ state })).toEqual({ tx: "1" });
+      const hit = send(state, retry("next"), "101");
+      expect(hit.response).toEqual(first.response);
+      expect(hit.trace).toContain("hit payment");
+      expect(canonical(hit.state)).toBe(before);
+      expect(hit.events).toEqual([]);
+      expect(send(state, retry("next", "901"), "101").response).toMatchObject({ status: 409, error: "Conflict" });
+      expect(send(state, retry("invalid"), "101").response.status).toBe(401);
+      expect(send(state, original, "101").response.status).toBe(401);
+      expect(send(state, retry("limited"), "101").response.status).toBe(403);
+    }
+    const replaced = structuredClone(legacy);
+    replaced.world.tokens.find(t => t.id === token.id)!.opaqueValue = "mock-replacement";
+    expect(send(replaced, retry("next"), "101").response).toEqual(first.response);
+  });
+
+  it("keeps method, path, actor header and query in the idempotency comparison", () => {
+    const route = {
+      path: "/pay/:id", idempotent: true, steps: [{ op: "respond" }],
+      headers: [{ key: "x-actor", type: "id" }], query: [{ key: "currency", type: "text" }],
+    } as const;
+    const blueprint: Blueprint = { services: [{ id: "payments", version: 1, collections: [], routes: [
+      { ...route, id: "create", method: "POST" }, { ...route, id: "update", method: "PUT" },
+    ] }] };
+    const initial = api.init({ ctx, blueprint }).state;
+    const key = { key: "idempotency-key", value: "inv1/charge/1/action" };
+    const req: Request = {
+      service: "payments", method: "POST", path: "/pay/inv1",
+      headers: [key, { key: "x-actor", value: "a" }], query: [{ key: "currency", value: "USD" }],
+    };
+    const { state } = send(initial, req);
+    expect(state.tx).toBe("1");
+    for (const change of [
+      { method: "PUT" }, { path: "/pay/inv2" }, { headers: [key, { key: "x-actor", value: "b" }] },
+      { query: [{ key: "currency", value: "EUR" }] },
+    ] as const) {
+      expect(send(state, { ...req, ...change }).response.status).toBe(409);
+    }
+    expect(send(state, { ...req, headers: [...req.headers!, auth("unexpected")] }).response.status).toBe(400);
   });
 
   it("authenticates before replay and fails closed on ambiguity, invalid amounts and missing grants", () => {

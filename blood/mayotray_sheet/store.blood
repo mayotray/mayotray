@@ -717,7 +717,8 @@ priv fn apply_batch<E: CellEvaluator<P, S>, P: std.Clone + std.Storable, S: std.
     let tx = successor(state, base_tx, ctx, e.admits_zone(ctx.time_zone))?
     if edits.len() > EDIT_LIMIT { fail .LimitExceeded { edit_index: .None } }
     let sources = open_sources(e, state)?
-    let old: Option<Dependencies> = if full || may_spill(sources) { .None } else { (try dependencies(sources)).ok() }
+    let uncalculated = state.calc_tx == 0 || state.cells.any({ c => c.kind == .Formula && c.value is .Blank })
+    let old: Option<Dependencies> = if full || uncalculated || may_spill(sources) { .None } else { (try dependencies(sources)).ok() }
     let staged = state.clone()
     staged.ctx = ctx.clone()
     staged.tx = tx

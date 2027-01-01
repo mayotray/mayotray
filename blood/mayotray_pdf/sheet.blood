@@ -134,11 +134,18 @@ priv fn sheet_table(book: mayotray.sheet.Snapshot, id: u32, mut remaining: u64) 
             continue
         }
         rows[row - first][col] = match cell.value {
-            .Blank => ""
+            .Blank => {
+                if cell.kind == .Formula { fail .InvalidSnapshot }
+                ""
+            }
             .Number(n) => {
                 numeric[col] = true
+                let addr = mayotray.sheet.Addr { sheet_id: id, row: cell.row, col: cell.col }
+                let format = mayotray.sheet.stored_format(book, addr)
                 let text = ""
-                std.text.push_f64_shortest_compact(mut text, n)
+                if format == "General" { std.text.push_f64_shortest_compact(mut text, n) }
+                else { text = mayotray.sheet.format_display(cell.value, format) }
+                if text.trim().is_empty() { fail .Unsupported }
                 text
             }
             .Text(s) => {

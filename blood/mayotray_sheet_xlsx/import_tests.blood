@@ -78,6 +78,25 @@ test "external cell formulas with or without the optional equals recalculate fro
     assert decode_fixture("<c><f>==1</f></c>")?.cells[0].input == .Some("==1")
 }
 
+test "an unrelated edit repairs missing formula caches even when the import retains a calculation revision" {
+    let archive = fixture("<c><v>480</v></c><c><f>A1*2</f></c><c><f>A1/0</f></c>", "")?
+    let imported = import_xlsx_with_status(archive.to_bytes(), context())?
+    assert imported.missing_caches.len() == 2
+    let book = imported.snapshot
+    let edits: Vec<mayotray.sheet.Edit> = [.Set { sheet_id: std.u32.MAX, row: 2, col: 1, input: "Note" }]
+    for tx in [0u64, 7] {
+        book.tx = tx
+        book.calc_tx = tx
+        let result = mayotray.sheet.apply(book, tx, context(), edits)?
+        assert result.state.calc_tx == tx + 1
+        assert same_value(result.state.cells[1].value, .Number(960.0))
+        assert result.state.cells[2].value is .Error("#DIV/0!")
+        assert result.diff.recomputed_dependents.len() == 2
+    }
+    let stale = decode_fixture("<c><f>2+3</f><v>4</v></c>")?
+    assert same_value(mayotray.sheet.apply(stale, 0, context(), edits)?.state.cells[0].value, .Number(5.0))
+}
+
 priv fn sheet_fixture(rows: str) -> zip.Archive fails { zip.Error } {
     let archive = fixture("", "")?
     archive.put("xl/worksheets/custom.xml", "<worksheet xmlns=\"$MAIN\"><sheetData>$rows</sheetData></worksheet>", .Stored)?
