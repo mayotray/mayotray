@@ -1,4 +1,4 @@
-import { HostError, createDurableHost } from "@mayotray/host";
+import { HostError, bindStore, createDurableHost } from "@mayotray/host";
 import type { DurableHostOptions, Tx } from "@mayotray/host";
 import { createTable } from "./table.js";
 import type { QueryInput, QueryViewInput } from "./table.js";
@@ -82,7 +82,7 @@ export function createDurableTable(...args: [DurableTableOptions] | [WasmSource,
 
 function openDurableTable(wasm: WasmSource, options: DurableKitOptions) {
   const table = createTable({ wasm });
-  const { build = "@mayotray/table@0.3.0", ...config } = options;
+  const { build = "@mayotray/table@0.3.0", ...config } = bindStore(options);
   const kit: HostOptions["kit"] = {
     init({ names, ctx }) {
       if (names.length !== 0) throw new HostError("InvalidRequest");

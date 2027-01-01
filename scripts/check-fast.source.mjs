@@ -300,11 +300,12 @@ function checkAuthorize(ws, file, program) {
   }
   for (const node of entries) {
     const name = node.key ?? node.id;
-    if (propertyName(node) !== "authorize" && node.id?.name !== "authorize") continue;
+    const hook = propertyName(node) ?? node.id?.name;
+    if (hook !== "authorize" && hook !== "authorizeV2") continue;
     const returns = node.returnType ?? node.value?.returnType ?? node.init?.returnType;
     if (hasVoid(returns) || callbackHasVoid((node.typeAnnotation ?? name?.typeAnnotation)?.typeAnnotation)) {
       ws.report(file, name.start, "host-authorize-void",
-        "authorize permits a void result instead of requiring a decision", "Return boolean or Promise<boolean>.");
+        `${hook} permits a void result instead of requiring a decision`, "Return boolean or Promise<boolean>.");
     }
   }
 }
@@ -403,17 +404,24 @@ function durableKitCheck(ws) {
     const namespaces = new Set(program.body.filter(node => node.type === "ImportDeclaration" &&
       node.source.value === "@mayotray/host").flatMap(node =>
       node.specifiers.filter(specifier => specifier.type === "ImportNamespaceSpecifier").map(specifier => specifier.local.name)));
-    for (const node of nodes(program)) {
+    const entries = [...nodes(program)];
+    const binds = entries.some(node => node.type === "CallExpression" && node.callee.name === "bindStore");
+    for (const node of entries) {
       if (node.type !== "CallExpression") continue;
       const callee = unwrap(node.callee);
       if (callee.name !== "createDurableHost" &&
           bindings.get(callee.name)?.name !== "createDurableHost" &&
           !(namespaces.has(callee.object?.name) && propertyName(callee) === "createDurableHost")) continue;
+      if (!binds && /^packages\/[^/]+\/src\//.test(file) &&
+          unwrap(node.arguments[0])?.properties?.some(prop => prop.type === "SpreadElement")) {
+        ws.report(file, node.start, "sdk-store-binding", "Object spread drops authorization methods on a class prototype",
+          "Spread bindStore(store) from @mayotray/host.");
+      }
       if ([...objects(file, node.arguments[0])].every(([path, object]) => {
         const kit = property(path, object, "kit");
         return kit ? hasDiff(...kit) : path === "packages/cloudflare/src/facet.ts" &&
           object?.properties.length === 2 && object.properties[0].type === "SpreadElement" &&
-          object.properties[0].argument.name === "options" && propertyName(object.properties[1]) === "brain";
+          object.properties[0].argument.callee?.name === "bindStore" && propertyName(object.properties[1]) === "brain";
       })) continue;
       ws.report(file, node.start, "sdk-durable-diff", "createDurableHost kit does not provide validateDiff or countDiff",
         "Supply a kit that validates or counts mutation diffs.");

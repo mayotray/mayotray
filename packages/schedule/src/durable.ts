@@ -1,4 +1,4 @@
-import { createDurableHost, type DurableHostOptions, type Tx } from "@mayotray/host";
+import { bindStore, createDurableHost, type DurableHostOptions, type Tx } from "@mayotray/host";
 import { createSchedule } from "./schedule.js";
 import { ENGINE, type Delay, type Edit, type MutationDiff, type Outage, type Snapshot, type WasmSource } from "./types.js";
 
@@ -9,7 +9,7 @@ export type DurableScheduleOptions = { wasm: WasmSource; store: ScheduleStoreOpt
 export function createDurableSchedule({ wasm, store }: DurableScheduleOptions) {
   const kit = createSchedule({ wasm });
   const host = createDurableHost({
-    ...store,
+    ...bindStore(store),
     engine: ENGINE,
     tier: "core",
     build: store.build ?? "@mayotray/schedule@0.3.0",

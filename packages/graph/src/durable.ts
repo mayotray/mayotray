@@ -1,4 +1,4 @@
-import { createDurableHost } from "@mayotray/host";
+import { bindStore, createDurableHost } from "@mayotray/host";
 import type { DurableHostOptions } from "@mayotray/host";
 import { createGraph } from "./kit.js";
 import { engineId } from "./protocol.js";
@@ -12,7 +12,7 @@ type At<Q> = Q & { at?: Tx };
 export function createDurableGraph({ wasm, store }: { wasm: WasmSource; store: DurableKitOptions }) {
   const kit = createGraph({ wasm });
   const host = createDurableHost({
-    ...store,
+    ...bindStore(store),
     build: store.build ?? "@mayotray/graph@0.3.0",
     engine: engineId,
     tier: "core",

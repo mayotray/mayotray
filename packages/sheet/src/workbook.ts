@@ -1,4 +1,4 @@
-import { createDurableHost, createSession, MemoryStorage, resolveBuild } from "@mayotray/host";
+import { bindStore, createDurableHost, createSession, MemoryStorage, resolveBuild } from "@mayotray/host";
 import type { Ctx, DurableHostOptions, Tx } from "@mayotray/host";
 import type { Addr, Edit, MutationDiff, Name, Snapshot } from "./codec.js";
 import { createBrainPort, createSheetKit } from "./kit.js";
@@ -23,10 +23,10 @@ export function createWorkbook(options: WorkbookWasmOptions): ReturnType<typeof 
 export function createWorkbook(options: WorkbookOptions): ReturnType<typeof openWorkbook>;
 export function createWorkbook(options: WorkbookWasmOptions | WorkbookOptions) {
   if ("wasm" in options) {
-    const { wasm, ...host } = options;
+    const { wasm, ...host } = bindStore(options);
     return openWorkbook(wasm, host);
   }
-  const { module, ...host } = options;
+  const { module, ...host } = bindStore(options);
   return openWorkbook(module, host);
 }
 
@@ -34,7 +34,7 @@ function openWorkbook(wasm: WasmSource, {
   storage = new MemoryStorage(),
   doc = '["local","sheet","workbook","1"]',
   actor = "local",
-  authorize = () => true,
+  authorize,
   sampleContext = sample,
   build,
   brain: suppliedBrain,
@@ -42,7 +42,10 @@ function openWorkbook(wasm: WasmSource, {
 }: WorkbookHostOptions) {
   const module = resolveBuild(wasm);
   const brain = suppliedBrain ?? createBrainPort({ wasm: module });
-  return bindWorkbook(module, { ...options, brain, storage, doc, actor, authorize, sampleContext }, build);
+  // The permissive default is for a workbook with no policy at all. An undefined authorizeV2 is a mistake to refuse.
+  const access = authorize === undefined && !("authorizeV2" in options) ? () => true : authorize;
+  return bindWorkbook(module, { ...options, brain, storage, doc, actor, sampleContext,
+    ...(access !== undefined && { authorize: access }) }, build);
 }
 
 function bindWorkbook(module: WebAssembly.Module, store: SheetStore, build = "@mayotray/sheet@0.3.0") {

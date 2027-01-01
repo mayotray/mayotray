@@ -1,4 +1,4 @@
-import { createDurableHost } from "@mayotray/host";
+import { bindStore, createDurableHost } from "@mayotray/host";
 import type { Ctx, DurableHostOptions, Tx } from "@mayotray/host";
 import { SlidesError } from "./engine.js";
 import { engineId, mutationDiff, tx } from "./protocol.js";
@@ -32,7 +32,7 @@ export function createDurableSlides(options: DurableSlidesOptions): DurableSlide
 
 function openDurableSlides({ wasm, store }: DurableSlidesOptions) {
   const kit = createSlidesKit({ wasm });
-  const { build = "@mayotray/slides@0.3.0", ...config } = store;
+  const { build = "@mayotray/slides@0.3.0", ...config } = bindStore(store);
   const host = createDurableHost<Snapshot, Edit, MutationDiff, never>({ ...config, engine: engineId, tier: "full", build, kit });
   const stateAt = async (input: Read) => (await host.read(input)).state;
   function preview(input: Draft & { diagnostics: true }): Promise<DiagnosticPreview>;

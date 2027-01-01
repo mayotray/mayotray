@@ -1,4 +1,4 @@
-import { createDurableHost } from "@mayotray/host";
+import { bindStore, createDurableHost } from "@mayotray/host";
 import type { DurableHostOptions, Tx } from "@mayotray/host";
 import { engineId, mutationDiff } from "./protocol.js";
 import { createSearch, SearchError } from "./search.js";
@@ -10,7 +10,7 @@ export type DurableSearchOptions = { wasm: WasmSource; store: DurableKitOptions 
 
 export function createDurableSearch({ wasm, store }: DurableSearchOptions) {
   const search = createSearch({ wasm });
-  const { build = "@mayotray/search@0.3.0", ...config } = store;
+  const { build = "@mayotray/search@0.3.0", ...config } = bindStore(store);
   const kit: HostOptions["kit"] = {
     init({ ctx, names }) {
       if (names.length !== 0) throw new SearchError("InvalidRequest");

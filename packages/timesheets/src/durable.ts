@@ -1,4 +1,4 @@
-import { createDurableHost, type DurableHostOptions, type Tx } from "@mayotray/host";
+import { bindStore, createDurableHost, type DurableHostOptions, type Tx } from "@mayotray/host";
 import { createTimesheets, TimesheetsError } from "./timesheets.js";
 import { ENGINE, type Edit, type LaborPolicy, type MutationDiff, type Period, type Snapshot, type WasmSource } from "./types.js";
 
@@ -17,7 +17,7 @@ export function createDurableTimesheets({ wasm, store }: DurableTimesheetsOption
     },
   };
   const host = createDurableHost({
-    ...store, build: store.build ?? "@mayotray/timesheets@0.3.0", engine: ENGINE, tier: "core", kit,
+    ...bindStore(store), build: store.build ?? "@mayotray/timesheets@0.3.0", engine: ENGINE, tier: "core", kit,
   });
   const readAt = async (at: Tx | undefined) => (await host.read(at === undefined ? {} : { at })).state;
   return {

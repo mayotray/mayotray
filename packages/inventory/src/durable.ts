@@ -1,5 +1,5 @@
-import { createDurableHost, HostError } from "@mayotray/host";
-import type { DurableHostOptions, Tx } from "@mayotray/host";
+import { bindStore, createDurableHost, HostError } from "@mayotray/host";
+import type { AuthorizationContext, DurableHostOptions, Tx } from "@mayotray/host";
 import { createInventory } from "./inventory.js";
 import { diff, engineId } from "./protocol.js";
 import type { CheckpointOptions, Command, I64, MutationDiff, Snapshot, StockKey, WasmSource } from "./types.js";
@@ -10,7 +10,7 @@ export type DurableInventoryOptions = { wasm: WasmSource; store: DurableKitOptio
 
 export function createDurableInventory({ wasm, store }: DurableInventoryOptions) {
   const inventory = createInventory({ wasm });
-  const { build = "@mayotray/inventory@0.3.0", ...config } = store;
+  const { build = "@mayotray/inventory@0.3.0", ...config } = bindStore(store);
   const kit: HostOptions["kit"] = {
     init({ ctx, names }) {
       if (names.length !== 0) throw new HostError("InvalidRequest");
@@ -18,6 +18,7 @@ export function createDurableInventory({ wasm, store }: DurableInventoryOptions)
     },
     validate: inventory.validate,
     validateDiff: diff,
+    editOp: edit => edit.action,
     apply: inventory.apply,
     transition: inventory.transition,
     fork: inventory.fork,
@@ -31,9 +32,11 @@ export function createDurableInventory({ wasm, store }: DurableInventoryOptions)
     snapshot: host.read,
     info: inventory.info,
     kit: inventory,
-    async checkpoint({ archive, ...input }: Omit<Parameters<typeof host.apply>[0], "edits"> & CheckpointOptions) {
+    async checkpoint({ archive, ...input }: Omit<Parameters<typeof host.apply>[0], "edits"> & CheckpointOptions,
+      attribution?: AuthorizationContext) {
       if (!inventory.info().capabilities.includes("checkpoint")) throw new HostError("CapabilityNotInstalled");
-      return host.apply({ ...input, edits: [{ action: "checkpoint", ...(archive === undefined ? {} : { archive }) }] });
+      return host.apply({ ...input, edits: [{ action: "checkpoint", ...(archive === undefined ? {} : { archive }) }] },
+        attribution);
     },
     async stock({ at, ...query }: StockKey & { at?: Tx }) {
       return inventory.stock({ ...query, state: await readAt(at) });

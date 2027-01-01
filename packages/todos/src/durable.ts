@@ -1,4 +1,4 @@
-import { createDurableHost, HostError, type DurableHostOptions, type Tx } from "@mayotray/host";
+import { bindStore, createDurableHost, HostError, type DurableHostOptions, type Tx } from "@mayotray/host";
 import { createTodos } from "./todos.js";
 import { diff, engineId } from "./protocol.js";
 import type { Edit, MutationDiff, Query, Snapshot, WasmSource } from "./types.js";
@@ -9,7 +9,7 @@ export type DurableTodosOptions = { wasm: WasmSource; store: TodosStoreOptions }
 
 export function createDurableTodos({ wasm, store }: DurableTodosOptions) {
   const client = createTodos({ wasm });
-  const { build = "@mayotray/todos@0.3.0", ...config } = store;
+  const { build = "@mayotray/todos@0.3.0", ...config } = bindStore(store);
   const kit: HostOptions["kit"] = {
     ...client,
     init({ ctx, names }) {

@@ -1,4 +1,4 @@
-import { createDurableHost } from "@mayotray/host";
+import { bindStore, createDurableHost } from "@mayotray/host";
 import type { Ctx, DurableHostOptions, Tx } from "@mayotray/host";
 import { createPolicy, PolicyError } from "./policy.js";
 import { engineId, mutationDiff } from "./protocol.js";
@@ -31,7 +31,7 @@ export function createDurablePolicy(options: DurablePolicyOptions): DurablePolic
 
 function openDurablePolicy({ wasm, store }: DurablePolicyOptions) {
   const kit = createPolicyKit({ wasm });
-  const { build = "@mayotray/policy@0.3.0", ...config } = store;
+  const { build = "@mayotray/policy@0.3.0", ...config } = bindStore(store);
   const host = createDurableHost<Snapshot, Edit, MutationDiff, never>({ ...config, engine: engineId, tier: "full", build, kit });
   const stateAt = async (input: Read) => (await host.read(input)).state;
   return {

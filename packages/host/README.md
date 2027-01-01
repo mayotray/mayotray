@@ -66,6 +66,61 @@ Each changed key yields a row patch. The host records the operation, context and
 The normal read, retry, subscription, slice and fork APIs apply.
 Models that track external deliveries can disable in-place revert with `allowRevert: false`.
 
+## Authorization
+
+Every durable host needs `authorize`, `authorizeV2` or both. Opening one with neither throws.
+With both, `authorize` runs first and each must return exactly `true`.
+Any other result, or a thrown error, becomes `Forbidden` with the original error as its `cause`.
+A host with only `authorize` keeps its original behavior: one check of `{ actor, doc, action }` before the request queues.
+`createWorkbook` in `@mayotray/sheet` still permits everything when given no policy at all. Use that only for scratch workbooks.
+
+```ts
+import type { AuthorizationV2 } from "@mayotray/host"
+
+const bookkeeper = new Set(["post", "reverse"])
+function authorizeV2({ actor, doc, effects, editOps, phase, resources, scope }: AuthorizationV2) {
+  if (actor !== "casey" || doc !== "books") return false
+  if (effects.every(effect => effect === "read")) return true
+  return effects.every(effect => effect === "write") && editOps.every(op => bookkeeper.has(op)) &&
+    (phase === "request" || scope.kind === "listed" && scope.complete &&
+      !resources.some(({ namespace, key }) => namespace === "account" && key === '"payroll"'))
+}
+```
+
+Host builds each `AuthorizationV2` from the operation it is about to run:
+
+| Field | Meaning |
+| --- | --- |
+| `phase` | `request` before the operation reads or queues. Writes are checked again at `commit`, after evaluation and immediately before storage. |
+| `engine` | The engine ID, such as `mayotray.ledger/1` |
+| `effects` | `read`, `write`, `seal` or `compact`. Reverts add `revert`. A fork is `read` and `fork` on its source, `write` and `fork` on its target. Host never emits `preview` or `export`, which are reserved for adapters in front of it. |
+| `editOps` | Distinct `apply` operations in order. An edit with no recognizable operation is `unknown`. Other actions have none. |
+| `resources`, `scope` | At `commit`, every row the patch adds, changes or removes. `namespace` is the row relation and `key` is its canonical JSON text. This includes engine metadata rows. Otherwise, the whole document. |
+| `base` | At `commit`, the pin of the revision being changed. It is null for a new document or an unmeasured build. |
+| `receiptDigest` | On a retry, the SHA-256 of the stored result about to be returned |
+| `relatedDocs` | The other end of a fork, followed by any documents in the supplied context |
+| `origin`, `tool`, `onBehalfOf` | Attribution from the application. `origin` defaults to `sdk` and `tool` to null. |
+
+A retry checks the original rows again before returning a stored receipt. Once compaction removes those rows,
+`scope` is `{ kind: "listed", complete: false }` and only the document is listed. The policy above denies that case.
+`Forbidden` on a retry means the receipt is withheld. The original write may still have committed.
+
+Set attribution for a handle with `authorizationContext`. Pass it as a second argument to
+`create`, `apply`, `revertTo`, `undo` or `fork` for one call. It is not part of the request fingerprint.
+
+```ts
+await books.apply({ requestId, baseTx, edits }, {
+  origin: "link", relatedDocs: [{ doc: "orders", linkId: "orders-to-books" }]
+})
+```
+
+Supply this context from trusted code, never from a client request. A tool whose `mode` is not `mutate`
+cannot write, seal or compact, whatever the hooks return. A call cannot widen the mode set on its handle.
+
+Hooks may be class methods. When writing a wrapper around `createDurableHost`, spread `bindStore(store)` instead of
+`store`, because object spread drops prototype methods. A kit whose edits do not use a top-level `op` can
+provide `editOp(edit)`.
+
 ## Shared context
 
 For a `Ctx` shared across kits, use `timeZone: "UTC"` and `tzVersion` of
@@ -490,7 +545,7 @@ persistent across process restarts.
 
 The local example assumes a single trusted user. Authenticate callers and
 authorize document reads, subscriptions and writes at your application
-boundary. Bind `actor`, `doc` and `authorize` to that trusted context, not
+boundary. Bind `actor`, `doc`, `authorize` and `authorizeV2` to that trusted context, not
 to client claims. Subscriptions use the existing `changesSince` permission;
 the client also needs `read` and, for saves, `apply`. Share a client only
 within one document and access scope. For a remote UI supply a transport

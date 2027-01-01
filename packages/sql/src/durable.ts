@@ -1,4 +1,4 @@
-import { createDurableHost } from "@mayotray/host";
+import { bindStore, createDurableHost } from "@mayotray/host";
 import type { DurableHostOptions, Tx } from "@mayotray/host";
 import { engineId } from "./protocol.js";
 import { createSql, SqlError } from "./sql.js";
@@ -11,7 +11,7 @@ type ReadInput = { sql: string; at?: Tx; params?: readonly Cell[] };
 
 export function createDurableSql({ wasm, store }: DurableSqlOptions) {
   const client = createSql({ wasm });
-  const { build = "@mayotray/sql@0.3.0", ...config } = store;
+  const { build = "@mayotray/sql@0.3.0", ...config } = bindStore(store);
   const kit: HostOptions["kit"] = {
     ...client,
     init({ ctx, names }) {

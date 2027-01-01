@@ -1,3 +1,4 @@
+import { affected, bindStore, contextOf, createAuthorizer, editOpsOf } from "./authorization.js";
 import { fields, HostError, isDigest, isRevision, isTx, windowLimit } from "./brain.js";
 import { canonical, parseCanonical } from "./canonical.js";
 import { receiptPruneCutoff } from "./compaction.js";
@@ -16,7 +17,8 @@ import {
   verifyEntries, type Recovered,
 } from "./history.js";
 import type {
-  BaseDiff, BrainPort, CommitPin, CompactOptions, Ctx, Doc, Entry, JsonText, Kit, Plan, PlanRequest, Proposal, Receipt, Revision, StorageAdapter, Tx, TxMeta,
+  Authorization, AuthorizationContext, AuthorizationV2, BaseDiff, BrainPort, Commit, CommitPin,
+  CompactOptions, Ctx, Doc, Entry, JsonText, Kit, Plan, PlanRequest, Proposal, Receipt, Revision, StorageAdapter, Tx, TxMeta,
 } from "./types.js";
 import { EngineError } from "./wasm.js";
 
@@ -28,8 +30,6 @@ export type Continuation<S, E, D> = {
   withEdits(input: { edits: E[]; ctx: Ctx }): Promise<Continuation<S, E, D>>;
 };
 
-type Action = PlanRequest["method"] | "head" | "read" | "changesSince" | "seal" | "compact";
-type Authorization = { doc: Doc; actor: string; action: Action };
 const storageIds = new WeakMap<StorageAdapter, string>();
 
 function localHistoryIdentity(storage: StorageAdapter, doc: Doc) {
@@ -49,7 +49,12 @@ export type DurableHostOptions<S, E, D extends BaseDiff, N = unknown> = {
   archive?: SliceArchive<S>;
   resolveKit?: ResolveKit<S, E, D>;
   tier: string;
-  authorize(input: Authorization): boolean | Promise<boolean>;
+  /** Supply `authorize`, `authorizeV2` or both. With both, each must return exactly `true`. */
+  authorize?(input: Authorization): boolean | Promise<boolean>;
+  /** Check a request before it queues, then again against the evaluated commit or stored receipt. */
+  authorizeV2?: (input: AuthorizationV2) => boolean | Promise<boolean>;
+  /** Trusted attribution for every operation on this handle. */
+  authorizationContext?: AuthorizationContext;
   sampleContext(): Ctx | Promise<Ctx>;
   /** Canonical unsigned Unix milliseconds from the recording host. Independent of ctx.clockMs. */
   sampleRecordedAtMs?(): string | Promise<string>;
@@ -65,6 +70,20 @@ type Mutation<E, N> =
   | { method: "apply"; input: Apply<E> }
   | { method: "revertTo"; input: Revert }
   | { method: "fork"; input: Fork };
+
+type Access = { editOps: string[]; call: AuthorizationContext };
+
+const commitPin = (commit?: Commit) => commit?.header.buildDigest ? pinOf(commit) : null;
+
+/** A receipt can outlive its journal. Return null once compaction has removed the revision. */
+async function retained<T>(read: () => Promise<T>): Promise<T | null> {
+  try {
+    return await read();
+  } catch (error) {
+    if (codeOf(error) !== "BelowFloor") throw error;
+    return null;
+  }
+}
 
 function invalid(): never {
   throw new HostError("InvalidRequest");
@@ -110,11 +129,11 @@ function receiptBytes(codec: ReturnType<typeof diffCodec>, engine: string, recei
 }
 
 export function createDurableHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E, D, N>) {
-  return openHost(options);
+  return openHost(bindStore(options));
 }
 
 function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E, D, N>,
-  archived?: { state: S; revision: Revision }) {
+  archived?: { state: S; revision: Revision; pin: CommitPin }) {
   const { doc, actor, brain, kit, storage, engine, tier, build, sampleContext } = options;
   if (typeof brain?.plan !== "function" || typeof brain?.verify !== "function" || typeof brain?.window !== "function") {
     throw new HostError("InvalidRequest", { field: "store.brain", expected: "BrainPort" });
@@ -125,9 +144,11 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
   const pending = new Map<Doc, Promise<void>>();
   if (!doc || !actor || !engine || !tier || !build) invalid();
 
-  async function authorize(action: Action, target = doc) {
-    const allowed = await options.authorize({ actor, doc: target, action });
-    if (allowed !== true) throw new HostError("Forbidden");
+  const authorize = createAuthorizer(options);
+
+  async function authorizeFork(target: Doc, call?: AuthorizationContext) {
+    await authorize("fork", doc, { relatedDocs: [{ doc: target }] }, call);
+    if (target !== doc) await authorize("fork", target, { relatedDocs: [{ doc }] }, call);
   }
 
   async function current(): Promise<Revision> {
@@ -191,7 +212,49 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
     }
   }
 
-  async function stage(target: Doc, mutation: Mutation<E, N>): Promise<JsonText> {
+  /** Recheck at the write boundary. Permissions can change while a request waits or runs. */
+  async function authorizeCommit(method: PlanRequest["method"], target: Doc, { editOps, call }: Access,
+    { base, sourceBase, patch, ...receipt }: {
+      base: CommitPin | null; sourceBase: CommitPin | null; patch: Entry["patch"] | undefined; receiptDigest?: string;
+    }) {
+    const fork = method === "fork";
+    if (fork) {
+      await authorize(method, doc, { phase: "commit", base: sourceBase, relatedDocs: [{ doc: target }], ...receipt }, call);
+    }
+    await authorize(method, target, {
+      phase: "commit", base, editOps, ...affected(target, patch), ...(fork && { relatedDocs: [{ doc }] }), ...receipt,
+    }, call);
+  }
+
+  async function authorizeReceipt(mutation: Mutation<E, N>, target: Doc, access: Access, receipt: Receipt) {
+    if (!options.authorizeV2) return;
+    const { tx } = receipt;
+    const saved = await retained(async () => {
+      const head = await storage.head(target);
+      if (!head) corrupt();
+      if (tx === "0") {
+        const { rows } = await history.recover(target, tx, head);
+        return { base: null, patch: stageRows([], [...rows]).patch };
+      }
+      const parent = await history.recover(target, String(BigInt(tx) - 1n), head);
+      const [entry] = await history.range(target, parent.revision.tx, tx, parent.commit);
+      if (!entry || entry.revision?.tx !== tx || !sameRevision(entry.base, parent.revision)) corrupt();
+      await verifyEntry(target, entry, parent.commit);
+      return { base: commitPin(parent.commit), patch: entry.patch };
+    });
+    let sourceBase = archived?.pin ?? null;
+    if (mutation.method === "fork" && !archived) {
+      const { at } = mutation.input;
+      const head = await storage.head(doc);
+      const source = head && await retained(() => history.recover(doc, at, head));
+      sourceBase = commitPin(source?.commit);
+    }
+    await authorizeCommit(mutation.method, target, access, {
+      base: saved?.base ?? null, sourceBase, patch: saved?.patch, receiptDigest: await sha256(receipt.result),
+    });
+  }
+
+  async function stage(target: Doc, mutation: Mutation<E, N>, access: Access): Promise<JsonText> {
     const { method, input } = mutation;
     const cause = method === "revertTo" ? "revert" : "decision";
     const txMeta: TxMeta = { actor, cause, ...input.txMeta };
@@ -212,6 +275,11 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
     const retryFingerprint = prior && head?.engine === engine && prior.fingerprint !== fingerprint &&
       prior.fingerprint === await sha256(canonical(request)) ? prior.fingerprint : fingerprint;
     async function reuse(receipt: Receipt, expectedTx?: Tx) {
+      const bytes = await verifyReceipt(receipt, expectedTx);
+      await authorizeReceipt(mutation, target, access, receipt);
+      return bytes;
+    }
+    async function verifyReceipt(receipt: Receipt, expectedTx?: Tx) {
       const bytes = receiptBytes(codec, engine, receipt, requestId, retryFingerprint, expectedTx);
       if (!kit.receiptState || mutation.method !== "apply") return bytes;
       const { value } = parseCanonical(bytes) as { value: Revision & { changes: D | null } };
@@ -256,6 +324,7 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
       return observed.result;
     }
     let sourceTx: Tx | undefined;
+    let sourceBase: CommitPin | null = null;
     let diffLimit: number | undefined;
     switch (mutation.method) {
       case "create": {
@@ -288,6 +357,7 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
         if (target === doc) invalid();
         const source = archived ?? await history.recover(doc, plan.at!, sourceHead!);
         if (source.revision.tx !== plan.at) invalid();
+        sourceBase = "pin" in source ? source.pin : commitPin(source.commit);
         sourceTx = source.revision.tx;
         operation = { op: "fork", source: doc, revision: source.revision };
         ({ state } = execute(() => kit.forkTo
@@ -322,6 +392,7 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
       ...(kit.receiptState && method === "apply" && { commit: entry.commit }) };
     const proposal: Proposal = { entry, receipt, ...(plan.checkpoint ? { checkpoint: { revision, rows } } : {}) };
 
+    await authorizeCommit(method, target, access, { base: commitPin(previous?.commit), sourceBase, patch });
     const generation = storage.generation;
     let decision;
     try {
@@ -340,7 +411,7 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
     throw new HostError("RequestMismatch");
   }
 
-  async function mutate(raw: Mutation<E, N>) {
+  async function mutate(raw: Mutation<E, N>, attribution?: AuthorizationContext) {
     const requestId = raw.input?.requestId;
     if (!validRequestId(requestId)) {
       throw new HostError("InvalidRequest", {
@@ -350,10 +421,12 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
     const mutation = userCopy(raw);
     const target = mutation.method === "fork" ? mutation.input.target : doc;
     if (typeof target !== "string" || !target.length) invalid();
-    await authorize(mutation.method);
-    if (mutation.method === "fork" && target !== doc) await authorize("fork", target);
+    const call = contextOf(attribution);
+    const editOps = mutation.method === "apply" ? editOpsOf(kit, mutation.input.edits) : [];
+    if (mutation.method === "fork") await authorizeFork(target, call);
+    else await authorize(mutation.method, doc, { editOps }, call);
 
-    const job = (pending.get(target) ?? Promise.resolve()).then(() => stage(target, mutation));
+    const job = (pending.get(target) ?? Promise.resolve()).then(() => stage(target, mutation, { editOps, call }));
     const settled = job.then(() => {}, () => {});
     pending.set(target, settled);
     try {
@@ -539,10 +612,7 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
       await authorize("read");
       await current();
       const identity = storage.historyIdentity ? await storage.historyIdentity(doc) : localHistoryIdentity(storage, doc);
-      if (target !== undefined) {
-        await authorize("fork");
-        await authorize("fork", target);
-      }
+      if (target !== undefined) await authorizeFork(target);
       await authorize("read");
       return { doc, engine, identity };
     },
@@ -622,21 +692,21 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
       if (!isTx(after) || !isTx(through) || BigInt(after) > BigInt(through)) invalid();
       return changePage(after, through);
     },
-    create: (input: Create<N>) => mutate({ method: "create", input }),
-    apply: (input: Apply<E>) => mutate({ method: "apply", input }),
-    revertTo: (input: Revert) => mutate({ method: "revertTo", input }),
-    async undo(input: Omit<Revert, "tx">) {
+    create: (input: Create<N>, attribution?: AuthorizationContext) => mutate({ method: "create", input }, attribution),
+    apply: (input: Apply<E>, attribution?: AuthorizationContext) => mutate({ method: "apply", input }, attribution),
+    revertTo: (input: Revert, attribution?: AuthorizationContext) => mutate({ method: "revertTo", input }, attribution),
+    async undo(input: Omit<Revert, "tx">, attribution?: AuthorizationContext) {
       if (!isTx(input.baseTx) || input.baseTx === "0") invalid();
-      return mutate({ method: "revertTo", input: { ...input, tx: String(BigInt(input.baseTx) - 1n) } });
+      return mutate({ method: "revertTo", input: { ...input, tx: String(BigInt(input.baseTx) - 1n) } }, attribution);
     },
-    fork: (input: Fork) => mutate({ method: "fork", input }),
+    fork: (input: Fork, attribution?: AuthorizationContext) => mutate({ method: "fork", input }, attribution),
     /** Restore a trusted archived pin into a private workspace, even after source compaction. */
     async stageFork(slice: ExecutableSlice<S>, trusted: CommitPin, target: Doc, destination: MemoryStorage): Promise<void> {
       const pin = userCopy(trusted);
       if (destination === storage || pin.doc !== doc || pin.engine !== engine || doc === target) invalid();
       await authorize("read");
       const source = await restoreSlice(slice, pin, kit);
-      const staging = openHost({ ...options, storage: destination, requireBuild: true }, source);
+      const staging = openHost({ ...options, storage: destination, requireBuild: true }, { ...source, pin });
       // The ordinary fork path checks both permissions, records lineage and samples a fresh recording time.
       await staging.fork({ requestId: "fork-" + pin.commitDigest, at: pin.tx, target,
         txMeta: { evidenceRefs: [pin.commitDigest] } });

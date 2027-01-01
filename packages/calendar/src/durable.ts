@@ -1,4 +1,4 @@
-import { createDurableHost } from "@mayotray/host";
+import { bindStore, createDurableHost } from "@mayotray/host";
 import type { DurableHostOptions } from "@mayotray/host";
 import { createCalendar } from "./kit.js";
 import type { DryRunQuery } from "./kit.js";
@@ -74,7 +74,7 @@ export function createDurableCalendar(...args: [DurableCalendarOptions] | [WasmS
 function openDurableCalendar(wasm: WasmSource, options: DurableKitOptions) {
   const kit = createCalendar({ wasm });
   const host = createDurableHost<Snapshot, Edit, CalendarJournalDiff, never>({
-    ...options,
+    ...bindStore(options),
     build: options.build ?? "@mayotray/calendar@0.3.0",
     engine: "mayotray.calendar/1",
     tier: "core",

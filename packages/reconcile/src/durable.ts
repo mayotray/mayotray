@@ -1,4 +1,4 @@
-import { createDurableHost, HostError, type DurableHostOptions, type Tx } from "@mayotray/host";
+import { bindStore, createDurableHost, HostError, type DurableHostOptions, type Tx } from "@mayotray/host";
 import { createReconcile } from "./reconcile.js";
 import { diff, engineId } from "./protocol.js";
 import type { Edit, MutationDiff, Period, Rule, Snapshot, WasmSource } from "./types.js";
@@ -9,7 +9,7 @@ export type DurableReconcileOptions = { wasm: WasmSource; store: DurableKitOptio
 
 export function createDurableReconcile({ wasm, store }: DurableReconcileOptions) {
   const client = createReconcile({ wasm });
-  const { build = "@mayotray/reconcile@0.3.0", ...config } = store;
+  const { build = "@mayotray/reconcile@0.3.0", ...config } = bindStore(store);
   const kit: HostOptions["kit"] = {
     init({ ctx, names }) {
       if (names.length) throw new HostError("InvalidRequest");
