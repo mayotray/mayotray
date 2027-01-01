@@ -174,6 +174,8 @@ priv fn ics_nominal(time: IcsTime, event: Event, zone: TimeZone, at: u64) -> Loc
 
 priv fn ics_series(block: IcsBlock, mut event: Event, zone: TimeZone, floating: str, mut report: IcsReport)
     fails { CalendarError } {
+    let check_gaps = event.gap == .Skip && event.solar.is_none()
+    let rdates: u64 = 0
     for line in block.fields {
         if line.name == "RRULE" {
             event.rrule = .Some(ics_rule_text(line.value, event.all_day, line.at)?)
@@ -184,7 +186,17 @@ priv fn ics_series(block: IcsBlock, mut event: Event, zone: TimeZone, floating: 
             let time = ics_read_time(value, params, line.at, floating, mut report)?
             let local = ics_nominal(time, event, zone, line.at)?
             if line.name == "RDATE" {
-                if event.rdates.len() >= DATE_LIST_LIMIT { fail .LimitExceeded }
+                if rdates >= DATE_LIST_LIMIT { fail .LimitExceeded }
+                rdates += 1
+                if check_gaps && time.zone != "UTC" {
+                    let _ = resolve_local(zone, local, .First) catch {
+                        CalendarError.NonexistentLocalTime => {
+                            ics_recover(mut report, ics_error(line.at, "InvalidDate", "Dropped RDATE $value in a local time gap"))?
+                            continue
+                        }
+                        other => fail other
+                    }
+                }
                 event.rdates.push(local)
             } else {
                 if event.exdates.len() >= DATE_LIST_LIMIT { fail .LimitExceeded }

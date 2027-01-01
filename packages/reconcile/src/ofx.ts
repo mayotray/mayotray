@@ -1,11 +1,11 @@
 import type { Item } from "./types.js";
 import {
   check, decimal, epoch, iso, itemId, minor, parseAmount, scale, validate,
-  type Statement, type StatementBalance, type StatementOptions,
+  type Statement, type StatementBalance, type StatementLoss, type StatementOptions,
 } from "./statement.js";
-import { child, children, emit, optional, parseXml, placements, required, tag, text, type Element } from "./statement-xml.js";
+import { child, children, emit, optional, parseXml, placements, required, tag, text, trackFields, type Element } from "./statement-xml.js";
 
-export { StatementError, type StatementBalance, type StatementErrorCode, type StatementOptions } from "./statement.js";
+export { StatementError, type StatementBalance, type StatementErrorCode, type StatementLoss, type StatementOptions } from "./statement.js";
 
 export type OfxStatement = Statement & {
   kind: "bank" | "creditCard";
@@ -89,19 +89,24 @@ export function importOfx(input: string, options: StatementOptions = {}): OfxSta
   });
   const ledgerBalance = balance(required(data, "LEDGERBAL"));
   const available = child(data, "AVAILBAL");
-  const items = rows.map((row): Item => {
-    const alternate = child(row, "CURRENCY");
-    if (alternate) check(text(alternate, "CURSYM") === currency, "CURRENCY", "InvalidCurrency");
-    const fitId = text(row, "FITID");
+  const losses: StatementLoss[] = [];
+  const items = rows.map((row, index): Item => {
+    const read = trackFields();
+    const alternate = read.child(row, "CURRENCY");
+    if (alternate) check(read.text(alternate, "CURSYM") === currency, "CURRENCY", "InvalidCurrency");
+    const fitId = read.text(row, "FITID");
     const ref = normalize(fitId);
-    const amountMinor = parseAmount(text(row, "TRNAMT"), exponent);
-    const trnType = optional(row, "TRNTYPE") ?? (amountMinor.startsWith("-") ? "DEBIT" : "CREDIT");
+    const amountMinor = parseAmount(read.text(row, "TRNAMT"), exponent);
+    const trnType = read.optional(row, "TRNTYPE") ?? (amountMinor.startsWith("-") ? "DEBIT" : "CREDIT");
     check(transactionTypes.has(trnType), "TRNTYPE", "Unsupported");
-    const checkNum = description(row, "CHECKNUM");
-    const counterparty = description(row, "NAME") ?? description(row, "EXTDNAME") ?? optional(child(row, "PAYEE"), "NAME");
-    const memo = description(row, "MEMO");
+    const checkNum = description(read.child(row, "CHECKNUM"));
+    const counterparty = description(read.child(row, "NAME")) ?? description(read.child(row, "EXTDNAME")) ??
+      read.optional(read.child(row, "PAYEE"), "NAME");
+    const memo = description(read.child(row, "MEMO"));
+    const dateMs = ofxDate(read.text(row, "DTPOSTED"));
+    read.report(row, `STMTTRN[${index + 1}]`, losses);
     return {
-      id: itemId("ofx", accountId, ref), side: "left", currency, amountMinor, dateMs: ofxDate(text(row, "DTPOSTED")),
+      id: itemId("ofx", accountId, ref), side: "left", currency, amountMinor, dateMs,
       ref, ...(counterparty && { counterparty }), ...(memo && { memo }),
       metadata: { fitId, trnType, ...(checkNum && { checkNum }) },
     };
@@ -113,16 +118,17 @@ export function importOfx(input: string, options: StatementOptions = {}): OfxSta
     ...(available && { availableBalance: balance(available) }),
     period: { currency, cutoffMs: endMs, statementStartMinor: opening(ledgerBalance.amountMinor, items),
       statementEndMinor: ledgerBalance.amountMinor },
+    ...(losses.length > 0 && { losses }),
   };
   if (!card) check(accountTypes.includes(statement.accountType!), "ACCTTYPE", "Unsupported");
   validate(statement, keys);
   return statement;
 }
 
-function description(row: Element, name: string) {
-  const entry = child(row, name);
-  check(!entry?.children.length, name);
-  return entry?.text || undefined;
+function description(element: Element | undefined) {
+  if (!element) return undefined;
+  check(!element.children.length, element.name);
+  return element.text || undefined;
 }
 
 export function exportOfx(statement: OfxStatement): string {

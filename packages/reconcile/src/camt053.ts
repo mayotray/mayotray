@@ -1,13 +1,13 @@
 import type { Item } from "./types.js";
 import {
   check, decimal, epoch, iso, itemId, parseAmount, scale, validate,
-  type Statement, type StatementBalance, type StatementOptions,
+  type Statement, type StatementBalance, type StatementLoss, type StatementOptions,
 } from "./statement.js";
 import {
-  child, children, emit, leaf, optional, parseXml, placements, required, tag, text, type Element,
+  child, children, emit, leaf, optional, parseXml, placements, required, tag, text, trackFields, type Element,
 } from "./statement-xml.js";
 
-export { StatementError, type StatementBalance, type StatementErrorCode, type StatementOptions } from "./statement.js";
+export { StatementError, type StatementBalance, type StatementErrorCode, type StatementLoss, type StatementOptions } from "./statement.js";
 
 export type Camt053Statement = Statement & {
   statementId: string;
@@ -41,10 +41,10 @@ function timestamp(value: string, dateOnly = false, end = false) {
   return epoch(date!, time ?? (end ? "23:59:59" : "00:00:00"), ms ?? (end ? "999" : "000"), sign === "-" ? -offset : offset);
 }
 
-function dateChoice(element: Element, end = false) {
+function dateChoice(element: Element, end = false, read = leaf) {
   const choice = element.children[0];
   check(element.children.length === 1 && choice && (choice.name === "Dt" || choice.name === "DtTm"), element.name);
-  return timestamp(leaf(choice), choice.name === "Dt", end && choice.name === "Dt");
+  return timestamp(read(choice), choice.name === "Dt", end && choice.name === "Dt");
 }
 
 function amount(amt: Element, direction: string, currency: string, exponent: number) {
@@ -52,62 +52,63 @@ function amount(amt: Element, direction: string, currency: string, exponent: num
   return parseAmount(leaf(amt), exponent, direction);
 }
 
-function party(parties: Element | undefined, name: string) {
-  const entry = child(parties, name);
-  return optional(child(entry, "Pty") ?? entry, "Nm");
-}
-
 function reference(meta: Readonly<Record<string, string>>) {
   return [meta.acctSvcrRef, meta.transactionRef, meta.endToEndId, meta.entryRef]
     .find(value => value && value !== "NOTPROVIDED");
 }
 
-function entry(row: Element, id: string, currency: string, exponent: number): Item {
+function entry(row: Element, id: string, currency: string, exponent: number, index: number, losses: StatementLoss[]): Item {
   check(row.children.every(element => entryFields.has(element.name)), "Ntry", "Unsupported");
-  const status = required(row, "Sts");
+  const read = trackFields();
+  const status = read.required(row, "Sts");
   check(status.children.length <= 1, "Sts");
-  check((status.children.length ? text(status, "Cd") : leaf(status)) === "BOOK", "Sts", "Unsupported");
-  const direction = text(row, "CdtDbtInd");
-  const amountMinor = amount(required(row, "Amt"), direction, currency, exponent);
-  const booking = child(row, "BookgDt");
-  const value = child(row, "ValDt");
-  const details = child(row, "NtryDtls");
+  check((status.children.length ? read.text(status, "Cd") : leaf(status)) === "BOOK", "Sts", "Unsupported");
+  const direction = read.text(row, "CdtDbtInd");
+  const amountMinor = amount(read.required(row, "Amt"), direction, currency, exponent);
+  const booking = read.child(row, "BookgDt");
+  const value = read.child(row, "ValDt");
+  const details = read.child(row, "NtryDtls");
   check(!details || details.children.every(item => item.name === "TxDtls"), "NtryDtls", "Unsupported");
-  const tx = child(details, "TxDtls");
-  const detailAmount = child(tx, "Amt");
-  check((optional(tx, "CdtDbtInd") ?? direction) === direction &&
+  const tx = read.child(details, "TxDtls");
+  const detailAmount = read.child(tx, "Amt");
+  check((read.optional(tx, "CdtDbtInd") ?? direction) === direction &&
     (!detailAmount || amount(detailAmount, direction, currency, exponent) === amountMinor), "TxDtls amount", "Unsupported");
-  const refs = child(tx, "Refs");
-  const parties = child(tx, "RltdPties");
-  const code = child(row, "BkTxCd");
-  const domain = child(code, "Domn");
-  const family = child(domain, "Fmly");
-  const proprietary = child(code, "Prtry");
+  const refs = read.child(tx, "Refs");
+  const parties = read.child(tx, "RltdPties");
+  const party = (name: string) => {
+    const element = read.child(parties, name);
+    return read.optional(read.child(element, "Pty") ?? element, "Nm");
+  };
+  const code = read.child(row, "BkTxCd");
+  const domain = read.child(code, "Domn");
+  const family = read.child(domain, "Fmly");
+  const proprietary = read.child(code, "Prtry");
   const metadata: Record<string, string> = {};
   const fields = {
-    bookingDateMs: booking && dateChoice(booking),
-    valueDateMs: value && dateChoice(value),
-    entryRef: optional(row, "NtryRef"),
-    acctSvcrRef: optional(row, "AcctSvcrRef"),
-    transactionRef: optional(refs, "AcctSvcrRef"),
-    endToEndId: optional(refs, "EndToEndId"),
-    debtor: party(parties, "Dbtr"),
-    creditor: party(parties, "Cdtr"),
-    reversal: optional(row, "RvslInd"),
-    domain: domain && text(domain, "Cd"),
-    family: domain && text(family, "Cd"),
-    subFamily: domain && text(family, "SubFmlyCd"),
-    bankCode: proprietary && text(proprietary, "Cd"),
-    issuer: optional(proprietary, "Issr"),
+    bookingDateMs: booking && dateChoice(booking, false, read.leaf),
+    valueDateMs: value && dateChoice(value, false, read.leaf),
+    entryRef: read.optional(row, "NtryRef"),
+    acctSvcrRef: read.optional(row, "AcctSvcrRef"),
+    transactionRef: read.optional(refs, "AcctSvcrRef"),
+    endToEndId: read.optional(refs, "EndToEndId"),
+    debtor: party("Dbtr"),
+    creditor: party("Cdtr"),
+    reversal: read.optional(row, "RvslInd"),
+    domain: domain && read.text(domain, "Cd"),
+    family: domain && read.text(family, "Cd"),
+    subFamily: domain && read.text(family, "SubFmlyCd"),
+    bankCode: proprietary && read.text(proprietary, "Cd"),
+    issuer: read.optional(proprietary, "Issr"),
   };
   for (const [key, value] of Object.entries(fields)) if (value !== undefined) metadata[key] = value;
   const dateMs = metadata.bookingDateMs ?? metadata.valueDateMs;
   check(dateMs, "BookgDt/ValDt", "InvalidDate");
   const ref = reference(metadata);
   const counterparty = amountMinor.startsWith("-") ? metadata.creditor : metadata.debtor;
-  const remittance = child(tx, "RmtInf");
+  const remittance = read.child(tx, "RmtInf");
   check(!remittance || remittance.children.every(item => item.name === "Ustrd"), "RmtInf", "Unsupported");
-  const memo = remittance?.children.map(leaf).join("\n");
+  const memo = remittance?.children.map(read.leaf).join("\n");
+  read.report(row, `Ntry[${index + 1}]`, losses);
   return {
     id, side: "left", dateMs, currency, amountMinor, metadata,
     ...(ref && { ref }), ...(counterparty && { counterparty }), ...(memo && { memo }),
@@ -180,13 +181,15 @@ export function importCamt053(input: string, options: StatementOptions = {}): Ca
   check(openingBalance && closingBalance && cutoff, "OPBD/CLBD");
   const startMs = range ? timestamp(text(range, "FrDtTm")) : openingBalance.dateMs;
   const endMs = range ? timestamp(text(range, "ToDtTm")) : cutoff;
+  const losses: StatementLoss[] = [];
   const items = rows.map((row, index) =>
-    entry(row, itemId("camt", accountId, statementId, String(index)), currency, exponent));
+    entry(row, itemId("camt", accountId, statementId, String(index)), currency, exponent, index, losses));
   const statement: Camt053Statement = {
     accountId, accountScheme: iban ? "IBAN" : "Othr", statementId, items, currency, exponent, startMs, endMs,
     openingBalance, closingBalance, additionalBalances,
     period: { currency, cutoffMs: endMs, statementStartMinor: openingBalance.amountMinor,
       statementEndMinor: closingBalance.amountMinor },
+    ...(losses.length > 0 && { losses }),
   };
   verify(statement);
   return statement;

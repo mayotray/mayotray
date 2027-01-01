@@ -87,7 +87,6 @@ test "multi-tab XML, shared strings, forced text, formula caches and names" {
     book.cells.push(authored(8, "=1/0", .Error("#DIV/0!")))
     book.cells.push(authored(9, "=Num*2", .Number(5.0)))
     book.cells.push(authored(10, "=\"\"", .Text("")))
-    book.cells.push(authored(11, "=IF(0,1,)", .Blank))
     book.cells.push(authored(12, "'", .Text("")))
     let signed = authored(13, "+A1", .Text(text.clone()))
     signed.kind = .Formula
@@ -107,6 +106,30 @@ test "multi-tab XML, shared strings, forced text, formula caches and names" {
     assert xml_text.contains("<c r=\"G1\" t=\"str\"><f> \"α\"&amp;\"😀\" </f><v>α😀</v>")
     assert xml_text.contains("<c r=\"H1\" t=\"e\"><f>1/0</f><v>#DIV/0!</v>")
     assert xml_text.contains("<c r=\"I1\"><f>Num*2</f><v>5</v>")
+    assert xml_text.contains("<c r=\"J1\" t=\"str\"><f>\"\"</f><v></v>")
+    book.cells.push(authored(28, "=IF(0,1,)", .Blank))
+    assert (try export_xlsx(book)) is .Err(.StaleFormulaCache)
+    let partial = export_xlsx_with_status(book, true)?
+    assert partial.missing_caches == [address(19, 1, 28)?]
+    let partial_xml = std.text.from_utf8(read_package(partial.bytes)?.data.get("xl/worksheets/sheet1.xml")?)?
+    assert partial_xml.contains("<c r=\"AB1\"><f>IF(0,1,)</f></c>")
+    assert !partial_xml.contains("m:blank")
+    assert (try import_xlsx(partial.bytes, book.ctx)) is .Err(.StaleFormulaCache)
+}
+
+test "currency and accounting styles export with their built-in IDs" {
+    let book = sample()
+    let ids: Vec<u64> = [5, 6, 7, 8, 41, 42, 43]
+    for i in 0..ids.len() {
+        let col = i.to_u32() + 1
+        let code = builtin_num_fmt(ids[i]) ?? ""
+        assert !code.is_empty()
+        book.cells.push(authored(col, "42", .Number(42.0)))
+        book.formats.push(mayotray.sheet.Format { sheet_id: 19, row: 1, col, format: code })
+    }
+    let styles = std.text.from_utf8(read_package(export_xlsx(book)?)?.data.get("xl/styles.xml")?)?
+    for id in ids { assert styles.contains("<xf numFmtId=\"$id\" ") }
+    assert !styles.contains("<numFmts")
 }
 
 test "exact binary64 round trips across subnormals, signed zero, large integers and exponents" {
@@ -164,7 +187,7 @@ test "SpreadsheetML escaped scalars and literal escape sequences do not alias" {
     round_trip(book)?
 }
 
-test "array anchor retains its footprint, including a blank derived child" {
+test "array anchor retains cached empty strings and reports missing derived results" {
     let book = sample()
     book.spills.push(mayotray.sheet.Spill { sheet_id: 19, row: 1, col: 1, height: 2, width: 2 })
     book.cells.push(authored(1, "={1,2;3,4}", .Number(1.0)))
@@ -173,10 +196,17 @@ test "array anchor retains its footprint, including a blank derived child" {
         book.cells.push(mayotray.sheet.Cell {
             sheet_id: 19, row: 1 + i.to_u32() / 2, col: 1 + i.to_u32() % 2, input: .None,
             kind: .Spill, anchor: .Some(anchor),
-            value: if i == 1 { .Blank } else if i == 2 { .Number(3.0) } else { .Text("child") }
+            value: if i == 1 { .Text("") } else if i == 2 { .Number(3.0) } else { .Text("child") }
         })
     }
     round_trip(book)?
+    book.cells[1].value = .Blank
+    assert (try export_xlsx(book)) is .Err(.StaleFormulaCache)
+    let partial = export_xlsx_with_status(book, true)?
+    assert partial.missing_caches == [address(19, 1, 2)?]
+    let imported = import_xlsx_with_status(partial.bytes, book.ctx)?
+    assert imported.missing_caches == partial.missing_caches
+    assert imported.snapshot.cells[1].value is .Blank
     book.cells[2].anchor = .None
     assert (try export_xlsx(book)) is .Err(.InvalidSpill)
 }

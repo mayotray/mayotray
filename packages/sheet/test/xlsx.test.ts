@@ -149,3 +149,80 @@ it("keeps clean shared caches in strict mode and refuses a follower outside the 
   const bytes = externalXlsx({ rows: rows.replace("A1:B1", "A1") });
   expect(() => codec.import({ bytes, ctx, partial: true })).toThrow(new XlsxRefusal("InvalidReference"));
 });
+
+it("preserves built-in currency and accounting IDs and reports unknown number formats by cell", () => {
+  const ctx = { clockMs: "0", seed: "0", timeZone: "UTC", tzVersion: "2026e" };
+  const codec = createXlsxCodec({ wasm: loadXlsxWasm() });
+  const ids = [5, 6, 7, 8, 41, 42, 43];
+  const input = (formats: number[], custom = "") => externalXlsx({
+    styles: `${custom}<cellXfs><xf numFmtId="0"/>${formats.map(id => `<xf numFmtId="${id}"/>`).join("")}</cellXfs>`,
+    rows: `<row>${formats.map((_, i) => `<c s="${i + 1}"><v>1234.5</v></c>`).join("")}</row>`,
+  });
+  const { snapshot } = codec.import(input(ids), ctx);
+  expect(snapshot.formats?.map(f => f.format)).toEqual([
+    '"$"#,##0_);("$"#,##0)', '"$"#,##0_);[Red]("$"#,##0)',
+    '"$"#,##0.00_);("$"#,##0.00)', '"$"#,##0.00_);[Red]("$"#,##0.00)',
+    '_(* #,##0_);_(* (#,##0);_(* "-"_);_(@_)',
+    '_($* #,##0_);_($* (#,##0);_($* "-"_);_(@_)',
+    '_(* #,##0.00_);_(* (#,##0.00);_(* "-"??_);_(@_)',
+  ]);
+  const exported = codec.export(snapshot);
+  expect(codec.import(exported, ctx).snapshot).toEqual(snapshot);
+
+  const bytes = input([23, 164, 165], '<numFmts><numFmt numFmtId="164" formatCode="0.000"/></numFmts>');
+  expect(() => codec.import(bytes, ctx)).toThrow(new XlsxRefusal("UnknownNumberFormat"));
+  const partial = codec.import({ bytes, ctx, partial: true });
+  expect(partial.losses).toEqual([
+    { code: "UnknownNumberFormat", location: "sheet:7/R1C1", detail: expect.stringContaining("23") },
+    { code: "UnknownNumberFormat", location: "sheet:7/R1C3", detail: expect.stringContaining("165") },
+  ]);
+  expect(partial.snapshot.formats).toEqual([{ sheetId: 7, row: 1, col: 2, format: "0.000" }]);
+  expect(partial.snapshot.cells).toHaveLength(3);
+});
+
+it("keeps missing caches visible across export and strict re-import without losing cached empty strings", () => {
+  const ctx = { clockMs: "0", seed: "0", timeZone: "UTC", tzVersion: "2026e" };
+  const codec = createXlsxCodec({ wasm: loadXlsxWasm() });
+  const bytes = externalXlsx({ rows: `<row>
+    <c><f>42</f><v/></c>
+    <c t="str"><f>""</f><v/></c>
+    <c><f t="array" ref="C1:E1">{1,2,3}</f><v>1</v></c>
+    <c t="str"><v/></c>
+  </row>` });
+  const stale = new XlsxRefusal("StaleFormulaCache");
+  expect(() => codec.import(bytes, ctx)).toThrow(stale);
+  const imported = codec.import({ bytes, ctx, partial: true });
+  expect(imported.staleFormulaCells).toEqual([{ sheetId: 7, row: 1, col: 1 }, { sheetId: 7, row: 1, col: 5 }]);
+  expect(imported.snapshot.cells.map(c => c.value)).toEqual([
+    ["blank"], ["text", ""], ["number", "3ff0000000000000"], ["text", ""], ["blank"],
+  ]);
+  expect(() => codec.export(imported.snapshot)).toThrow(stale);
+  expect(() => codec.export(imported.snapshot, {})).toThrow(stale);
+  const exported = codec.export(imported.snapshot, { partial: true });
+  expect(exported.losses).toEqual(imported.losses);
+  expect(() => codec.import(exported.bytes, ctx)).toThrow(stale);
+  expect(codec.import({ bytes: exported.bytes, ctx, partial: true })).toEqual(imported);
+  expect(codec.export(imported.snapshot, { partial: true })).toEqual(exported);
+
+  const clean = codec.import(externalXlsx({ rows: '<row><c t="str"><f>""</f><v/></c></row>' }), ctx);
+  expect(codec.import(codec.export(clean.snapshot), ctx)).toEqual(clean);
+});
+
+it("invalidates an array's cached children when its anchor requests recalculation", () => {
+  const ctx = { clockMs: "0", seed: "0", timeZone: "UTC", tzVersion: "2026e" };
+  const codec = createXlsxCodec({ wasm: loadXlsxWasm() });
+  const rows = '<row><c><f t="array" ref="A1:C1" aca="1">{1,2,3}</f><v>91</v></c><c><v>92</v></c></row>';
+  const { staleFormulaCells, snapshot } = codec.import({ bytes: externalXlsx({ rows }), ctx, partial: true });
+  expect(staleFormulaCells.map(addr => addr.col)).toEqual([1, 2, 3]);
+  expect(snapshot.cells.map(cell => cell.value)).toEqual([["blank"], ["blank"], ["blank"]]);
+
+  const sparse = codec.import({ bytes: externalXlsx({ rows: rows.replace(' aca="1"', "") }), ctx, partial: true });
+  const sheet = createSheetKit(loadSheetWasm("tier3_full"));
+  const { state } = sheet.apply({
+    state: { ...sparse.snapshot, tx: "7", calcTx: "7" }, baseTx: "7", ctx,
+    edits: [{ op: "set", sheetId: 7, row: 2, col: 1, input: "Note" }],
+  });
+  expect(state.cells.slice(0, 3).map(cell => cell.value)).toEqual([
+    ["number", "3ff0000000000000"], ["number", "4000000000000000"], ["number", "4008000000000000"],
+  ]);
+});

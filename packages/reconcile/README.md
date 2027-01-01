@@ -68,6 +68,7 @@ import { importCamt053, exportCamt053 } from "@mayotray/reconcile/camt053";
 function settle(wasm: WebAssembly.Module, source: string, format: "ofx" | "camt053",
                 books: readonly Item[], verifiedOpeningMinor: string) {
   const statement = format === "ofx" ? importOfx(source) : importCamt053(source);
+  if (statement.losses?.length) throw Error("Review unmapped bank fields");
   if (statement.period.statementStartMinor !== verifiedOpeningMinor) throw Error("Review opening balance");
   const kit = createReconcile({ wasm });
   const ctx = { clockMs: statement.endMs, seed: "1", timeZone: "UTC", tzVersion: "2026e" };
@@ -94,6 +95,15 @@ defaults to 2 for USD/EUR/GBP, 0 for JPY, 3 for KWD, etc. Pass
 on re-import: neither format carries this override. Unknown codes require
 an explicit scale. Neither codec performs currency conversion.
 
+Both importers report unread entry and transaction elements in an optional
+`losses` array (omitted when empty). Each `StatementLoss` contains the `field`
+name and its parent `location`, such as `STMTTRN[1]` or
+`Ntry[2]/NtryDtls/TxDtls`. Entries are numbered from one in document order.
+The report identifies omitted fields without copying their values. Review it
+before matching, closing or exporting a normalized statement; export cannot
+restore those fields. Statement headers and account-level data are outside
+this report.
+
 - **OFX / QFX / QBO**: OFX 1.x `OFXHEADER:100` SGML permits unclosed
   leaves, while 2.x XML requires closing tags. Supply a bank `STMTRS` or
   card `CCSTMTRS` with account details, `CURDEF`, `BANKTRANLIST` including
@@ -107,7 +117,8 @@ an explicit scale. Neither codec performs currency conversion.
   ASCII-lowercased FITID; `metadata.fitId` retains case. The item ID is
   stable per account and normalized FITID. Duplicate IDs fail rather than
   being silently dropped. `NAME` maps to `counterparty`, `MEMO` to `memo`,
-  and `metadata` includes `trnType` and optional `checkNum`. Export emits
+  and `metadata` includes `trnType` and optional `checkNum`. Unmapped
+  fields such as `REFNUM` and `SIC` are reported as losses. Export emits
   OFX 2.2 XML and refuses fields or currencies outside that schema's limits.
 - **ISO 20022**: reads `camt.053.001.02` through `.08`, including prefixed
   XML, and writes `.08`. Supply `Stmt/Id`, `Acct/Id` (IBAN or other),
@@ -120,7 +131,9 @@ an explicit scale. Neither codec performs currency conversion.
   ignoring `NOTPROVIDED`. Repeated `Ustrd` lines join with LF. The
   counterparty is the debtor on a credit and creditor on a debit. IDs
   use account, statement ID and entry position, not a possibly repeated
-  payment reference. Check overlapping deliveries at the host.
+  payment reference. Unmapped fields such as `Chrgs` (charges), `RtrInf`
+  (return information) and `AddtlNtryInf` (entry notes) are reported as
+  losses. Check overlapping deliveries at the host.
 
 Both subpaths export `StatementError` with `code` and `field`. These
 bounded readers validate the supported profile, not every XSD rule.

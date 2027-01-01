@@ -136,8 +136,14 @@ direction; they are not directly loadable into the directed Wasm graph.
   name, implicit nodes, edge chains, node and edge defaults, and `//`, `/* … */`
   and `#` comments. Ordinary attributes import as text properties; `kind`,
   edge `id`, and edge `weight` are structural. Graph attributes are ignored.
+  A visible node or edge `label` decodes `\n`, `\l`, and `\r` to plain-text
+  line breaks (alignment is not retained), and `\\` to a literal backslash.
+  Context-dependent escapes such as `\N` are refused; unknown escapes keep
+  the following character without the backslash. These rules are specific
+  to the visible `label` attribute.
   Exports use quoted IDs, visible text `label`s, and a `mayotray_properties`
-  attribute for the exact typed values. Arbitrary property names are not
+  attribute for the exact typed values. An exact label in that payload takes
+  precedence on import. Arbitrary property names are not
   emitted as active renderer attributes. Backslashes in structural IDs and
   kinds use reversible aliases with `mayotray_id` / `mayotray_kind`, rather
   than depending on renderer-specific backslash interpretation. Subgraphs,

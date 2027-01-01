@@ -11,7 +11,7 @@ const ctx = { clockMs: "0", seed: "1", timeZone: "UTC", tzVersion: "2026f" };
 const encoder = new TextEncoder();
 const doc = (...blocks: string[]) => ["BEGIN:VCALENDAR", "VERSION:2.0", ...blocks, "END:VCALENDAR", ""].join("\r\n");
 const event = (uid: string, ...fields: string[]) => ["BEGIN:VEVENT", `UID:${uid}`, ...fields, "END:VEVENT"].join("\r\n");
-const utc = (day: number, hour = 0) => String(Date.UTC(2027, 2, day, hour));
+const utc = (day: number, hour = 0, minute = 0) => String(Date.UTC(2027, 2, day, hour, minute));
 const range = { startMs: utc(1), endMs: utc(31) };
 const good = event("ok", "DTSTART:20270301T120000Z", "DURATION:PT1H");
 const load = (text: string, partial = false) => importIcs(kit, { bytes: encoder.encode(text), ctx, partial });
@@ -57,14 +57,43 @@ it("matches registered daylight rules, binds the exact zone bytes and resolves U
   expect(kit.expand({ state: imported.snapshot, ...range })).toEqual(kit.expand({ state, ...range }));
 });
 
-it.each([
-  { hour: "skipped", policy: "first", date: localDateTime({ year: 2027, month: 3, day: 14 }, 2, 30) },
-  { hour: "repeated", policy: "reject", date: localDateTime({ year: 2027, month: 11, day: 7 }, 1, 30) },
-] as const)("round-trips nominal RDATEs in a $hour hour in strict and partial mode", ({ date, policy }) => {
+it("refuses a skipped RDATE unless partial import can report and remove just that value", () => {
+  const rule = "FREQ=DAILY;COUNT=2";
+  const clean = doc(event("gap", "DTSTART;TZID=America/Chicago:20270313T023000", "DURATION:PT1H",
+    `RRULE:${rule}`, "RDATE;TZID=America/Chicago:20270317T023000", "EXDATE;TZID=America/Chicago:20270314T023000"));
+  const input = clean.replace("20270317T023000", "20270317T023000,20270314T023000");
+  const loss = { code: "InvalidDate", location: "/lines/8", detail: "Dropped RDATE 20270314T023000 in a local time gap" };
+  expect(() => load(input)).toThrow(expect.objectContaining({ code: "InvalidIcs", details: { loss } }));
+  const { snapshot, losses } = load(input, true);
+  expect(losses).toEqual([loss]);
+  expect(snapshot).toEqual(load(clean).snapshot);
+  expect(kit.expand({ state: snapshot, ...range }).map(row => row.startMs))
+    .toEqual([utc(13, 8, 30), utc(15, 7, 30), utc(17, 7, 30)]);
+  expect(load(kit.exportIcs({ state: snapshot }))).toEqual({ snapshot, losses: [] });
+});
+
+it("keeps nominal RDATEs in a skipped hour when shift or solar timing supplies the instant", () => {
+  const rdate = localDateTime({ year: 2027, month: 3, day: 14 }, 2, 30);
+  const fields = ["DTSTART;TZID=America/Chicago:20270313T023000", "DURATION:PT1H", "RDATE;TZID=America/Chicago:20270314T023000"];
+  const shifted = load(doc(event("shift", ...fields, "X-MAYOTRAY-GAP:SHIFT")));
+  expect(shifted.losses).toEqual([]);
+  expect(shifted.snapshot.events[0]?.rdates).toEqual([rdate]);
+  expect(kit.expand({ state: shifted.snapshot, ...range })[1]).toMatchObject({
+    recurrenceId: rdate, startMs: utc(14, 8, 30),
+  });
+  const solar = load(doc(event("solar", ...fields,
+    'X-MAYOTRAY-SOLAR:{"at":"sunset"\\,"lat":"41.8781"\\,"lon":"-87.6298"}')));
+  expect(solar.losses).toEqual([]);
+  expect(solar.snapshot.events[0]?.rdates).toEqual([rdate]);
+  expect(kit.expand({ state: solar.snapshot, ...range })[1]?.recurrenceId).toEqual(rdate);
+});
+
+it("round-trips nominal RDATEs in a repeated hour in strict and partial mode", () => {
+  const date = localDateTime({ year: 2027, month: 11, day: 7 }, 1, 30);
   const { snapshot: base } = load(doc(event("shift", "DTSTART;TZID=America/Chicago:20270301T090000", "DURATION:PT1H")));
   for (const exdates of [[], [date]]) {
     const { state } = kit.apply({ state: base, ctx, baseTx: base.tx, edits: [
-      { op: "upsertEvent", event: { ...base.events[0]!, policy, rdates: [date], exdates } },
+      { op: "upsertEvent", event: { ...base.events[0]!, policy: "reject", rdates: [date], exdates } },
     ] });
     const text = kit.exportIcs({ state });
     for (const partial of [false, true]) {
@@ -72,7 +101,7 @@ it.each([
       expect(losses).toEqual([]);
       expect(snapshot.events).toEqual(state.events);
       const expand = () => kit.expand({ state: snapshot, startMs: utc(1), endMs: String(Date.UTC(2027, 11, 1)) });
-      if (policy === "reject" && !exdates.length) expect(expand).toThrow("AmbiguousLocalTime");
+      if (!exdates.length) expect(expand).toThrow("AmbiguousLocalTime");
       else expect(expand()).toMatchObject([{ eventId: "shift", startMs: utc(1, 15) }]);
     }
   }
