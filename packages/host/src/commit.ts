@@ -627,11 +627,18 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
     },
     async historyBounds() {
       await authorize("read");
-      const head = await storage.head(doc);
-      if (!head) throw new HostError("SourceUnavailable", { doc });
-      history.checkEngine(head);
-      const floor = await history.checkRead(doc, head.tx, head.tx);
-      return { doc, head, floor };
+      for (let head = await storage.head(doc); ;) {
+        if (!head) throw new HostError("SourceUnavailable", { doc });
+        history.checkEngine(head);
+        try {
+          return { doc, head, floor: await history.checkRead(doc, head.tx, head.tx) };
+        } catch (error) {
+          if (codeOf(error) !== "BelowFloor") throw error;
+          const latest = await storage.head(doc);
+          if (!latest || BigInt(latest.tx) <= BigInt(head.tx)) throw error;
+          head = latest;
+        }
+      }
     },
     async revisionAt(at?: Tx) {
       const { state, revision, context, commit } = await recoverAt(at);

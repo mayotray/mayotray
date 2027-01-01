@@ -83,6 +83,21 @@ it("bounds catch-up before reading and verifies even a zero-patch reconnect", as
   await expect(verifiedCatchUp(storage, brain, doc, first)).rejects.toMatchObject({ code: "CorruptHistory" });
 });
 
+it("requires a snapshot for anchors from a different history, without hiding a damaged retained chain", async () => {
+  const wasm = (path: string) => readFileSync(new URL(import.meta.resolve(path)));
+  const brain = createWasmBrainPort(new WebAssembly.Module(wasm("@mayotray/brain/wasm/mayotray_brain.wasm")));
+  const old = { ...first, digest: "f".repeat(64) };
+  const storage = { head: async () => second, range: async () => [entry(first, second)] };
+  await expect(verifiedCatchUp(storage, brain, doc, old)).rejects.toMatchObject({
+    code: "ResyncRequired", details: { head: second },
+  });
+  await expect(verifiedCatchUp(storage, brain, doc, { ...old, tx: second.tx })).rejects.toMatchObject({
+    code: "ResyncRequired", details: { head: second },
+  });
+  const damaged = { ...storage, range: async () => [entry(first, { ...second, digest: "e".repeat(64) })] };
+  await expect(verifiedCatchUp(damaged, brain, doc, old)).rejects.toMatchObject({ code: "CorruptHistory" });
+});
+
 it("asks for a resync when SQLite compacted the client's revision away", async () => {
   const wasm = (path: string) => readFileSync(new URL(import.meta.resolve(path)));
   const brain = createWasmBrainPort(new WebAssembly.Module(wasm("@mayotray/brain/wasm/mayotray_brain.wasm")));

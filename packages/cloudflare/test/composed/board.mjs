@@ -32,9 +32,17 @@ export class Board extends DurableObject {
   activity() { return this.counts; }
   head(doc) { return this.sql.readHead(doc); }
   state(doc) { return { head: this.head(doc), rows: this.sql.readRows(doc) }; }
+  floor(doc) { return this.sql.floor(doc); }
+  range(doc, after, through) { return this.sql.range(doc, after, through); }
+  async compactHead(doc) {
+    const { head: revision, rows } = this.state(doc);
+    const [entry] = await this.sql.range(doc, String(BigInt(revision.tx) - 1n), revision.tx, true);
+    await this.sql.compact(doc, await this.sql.floor(doc), { revision, rows }, entry.commit.commitDigest);
+  }
   receipt(doc, id) { return this.sql.receipt(doc, id); }
   pending(doc, limit) { return this.outbox.pending(doc, limit); }
   acknowledge(doc, receipt) { return this.outbox.acknowledge(doc, receipt); }
+  rebase(doc, id, next) { return this.outbox.rebase(doc, id, next); }
   observe(doc, input) { this.outbox.ackObserved(doc, input); return this.cursor(doc); }
   cut(doc, members) { return this.link.checkCut({ state: this.outbox.registry(doc), members }); }
   register(spec) { this.outbox.addLink(spec); }
@@ -146,4 +154,5 @@ export class Board extends DurableObject {
 assertRpcSurface(Board, [
   "identity", "activity", "head", "state", "receipt", "pending", "acknowledge", "observe", "cut", "register", "cursor", "lag",
   "search", "image", "rebuild", "damageSearch", "gap", "mutate", "receive", "catchUp",
+  "floor", "range", "compactHead", "rebase",
 ]);

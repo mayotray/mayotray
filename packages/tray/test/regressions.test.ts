@@ -2,9 +2,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createBrain } from "@mayotray/brain";
-import { MemoryStorage, type StorageAdapter } from "@mayotray/host";
+import { MemoryStorage, type SealedSlice, type StorageAdapter } from "@mayotray/host";
 import { createSqliteStore } from "@mayotray/host/sqlite";
-import { createWorkbook } from "@mayotray/sheet";
+import { createWorkbook, type Snapshot } from "@mayotray/sheet";
 import { loadSheetWasm } from "@mayotray/sheet/node";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -158,6 +158,126 @@ describe.each(["memory", "sqlite"])("%s tray regressions", backend => {
     expect(await tray.canPublish("t")).toBe(true);
     expect(await tray.open("t").read("A1")).toEqual(await tray.open("s").read("A1"));
     expect((await changed.host.head()).tx).toBe("2");
+  });
+
+  it("keeps a committed delivery pending when authorization is denied during recovery", async () => {
+    const open = workspace();
+    let crash = false;
+    const old = await open({}, { coordinator: inner => ({
+      ...inner,
+      saveRegistry(state, version, change) {
+        if (crash && change.acknowledge) throw new Error("interrupted acknowledgment");
+        inner.saveRegistry(state, version, change);
+      },
+    }) });
+    const source = await old.tray.create("sheet", "source", { edits: [set("5")] });
+    const target = await old.tray.create("sheet", "target");
+    crash = true;
+    await expect(old.tray.link(source.cell("A1"), target.cell("A1"), { id: "copy" }))
+      .rejects.toThrow("interrupted acknowledgment");
+    const [delivery] = old.coordinator.pending();
+    expect(await old.store.receipt("target", delivery!.requestId)).toMatchObject({ tx: "1" });
+    old.close();
+
+    let allowed = false;
+    const cold = await open({ authorizeOperation: input => allowed || input.doc !== "target" || input.action !== "apply" });
+    expect(await cold.tray.settle()).toMatchObject({
+      settled: false, failed: [{ linkId: "copy", code: "Forbidden", deadLetter: false }],
+    });
+    expect(cold.coordinator.pending()).toEqual([delivery]);
+    allowed = true;
+    expect(await cold.tray.settle()).toMatchObject(clean);
+    expect(await cold.tray.open("target").read("A1")).toEqual(await cold.tray.open("source").read("A1"));
+    expect(await cold.tray.host("target").head()).toMatchObject({ tx: "1" });
+  });
+
+  it("retries a delivery after read permission is temporarily denied during planning", async () => {
+    let denied = false;
+    let intercept = false;
+    const { tray } = await workspace()({
+      authorizeOperation: input => {
+        if (!intercept || denied || input.doc !== "source" || input.action !== "changesSince") return true;
+        denied = true;
+        return false;
+      },
+    });
+    const source = await tray.create("sheet", "source", { edits: [set("5")] });
+    const target = await tray.create("sheet", "target");
+    expect(await tray.link(source.cell("A1"), target.cell("A1"), { id: "copy" })).toMatchObject(clean);
+    await rawEdit(tray, "source", "6");
+    intercept = true;
+    expect(await tray.settle()).toMatchObject({
+      settled: false, failed: [{ linkId: "copy", code: "Forbidden", deadLetter: false }],
+    });
+    expect(denied).toBe(true);
+    expect(await target.host.head()).toMatchObject({ tx: "1" });
+    expect(await tray.settle()).toMatchObject(clean);
+    expect(await target.read("A1")).toEqual(await source.read("A1"));
+    expect(await target.host.head()).toMatchObject({ tx: "2" });
+  });
+
+  it.each(["settle", "set"])("isolates denial of a post-commit pin during %s", async action => {
+    let intercept = false;
+    let allowed = true;
+    const { tray, coordinator, store } = await workspace()({
+      authorizeOperation: input => allowed || input.doc !== "target" || input.action !== "read",
+    }, { commit: async (apply, doc, proposal, guard) => {
+      const result = await apply(doc, proposal, guard);
+      if (intercept && doc === "target" && guard && result.kind === "committed") allowed = false;
+      return result;
+    } });
+    const source = await tray.create("sheet", "source", { edits: [set("5")] });
+    const target = await tray.create("sheet", "target");
+    const sibling = await tray.create("sheet", "sibling");
+    await tray.link(source.cell("A1"), target.cell("A1"), { id: "a-copy" });
+    await tray.link(source.cell("A1"), sibling.cell("A1"), { id: "z-copy" });
+    intercept = true;
+    if (action === "settle") await rawEdit(tray, "source", "6");
+    const status = action === "settle" ? await tray.settle() : await source.set("A1", "6");
+    expect(status).toMatchObject({
+      settled: false, failed: [{ linkId: "a-copy", code: "Forbidden", deadLetter: false }],
+    });
+    expect(allowed).toBe(false);
+    const [delivery] = coordinator.pending();
+    expect(delivery?.linkId).toBe("a-copy");
+    expect(await store.receipt("target", delivery!.requestId)).toMatchObject({ tx: "2" });
+    expect(await sibling.read("A1")).toEqual(await source.read("A1"));
+
+    allowed = true;
+    expect(await tray.settle()).toMatchObject(clean);
+    expect(await target.read("A1")).toEqual(await sibling.read("A1"));
+    expect(await target.host.head()).toMatchObject({ tx: "2" });
+  });
+
+  it.each(["healthy", "held"])("revalidates a %s link past the delivery floor after a target build upgrade", async mode => {
+    const open = workspace();
+    const old = await open();
+    const source = await old.tray.create("sheet", "source", { edits: [set("5")] });
+    const target = await old.tray.create("sheet", "target");
+    await old.tray.link(source.cell("A1"), target.cell("A1"), { id: "copy", policy: { onError: "hold" } });
+    const value = await target.read("A1");
+    const delivered = await target.host.pin();
+    if (mode === "held") expect(await source.set("A1", "=1/0")).toMatchObject({ settled: true, publishable: false });
+    await rawEdit(old.tray, "target", "unrelated before compaction", 2);
+    const archive = new Map<string, SealedSlice<Snapshot>>();
+    const book = createWorkbook({
+      module: guests.sheet!, doc: "target", storage: old.store, actor: "local",
+      archive: {
+        async put(key, value) { archive.set(key, value); },
+        async get(key) { return archive.get(key) ?? null; },
+      },
+    });
+    await book.sealAndCompactThrough("2");
+    await expect(target.host.pin(delivered.tx)).rejects.toMatchObject({ code: "BelowFloor" });
+    old.close();
+
+    const { tray, coordinator } = await open({ wasm: full });
+    await rawEdit(tray, "target", "unrelated after upgrade", 2);
+    expect((await tray.host("target").pin()).buildDigest).not.toBe(delivered.buildDigest);
+    expect(await tray.settle()).toMatchObject({ settled: true, publishable: mode === "healthy", failed: [], pending: [] });
+    if (mode === "held") expect(coordinator.read().overlay.decisions.copy?.lastGood?.targetPin).toEqual(delivered);
+    expect(await tray.open("target").read("A1")).toEqual(value);
+    expect(await tray.host("target").head()).toMatchObject({ tx: "3" });
   });
 
   it("bounds two feedback handlers without dropping a separate root", async () => {

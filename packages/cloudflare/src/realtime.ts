@@ -45,7 +45,9 @@ export async function verifiedCatchUp(
     try {
       entries = await storage.range(doc, after.tx, head.tx);
     } catch (error) {
-      if (error instanceof HostError && error.code === "BelowFloor") throw new HostError("ResyncRequired", { head });
+      if (error && typeof error === "object" && "code" in error && error.code === "BelowFloor") {
+        throw new HostError("ResyncRequired", { head });
+      }
       throw error;
     }
   }
@@ -53,7 +55,9 @@ export async function verifiedCatchUp(
     throw new HostError("CorruptHistory");
   }
   const links = entries.map(entry => ({ base: entry.base!, revision: entry.revision }));
-  if (brain.verify({ start: after, links, end: head }).tx !== head.tx) throw new HostError("CorruptHistory");
+  const known = links[0]?.base ?? head;
+  if (brain.verify({ start: known, links, end: head }).tx !== head.tx) throw new HostError("CorruptHistory");
+  if (!sameRevision(known, after)) throw new HostError("ResyncRequired", { head });
   return { head, patches: entries.map(patchFrame) };
 }
 

@@ -277,7 +277,7 @@ it("composes the frozen outbox, FTS5 and hibernating patches in one disk-backed 
     expect(await call("rebuild")).toEqual(cold);
     expect(await call("cursor")).toEqual(cursor);
     expect(await call("catchup", { after: atSecond.head, limit: 3 })).toMatchObject({ code: "ResyncRequired" });
-    expect(await call("catchup", { after: wrongDigest(atSecond.head) })).toMatchObject({ code: "CorruptHistory" });
+    expect(await call("catchup", { after: wrongDigest(atSecond.head) })).toMatchObject({ code: "ResyncRequired" });
     const verification = (await call("activity")).catchUpVerifications;
     const resumed = connect(atSecond.head);
     const frames = [third, fourth, fifth, sixth];
@@ -302,6 +302,86 @@ it("composes the frozen outbox, FTS5 and hibernating patches in one disk-backed 
     await rm(dir, { recursive: true, force: true });
   }
 }, timeout);
+
+it("requires resync when a Facet compacts between floor and range RPCs", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mayotray-rpc-floor-"));
+  let server;
+  try {
+    await stage(dir);
+    server = await start(dir);
+    const { call } = server;
+    const { head: before } = await call("init");
+    await call("edit", { command: command("new-title", "0", set(1, "'Title")) });
+    const { head } = await call("state");
+    expect(await call("catchup", { after: before })).toMatchObject({ head, patches: [{ revision: head }] });
+    expect(await call("catchup-compacting", { after: before })).toMatchObject({ code: "ResyncRequired" });
+    expect(await call("catchup", { after: head })).toEqual({ head, patches: [] });
+  } finally {
+    await server?.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, timeout);
+
+it.each(["shared target", "outside edit", "concurrent drain", "multiple source commits"])(
+  "rebases stale envelopes on a %s and commits every delivery exactly once",
+  async scenario => {
+    const dir = await mkdtemp(join(tmpdir(), "mayotray-rebase-"));
+    let server;
+    try {
+      await stage(dir);
+      server = await start(dir);
+      const { call } = server;
+      await call("init");
+      const initial = (await call("state", { which: target })).head;
+      if (scenario === "shared target") {
+        await call("register", { link: {
+          ...spec, id: "subtitle-to-rollup",
+          source: { doc: source, element: { sheetCell: address(2) } },
+          target: { doc: target, element: { sheetCell: address(2) } },
+        } });
+      }
+      const edits = [set(1, "'First")];
+      if (scenario === "shared target") edits.push(set(2, "'Subtitle"));
+      await call("edit", { command: command("first", "0", ...edits) });
+      if (scenario === "outside edit") await call("target-edit", { command: command("outside", "0", set(4, "'Outside")) });
+      if (scenario === "concurrent drain") expect(await call("drain")).toEqual({ acknowledged: 1, blocked: null });
+      const second = scenario === "concurrent drain" || scenario === "multiple source commits";
+      if (second) await call("edit", {
+        command: command("second", "1", set(1, "'Second")),
+        options: { targetBase: initial },
+      });
+      const { blocked } = await call("drain");
+      expect(blocked).toMatchObject({ head: { tx: "1" }, delivery: { targetBase: initial } });
+      const { delivery: stale, head } = blocked;
+      expect(await call("receipt", { which: target, id: stale.requestId })).toBeNull();
+      const fresh = await call("rebase", { id: stale.requestId, options: {
+        targetBase: head, command: canonical({ ...JSON.parse(stale.command), baseTx: head.tx }),
+      } });
+      expect(fresh).toMatchObject({ requestId: stale.requestId, sourceRev: stale.sourceRev, targetBase: head });
+      expect(await call("abort")).toHaveProperty("after");
+      expect(await call("pending")).toEqual([fresh]);
+      expect(await call("deliver", { delivery: stale })).toEqual({ kind: "conflict", head });
+
+      const applied = await call("deliver", { delivery: fresh });
+      expect(applied).toMatchObject({ kind: "applied", receipt: { tx: "2" } });
+      expect(await call("pending")).toEqual([fresh]);
+      expect(await call("drain")).toEqual({ acknowledged: 1, blocked: null });
+      expect(await call("deliver", { delivery: fresh })).toEqual(applied);
+      expect(await call("pending")).toEqual([]);
+      expect(await call("lag")).toEqual([]);
+      const result = await call("state", { which: target });
+      expect(result.head.tx).toBe("2");
+      const value = col => JSON.parse(result.rows.find(row => row.relation === "cell" && row.key === key(address(col))).body).value;
+      expect(value(1)).toEqual(["text", second ? "Second" : "First"]);
+      if (scenario === "shared target") expect(value(2)).toEqual(["text", "Subtitle"]);
+      if (scenario === "outside edit") expect(value(4)).toEqual(["text", "Outside"]);
+    } finally {
+      await server?.stop();
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+  timeout,
+);
 
 it("settles a Cut after workerd restart with persisted observations and the exact delivered target revision", async () => {
   const dir = await mkdtemp(join(tmpdir(), "mayotray-cut-"));

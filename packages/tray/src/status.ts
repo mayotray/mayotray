@@ -68,13 +68,24 @@ export async function matchesOutput(spec: LinkSpec, engine: OpenedEngine, tx: st
   return canonical(current) === canonical(expected);
 }
 
+export async function retainsPin(engine: OpenedEngine, pin: CommitPin, cursor?: LinkCursor) {
+  if (!isCommitPin(pin) || pin.doc !== engine.doc) return false;
+  try {
+    return canonical(await engine.host.pin(pin.tx)) === canonical(pin);
+  } catch (error) {
+    if (codeOf(error) !== "BelowFloor") throw error;
+    const delivered = cursor?.lastApplied?.targetRev;
+    return !!delivered && canonical(delivered) === canonical(revisionOfPin(pin));
+  }
+}
+
 export async function retainsGood(spec: LinkSpec, engine: OpenedEngine, target: CommitPin, good: LastGood,
   cursor?: LinkCursor) {
   const last = cursor?.lastApplied;
   return !!last?.targetRev && last.mappingVersion === mappingVersion && !!good.hints &&
     isCommitPin(good.sourcePin) && good.sourcePin.doc === spec.source.doc && precedes(good.targetPin, target) &&
     (good.targetPin.buildDigest === target.buildDigest ||
-      canonical(await engine.host.pin(good.targetPin.tx)) === canonical(good.targetPin)) &&
+      await retainsPin(engine, good.targetPin, cursor)) &&
     canonical(last.sourceRev) === canonical(revisionOfPin(good.sourcePin)) &&
     canonical(last.targetRev) === canonical(revisionOfPin(good.targetPin)) &&
     await matchesOutput(spec, engine, target.tx, good.scalar, good.hints, last.sourceRev);

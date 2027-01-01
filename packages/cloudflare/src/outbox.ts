@@ -151,12 +151,39 @@ export class SqliteLinkOutbox {
         if (envelope === undefined) continue;
         const { id } = [...sql.exec<{ id: number }>(`INSERT INTO mayotray_link_outbox (doc, request_id, source_tx, envelope)
           VALUES (?, ?, ?, ?) RETURNING id`, doc, delivery.requestId, revision.tx.padStart(20, "0"), envelope)][0]!;
-        const parts = split(delivery.command);
-        for (const [part, body] of parts.entries()) {
-          sql.exec("INSERT INTO mayotray_link_command (id, part, part_count, body) VALUES (?, ?, ?, ?)", id, part, parts.length, body);
-        }
+        this.#saveCommand(id, delivery.command);
       }
       return staged.map(({ delivery }) => delivery);
+    });
+  }
+
+  #saveCommand(id: number, command: JsonText): void {
+    const parts = split(command);
+    for (const [part, body] of parts.entries()) {
+      this.storage.sql.exec("INSERT INTO mayotray_link_command (id, part, part_count, body) VALUES (?, ?, ?, ?)", id, part, parts.length, body);
+    }
+  }
+
+  /** Replace a pending command after a definitive target base conflict, not after an ambiguous send. */
+  rebase(doc: Doc, requestId: string, { command, targetBase }: FrozenCommand): PlannedDelivery {
+    const { sql } = this.storage;
+    return transaction(this.storage, () => {
+      const [row] = sql.exec<OutboxRow & { receipt: string | null }>(
+        "SELECT id, envelope, receipt FROM mayotray_link_outbox WHERE doc = ? AND request_id = ?", doc, requestId,
+      );
+      if (!row) throw new HostError("UnknownDelivery", { requestId });
+      if (row.receipt !== null) throw new HostError("DeliveryMismatch", { requestId });
+      const { command: _, ...prior } = this.#read(row);
+      const envelope = { ...prior, targetBase };
+      const delivery = { ...envelope, command };
+      checkCommand(delivery);
+      if (targetBase.engine !== prior.targetBase.engine || BigInt(targetBase.tx) <= BigInt(prior.targetBase.tx)) {
+        throw new HostError("DeliveryMismatch", { requestId });
+      }
+      sql.exec("UPDATE mayotray_link_outbox SET envelope = ? WHERE id = ?", canonical(envelope), row.id);
+      sql.exec("DELETE FROM mayotray_link_command WHERE id = ?", row.id);
+      this.#saveCommand(row.id, command);
+      return delivery;
     });
   }
 

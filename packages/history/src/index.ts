@@ -144,6 +144,20 @@ export function diff<T>(before: ReadonlyMap<string, T>, after: ReadonlyMap<strin
   return changes;
 }
 
+async function followHead<S, T>(source: Source<S>, bounds: Bounds, query: Selector,
+  read: (bounds: Bounds) => Promise<T>): Promise<T> {
+  for (;;) {
+    try {
+      return await read(bounds);
+    } catch (error) {
+      if (!("head" in query) || !(error instanceof HostError) || error.code !== "BelowFloor") throw error;
+      const latest = await source.historyBounds();
+      if (BigInt(latest.head.tx) <= BigInt(bounds.head.tx)) throw error;
+      bounds = latest;
+    }
+  }
+}
+
 export function createHistory({ wasm, catalog = new CutCatalog(), archive = memoryArchive(), workspace }: {
   wasm: WebAssembly.Module | BufferSource; catalog?: CutCatalog; archive?: Archive;
   workspace?(doc: string): Promise<string>;
@@ -155,7 +169,11 @@ export function createHistory({ wasm, catalog = new CutCatalog(), archive = memo
     return reply.value as { count: number };
   }
 
-  async function resolve<S>(source: Source<S>, bounds: Bounds, query: Selector): Promise<Selection<S>> {
+  function resolve<S>(source: Source<S>, bounds: Bounds, query: Selector): Promise<Selection<S>> {
+    return followHead(source, bounds, query, latest => resolveAt(source, latest, query));
+  }
+
+  async function resolveAt<S>(source: Source<S>, bounds: Bounds, query: Selector): Promise<Selection<S>> {
     const miss = (result: Miss) => ({ ...bounds, ...result });
     const found = (point: Point<S>) => ({ ...bounds, status: "Found" as const, point });
     const floor = BigInt(bounds.floor);
@@ -349,13 +367,15 @@ export function createHistory({ wasm, catalog = new CutCatalog(), archive = memo
     const readers = await Promise.all(handles.map(identify));
     const bounds = await Promise.all(handles.map(source => source.historyBounds()));
     const staged = await Promise.all(readers.map(async ({ source, access }, index) => {
-      const result = await resolve(source, bounds[index]!, requested);
-      if (result.status !== "Found") throw new HostError(result.status);
-      const tx = result.point.revision.tx;
-      const pin = await source.pin(tx);
-      if (pin.doc !== result.doc || pin.tx !== tx || pin.doc !== access.doc || pin.engine !== access.engine ||
-          pin.stateDigest !== result.point.revision.digest) throw new HostError("Conflict");
-      const slice = await source.slice(tx, tx, pin);
+      const { pin, slice } = await followHead(source, bounds[index]!, requested, async latest => {
+        const result = await resolveAt(source, latest, requested);
+        if (result.status !== "Found") throw new HostError(result.status);
+        const tx = result.point.revision.tx;
+        const pin = await source.pin(tx);
+        if (pin.doc !== result.doc || pin.tx !== tx || pin.doc !== access.doc || pin.engine !== access.engine ||
+            pin.stateDigest !== result.point.revision.digest) throw new HostError("Conflict");
+        return { pin, slice: await source.slice(tx, tx, pin) };
+      });
       const key = sliceKey(pin.commitDigest, access.identity);
       await archive.put(scope, key, { ...slice, sourceId: access.identity });
       const copy = await archive.get(scope, key);
