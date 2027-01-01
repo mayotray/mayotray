@@ -1,6 +1,7 @@
 export { TrayError } from "./error.js";
 export { openTray, defaultTrayContext } from "./runtime.js";
 export type { Tray, TrayOptions, LinkOptions } from "./runtime.js";
+export type { NamedSelections, SelectionChange, SelectionKey, SelectionLog, SelectionRule, SelectionRunner, SelectionVersion } from "./selections.js";
 export { defaultDeliveryPolicy, mergePolicy } from "./policies.js";
 export type { DeliveryAction, DeliveryPolicy, LinkActions, ValueExpectation } from "./policies.js";
 export { emptyOverlay, overlayOf } from "./overlay.js";

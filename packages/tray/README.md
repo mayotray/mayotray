@@ -56,9 +56,9 @@ await tray.install({
   Raw precompiled domain modules lack the digest required by the default
   `requireBuild: true`. The caller must authenticate the build and digest.
 - `@mayotray/tray/sqlite` and `@mayotray/tray/sqlite/node` open a local SQLite
-  store (the same `@mayotray/host/sqlite` adapter) plus coordinator tables for
-  the Link registry, outbox and failures. Both require `node:sqlite` and are
-  excluded from browser builds.
+  store (the same `@mayotray/host/sqlite` adapter) plus tables for the Link
+  registry, outbox, failures and named selections. Both require `node:sqlite`
+  and are excluded from browser builds.
 
 Sheet cells, Slides slots and Doc slots can be sources or targets. The
 document, tab or physical slot and its engine namespace must exist at
@@ -125,13 +125,14 @@ if (report.publishable && pin) {
 }
 ```
 
-- `settled` means the Link cut is consistent and covered, with no pending
+- Link settlement means the cut is consistent and covered, with no pending
   deliveries, setup, failures or competing coordinator change. It does not
   assert that someone has not edited a target.
 - Errors, terminal failures and unavailable, denied, invalid or truncated
   audits mean `failed` health. Warnings, stale values and other delivery
   failures mean at least `degraded`. Notices alone are `ok`.
-- Global `publishable` requires settlement, no stale values and `ok` health.
+- Global `publishable` requires Link settlement, no stale delivered values and `ok` health.
+  `settled` additionally requires the named selections to be current and visible.
   `canPublish()` checks the same rule at a new snapshot. `canPublish("q1")`
   checks only that document and all enabled upstream **documents**, including
   other findings in them, not unrelated documents or downstream consumers.
@@ -334,6 +335,46 @@ and call `settle()` again rather than blindly repeating a source edit.
 Custom storage must implement Host's synchronous commit guard in the same
 consistency boundary as its coordinator. The built-in SQLite pair uses
 one database connection per handle.
+
+## Named selections
+
+Save an ordered subset of explicit cells or slots on one document. Selections
+track membership, not copies of values, linked deliveries or rendered bytes.
+Use `@mayotray/selection` directly if you do not need Tray.
+
+```ts
+const saved = await tray.selections.define({
+  doc: model.doc,
+  name: "Overtime",
+  inputs: [model.cell("A1").element, model.cell("A2").element],
+  block: { runtime: "tray.scalar/1", source: "number >= 20" },
+}, null);
+const initial = await tray.selections.read({ doc: model.doc, name: "Overtime" }, saved.revision.tx);
+console.log(initial.result?.refs);
+```
+
+Use `null` to create or the last `revision.tx` to replace a definition. Each
+rule accepts up to 1,024 distinct canonical cell or slot references and
+retains their order. `tray.scalar/1` supports `present` (any nonblank scalar,
+including errors), exact `text == …`, and `number` with `==`, `<`, `<=`, `>`
+or `>=` for binary64 scalars. A different runtime uses the optional trusted
+`runSelection` adapter; stored text is not executed by Tray. Keep the adapter
+versioned and do not call back into Tray's write queue from it.
+
+Tray attempts selection refresh after Link delivery during writes, `settle()`
+and subscription polling. Use `settle()` after direct Host writes or reopening.
+`tray.selections.refresh(key)` can retry a single selection. Results are
+pinned to the source commit used for evaluation. Failed attempts retain the
+last good membership and its original pin. Subscribers get a `selection`
+event after the selection commit; observer errors cannot undo it.
+
+`status()` compares selections to the same authorized source pins as Findings.
+A changing catalog or source cut fails closed. `staleSelections` names only
+visible stale entries; `selectionCoverage` is incomplete if some were withheld,
+with only a count in `withheldSelections`. Selection state does not gate
+document publication (`publishable` / `canPublish(doc)`) or change the Link
+registry. For manual storage wiring, pass `selectionLog` and, when the source
+and log share an atomic boundary, a synchronous `guardSelectionInput`.
 
 ## Local SQLite (Node 24)
 

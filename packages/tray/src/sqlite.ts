@@ -1,5 +1,6 @@
 import { bindStore, canonical, parseCanonical } from "@mayotray/host";
 import { createSqliteStore, type SqliteStore } from "@mayotray/host/sqlite";
+import { createSqliteSelectionLog } from "@mayotray/selection/sqlite";
 import { TrayError } from "./error.js";
 import { openTray, type Tray, type TrayOptions } from "./runtime.js";
 import { emptyOverlay, overlayOf } from "./overlay.js";
@@ -119,7 +120,7 @@ export function createSqliteCoordinator(storage: SqliteStore): TrayCoordinator {
   });
 }
 
-export type SqliteTrayOptions = Omit<TrayOptions, "storage" | "coordinator"> & {
+export type SqliteTrayOptions = Omit<TrayOptions, "storage" | "coordinator" | "selectionLog" | "guardSelectionInput"> & {
   path: string;
   busyTimeoutMs?: number;
 };
@@ -130,7 +131,10 @@ export async function openSqliteTray(options: SqliteTrayOptions): Promise<Tray &
     path, ...(busyTimeoutMs === undefined ? {} : { busyTimeoutMs }),
   });
   try {
-    const tray = await openTray({ ...rest, storage, coordinator: createSqliteCoordinator(storage) });
+    const tray = await openTray({
+      ...rest, storage, coordinator: createSqliteCoordinator(storage), selectionLog: createSqliteSelectionLog(storage),
+      guardSelectionInput: (doc, pin) => storage.headCommitDigest(doc) === pin.commitDigest,
+    });
     const dispose = tray.close;
     const close = () => {
       dispose();
