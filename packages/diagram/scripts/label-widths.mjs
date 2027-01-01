@@ -26,7 +26,7 @@ function ranges() {
     writeFileSync(join(cwd, "package.blood"), 'Package { name: "widths" }\n');
     writeFileSync(join(cwd, "main.blood"), source);
     const blood = (...args) => execFileSync("blood", args, { cwd, encoding: "utf8" }).trim();
-    if (!blood("--version").startsWith("blood 0.0.29 ")) throw new Error("Expected Blood 0.0.29");
+    if (!blood("--version").startsWith("blood 0.0.30 ")) throw new Error("Expected Blood 0.0.30");
     return blood("run", "main.blood").split("\n").map(line => line.split(" ").map(Number));
   } finally {
     rmSync(cwd, { recursive: true, force: true });

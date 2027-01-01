@@ -197,7 +197,7 @@ an uncovered window, the first failing `asOfMs` boundary.
 Wasm quote with three tax rules, including input/output buffers but excluding
 JavaScript serialization.
 
-From your Blood 0.0.29 project, run:
+From your Blood 0.0.30 project, run:
 
 ```sh
 blood pkg add --path blood/mayotray_rates --name mayotray.rates github:mayotray/mayotray@v0.3.0

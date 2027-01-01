@@ -563,7 +563,7 @@ describe("packed public packages", () => {
         const notice = dir === "sheet" ? "dist/wasm/NOTICE" : "NOTICE";
         expect(read(join(path, notice))).toEqual(read(join(root, dir === "sheet" ? "blood/mayotray_sheet/NOTICE" : `packages/${dir}/NOTICE`)));
         expect(read(join(path, "dist/wasm/NOTICE-runtime"))).toEqual(read(join(blood, "NOTICE-runtime")));
-        if (dir === "sheet") expect(read(join(path, "NOTICE-blood"))).toContain("Blood 0.0.29");
+        if (dir === "sheet") expect(read(join(path, "NOTICE-blood"))).toContain("Blood 0.0.30");
         if (dir === "calendar") expect(read(join(path, notice))).toContain(read(join(blood, "mayotray_calendar/zone-data/NOTICE")));
       }
       if (!cli) expect(packed.exports?.["."]).toBeDefined();

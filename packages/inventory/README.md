@@ -136,7 +136,7 @@ For concurrent writers, use `createDurableInventory({ wasm: compileBuild(bytes),
 
 ## Install the Blood library
 
-From your Blood 0.0.29 project, run:
+From your Blood 0.0.30 project, run:
 
 ```sh
 blood pkg add --path blood/mayotray_inventory --name mayotray.inventory github:mayotray/mayotray@v0.3.0

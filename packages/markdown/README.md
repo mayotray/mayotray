@@ -177,7 +177,7 @@ with unsafe HTML or support for unrelated extensions such as footnotes.
 
 ## Blood
 
-From your Blood 0.0.29 project, run:
+From your Blood 0.0.30 project, run:
 
 ```sh
 blood pkg add --path blood/mayotray_markdown --name mayotray.markdown github:mayotray/mayotray@v0.3.0

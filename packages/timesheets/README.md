@@ -2,7 +2,7 @@
 
 Experimental `kind: "primitive"` for labor rules, paid leave and job costs. One
 immutable policy and one host-selected currency per journal. All calculations
-run in `mayotray.timesheets`, a pure Blood 0.0.29 engine with zero Wasm imports.
+run in `mayotray.timesheets`, a pure Blood 0.0.30 engine with zero Wasm imports.
 The root accepts bytes or a compiled module; only `/node` reads the file.
 
 ## Install
@@ -175,7 +175,7 @@ All numeric fields are safe integers; `tx` and ledger amounts are decimal
 strings. `TimesheetsError` extends `HostError`; limit details identify
 `reason`, `observed` and `limit`.
 
-From your Blood 0.0.29 project, run:
+From your Blood 0.0.30 project, run:
 
 ```sh
 blood pkg add --path blood/mayotray_timesheets --name mayotray.timesheets github:mayotray/mayotray@v0.3.0
