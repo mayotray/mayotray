@@ -50,12 +50,16 @@ function sameScalar(stored: Scalar, expected: Scalar, sheet: boolean) {
   return canonical(stored) === canonical(expected);
 }
 
-function samePin(pin: CommitPin, head: CommitPin) {
-  return isCommitPin(pin) && pin.doc === head.doc && pin.engine === head.engine && pin.buildDigest === head.buildDigest &&
+function precedes(pin: CommitPin, head: CommitPin) {
+  return isCommitPin(pin) && pin.doc === head.doc && pin.engine === head.engine &&
     (BigInt(pin.tx) < BigInt(head.tx) || canonical(pin) === canonical(head));
 }
 
-async function matchesOutput(spec: LinkSpec, engine: OpenedEngine, tx: string, scalar: Scalar, hints: TargetHints,
+function samePin(pin: CommitPin, head: CommitPin) {
+  return precedes(pin, head) && pin.buildDigest === head.buildDigest;
+}
+
+export async function matchesOutput(spec: LinkSpec, engine: OpenedEngine, tx: string, scalar: Scalar, hints: TargetHints,
   sourceRev: Revision) {
   const actual = await engine.readScalar(spec.target.element, tx);
   if (!sameScalar(actual, scalar, engine.kind === "sheet")) return false;
@@ -68,7 +72,9 @@ export async function retainsGood(spec: LinkSpec, engine: OpenedEngine, target: 
   cursor?: LinkCursor) {
   const last = cursor?.lastApplied;
   return !!last?.targetRev && last.mappingVersion === mappingVersion && !!good.hints &&
-    isCommitPin(good.sourcePin) && good.sourcePin.doc === spec.source.doc && samePin(good.targetPin, target) &&
+    isCommitPin(good.sourcePin) && good.sourcePin.doc === spec.source.doc && precedes(good.targetPin, target) &&
+    (good.targetPin.buildDigest === target.buildDigest ||
+      canonical(await engine.host.pin(good.targetPin.tx)) === canonical(good.targetPin)) &&
     canonical(last.sourceRev) === canonical(revisionOfPin(good.sourcePin)) &&
     canonical(last.targetRev) === canonical(revisionOfPin(good.targetPin)) &&
     await matchesOutput(spec, engine, target.tx, good.scalar, good.hints, last.sourceRev);
@@ -77,9 +83,10 @@ export async function retainsGood(spec: LinkSpec, engine: OpenedEngine, target: 
 async function verified(state: CoordinatorSnapshot, spec: LinkSpec, decision: DeliveryDecision, source: CommitPin,
   target: CommitPin, engine: OpenedEngine, cursor?: LinkCursor) {
   const binding = bindingOf(state.overlay, spec);
+  const checked = decision.checkedAt ?? decision;
   if (decision.schema !== 1 || decision.mappingVersion !== mappingVersion ||
       decision.policyVersion !== binding.policyVersion || decision.generation !== state.incarnations.get(spec.id) ||
-      !samePin(decision.sourcePin, source) || !samePin(decision.targetPin, target) ||
+      !samePin(checked.sourcePin, source) || !samePin(checked.targetPin, target) ||
       !decision.source || !decision.sourceHints || !decision.targetHints || !Array.isArray(decision.findings) ||
       !decision.findings.every(item => isFinding(item) && item.origin.doc === target.doc &&
         item.via?.at(-1)?.linkId === spec.id && item.via.every(hop => state.incarnations.get(hop.linkId) === hop.generation))) {

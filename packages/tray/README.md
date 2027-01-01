@@ -177,7 +177,7 @@ tray defaults. If both severities apply, `block` wins over `hold` over `pass`.
 | `onError` / `onWarning` | Effect |
 | --- | --- |
 | `pass` (default) | attempt delivery, retaining findings even after a successful write. Passed warnings can be good; passed errors cannot. |
-| `hold` | do not write. Keep the actual last-good scalar and provenance, advance only the observed cursor, and report `ValueStale`. Without a verified good target, also dead-letter `PolicyBlocked` as unavailable. |
+| `hold` | do not write. Keep the verified last-good scalar and provenance, advance only the observed cursor, and report `ValueStale`. A delivered value also qualifies if it still matches the target and the current mapping has only warnings. Without a verified good target, also dead-letter `PolicyBlocked` as unavailable. |
 | `block` | do not write; dead-letter `PolicyBlocked` once for that incarnation and source revision. |
 
 A decision depends on the source audit and upstream decisions as well as the
@@ -218,8 +218,11 @@ example, a `docs` filter excludes `settled` and `deliveryFailed`. Set
 `HandlerLoop`. The fallback is `console.error`.
 
 After 16 nested batches, a handler that took part in causing them is skipped
-with `HandlerLoop`; other handlers still receive every event. Only edits a
-handler starts count as nested. Handlers also receive a second argument, the
+with `HandlerLoop`; other handlers still receive the last batch. An independent
+mutation can also cause at most 16 follow-up batches in total across all its
+handlers. Further nested mutations still run, but their batches are suppressed
+with `HandlerLoop`. Unsubscribing or closing skips callbacks not yet started.
+Handlers also receive a second argument, the
 same tray with its edits attributed to that handler. Node attributes edits
 made through any reference to the tray. In browsers, use the argument for
 edits made after an `await`.
@@ -263,7 +266,10 @@ setup before genesis and retries interrupted work at base `"0"` on cold open.
 A document policy takes effect when the setup completes, so a failed `create`
 leaves none behind.
 If recovery fails, the document stays in `initializing` and other documents
-still open. Only ready documents appear in `documents()`.
+still open. If another writer moved the head past genesis and there is no setup
+receipt, Tray cancels the intent instead: the active `create` reports
+`SetupSuperseded`, and a subsequent `create` can adopt the existing document
+without replaying setup edits. Only ready documents appear in `documents()`.
 
 If `create` rejects a deterministic setup error, Tray cancels the stored
 intent. Supply corrected `edits` to `create` while the document is still at

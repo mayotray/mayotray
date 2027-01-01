@@ -1,4 +1,4 @@
-import { canonical, isFinding, parseCanonical, type Ctx, type Doc, type Revision, type StorageAdapter, type Tx } from "@mayotray/host";
+import { canonical, isFinding, parseCanonical, type CommitPin, type Ctx, type Doc, type Revision, type StorageAdapter, type Tx } from "@mayotray/host";
 import { LinkRefusal, type Change, type Delivery, type LinkClient, type LinkCursor, type LinkRegistry, type LinkSpec,
   type RetryState } from "@mayotray/link";
 import { sanitizeId } from "./endpoints.js";
@@ -7,11 +7,12 @@ import { evaluate, inputsOf, type AuditCache } from "./evaluate.js";
 import { classifyFailure, codeOf, failureCode } from "./failures.js";
 import type { fencedStore } from "./host.js";
 import {
-  appliedOf, bindingOf, decisionOf, documentPolicy, finalize, mappingVersion, sameDecision, unavailable, type PolicyResult,
+  appliedOf, bindingOf, decisionOf, documentPolicy, finalize, mappingVersion, sameDecision, unavailable,
+  type DeliveryDecision, type PolicyResult,
 } from "./overlay.js";
 import { guardEdits } from "./policies.js";
 import { scheduler, type Schedule } from "./schedule.js";
-import { retainsGood, revisionOfPin } from "./status.js";
+import { matchesOutput, retainsGood, revisionOfPin } from "./status.js";
 import type { CoordinatorSnapshot, Transition, TrayCoordinator } from "./store.js";
 import type { DeliveryFailure, HostApply, OpenedEngine, StagedDelivery, TrayEvent } from "./types.js";
 
@@ -37,7 +38,8 @@ function standingFailure(snapshot: CoordinatorSnapshot, linkId: string): Deliver
   if (cursor?.retry) return retryFailure(linkId, cursor.retry);
   const decision = decisionOf(snapshot.overlay, linkId);
   if (cursor && !cursor.observedThrough && cursor.lastApplied && unavailable(decision)) {
-    return retryFailure(linkId, { attempts: 1, deadLetter: true, reason: "PolicyBlocked", sourceRev: cursor.lastApplied.sourceRev });
+    return retryFailure(linkId, { attempts: 1, deadLetter: true, reason: decision?.failure ?? "PolicyBlocked",
+      sourceRev: cursor.lastApplied.sourceRev });
   }
 }
 
@@ -146,7 +148,7 @@ function obsolete(snapshot: CoordinatorSnapshot, item: StagedDelivery) {
 }
 
 export async function deliver(runtime: DeliveryRuntime) {
-  const { coordinator, engine, link, actor, emit } = runtime;
+  const { coordinator, engine, link, actor, emit, storage } = runtime;
   let snapshot = coordinator.read();
   const schedule = scheduler(snapshot.registry.links, engine);
   const skip = new Set<string>();
@@ -182,10 +184,10 @@ export async function deliver(runtime: DeliveryRuntime) {
     emit({ type: "failed", failure });
   }
   function failed(linkId: string, sourceRev: Revision, error: unknown, staged?: StagedDelivery,
-    overlay?: Transition["overlay"]) {
+    overlay?: Transition["overlay"], registry = snapshot.registry) {
     const code = failureCode(error);
     if (code === "CoordinatorConflict" || code === "WorkerMismatch" || (interrupted && error === interrupted)) throw error;
-    const cursor = snapshot.registry.cursors.find(item => item.linkId === linkId);
+    const cursor = registry.cursors.find(item => item.linkId === linkId);
     if (BigInt(covered(cursor) ?? "-1") >= BigInt(sourceRev.tx)) {
       unchecked.add(linkId);
       blocked(linkId, code, sourceRev);
@@ -193,7 +195,7 @@ export async function deliver(runtime: DeliveryRuntime) {
     }
     const kind = classifyFailure(code);
     const state = link.recordDelivery({
-      state: snapshot.registry, linkId, sourceRev,
+      state: registry, linkId, sourceRev,
       outcome: { kind: kind === "transient" ? "deferred" : "deadLetter", reason: code },
     });
     const retry = state.cursors.find(item => item.linkId === linkId)!.retry!;
@@ -226,60 +228,99 @@ export async function deliver(runtime: DeliveryRuntime) {
   }
 
   let graph: Schedule = await validate();
-  function renew(spec: LinkSpec, result: PolicyResult, registry: LinkRegistry) {
-    const { sourcePin, targetPin, ...mapped } = appliedOf(decisionOf(snapshot.overlay, spec.id))!;
+  function renew(spec: LinkSpec, result: PolicyResult, registry: LinkRegistry, checkedAt?: DeliveryDecision["checkedAt"]) {
+    const previous = decisionOf(snapshot.overlay, spec.id)!;
+    const { sourcePin, targetPin, good: _, ...mapped } = appliedOf(previous)!;
     const overlay = finalize(snapshot.overlay, spec.id, { ...result, ...mapped }, targetPin,
-      revisionOfPin(result.sourcePin), sourcePin);
+      revisionOfPin(result.sourcePin), sourcePin, checkedAt ?? previous.checkedAt);
     save(registry, { clearFailure: spec.id, overlay });
   }
 
-  async function withhold(spec: LinkSpec, result: PolicyResult, staged?: StagedDelivery) {
+  async function withhold(spec: LinkSpec, result: PolicyResult, targetPin: CommitPin, staged?: StagedDelivery,
+    reviewing = false) {
     const linkId = spec.id;
     const target = engine(spec.target.doc);
     const sourceRev = graph.heads.get(spec.source.doc)!;
     const cursor = snapshot.registry.cursors.find(row => row.linkId === linkId);
-    const targetPin = await target.host.pin(graph.heads.get(target.doc)!.tx);
+    const stored = decisionOf(snapshot.overlay, linkId);
     const overlay = finalize(snapshot.overlay, linkId, result, targetPin, sourceRev);
     const decision = decisionOf(overlay, linkId)!;
-    if (decision.action === "hold" && decision.lastGood &&
-        !await retainsGood(spec, target, targetPin, decision.lastGood, cursor)) delete decision.lastGood;
+    if (decision.action === "hold") {
+      const applied = appliedOf(stored);
+      if (applied?.output && (applied.good || (result.output && canonical(result.output) === canonical(applied.output) &&
+          !result.findings.some(item => item.severity === "error")))) {
+        decision.lastGood = { scalar: applied.output, hints: applied.targetHints, sourcePin: applied.sourcePin,
+          targetPin: applied.targetPin, findings: decision.lastGood?.findings ?? [] };
+      }
+      if (decision.lastGood && !await retainsGood(spec, target, targetPin, decision.lastGood, cursor)) delete decision.lastGood;
+    }
+    const reason = result.failure ?? "PolicyBlocked";
+    const dead = cursor?.retry?.deadLetter && cursor.retry.sourceRev.tx === sourceRev.tx;
+    if (reviewing && stored && sameDecision(stored, result) && !!stored.lastGood === !!decision.lastGood &&
+        !buildChanged(stored, result.sourcePin, targetPin) && (!dead || cursor.retry?.reason === reason)) return;
     const acknowledge = staged && { acknowledge: staged.requestId };
     const delivered = cursor?.lastApplied?.sourceRev.tx === sourceRev.tx;
     if (!unavailable(decision)) {
-      const state = delivered ? snapshot.registry : link.ackHeld({ state: snapshot.registry, linkId, sourceRev });
+      const prior = dead ? link.reopen({ state: snapshot.registry, linkId, sourceRev }) : snapshot.registry;
+      const state = delivered ? prior : link.ackHeld({ state: prior, linkId, sourceRev });
       save(state, { clearFailure: linkId, overlay, ...acknowledge });
     } else if (delivered) {
       const failure = standingFailure({ ...snapshot, overlay }, linkId)!;
       save(snapshot.registry, { failure, overlay, ...acknowledge });
       report(failure);
+    } else if (dead && cursor.retry?.reason === reason) {
+      save(snapshot.registry, { overlay });
     } else {
-      failed(linkId, sourceRev, new TrayError("PolicyBlocked"), staged, overlay);
+      const prior = dead || cursor?.observedThrough?.tx === sourceRev.tx
+        ? link.reopen({ state: snapshot.registry, linkId, sourceRev }) : snapshot.registry;
+      failed(linkId, sourceRev, new TrayError(reason), staged, overlay, prior);
     }
     if (decision.action === "hold") runtime.onStale?.(linkId);
   }
+
+  function buildChanged(stored: Pick<DeliveryDecision, "sourcePin" | "targetPin" | "checkedAt">, sourcePin: CommitPin,
+    targetPin: CommitPin) {
+    const checked = stored.checkedAt ?? stored;
+    return checked.sourcePin.buildDigest !== sourcePin.buildDigest || checked.targetPin.buildDigest !== targetPin.buildDigest;
+  }
+
+  const headPin = (doc: Doc) => engine(doc).host.pin(graph.heads.get(doc)!.tx);
 
   /** Evaluates a revision Link already settled, whose inherited findings may have changed. Returns whether to plan it again. */
   async function review(spec: LinkSpec, sourceRev: Revision, cursor: LinkCursor, dead: boolean): Promise<boolean> {
     const linkId = spec.id;
     const stored = decisionOf(snapshot.overlay, linkId);
     const reason = cursor.retry?.reason;
-    if (dead ? reason !== "PolicyBlocked" && reason !== "ProvenanceLimit" : !stored) return false;
+    if (dead ? reason !== "PolicyBlocked" && reason !== "ProvenanceLimit" && reason !== "InvalidTransform" : !stored) return false;
     const inputs = inputsOf(snapshot, spec, sourceRev, graph);
     if (runtime.reviewed.get(linkId) === inputs) return false;
     const delivered = !dead && !cursor.observedThrough;
     try {
-      const result = await evaluate(runtime, spec, snapshot, graph, cache,
-        delivered || stored?.action === "pass" ? appliedOf(stored) : undefined);
-      if (stored && reason !== "ProvenanceLimit" && sameDecision(stored, result)) {
-        runtime.reviewed.set(linkId, inputs);
-        return false;
-      }
-      if (!dead && result.action === "pass" && (delivered || stored?.action === "pass")) renew(spec, result, snapshot.registry);
-      else if (delivered) await withhold(spec, result);
-      else {
+      const [sourcePin, targetPin] = await Promise.all([headPin(spec.source.doc), headPin(spec.target.doc)]);
+      const applied = appliedOf(stored);
+      const prior = stored?.action === "pass" ? stored : applied ?? stored;
+      const rebuilt = !!prior && buildChanged(prior, sourcePin, targetPin);
+      const result = await evaluate(runtime, spec, snapshot, graph, cache, {
+        sourcePin, mapped: !rebuilt && (delivered || stored?.action === "pass") ? applied : undefined,
+      });
+      if (result.action !== "pass") {
+        await withhold(spec, result, targetPin, undefined, true);
+      } else if (!dead && (delivered || stored?.action === "pass" && !rebuilt)) {
+        if (rebuilt) {
+          const target = engine(spec.target.doc);
+          if (applied?.output && canonical(applied.output) === canonical(result.output) &&
+              canonical(applied.sourcePin) === canonical(sourcePin) &&
+              canonical(applied.targetPin) === canonical(await target.host.pin(applied.targetPin.tx)) &&
+              await matchesOutput(spec, target, targetPin.tx, applied.output, applied.targetHints,
+                revisionOfPin(applied.sourcePin))) {
+            renew(spec, result, snapshot.registry, { sourcePin, targetPin });
+          }
+        } else if (!stored || !sameDecision(stored, result)) renew(spec, result, snapshot.registry);
+      } else {
         save(link.reopen({ state: snapshot.registry, linkId, sourceRev }), { clearFailure: linkId });
         return true;
       }
+      runtime.reviewed.set(linkId, inputsOf(snapshot, spec, sourceRev, graph));
     } catch (error) {
       if (!dead) failed(linkId, sourceRev, error);
       else if (failureCode(error) === "CoordinatorConflict" || error === interrupted) throw error;
@@ -296,9 +337,15 @@ export async function deliver(runtime: DeliveryRuntime) {
       return;
     }
     const applied = appliedOf(stored);
-    const result = await evaluate(runtime, spec, snapshot, graph, cache, stored.action === "pass" ? applied : undefined);
-    if (!unavailable(stored) && sameDecision(stored, result)) save(observed, { clearFailure: spec.id });
-    else if (result.action !== "pass") await withhold(spec, result);
+    const [sourcePin, targetPin] = await Promise.all([headPin(spec.source.doc), headPin(spec.target.doc)]);
+    const prior = stored.action === "pass" ? stored : applied ?? stored;
+    const rebuilt = buildChanged(prior, sourcePin, targetPin);
+    const result = await evaluate(runtime, spec, snapshot, graph, cache, {
+      sourcePin, mapped: !rebuilt && stored.action === "pass" ? applied : undefined,
+    });
+    if (result.action !== "pass") await withhold(spec, result, targetPin);
+    else if (rebuilt) return resync?.();
+    else if (stored.action === "pass" && sameDecision(stored, result)) save(observed, { clearFailure: spec.id });
     else if (applied && canonical([applied.source, applied.sourceHints]) === canonical([result.source, result.sourceHints])) {
       renew(spec, result, observed);
     } else return resync?.();
@@ -320,23 +367,29 @@ export async function deliver(runtime: DeliveryRuntime) {
       let staged = snapshot.pending.find(row => row.linkId === linkId);
       let prepared: StagedDelivery | undefined;
       try {
-        if (staged && !await runtime.storage.receipt(target.doc, staged.requestId)) {
+        let committed = false;
+        if (staged) {
+          coordinator.stage(staged, snapshot.version);
+          advance();
+          committed = !!await storage.receipt(target.doc, staged.requestId);
+        }
+        if (staged && !committed) {
           const { policyResult } = staged;
           const current = staged.sourceRev.tx === sourceRev.tx && policyResult && attempt === 0
-            ? await evaluate(runtime, spec, snapshot, graph, cache, policyResult) : undefined;
+            ? await evaluate(runtime, spec, snapshot, graph, cache, { mapped: policyResult }) : undefined;
           if (staged.sourceRev.tx !== sourceRev.tx ||
               current && canonical([current.action, current.findings]) !== canonical([policyResult!.action, policyResult!.findings])) {
             save(snapshot.registry, { acknowledge: staged.requestId });
             staged = undefined;
           }
         }
-        if (!staged || attempt > 0) {
+        if (!staged || !committed && attempt > 0) {
           const next = await plan(link, snapshot.registry, spec, source, sourceRev, cursor);
           const delivery = next.delivery ?? await observe(spec, next);
           if (!delivery) return false;
           const result = await evaluate(runtime, spec, snapshot, graph, cache);
           if (result.action !== "pass") {
-            await withhold(spec, result, staged);
+            await withhold(spec, result, await headPin(spec.target.doc), staged);
             return false;
           }
           prepared = await prepare(runtime, delivery, snapshot, graph, result);
@@ -422,5 +475,11 @@ export async function deliver(runtime: DeliveryRuntime) {
       return;
     }
   }
-  throw new TrayError("DeliveryLoop");
+  if (coordinator.version() !== snapshot.version) throw new TrayError("CoordinatorConflict");
+  if (graph.order.some(spec => {
+    const cursor = snapshot.registry.cursors.find(row => row.linkId === spec.id);
+    const tx = graph.heads.get(spec.source.doc)!.tx;
+    return BigInt(covered(cursor) ?? "-1") < BigInt(tx) &&
+      !(cursor?.retry?.deadLetter && cursor.retry.sourceRev.tx === tx);
+  })) throw new TrayError("DeliveryLoop");
 }

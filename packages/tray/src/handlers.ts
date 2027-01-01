@@ -23,6 +23,7 @@ export type HandlerFilter = {
 /** `tray` attributes its edits to this handler, so feedback between handlers stays bounded on every platform. */
 export type TrayHandler = (event: Frozen<HandlerEvent>, tray: Tray) => void | Promise<void>;
 export type HandlerErrorSink = (error: unknown, event: Frozen<HandlerEvent | TrayEvent>) => void | Promise<void>;
+export type HandlerEntry = { filter: HandlerFilter; handler: TrayHandler };
 
 export function freeze<T>(value: T): T {
   if (value === null || typeof value !== "object" || Object.isFrozen(value)) return value;
@@ -85,16 +86,17 @@ export function copyFilter(filter: HandlerFilter) {
 }
 
 export async function dispatchHandlers(
-  handlers: readonly { filter: HandlerFilter; handler: TrayHandler }[],
+  handlers: ReadonlySet<HandlerEntry>,
   events: readonly HandlerEvent[],
   cause: Cause,
   attributed: (cause: Cause) => Tray,
   sink?: HandlerErrorSink,
 ) {
+  const entries = [...handlers];
   const stopped = new Set<object>();
   for (const event of events) {
-    for (const entry of handlers) {
-      if (!matchesFilter(entry.filter, event)) continue;
+    for (const entry of entries) {
+      if (!handlers.has(entry) || !matchesFilter(entry.filter, event)) continue;
       if (looping(cause, entry)) {
         if (!stopped.has(entry)) void handlerError(sink, new TrayError("HandlerLoop"), event, cause);
         stopped.add(entry);

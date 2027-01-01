@@ -22,6 +22,7 @@ export type PolicyResult = {
   source: Scalar;
   sourceHints: TargetHints;
   output?: Scalar;
+  failure?: "InvalidTransform";
   targetHints: TargetHints;
   findings: Finding[];
 };
@@ -38,10 +39,11 @@ export type LastGood = {
 export type Mapped = Pick<PolicyResult, "source" | "sourceHints" | "output" | "targetHints">;
 
 /** The last delivered mapping and its pins. While a later decision withholds the link, `applied` keeps them. */
-export type Applied = Mapped & { sourcePin: CommitPin; targetPin: CommitPin };
+export type Applied = Mapped & { sourcePin: CommitPin; targetPin: CommitPin; good?: true };
 
 export type DeliveryDecision = PolicyResult & {
   targetPin: CommitPin;
+  checkedAt?: { sourcePin: CommitPin; targetPin: CommitPin };
   applied?: Applied;
   observedBadRev?: Revision;
   lastGood?: LastGood;
@@ -102,7 +104,8 @@ export function decisionOf(overlay: TrayOverlay, id: string) {
 export function appliedOf(decision: DeliveryDecision | undefined): Applied | undefined {
   if (decision?.action !== "pass") return decision?.applied;
   const { source, sourceHints, output, targetHints, sourcePin, targetPin } = decision;
-  return { source, sourceHints, ...(output && { output }), targetHints, sourcePin, targetPin };
+  return { source, sourceHints, ...(output && { output }), targetHints, sourcePin, targetPin,
+    ...((decision.good || decision.lastGood) && { good: true }) };
 }
 
 /** Whether a withheld link has no verified value to keep, so its revision is a `PolicyBlocked` failure. */
@@ -112,14 +115,15 @@ export function unavailable(decision: DeliveryDecision | undefined): boolean {
 
 /** Compares stored findings, which end in this link's own hop, with a new evaluation that has not recorded it yet. */
 export function sameDecision(stored: DeliveryDecision, result: PolicyResult): boolean {
-  const shape = ({ action, good, findings }: PolicyResult, hops: (via: NonNullable<Finding["via"]>) => Finding["via"]) =>
-    canonical({ action, good, findings: findings.map(({ origin: _, via = [], ...local }) => ({ ...local, via: hops(via) })) });
+  const shape = ({ action, good, failure, findings }: PolicyResult, hops: (via: NonNullable<Finding["via"]>) => Finding["via"]) =>
+    canonical({ action, good, failure: failure ?? null,
+      findings: findings.map(({ origin: _, via = [], ...local }) => ({ ...local, via: hops(via) })) });
   return shape(stored, via => via.slice(0, -1)) === shape(result, via => via);
 }
 
 /** `sourcePin` names the delivered source revision when a passing decision is renewed later without another write. */
 export function finalize(overlay: TrayOverlay, linkId: string, result: PolicyResult, targetPin: CommitPin,
-  sourceRev: Revision, sourcePin: CommitPin = result.sourcePin): TrayOverlay {
+  sourceRev: Revision, sourcePin: CommitPin = result.sourcePin, checkedAt?: DeliveryDecision["checkedAt"]): TrayOverlay {
   const { generation, action } = result;
   const hop = { linkId, generation, sourcePin: result.sourcePin, targetPin };
   const findings = result.findings.map(item => ({
@@ -132,7 +136,7 @@ export function finalize(overlay: TrayOverlay, linkId: string, result: PolicyRes
     : action === "pass" && !unwritten ? undefined : prior;
   const applied = action === "pass" ? undefined : appliedOf(previous);
   const decision: DeliveryDecision = {
-    ...result, sourcePin, targetPin, findings, ...(lastGood && { lastGood }), ...(applied && { applied }),
+    ...result, sourcePin, targetPin, findings, ...(lastGood && { lastGood }), ...(applied && { applied }), ...(checkedAt && { checkedAt }),
     ...(action === "hold" && { observedBadRev: sourceRev }),
   };
   return { ...overlay, decisions: { ...overlay.decisions, [linkId]: decision } };
