@@ -45,11 +45,13 @@ export async function runScenario() {
   const calendar = createDurableCalendar(calendarModule, {
     ...common, doc: calendarDoc,
     build: "calendar-sheet-ops/calendar", sampleContext: () => calendarCtx,
+    sampleRecordedAtMs: () => calendarCtx.clockMs,
     authorize: request => request.actor === actor && request.doc === calendarDoc,
   });
   const sheet = createWorkbook({
     ...common, module: sheetModule, doc: sheetDoc,
     build: "calendar-sheet-ops/sheet", sampleContext: () => sheetCtx,
+    sampleRecordedAtMs: () => sheetCtx.clockMs,
     authorize: request => request.actor === actor && request.doc === sheetDoc,
   });
   const { kit: cal } = calendar;

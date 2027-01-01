@@ -18,8 +18,19 @@ with the preceding tx and same engine. The discarded prefix is not verified.
 `History.at(tx)` returns the checked row, including optional host-provided
 `receipt_id` and `actor` references. A missing reference (e.g. an expired
 receipt at the floor) is distinct from a missing row. The host owns storage,
-checkpoint authentication, payload digests and attribution. No new metadata
-is required on a commit.
+checkpoint authentication, payload digests and attribution.
+
+`Revision.recorded_at_ms` carries optional recording evidence in Unix
+milliseconds. Native hosts can call `recording_ms(std.sys.Clock.wall(), prior)`.
+The helper converts a nonnegative Blood timestamp and holds the previous value
+across clock rollback. The Wasm guest reads no clocks.
+
+On the wire, `recordedAtMs` uses the same canonical unsigned encoding as
+`tx`. An undated prefix is valid. Every successor of a dated revision must
+carry an equal or greater recording time. `History.at_time(ms)` returns the
+last qualifying entry. It distinguishes absence before genesis, an unavailable
+timestamp and a cutoff before the retained floor. The lookup covers only the
+verified history supplied by the caller.
 
 The standalone `mayotray.brain_wasm` guest uses
 `mayotray.brain.dispatch` for all five operations. The SDK is

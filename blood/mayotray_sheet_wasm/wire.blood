@@ -173,8 +173,13 @@ priv fn snapshot(wire: State) -> mayotray.sheet.Snapshot fails { Invalid, std.js
 }
 
 @derive(std.Json)
-@std.Json(deny_unknown_fields)
-priv struct Revision { tx: str, digest: str, engine: str }
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+priv struct Revision {
+    tx: str
+    digest: str
+    engine: str
+    @std.Json(raw) recorded_at_ms: str = ""
+}
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -193,9 +198,12 @@ priv struct HistoryEntry {
 @std.Json(deny_unknown_fields)
 priv struct Prior { engine: Option<str> = .None, fingerprint: str, tx: str }
 
-priv fn revision(wire: Revision) -> mayotray.brain.Revision fails { Invalid } {
+priv fn revision(wire: Revision) -> mayotray.brain.Revision fails { Invalid, std.json.Bad } {
     if !hex(wire.digest, 64) || wire.engine.is_empty() { fail .Frame }
-    mayotray.brain.Revision { tx: unsigned(wire.tx)?, digest: wire.digest.clone(), engine: wire.engine.clone() }
+    let recorded_at_ms: Option<u64> = if wire.recorded_at_ms.is_empty() { .None } else {
+        .Some(unsigned(std.json.decode<str>(wire.recorded_at_ms)?)?)
+    }
+    mayotray.brain.Revision { tx: unsigned(wire.tx)?, digest: wire.digest.clone(), engine: wire.engine.clone(), recorded_at_ms }
 }
 
 priv fn optional_tx(raw: str) -> Option<u64> fails { Invalid, std.json.Bad } {

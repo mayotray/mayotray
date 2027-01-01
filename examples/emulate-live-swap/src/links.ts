@@ -21,6 +21,7 @@ const mappingVersion = "stripe-usd-v1";
 export function store(doc: string, brain: BrainPort, storage = new MemoryStorage()) {
   return {
     doc, brain, storage, actor: "checkout", requireBuild: true, sampleContext: () => ctx,
+    sampleRecordedAtMs: () => String(atUtc),
     authorize: (input: { actor: string; doc: string }) => input.doc === doc && input.actor === "checkout",
   };
 }

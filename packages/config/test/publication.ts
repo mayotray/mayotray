@@ -82,7 +82,7 @@ export async function runPublication(bytes: Record<"config" | "sheet" | "link", 
   const storage = new MemoryStorage();
   const options = {
     actor: "reviewer", storage, brain: createWasmBrainPort(module), requireBuild: true,
-    authorize: () => true, sampleContext: () => ctx,
+    authorize: () => true, sampleContext: () => ctx, sampleRecordedAtMs: () => ctx.clockMs,
   };
   const store = { ...options, doc: "guardrails" };
   const config = createDurableConfig({ wasm, store });

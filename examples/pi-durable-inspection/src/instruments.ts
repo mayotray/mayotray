@@ -42,6 +42,7 @@ export async function openInstruments() {
   const actor = "board-operator";
   const store = (doc: string) => ({
     doc, storage, brain, requireBuild: true, actor, sampleContext: () => context,
+    sampleRecordedAtMs: () => context.clockMs,
     authorize: (request: { doc: string; actor: string }) => request.doc === doc && request.actor === actor,
   });
   const ledger = createDurableLedger({ wasm: ledgerBuild.module, store: store(ids.ledger) });

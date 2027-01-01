@@ -49,6 +49,31 @@ including the retained anchor. A read before the floor raises `BelowFloor`;
 a floor beyond the head raises `CorruptHistory`. The caller can use
 `@mayotray/cli` for offline `log`, `diff`, `replay`, `verify` and `lineage`.
 
+## Recording time
+
+Brain accepts `recordedAtMs` on revision evidence. Omit the field for undated
+revisions; `null` is invalid. Use canonical unsigned 64-bit decimal strings
+for Unix milliseconds. Zero and ties are valid.
+After the first dated revision, Brain rejects missing or decreasing times.
+Undated historical prefixes remain readable by transaction.
+
+The durable host supplies the timestamp separately from the modeled
+`ctx.clockMs`. State digests and ordinary revision references stay unchanged.
+The host includes recording time in the commit digest. On clock rollback it
+preserves the original sample as `observedAtMs` in the commit header only,
+not on the revision sent to Brain.
+
+```ts
+const latest = await host.recording();
+const earlier = await host.readAtTime("1798761600000");
+```
+
+`readAtTime` returns the last transaction at or before the cutoff.
+Equal times select the greatest transaction. A cutoff before a known
+genesis returns `null`. Missing time evidence raises `TimeUnavailable`.
+A pruned prefix raises `BelowFloor` when the retained suffix starts too late.
+See the [host recording contract](../host/PROVENANCE.md).
+
 ## Blood
 
 From your Blood 0.0.29 project, run:

@@ -22,8 +22,13 @@ priv fn check_frame(input: [u8]) fails { Refusal } {
 }
 
 @derive(std.Json)
-@std.Json(deny_unknown_fields)
-priv struct WireRevision { digest: str, engine: str, tx: str }
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+priv struct WireRevision {
+    digest: str
+    engine: str
+    tx: str
+    @std.Json(raw) recorded_at_ms: str = ""
+}
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -113,9 +118,12 @@ priv fn optional(raw: str) -> Option<u64> fails { Refusal, std.json.Bad } {
     .Some(unsigned(std.json.decode<str>(raw)?)?)
 }
 
-priv fn decode_revision(wire: WireRevision) -> Revision fails { Refusal } {
+priv fn decode_revision(wire: WireRevision) -> Revision fails { Refusal, std.json.Bad } {
     if wire.engine.is_empty() { fail .InvalidRequest }
-    Revision { digest: digest(wire.digest)?, engine: wire.engine.clone(), tx: unsigned(wire.tx)? }
+    let recorded_at_ms: Option<u64> = if wire.recorded_at_ms.is_empty() { .None } else {
+        .Some(unsigned(std.json.decode<str>(wire.recorded_at_ms)?)?)
+    }
+    Revision { digest: digest(wire.digest)?, engine: wire.engine.clone(), tx: unsigned(wire.tx)?, recorded_at_ms }
 }
 
 priv fn frame(input: [u8]) -> str fails { Refusal, ReadRefusal, std.json.Bad } {

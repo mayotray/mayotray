@@ -2,7 +2,7 @@ import { createBrain } from "@mayotray/brain";
 import { loadBrainWasm } from "@mayotray/brain/node";
 
 const brain = createBrain({ wasm: loadBrainWasm() });
-const start = { engine: "mayotray.table/1", digest: "a".repeat(64), tx: "63" };
+const start = { engine: "mayotray.table/1", digest: "a".repeat(64), tx: "63", recordedAtMs: "100" };
 const end = { ...start, digest: "b".repeat(64), tx: "64" };
 const links = [{ base: start, revision: end }];
 const plan = {

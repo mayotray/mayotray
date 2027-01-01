@@ -40,7 +40,7 @@ export async function runPublication(bytes: Record<"slides" | "pptx" | "sheet" |
   const storage = new MemoryStorage();
   const options = {
     actor: "reviewer", storage, brain: createWasmBrainPort(module), requireBuild: true,
-    authorize: () => true, sampleContext: () => ctx,
+    authorize: () => true, sampleContext: () => ctx, sampleRecordedAtMs: () => ctx.clockMs,
   };
   const sourceDoc = "metrics";
   const sheet = createWorkbook({ module, doc: sourceDoc, ...options });

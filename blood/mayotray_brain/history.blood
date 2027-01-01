@@ -40,6 +40,30 @@ pub fn History.at(history: History, tx: u64) -> HistoryEntry fails { ReadRefusal
     history.entries[tx - floor].clone()
 }
 
+@derive(Copy, Eq, Show)
+pub enum TimeRefusal { BelowFloor { floor: u64 }, TimeUnavailable }
+
+/// Convert a native host's std.sys.Clock.wall() sample without reading a clock in the engine.
+pub fn recording_ms(observed: std.time.Timestamp, previous: Option<u64>) -> u64 fails { Refusal } {
+    if observed.ns < 0 { fail .InvalidRequest }
+    std.num.max(observed.ns.to_u64() / 1_000_000, previous ?? 0)
+}
+
+/// Last recorded transaction at or before the cutoff. An undated prefix
+/// cannot establish absence. A compacted prefix may also contain a match.
+pub fn History.at_time(history: History, cutoff_ms: u64) -> Option<HistoryEntry> fails { TimeRefusal } {
+    let i = std.slice.partition_point<HistoryEntry>(history.entries) { entry =>
+        (entry.revision.recorded_at_ms ?? 0) <= cutoff_ms
+    }
+    if i == 0 {
+        let floor = history.entries[0].revision.tx
+        if floor != 0 { fail .BelowFloor { floor } }
+        return .None
+    }
+    if history.entries[i - 1].revision.recorded_at_ms.is_none() { fail .TimeUnavailable }
+    .Some(history.entries[i - 1].clone())
+}
+
 pub fn window(after: u64, through: u64) -> Window fails { Refusal } {
     if after > through { fail .InvalidRequest }
     let count = through - after
@@ -51,6 +75,10 @@ priv fn check_step(previous: Revision, base: Revision, revision: Revision) fails
     if base.engine != previous.engine || revision.engine != previous.engine { fail .EngineMismatch }
     if base != previous || previous.tx == std.u64.MAX || revision.tx != previous.tx + 1 {
         fail .CorruptHistory
+    }
+    if previous.recorded_at_ms is .Some(prior) {
+        let .Some(current) = revision.recorded_at_ms else { fail .CorruptHistory }
+        if current < prior { fail .CorruptHistory }
     }
 }
 

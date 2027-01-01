@@ -92,7 +92,7 @@ export async function runSixKitClose() {
   const brain = createBrainPort(sheetWasm);
   let storage = new MemoryStorage();
   let now = ctx;
-  const store = (doc: string) => ({ doc, storage, brain, actor: "close-test", authorize: () => true, sampleContext: () => now });
+  const store = (doc: string) => ({ doc, storage, brain, actor: "close-test", authorize: () => true, sampleContext: () => now, sampleRecordedAtMs: () => ctx.clockMs });
   const ledgerHost = () => createDurableLedger({ wasm: ledgerWasm, store: store(docs.ledger) });
   const sheetHost = () => createWorkbook({ module: sheetWasm, ...store(docs.sheet) });
   const graphHost = (doc: string) => createDurableGraph({ wasm: graphWasm, store: store(doc) });
