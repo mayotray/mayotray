@@ -39,6 +39,8 @@ Use the same `DurableObjectStorage` for `SqliteStorage`, `SqliteLinkOutbox` and 
 
 To group synchronous adapter operations yourself, use `transaction(ctx.storage, () => { ... })` from `@mayotray/cloudflare` instead of starting a separate `transactionSync`. Nested operations on the same backend join the outer transaction. Do not `await` inside the callback. Nested SQLite writes throw synchronously on failure; let errors escape the callback to roll everything back.
 
+A new commit checks both its base revision and the parent commit digest. If a document's head predates commit evidence, let the first evidence-bearing write run outside any enclosing synchronous transaction: the adapter hashes the legacy parent with Web Crypto before confirming it inside the write transaction.
+
 ```ts
 const link = createWasmLinkPort(linkModule); // your compiled mayotray.link_wasm module
 const outbox = new SqliteLinkOutbox(ctx.storage, link);
@@ -148,7 +150,7 @@ only if every route supports pruning. The router cannot infer this before it
 resolves a document, so it defaults to no pruning and checks each resolved
 adapter again before pruning. It forwards `headCommitDigest` when available.
 
-Opening a version 1 database upgrades the schema to version 2 transactionally.
+Opening a version 1 or 2 database upgrades the schema to version 3 transactionally.
 Each pruning pass checks up to 1,000 receipt IDs, indexing older unindexed
 receipts as it encounters them. A backlog may take several floor advances to
 clear. Deleted pages are reusable, not necessarily returned to the filesystem.
@@ -157,6 +159,15 @@ backend that supports both pragmas, `new SqliteStorage(backend, {
 incrementalVacuum: true })` checks `PRAGMA auto_vacuum` at compaction and
 reclaims up to 256 free pages if the database is already in incremental mode.
 The adapter never changes the database mode or runs a full vacuum.
+
+### History identities
+
+When routing History through Facets, forward `historyIdentity(doc)` from the
+authorized Facet's `SqliteStorage` to `routedStorage`. It identifies the stored
+document independently of the adapter or Facet instance. A new document gets
+a new identity even if recreated with identical contents and commits. For
+upgraded databases, the first lookup assigns an identity to the existing head;
+tags written before durable identity was available cannot be safely rebound.
 
 After a workspace build, compare the same deterministic workbook with
 `pnpm exec node packages/cloudflare/scripts/compaction-bench.mjs keep` and

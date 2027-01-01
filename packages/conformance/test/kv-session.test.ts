@@ -123,7 +123,8 @@ it("keeps a multi-document tag invisible until every slice is stored and the nam
   const denied = createDurableTimeTravel({ ...time, store: { ...s.store("time"), authorize: () => false } });
   await expect(h.inspect("scope", "close", [sheet, denied])).rejects.toThrow("Forbidden");
   const pin = await clock.pin();
-  await kv.put(["mayotray.history/1", "app", "scope", "slice", pin.commitDigest], new TextEncoder().encode("{}"));
+  const key = canonical([pin.commitDigest, (await clock.historyAccess()).identity]);
+  await kv.put(["mayotray.history/1", "app", "scope", "slice", key], new TextEncoder().encode("{}"));
   await expect(h.tag("scope", "copy", sources)).rejects.toThrow("ArchiveConflict");
   await expect(h.inspect("scope", "copy", sources)).rejects.toThrow("UnknownTag");
 });
@@ -157,8 +158,9 @@ it.each(["memory", "sqlite"])("rechecks every member after archive readback on %
   expect(await kv.get(["mayotray.history/1", "app", "scope", "tag", "denied"])).toBeNull();
 });
 
-it("rejects same-pin sources from another namespace, database or recreated document", async () => {
-  const kv = createMemoryKV(), h = history(kv);
+it.each(["memory", "sqlite"])("binds legacy and new tags to the original incarnation on %s", async backend => {
+  using db = backend === "sqlite" ? createSqliteKV({ path: ":memory:" }) : null;
+  const kv = db ?? createMemoryKV(), h = history(kv);
   async function seed(db: TransactionalKV, namespace = "app") {
     const store = { ...session(db, namespace).store("clock"), sampleRecordedAtMs: () => "42" };
     const clock = createDurableTimeTravel({ ...time, store });
@@ -167,14 +169,37 @@ it("rejects same-pin sources from another namespace, database or recreated docum
   }
   const clock = await seed(kv);
   const pin = await clock.pin();
+  const sourceId = (await clock.historyAccess()).identity;
+  const legacy = { ...await clock.slice(pin.tx, pin.tx, pin), sourceId };
+  const prefix = ["mayotray.history/1", "app", "scope"];
+  const encode = (value: unknown) => new TextEncoder().encode(canonical(value));
+  await kv.put([...prefix, "slice", pin.commitDigest], encode(legacy));
+  await kv.put([...prefix, "tag", "legacy"], encode({ assurance: "captured", members: [pin] }));
+  expect(await h.inspect("scope", "legacy", [clock])).toMatchObject([{ pin }]);
+  await h.tag("scope", "legacy", [clock]);
   await h.tag("scope", "saved", [clock]);
+  const interrupted = history({ ...kv, async putIfAbsent(key, value) {
+    if (key[3] === "tag") throw Error("Interrupted");
+    return kv.putIfAbsent(key, value);
+  } });
+  await expect(interrupted.tag("scope", "interrupted", [clock])).rejects.toThrow("Interrupted");
+  await expect(h.inspect("scope", "interrupted", [clock])).rejects.toThrow("UnknownTag");
   const foreign = [await seed(kv, "other"), await seed(createMemoryKV())];
   for (const source of foreign) {
     await expect(h.tag("scope", "foreign", [source])).rejects.toThrow("Forbidden");
     await expect(h.inspect("scope", "saved", [source])).rejects.toThrow("Forbidden");
   }
   for (const [key] of await kv.scan(["mayotray.host/1", "app", "clock"])) await kv.delete(key);
-  foreign.push(await seed(kv));
+  const recreated = await seed(kv);
+  foreign.push(recreated);
+  expect((await recreated.historyAccess()).identity).not.toBe(sourceId);
+  expect(await recreated.pin()).toEqual(pin);
+  await h.tag("scope", "recreated", [recreated]);
+  expect(await h.inspect("scope", "recreated", [recreated])).toMatchObject([{ pin }]);
+  await h.tag("scope", "interrupted", [recreated]);
+  expect(await h.inspect("scope", "interrupted", [recreated])).toMatchObject([{ pin }]);
+  await expect(h.tag("scope", "legacy", [recreated])).rejects.toThrow("Forbidden");
+  await expect(h.inspect("scope", "legacy", [recreated])).rejects.toThrow("Forbidden");
   for (const source of foreign) {
     expect(await source.pin()).toEqual(pin);
     await expect(h.inspect("scope", "saved", [source])).rejects.toThrow("Forbidden");
@@ -326,7 +351,8 @@ it("serializes clock writers, preserves historical forks and detects lost archiv
   await clock.send({ requestId: "rewind", expectedStep: "3", command: { op: "seek", positionMs: "0" } });
   expect(await clock.sample()).toMatchObject({ step: "4", segmentId: "1", remainder: "0" });
   await expect(h.tag("scope", "running", [clock])).rejects.toThrow("NameConflict");
-  await kv.delete(["mayotray.history/1", "app", "scope", "slice", end.commitDigest]);
+  const key = canonical([end.commitDigest, (await clock.historyAccess()).identity]);
+  await kv.delete(["mayotray.history/1", "app", "scope", "slice", key]);
   await expect(h.inspect("scope", "running", [clock])).rejects.toThrow("ArchiveRequired");
 });
 

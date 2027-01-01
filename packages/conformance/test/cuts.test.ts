@@ -64,6 +64,20 @@ it("names one immutable local tag without Link and isolates scope/name pairs", a
   expect(await catalog.resolve("a", "b/c")).toEqual(cut);
 });
 
+it("persists the complete source identity map with the cut and refuses a same-pin rebinding", async () => {
+  const catalog = new CutCatalog();
+  const cut = { members: pins, assurance: "captured" } as const;
+  for (const sourceIdentities of [{ books: "a" }, { books: "a", other: "b" }, { books: "", model: "b" }]) {
+    await expect(catalog.bind("team", "close", { ...cut, sourceIdentities })).rejects.toMatchObject({ code: "InvalidRequest" });
+  }
+  await expect(catalog.resolve("team", "close")).rejects.toMatchObject({ code: "UnknownTag" });
+  const bound = { ...cut, sourceIdentities: { books: "a", model: "b" } };
+  expect(await catalog.bind("team", "close", bound)).toBe(sha256(canonical(bound)));
+  await expect(catalog.bind("team", "close", { ...bound, sourceIdentities: { books: "new", model: "b" } }))
+    .rejects.toMatchObject({ code: "NameConflict" });
+  expect(await catalog.resolve("team", "close")).toEqual(bound);
+});
+
 it("uses a single atomic manifest write for every member and survives a lost reply", async () => {
   const { cut, loadProof } = await fixture();
   let saved: string | null = null;

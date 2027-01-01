@@ -231,30 +231,32 @@ export function createKvStorage(kv: TransactionalStore, namespace: string): Stor
     async compact(doc, floor, checkpoint, commitDigest, options) {
       const tx = checkpoint.revision.tx, cutoff = receiptPruneCutoff(tx, options);
       const metaKey = key(doc, "meta");
-      const { version, writes } = await kv.read(r => {
-        const raw = r.get(metaKey), meta = metadata(raw);
-        if (!raw || !meta || meta.floor !== floor || !isTx(tx) || BigInt(tx) <= BigInt(floor) ||
-            BigInt(tx) > BigInt(meta.head.tx)) throw new HostError("Conflict");
-        const entry = entryAt(r, doc, tx);
-        if (entry.commit?.commitDigest !== commitDigest || !sameRevision(entry.revision, checkpoint.revision)) {
-          throw new HostError("Conflict");
-        }
-        const writes = [put(metaKey, { ...meta, floor: tx }),
-          put(key(doc, "checkpoint", slot(tx)), { ...checkpoint, rows: orderedRows(checkpoint.rows) })];
-        // Delete only the retired interval. Avoid loading retained patch and checkpoint bodies.
-        for (let i = BigInt(floor); i < BigInt(tx); i++) {
-          const id = slot(String(i));
-          writes.push(remove(key(doc, "entry", id)), remove(key(doc, "checkpoint", id)));
-        }
-        if (cutoff !== undefined) {
-          for (const [k] of r.scan(key(doc, "issued"), { limit: receiptPruneLimit })) {
-            if (k[4]! >= slot(cutoff)) break;
-            writes.push(remove(k), remove(key(doc, "receipt", k[5]!)), put(key(doc, "pruned", k[5]!), true));
+      for (;;) {
+        const { version, writes } = await kv.read(r => {
+          const raw = r.get(metaKey), meta = metadata(raw);
+          if (!raw || !meta || meta.floor !== floor || !isTx(tx) || BigInt(tx) <= BigInt(floor) ||
+              BigInt(tx) > BigInt(meta.head.tx)) throw new HostError("Conflict");
+          const entry = entryAt(r, doc, tx);
+          if (entry.commit?.commitDigest !== commitDigest || !sameRevision(entry.revision, checkpoint.revision)) {
+            throw new HostError("Conflict");
           }
-        }
-        return { version: raw.version, writes };
-      });
-      if (await kv.commit([{ key: metaKey, version }], writes) !== "committed") throw new HostError("Conflict");
+          const writes = [put(metaKey, { ...meta, floor: tx }),
+            put(key(doc, "checkpoint", slot(tx)), { ...checkpoint, rows: orderedRows(checkpoint.rows) })];
+          // Delete only the retired interval. Avoid loading retained patch and checkpoint bodies.
+          for (let i = BigInt(floor); i < BigInt(tx); i++) {
+            const id = slot(String(i));
+            writes.push(remove(key(doc, "entry", id)), remove(key(doc, "checkpoint", id)));
+          }
+          if (cutoff !== undefined) {
+            for (const [k] of r.scan(key(doc, "issued"), { limit: receiptPruneLimit })) {
+              if (k[4]! >= slot(cutoff)) break;
+              writes.push(remove(k), remove(key(doc, "receipt", k[5]!)), put(key(doc, "pruned", k[5]!), true));
+            }
+          }
+          return { version: raw.version, writes };
+        });
+        if (await kv.commit([{ key: metaKey, version }], writes) === "committed") return;
+      }
     },
   };
 }

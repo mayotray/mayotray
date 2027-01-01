@@ -1,6 +1,6 @@
-import { canonical, createDurableHost, HostError, parseCanonical } from "@mayotray/host";
+import { canonical, createDurableHost, HostError, MemoryStorage, parseCanonical } from "@mayotray/host";
 import type {
-  BrainPort, Ctx, Doc, DurableHostOptions, JournalDiff, Kit, Revision, Row, StorageAdapter, Tx,
+  BrainPort, Ctx, Doc, DurableHostOptions, JournalDiff, Kit, Proposal, Revision, Row, StorageAdapter, Tx,
 } from "@mayotray/host";
 
 export { run } from "@mayotray/host";
@@ -180,7 +180,7 @@ function defaultDomain(fixture: StorageAdapterFixture): StorageAdapterKitFixture
 function open(
   { adapter: fixture, domain }: Scenario,
   storage = fixture.storage,
-  options: Partial<Pick<DurableHostOptions<TestState, unknown, JournalDiff>, "doc" | "actor" | "authorize">> &
+  options: Partial<Pick<DurableHostOptions<TestState, unknown, JournalDiff>, "doc" | "actor" | "authorize" | "sampleRecordedAtMs">> &
     { promote?: boolean } = {},
 ) {
   const { promote = false, ...overrides } = options;
@@ -197,7 +197,7 @@ function open(
   };
   let sampled = 0;
   const io: { commits: number; loads: number; ranges: number; blockReceipt: boolean;
-    blockReceiptOnFailure: boolean; beforeCommit?: () => Promise<void> } = {
+    blockReceiptOnFailure: boolean; beforeCommit?: (proposal: Proposal) => Promise<void> } = {
     commits: 0, loads: 0, ranges: 0, blockReceipt: false, blockReceiptOnFailure: false,
   };
   const observed: StorageAdapter = {
@@ -216,7 +216,7 @@ function open(
     },
     async commit(key, proposal) {
       io.commits++;
-      await io.beforeCommit?.();
+      await io.beforeCommit?.(proposal);
       try {
         return await storage.commit(key, proposal);
       } catch (error) {
@@ -333,6 +333,37 @@ async function concurrentWriters(scenario: Scenario) {
   equal(response(await left.host.apply({ ...attempt, edits: [a("5")], diffLimit: 0 })).changes, null);
   equal((await left.host.changesSince({ tx: "2" })).changes[0]?.diff.changedInputs.length, 1);
   await rejects(left.host.apply({ ...attempt, edits: [a("5")], diffLimit: 0, ctx: testContext("1") }), "RequestMismatch");
+}
+
+async function staleParent(scenario: Scenario) {
+  const { adapter: { storage, reopen }, domain: { a } } = scenario;
+  const replaced = new MemoryStorage();
+  const stale = open(scenario, replaced, { sampleRecordedAtMs: () => "42" });
+  const live = open(scenario, storage, { sampleRecordedAtMs: () => "50" });
+  await stale.host.create({ requestId: "create" });
+  await live.host.create({ requestId: "create" });
+  const before = await live.host.read();
+  equal(await stale.host.read(), before);
+  const oldCommit = requireValue((await replaced.load(doc))?.anchorEntry?.commit);
+  const currentCommit = requireValue((await storage.load(doc))?.anchorEntry?.commit);
+  if (oldCommit.commitDigest === currentCommit.commitDigest) throw new Error("Expected different parent commits");
+
+  const command = { requestId: "new", baseTx: before.revision.tx, edits: [a("2")] };
+  stale.io.beforeCommit = async proposal => {
+    equal(proposal.entry.commit?.header.parentCommitDigest, oldCommit.commitDigest);
+    equal(await storage.commit(doc, proposal), { kind: "conflict", head: before.revision });
+  };
+  await stale.host.apply(command);
+  equal(await storage.receipt(doc, command.requestId), null);
+  const reopened = await reopen();
+  const cold = open(scenario, reopened, { sampleRecordedAtMs: () => "51" });
+  equal(await cold.host.read(), before);
+  const applied = response(await cold.host.apply(command));
+  const view = requireValue(await reopened.load(doc));
+  const entry = requireValue(view.tail.at(-1) ?? view.anchorEntry);
+  equal(entry.commit?.header.parentCommitDigest, currentCommit.commitDigest);
+  equal(entry.revision, (await open(scenario, await reopen()).host.read()).revision);
+  equal(entry.revision.digest, applied.digest);
 }
 
 async function coldHistory(scenario: Scenario) {
@@ -454,6 +485,7 @@ export async function runStorageAdapterSuite(
   for (const [name, scenario] of [
     ["rollback, lost reply and exact cold retry", rollbackAndLostReply],
     ["concurrent writers and refusal atomicity", concurrentWriters],
+    ["same-revision replacement refuses stale commit ancestry", staleParent],
     ["cold replay and verified checkpoint fallback", coldHistory],
     ["changes, historical reads, transitions and forks", readsAndTransitions],
   ] as const) {

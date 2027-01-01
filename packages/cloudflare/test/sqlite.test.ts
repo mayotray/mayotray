@@ -101,9 +101,10 @@ function fixture(env, facets) {
   function adapter() {
     return routedStorage(doc => ({
       head: () => call("head", doc),
+      historyIdentity: () => call("historyIdentity", doc),
       receipt: (_, id) => call("receipt", doc, id),
       load: (_, tx) => call("load", doc, tx),
-      range: (_, after, through) => call("range", doc, after, through),
+      range: (_, after, through, includeCommit) => call("range", doc, after, through, includeCommit),
       commit: (_, proposal) => call("commit", doc, proposal),
     }));
   }
@@ -159,6 +160,7 @@ export const facetRouting = {
     await rejects(parent.invoke({ ...left, token: "untrusted" }, "commit",
       [proposal("0", null, "id", null, "1", true)]), "Forbidden");
     equal(await parent.invoke(left, "head", []), null);
+    await rejects(parent.invoke(left, "historyIdentity", []), "SourceUnavailable");
     equal(await parent.invoke(left, "brainProbe", []), { after: "0", through: "2", count: 2 });
     for (const [route, value] of [[left, "1"], [right, "2"]]) {
       equal((await parent.invoke(route, "commit", [proposal("0", null, "id", null, value, true)])).kind, "committed");
@@ -167,6 +169,10 @@ export const facetRouting = {
       equal(await parent.invoke(route, "receipt", ["id"]), proposal("0", null, "id", null, value, true).receipt);
       equal(await parent.invoke(route, "inspect", ["SELECT doc FROM head"]), [{ doc: route.doc }]);
     }
+    const identity = await parent.invoke(left, "historyIdentity", []);
+    if (identity === await parent.invoke(right, "historyIdentity", [])) throw new Error("Facets shared a document identity");
+    await parent.restart(left.doc);
+    equal(await parent.invoke(left, "historyIdentity", []), identity);
     equal(await parent.parentTables(), []);
   },
 };
@@ -229,8 +235,12 @@ export const exactTxOrdering = {
     const stub = env.STANDALONE.getByName("ordering");
     for (const start of [8n, 9007199254740990n, 9999999999999999998n, 18446744073709551613n]) {
       const doc = String(start);
+      const key = doc.padStart(20, "0");
       await stub.inspect("INSERT INTO head (doc, tx_key, digest, engine) VALUES (?, ?, ?, ?)",
-        doc, doc.padStart(20, "0"), "a".repeat(64), "test/1");
+        doc, key, "a".repeat(64), "test/1");
+      const parent = proposal(doc, revision(String(start - 1n)), "parent", null, null).entry;
+      await stub.inspect("INSERT INTO journal (doc, tx_key, part, part_count, body) VALUES (?, ?, 0, 1, ?)",
+        doc, key, new TextEncoder().encode(canonical(parent)).buffer);
       const entries = [];
       for (let tx = start + 1n; tx <= start + 2n; tx++) {
         const next = proposal(String(tx), revision(String(tx - 1n)), "tx" + tx, null, null, true);
@@ -243,7 +253,7 @@ export const exactTxOrdering = {
       equal(await stub.load(doc, String(start + 1n)),
         { checkpoint: { revision: entries[0].revision, rows: [] }, tail: [], at: entries[0].revision });
       equal(await stub.inspect("SELECT tx_key FROM journal WHERE doc = ? ORDER BY tx_key", doc),
-        entries.map(entry => ({ tx_key: entry.revision.tx.padStart(20, "0") })));
+        [{ tx_key: key }, ...entries.map(entry => ({ tx_key: entry.revision.tx.padStart(20, "0") }))]);
     }
   },
 };

@@ -1,5 +1,5 @@
 import { canonical, CutCatalog, HostError, kvHistoryIdentity, loadEngine, MemoryStorage, parseCanonical, restoreSlice } from "@mayotray/host";
-import type { CommitPin, ExecutableSlice, ImmutableStore, Revision, Row, SliceBounds, TxMeta } from "@mayotray/host";
+import type { CommitPin, Cut, ExecutableSlice, ImmutableStore, Revision, Row, SliceBounds, TxMeta } from "@mayotray/host";
 
 export const historyWasmUrl = (() => {
   try { return new URL("./wasm/mayotray_history.wasm", import.meta.url); } catch { return undefined; }
@@ -38,6 +38,7 @@ type Unavailable = { status: "SourceUnavailable"; doc: string; head: null; floor
 export type Window = { startMs: string; endMs: string };
 type Change<S> = { before: Point<S> | null; after: Point<S> };
 type ArchivedSlice = ExecutableSlice<unknown> & { sourceId: string };
+const sliceKey = (commit: string, sourceId: string) => canonical([commit, sourceId]);
 export type Archive = {
   put(scope: string, key: string, value: ArchivedSlice): Promise<void>;
   get(scope: string, key: string): Promise<ArchivedSlice | undefined>;
@@ -158,7 +159,14 @@ export function createHistory({ wasm, catalog = new CutCatalog(), archive = memo
     const miss = (result: Miss) => ({ ...bounds, ...result });
     const found = (point: Point<S>) => ({ ...bounds, status: "Found" as const, point });
     const floor = BigInt(bounds.floor);
-    if ("head" in query) return found(await source.revisionAt(bounds.head.tx));
+    if ("head" in query) {
+      const point = await source.revisionAt(bounds.head.tx);
+      if (point.doc !== bounds.doc || point.revision.tx !== bounds.head.tx ||
+          point.revision.engine !== bounds.head.engine || point.revision.digest !== bounds.head.digest) {
+        throw new HostError("Conflict");
+      }
+      return found(point);
+    }
     if ("tx" in query) {
       if (natural(query.tx) < floor) return miss({ status: "BelowFloor" });
       if (natural(query.tx) > BigInt(bounds.head.tx)) return miss({ status: "NoMatch" });
@@ -310,9 +318,12 @@ export function createHistory({ wasm, catalog = new CutCatalog(), archive = memo
     }));
   }
 
-  async function archived(scope: string, pin: CommitPin, access: Access) {
+  async function archived(scope: string, pin: CommitPin, access: Access, identities?: Cut["sourceIdentities"]) {
     if (access.doc !== pin.doc || access.engine !== pin.engine) throw new HostError("Forbidden");
-    const copy = await archive.get(scope, pin.commitDigest);
+    if (identities && (!Object.hasOwn(identities, pin.doc) || identities[pin.doc] !== access.identity)) {
+      throw new HostError("Forbidden");
+    }
+    const copy = await archive.get(scope, identities ? sliceKey(pin.commitDigest, access.identity) : pin.commitDigest);
     if (!copy) throw new HostError("ArchiveRequired");
     if (copy.sourceId !== access.identity) throw new HostError("Forbidden");
     return copy;
@@ -334,9 +345,10 @@ export function createHistory({ wasm, catalog = new CutCatalog(), archive = memo
   async function tag(scope: string, name: string, sources: readonly Recoverable<unknown>[], query: Selector = { head: true },
     assurance: { assurance: "captured" } | { assurance: "settled"; proofDigest: string } = { assurance: "captured" }) {
     const handles = [...sources], requested = selector(query), claim = structuredClone(assurance);
-    const bounds = await Promise.all(handles.map(source => source.historyBounds()));
+    await Promise.all(handles.map(source => source.historyBounds()));
     const readers = await Promise.all(handles.map(identify));
-    const members = await Promise.all(readers.map(async ({ source, access }, index) => {
+    const bounds = await Promise.all(handles.map(source => source.historyBounds()));
+    const staged = await Promise.all(readers.map(async ({ source, access }, index) => {
       const result = await resolve(source, bounds[index]!, requested);
       if (result.status !== "Found") throw new HostError(result.status);
       const tx = result.point.revision.tx;
@@ -344,12 +356,26 @@ export function createHistory({ wasm, catalog = new CutCatalog(), archive = memo
       if (pin.doc !== result.doc || pin.tx !== tx || pin.doc !== access.doc || pin.engine !== access.engine ||
           pin.stateDigest !== result.point.revision.digest) throw new HostError("Conflict");
       const slice = await source.slice(tx, tx, pin);
-      await archive.put(scope, pin.commitDigest, { ...slice, sourceId: access.identity });
-      const copy = await archived(scope, pin, access);
+      const key = sliceKey(pin.commitDigest, access.identity);
+      await archive.put(scope, key, { ...slice, sourceId: access.identity });
+      const copy = await archive.get(scope, key);
+      if (!copy) throw new HostError("ArchiveRequired");
+      if (copy.sourceId !== access.identity) throw new HostError("Forbidden");
       await restoreSlice(copy, pin, source.kit);
-      return pin;
+      return { pin, access };
     }));
-    return catalog.bind(scope, name, { ...claim, members }, () => recheck(readers));
+    const existing = await catalog.resolve(scope, name).catch(error => {
+      if (!(error instanceof HostError) || error.code !== "UnknownTag") throw error;
+    });
+    const legacy = existing && !existing.sourceIdentities;
+    if (legacy) {
+      await Promise.all(staged.filter(({ pin }) => existing.members.some(old => old.commitDigest === pin.commitDigest))
+        .map(({ pin, access }) => archived(scope, pin, access)));
+    }
+    const sourceIdentities = Object.fromEntries(staged.map(({ access }) => [access.doc, access.identity]));
+    return catalog.bind(scope, name, {
+      ...claim, members: staged.map(({ pin }) => pin), ...(!legacy && { sourceIdentities }),
+    }, () => recheck(readers));
   }
 
   async function restoreMembers<const Sources extends readonly Recoverable<unknown>[]>(scope: string, name: string, sources: Sources) {
@@ -358,7 +384,7 @@ export function createHistory({ wasm, catalog = new CutCatalog(), archive = memo
     const cut = await catalog.resolve(scope, name);
     const readers = await readersFor(handles, cut.members);
     const results = await Promise.all(readers.map(async ({ pin, source, access }) => {
-      const copy = await archived(scope, pin, access);
+      const copy = await archived(scope, pin, access, cut.sourceIdentities);
       const result = await restoreSlice(copy, pin, source.kit);
       return { ...result, state: result.state as S, pin, assurance: cut.assurance };
     }));
@@ -396,12 +422,12 @@ export function createHistory({ wasm, catalog = new CutCatalog(), archive = memo
     stageFork(slice: ExecutableSlice<unknown>, pin: CommitPin, target: string, destination: MemoryStorage): Promise<void>;
   })[], destinations: ReadonlyMap<string, string>) {
     const handles = [...sources];
-    const { members } = await catalog.resolve(scope, name);
+    const { members, sourceIdentities } = await catalog.resolve(scope, name);
     const ids = destinationMap(members, destinations);
     const storage = new MemoryStorage();
     const readers = await readersFor(handles, members);
     for (const { pin, source, access } of readers) {
-      const copy = await archived(scope, pin, access);
+      const copy = await archived(scope, pin, access, sourceIdentities);
       await source.stageFork(copy, pin, ids.get(pin.doc)!, storage);
     }
     await recheck(readers, ids);

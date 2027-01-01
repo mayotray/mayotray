@@ -19,5 +19,5 @@ export function assertRpcSurface(entrypoint, expected) {
 }
 
 export const storageMethods = [
-  "identity", "inject", "head", "floor", "receipt", "load", "range", "compact", "commit", "damage", "restore",
+  "identity", "inject", "head", "historyIdentity", "floor", "receipt", "load", "range", "compact", "commit", "damage", "restore",
 ];

@@ -5,7 +5,7 @@ import { EngineError, loadEngine } from "./wasm.js";
 
 import type { CommitPin } from "./types.js";
 
-export type Cut = { members: readonly CommitPin[] } & (
+export type Cut = { members: readonly CommitPin[]; sourceIdentities?: Readonly<Record<string, string>> } & (
   | { assurance: "captured"; proofDigest?: string }
   | { assurance: "settled"; proofDigest: string }
 );
@@ -83,11 +83,19 @@ export class CutCatalog {
   }
 
   async #verify(scope: string, cut: Cut): Promise<Cut> {
-    if ((!fields(cut, "members", "assurance") && !fields(cut, "members", "assurance", "proofDigest")) ||
-        (cut.assurance !== "captured" && cut.assurance !== "settled")) throw new HostError("InvalidRequest");
-    const pins = members(cut.members);
-    const { assurance, proofDigest } = cut;
-    if (proofDigest === undefined && assurance === "captured") return { assurance, members: pins };
+    if (!cut || typeof cut !== "object" || Array.isArray(cut)) throw new HostError("InvalidRequest");
+    const { sourceIdentities, ...claim } = cut;
+    if ((!fields(claim, "members", "assurance") && !fields(claim, "members", "assurance", "proofDigest")) ||
+        (claim.assurance !== "captured" && claim.assurance !== "settled")) throw new HostError("InvalidRequest");
+    const pins = members(claim.members);
+    if (sourceIdentities !== undefined && (!sourceIdentities || typeof sourceIdentities !== "object" ||
+        Array.isArray(sourceIdentities) || Object.keys(sourceIdentities).length !== pins.length ||
+        pins.some(({ doc }) => !Object.hasOwn(sourceIdentities, doc) || !text(sourceIdentities[doc])))) {
+      throw new HostError("InvalidRequest");
+    }
+    const { assurance, proofDigest } = claim;
+    const checked = { assurance, members: pins, ...(sourceIdentities && { sourceIdentities }) };
+    if (proofDigest === undefined && assurance === "captured") return { ...checked, assurance };
     if (!isDigest(proofDigest) || !this.#link) throw new HostError("MissingCutProof");
     const proof = await this.#link.loadProof(scope, proofDigest);
     if (!proof) throw new HostError("MissingCutProof");
@@ -118,7 +126,7 @@ export class CutCatalog {
     }
     if (!check.consistent) throw new HostError("InconsistentCut", { blockers: check.blockers });
     if (assurance === "settled" && !check.settled) throw new HostError("CutNotSettled", { blockers: check.blockers });
-    return { assurance, members: pins, proofDigest };
+    return { ...checked, proofDigest };
   }
 
   async bind(scope: string, name: string, cut: Cut, beforePublish?: () => Promise<void>): Promise<string> {

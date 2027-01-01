@@ -1,4 +1,4 @@
-import { bindStore, createDurableHost, createWasmBrainPort, HostError } from "@mayotray/host";
+import { bindStore, canonical, createDurableHost, createWasmBrainPort, HostError } from "@mayotray/host";
 import type { BaseDiff, Doc, DurableHostOptions, StorageAdapter } from "@mayotray/host";
 
 export interface DocumentObjects<Stub> {
@@ -59,11 +59,19 @@ export function routedStorage(
   capabilities: Pick<StorageAdapter, "supportsReceiptPruning"> = {},
 ): StorageAdapter {
   const supportsReceiptPruning = capabilities.supportsReceiptPruning === true;
+  const storageIds = new WeakMap<StorageAdapter, string>();
   async function call<T>(doc: Doc, op: (storage: StorageAdapter) => T | Promise<T>): Promise<T> {
     return structuredClone(await op(await resolve(doc)));
   }
   return {
     head: doc => call(doc, storage => storage.head(doc)),
+    historyIdentity: doc => call(doc, async storage => {
+      if (storage.historyIdentity) return storage.historyIdentity(doc);
+      if (!await storage.head(doc)) throw new HostError("SourceUnavailable", { doc });
+      let id = storageIds.get(storage);
+      if (!id) storageIds.set(storage, id = crypto.randomUUID());
+      return canonical([id, doc, storage.generation ?? 0]);
+    }),
     headCommitDigest: doc => call(doc, storage => storage.headCommitDigest?.(doc) ?? null),
     receipt: (doc, id) => call(doc, storage => storage.receipt(doc, id)),
     load: (doc, at) => call(doc, storage => storage.load(doc, at)),

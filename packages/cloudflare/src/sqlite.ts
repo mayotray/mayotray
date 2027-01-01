@@ -126,6 +126,18 @@ class Refusal extends Error {
   }
 }
 
+class LegacyParent extends HostError {
+  constructor(readonly proposal: Proposal) {
+    super("CapabilityNotInstalled", { feature: "legacy parent upgrade within a synchronous transaction" });
+  }
+}
+
+async function legacyParentDigest(doc: Doc, revision: Revision): Promise<string> {
+  const bytes = new TextEncoder().encode(canonical({ schema: "mayotray.legacy-state/1", doc, revision }));
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
 export type SqliteCommitProjection = (doc: Doc, entry: Entry) => undefined;
 
 export class SqliteStorage implements StorageAdapter {
@@ -160,6 +172,23 @@ export class SqliteStorage implements StorageAdapter {
 
   async head(doc: Doc): Promise<Revision | null> {
     return this.#head(doc);
+  }
+
+  async historyIdentity(doc: Doc): Promise<string> {
+    const { sql } = this.#storage;
+    const lookup = () => [...sql.exec<{ incarnation: string | null }>(
+      "SELECT incarnation FROM head WHERE doc = ?", doc,
+    )][0];
+    let row = lookup();
+    if (row?.incarnation === null) {
+      row = transaction(this.#storage, () => {
+        sql.exec("UPDATE head SET incarnation = ? WHERE doc = ? AND incarnation IS NULL", crypto.randomUUID(), doc);
+        return lookup();
+      });
+    }
+    if (!row) throw new HostError("SourceUnavailable", { doc });
+    if (!row.incarnation) corrupt();
+    return canonical(["cloudflare-sqlite", doc, row.incarnation]);
   }
 
   #floor(doc: Doc): Tx {
@@ -346,10 +375,15 @@ export class SqliteStorage implements StorageAdapter {
   }
 
   commit(doc: Doc, proposal: Proposal): Promise<Decision> {
-    return writeResult(this.#storage, () => this.#commit(doc, proposal));
+    return writeResult(this.#storage, () => this.#commit(doc, proposal)).catch(async error => {
+      if (!(error instanceof LegacyParent)) throw error;
+      const staged = error.proposal;
+      const digest = await legacyParentDigest(doc, staged.entry.base!);
+      return this.#commit(doc, staged, digest);
+    });
   }
 
-  #commit(doc: Doc, proposal: Proposal): Decision {
+  #commit(doc: Doc, proposal: Proposal, legacy?: string): Decision {
     const { entry, receipt } = proposal;
     let prepared;
     try {
@@ -373,6 +407,17 @@ export class SqliteStorage implements StorageAdapter {
         if (!sameRevision(head, entry.base)) throw new Refusal({ kind: "conflict", head });
         if (!prepared || prepared.nextTx !== entry.revision.tx ||
             (head ? entry.revision.engine !== head.engine : !prepared.snapshot)) corrupt();
+        const previous = head ? this.#entry(doc, txKey(head.tx)) : undefined;
+        if (previous && !sameRevision(head, previous.revision)) corrupt();
+        const parent = previous?.commit?.commitDigest ?? null;
+        if (previous?.commit && !validDigest(parent)) corrupt();
+        if (entry.commit) {
+          if (!validDigest(entry.commit.commitDigest) || !entry.commit.header) corrupt();
+          if (head && parent === null && legacy === undefined) throw new LegacyParent(structuredClone(proposal));
+          if (entry.commit.header.parentCommitDigest !== (parent ?? legacy ?? null)) {
+            throw new Refusal({ kind: "conflict", head });
+          }
+        } else if (parent !== null) corrupt();
         const { key, journal, snapshot, changes } = prepared;
         const [occupied] = sql.exec(`SELECT 1 AS present FROM journal WHERE doc = ? AND tx_key = ?
           UNION ALL SELECT 1 FROM checkpoints WHERE doc = ? AND tx_key = ? LIMIT 1`, doc, key, doc, key);
@@ -415,9 +460,9 @@ export class SqliteStorage implements StorageAdapter {
           "INSERT INTO receipts (doc, request_id, fingerprint, part, part_count, body, tx_key) VALUES (?, ?, ?, ?, ?, ?, ?)",
           doc, receipt.requestId, receipt.fingerprint, part, prepared.receipt.length, body, key,
         );
-        sql.exec(`INSERT INTO head (doc, tx_key, digest, engine) VALUES (?, ?, ?, ?)
+        sql.exec(`INSERT INTO head (doc, tx_key, digest, engine, incarnation) VALUES (?, ?, ?, ?, ?)
           ON CONFLICT (doc) DO UPDATE SET tx_key = excluded.tx_key, digest = excluded.digest, engine = excluded.engine`,
-        doc, key, entry.revision.digest, entry.revision.engine);
+        doc, key, entry.revision.digest, entry.revision.engine, head ? null : crypto.randomUUID());
         if (this.#project && this.#project(doc, entry) !== undefined) {
           throw new HostError("InvalidCommitProjection");
         }

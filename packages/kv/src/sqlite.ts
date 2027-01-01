@@ -6,16 +6,34 @@ export interface SqliteKV extends TransactionalKV, Disposable {
   close(): void;
 }
 
+function enableWal(db: DatabaseSync, busyTimeoutMs: number) {
+  const deadline = performance.now() + busyTimeoutMs;
+  const wait = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    try {
+      db.exec("PRAGMA journal_mode = WAL");
+      return;
+    } catch (error) {
+      const remaining = deadline - performance.now();
+      if (!(error instanceof Error) || !("errcode" in error) || error.errcode !== 5 || remaining <= 0) throw error;
+      Atomics.wait(wait, 0, 0, Math.min(remaining, 5));
+    }
+  }
+}
+
 export function createSqliteKV({ path, busyTimeoutMs = 5000 }: { path: string; busyTimeoutMs?: number }): SqliteKV {
   if (!path || path.includes("\0") || /^file:/i.test(path) || !Number.isSafeInteger(busyTimeoutMs) ||
       busyTimeoutMs < 0 || busyTimeoutMs > 2147483647) throw new TypeError("InvalidSqliteOptions");
-  const db = new DatabaseSync(path, { timeout: busyTimeoutMs });
+  const db = new DatabaseSync(path);
   try {
-    db.exec(`PRAGMA journal_mode=WAL;
-      PRAGMA synchronous=FULL;
+    db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+    enableWal(db, busyTimeoutMs);
+    db.exec(`PRAGMA synchronous=FULL;
+      BEGIN IMMEDIATE;
       CREATE TABLE IF NOT EXISTS mayotray_kv (k TEXT PRIMARY KEY, v BLOB NOT NULL, version TEXT NOT NULL) STRICT;
       CREATE TABLE IF NOT EXISTS mayotray_kv_sequence (id INTEGER PRIMARY KEY, value TEXT NOT NULL) STRICT;
-      INSERT OR IGNORE INTO mayotray_kv_sequence VALUES(1, '0');`);
+      INSERT OR IGNORE INTO mayotray_kv_sequence VALUES(1, '0');
+      COMMIT;`);
     const lookup = db.prepare("SELECT v, version FROM mayotray_kv WHERE k = ?");
     const sequence = db.prepare("SELECT value FROM mayotray_kv_sequence WHERE id = 1");
     const advance = db.prepare("UPDATE mayotray_kv_sequence SET value = ? WHERE id = 1");
