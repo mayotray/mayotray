@@ -47,6 +47,65 @@ test "request replay and conflict preserve bytes until the explicit expiry bound
     assert validate(after.state)? == 2
 }
 
+test "pipeline command keys survive idempotency replay and snapshot validation up to 255 bytes" {
+    let state = start()?
+    let .Request { request: req } = pay() else { fail Refusal.InvalidEdit }
+    for key in ["inv1/charge/1/action", std.text.repeat("x", 255)] {
+        req.headers[0].value = key.clone()
+        let edits: Vec<Edit> = [.Request { request: req.clone() }]
+        let first = apply(state, 0, context(), edits)?
+        assert first.response.status == 200 && validate(first.state)? == 1
+        assert first.state.world.idempotency[0].key == key
+        let hit = apply(first.state, 1, context(), edits)?
+        assert hit.response == first.response && hit.state == first.state && hit.events.is_empty()
+    }
+    for key in ["", "a b", "a\tb", "é", std.text.repeat("x", 256)] {
+        req.headers[0].value = key.clone()
+        let bad = apply(state, 0, context(), [.Request { request: req.clone() }])?
+        assert bad.response.status == 400 && bad.state == state
+    }
+}
+
+test "rotating bearer credentials replays fresh and legacy entries only within the same grant" {
+    let state = start()?
+    state.blueprint.services[0].auth_schemes = [Auth { id: "api", kind: "bearer" }]
+    state.blueprint.services[0].routes[0].auth = "api"
+    state.blueprint.services[0].routes[0].headers = [Rule { key: "authorization", r#type: "text" }]
+    state.blueprint.services[0].routes[0].body = [Rule { key: "item", r#type: "text" }]
+    for id in ["a", "b"] { state.world.grants.push(Grant { id: id.clone(), service: "demo", scopes: [] }) }
+    for id in ["new", "old", "other"] {
+        state.world.tokens.push(Token {
+            service: "demo", id: id.clone(), opaque_value: id.clone(), scopes: [],
+            grant_id: if id == "other" { "b" } else { "a" }, expires_at_utc: if id == "old" { "1" } else { "" }
+        })
+    }
+    let req = HttpRequest {
+        service: "demo", method: "POST", path: "/pay/a",
+        headers: [Pair { key: "authorization", value: "Bearer old" }, Pair { key: "idempotency-key", value: "abc" }],
+        body: [Field { key: "item", value: .Text { value: "order" } }]
+    }
+    let first = apply(state, 0, context(), [.Request { request: req.clone() }])?
+    assert first.response.status == 200 && first.events.len() == 1
+    assert !first.state.world.idempotency[0].fingerprint.contains("authorization")
+    let legacy = first.state.clone()
+    legacy.world.idempotency[0].fingerprint = std.json.encode(req)
+    for saved in [first.state, legacy.clone()] {
+        let retry = req.clone()
+        let attempts: Vec<(str, u32)> = [("old", 401), ("other", 409), ("new", 200)]
+        for (token, status) in attempts {
+            retry.headers[0].value = "Bearer $token"
+            let result = apply(saved, 1, context("1"), [.Request { request: retry.clone() }])?
+            assert result.response.status == status && result.state == saved && result.events.is_empty()
+            if status == 200 { assert result.response == first.response }
+        }
+        retry.body[0].value = .Text { value: "different" }
+        assert apply(saved, 1, context("1"), [.Request { request: retry }])?.response.status == 409
+    }
+    legacy.world.tokens.retain { t => t.id != "old" }
+    req.headers[0].value = "Bearer new"
+    assert apply(legacy, 1, context("1"), [.Request { request: req }])?.response.status == 409
+}
+
 test "error bindings fail after speculative increment without leaking a single effect" {
     let bound_state = apply(start()?, 0, context(), [.BindInput {
         service: "demo", name: "amount", value: .ErrorCode { value: "#DIV/0!" }

@@ -69,6 +69,30 @@ it("recalculates imported formulas like typed edits without trusting saved formu
   }
 });
 
+it("recalculates uncached totals and errors on an unrelated edit in every tier", () => {
+  const ctx = { clockMs: "0", seed: "0", timeZone: "UTC", tzVersion: "2026e" };
+  const codec = createXlsxCodec({ wasm: loadXlsxWasm() });
+  const bytes = externalXlsx({ rows: "<row><c><v>480</v></c><c><f>A1*2</f></c><c><f>A1/0</f></c></row>" });
+  const { snapshot, losses } = codec.import({ bytes, ctx, partial: true });
+  expect(losses.map(loss => loss.code)).toEqual(["StaleFormulaCache", "StaleFormulaCache"]);
+  expect(snapshot.cells.slice(1).map(cell => cell.value)).toEqual([["blank"], ["blank"]]);
+  for (const tier of ["tier0_calc", "tier1_table", "tier2_finance", "tier3_full"] as const) {
+    const sheet = createSheetKit(loadSheetWasm(tier));
+    for (const tx of ["0", "7"]) {
+      const { state, diff } = sheet.apply({
+        state: { ...snapshot, tx, calcTx: tx }, baseTx: tx, ctx,
+        edits: [{ op: "set", sheetId: 7, row: 2, col: 1, input: "Note" }],
+      });
+      expect(state.calcTx).toBe(state.tx);
+      expect(diff.recomputedDependents.map(change => change.col)).toEqual([2, 3]);
+      expect(state.cells.slice(1, 3).map(cell => cell.value)).toEqual([
+        ["number", "408e000000000000"], ["error", "#DIV/0!"],
+      ]);
+      expect(codec.import({ bytes: codec.export(state), ctx }).snapshot).toEqual(state);
+    }
+  }
+});
+
 it("expands two shared groups and recalculates every follower from its own location", () => {
   const ctx = { clockMs: "0", seed: "0", timeZone: "UTC", tzVersion: "2026e" };
   const sheet = createSheetKit(loadSheetWasm("tier3_full"));

@@ -200,12 +200,14 @@ priv fn check_log(bp: Blueprint, w: World) fails { Refusal } {
         if count >= 32 { fail .InvalidSnapshot }
         counts.insert(s.id.clone(), count + 1)
         let expiry = std.i64.checked_add(integer(item.created_at_utc)?, s.ttl_ms.to_i64()) catch { _ => fail .InvalidSnapshot }
-        if !valid_id(item.key) || !keys.insert("cache/${s.id}/${item.key}") || integer(item.expires_at_utc)? != expiry ||
+        if !valid_idempotency_key(item.key) || !keys.insert("cache/${s.id}/${item.key}") || integer(item.expires_at_utc)? != expiry ||
             item.response.status < 200 || item.response.status >= 400 || !item.response.error.is_empty() ||
             !fields_ok(item.response.body, [], false) { fail .InvalidSnapshot }
         check_frame(item.fingerprint, false) catch { _ => fail .InvalidSnapshot }
-        let req = std.json.decode<HttpRequest>(item.fingerprint) catch { _ => fail .InvalidSnapshot }
-        if req.service != item.service || std.json.encode(req) != item.fingerprint ||
+        let saved = decode_fingerprint(item.fingerprint)?
+        let req = saved.request
+        if !saved.grant.is_empty() && !w.grants.any({ g => g.service == item.service && g.id == saved.grant }) ||
+            req.service != item.service ||
             pair_value(req.headers, "idempotency-key") != item.key { fail .InvalidSnapshot }
         validate_cache(s, req, item.response) catch { _ => fail .InvalidSnapshot }
         for row in item.response.rows { if !fields_ok(row, [], false) { fail .InvalidSnapshot } }

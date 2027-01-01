@@ -145,6 +145,8 @@ blank cache, reports the address in `staleFormulaCells`, and returns a loss
 with `code`, `location` (`sheet:<id>/R<row>C<col>`, one-based), and `detail`.
 Use `kit.transition({ state, baseTx: state.tx, ctx, target: imported })` to
 recalculate the imported sources rather than relying on cached values.
+If you edit the imported snapshot directly, `kit.apply` recalculates the whole
+workbook when `calcTx` is `"0"` or any formula lacks a cached result.
 Malformed archives, invalid shared groups (including a missing or duplicate
 master, a master outside the top-left corner, or a follower outside `ref`),
 resource-limit failures and unsupported constructs such as the 1904 date

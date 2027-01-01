@@ -2,6 +2,16 @@ namespace mayotray.emulate
 
 priv struct Reject { code: str, status: u32 = 422 }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ScopedRequest { grant: str, request: HttpRequest }
+
+priv fn valid_idempotency_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 255 { return false }
+    for c in key.chars() { if c < '!' || c > '~' { return false } }
+    true
+}
+
 priv struct Call {
     params: Vec<Pair> = []
     row: Vec<Field> = []
@@ -69,12 +79,12 @@ priv fn route_index(s: Service, req: HttpRequest, mut call: Call) -> u64 fails {
     fail Reject { status: 404, code: "NoRoute" }
 }
 
-priv fn authorize(s: Service, r: Route, req: HttpRequest, w: World, now: str) fails { Reject } {
-    if r.auth.is_empty() { return }
+priv fn authorize(s: Service, r: Route, req: HttpRequest, w: World, now: str) -> str fails { Reject } {
+    if r.auth.is_empty() { return "" }
     for scheme in s.auth_schemes {
         if scheme.id != r.auth { continue }
         if scheme.kind == "attested" {
-            if req.attestation is .Some(a) && a.verified && a.scheme == r.auth { return }
+            if req.attestation is .Some(a) && a.verified && a.scheme == r.auth { return "" }
             fail Reject { status: 401, code: "Unverified" }
         }
         let credential = pair_value(req.headers, "authorization")
@@ -83,15 +93,34 @@ priv fn authorize(s: Service, r: Route, req: HttpRequest, w: World, now: str) fa
             for scope in r.scopes {
                 if !t.scopes.contains(scope) { fail Reject { status: 403, code: "MissingScope" } }
             }
-            return
+            return t.grant_id.clone()
         }
     }
     fail Reject { status: 401, code: "Unauthorized" }
 }
 
-priv fn replay(mut w: World, req: HttpRequest, now: str, mut call: Call) fails { Reject } {
+priv fn decode_fingerprint(text: str) -> ScopedRequest fails { Refusal } {
+    if (try std.json.decode<HttpRequest>(text)) is .Ok(req) {
+        if std.json.encode(req) != text { fail .InvalidSnapshot }
+        return ScopedRequest { grant: "", request: req }
+    }
+    let saved = std.json.decode<ScopedRequest>(text) catch { _ => fail .InvalidSnapshot }
+    if !valid_id(saved.grant) || std.json.encode(saved) != text ||
+        saved.request.headers.any({ h => h.key == "authorization" }) { fail .InvalidSnapshot }
+    saved
+}
+
+priv fn legacy_grant(w: World, service: str, credential: str) -> str fails { Reject } {
+    for token in w.tokens {
+        if token.service == service && credential == "Bearer ${token.opaque_value}" { return token.grant_id.clone() }
+    }
+    if w.grants.any({ g => g.service == service }) { fail Reject { status: 409, code: "Conflict" } }
+    ""
+}
+
+priv fn replay(mut w: World, req: HttpRequest, grant: str, now: str, mut call: Call) fails { Reject } {
     let key = pair_value(req.headers, "idempotency-key")
-    if !valid_id(key) { fail Reject { status: 400, code: "IdempotencyKeyRequired" } }
+    if !valid_idempotency_key(key) { fail Reject { status: 400, code: "IdempotencyKeyRequired" } }
     for i in 0..w.idempotency.len() {
         if w.idempotency[i].service != req.service || w.idempotency[i].key != key { continue }
         if expired(w.idempotency[i].expires_at_utc, now) {
@@ -99,7 +128,13 @@ priv fn replay(mut w: World, req: HttpRequest, now: str, mut call: Call) fails {
             call.trace.push("expired $key")
             return
         }
-        if w.idempotency[i].fingerprint != std.json.encode(req) {
+        let saved = decode_fingerprint(w.idempotency[i].fingerprint) catch { _ => fail Reject { code: "InvalidCache" } }
+        let legacy = pair_value(saved.request.headers, "authorization")
+        if !legacy.is_empty() {
+            saved.grant = legacy_grant(w, req.service, legacy)?
+            saved.request.headers.retain { h => h.key != "authorization" }
+        }
+        if saved.grant != grant || saved.request != req {
             fail Reject { status: 409, code: "Conflict" }
         }
         call.response = w.idempotency[i].response.clone()
@@ -109,7 +144,7 @@ priv fn replay(mut w: World, req: HttpRequest, now: str, mut call: Call) fails {
     }
 }
 
-priv fn check_headers(r: Route, req: HttpRequest) fails { Reject } {
+priv fn check_headers(r: Route, req: HttpRequest, cached: bool = false) fails { Reject } {
     for header in req.headers {
         if header.key == "authorization" {
             if r.auth.is_empty() || req.attestation.is_some() { fail Reject { status: 400, code: "UnexpectedCredential" } }
@@ -117,7 +152,10 @@ priv fn check_headers(r: Route, req: HttpRequest) fails { Reject } {
             fail Reject { status: 400, code: "UnknownHeader" }
         }
     }
-    if !pairs_ok(req.headers, r.headers, false) { fail Reject { code: "ValidationFailed" } }
+    if cached && !r.auth.is_empty() && !req.headers.any({ h => h.key == "authorization" }) {
+        let rules = r.headers.filter { rule => rule.key != "authorization" }
+        if !pairs_ok(req.headers, rules, false) { fail Reject { code: "ValidationFailed" } }
+    } else if !pairs_ok(req.headers, r.headers, false) { fail Reject { code: "ValidationFailed" } }
 }
 
 priv fn validate_cache(s: Service, req: HttpRequest, response: Response) fails { Reject } {
@@ -129,7 +167,7 @@ priv fn validate_cache(s: Service, req: HttpRequest, response: Response) fails {
     normalize_pairs(mut headers, true)?
     normalize_pairs(mut query, false)?
     sort_fields(mut fields)
-    check_headers(r, req)?
+    check_headers(r, req, true)?
     let output = response.headers.clone()
     normalize_pairs(mut output, true)?
     let status = r.steps[r.steps.len() - 1].status
@@ -141,7 +179,11 @@ priv fn validate_cache(s: Service, req: HttpRequest, response: Response) fails {
     }
 }
 
-priv fn cache(mut w: World, s: Service, req: HttpRequest, now: str, response: Response) fails { Reject } {
+priv fn cache(mut w: World, s: Service, req: HttpRequest, grant: str, now: str, response: Response) fails { Reject } {
+    let fingerprint = if grant.is_empty() { std.json.encode(req) } else {
+        std.json.encode(ScopedRequest { grant: grant.clone(), request: req.clone() })
+    }
+    if fingerprint.len() > 32768 { fail Reject { status: 413, code: "TooLarge" } }
     let expiry = std.i64.checked_add(integer(now) ?? 0, s.ttl_ms.to_i64()) catch { _ => fail Reject { code: "ClockOverflow" } }
     let count: u64 = 0
     let oldest: u64 = 0
@@ -156,7 +198,7 @@ priv fn cache(mut w: World, s: Service, req: HttpRequest, now: str, response: Re
         let _ = w.idempotency.remove(oldest) catch { _ => fail Reject { code: "InvalidCache" } }
     }
     w.idempotency.push(Cache {
-        service: s.id.clone(), key: pair_value(req.headers, "idempotency-key"), fingerprint: std.json.encode(req),
+        service: s.id.clone(), key: pair_value(req.headers, "idempotency-key"), fingerprint,
         response: response.clone(), created_at_utc: now.clone(), expires_at_utc: "$expiry"
     })
 }
@@ -173,10 +215,13 @@ priv fn request(mut state: Snapshot, move req: HttpRequest, inbound: bool, mut c
     let s = state.blueprint.services[index]
     let r = s.routes[route_index(s, req, mut call)?]
     call.trace.push("matched ${s.id}/${r.id} ${r.method} ${r.path}")
-    authorize(s, r, req, state.world, state.ctx.clock_ms)?
-    if r.idempotent { replay(mut state.world, req, state.ctx.clock_ms, mut call)? }
-    if call.hit { return }
+    let grant = authorize(s, r, req, state.world, state.ctx.clock_ms)?
     check_headers(r, req)?
+    if r.idempotent {
+        req.headers.retain { h => h.key != "authorization" }
+        replay(mut state.world, req, grant, state.ctx.clock_ms, mut call)?
+        if call.hit { return }
+    }
     if !fields_ok(req.body, r.body) || !pairs_ok(req.query, r.query, true) {
         fail Reject { code: "ValidationFailed" }
     }
@@ -185,5 +230,5 @@ priv fn request(mut state: Snapshot, move req: HttpRequest, inbound: bool, mut c
         execute(mut state.world, s, req, step, state.ctx.clock_ms, mut call)?
     }
     if std.json.encode(call.response).len() > 65536 { fail Reject { code: "ResponseLimit" } }
-    if r.idempotent { cache(mut state.world, s, req, state.ctx.clock_ms, call.response)? }
+    if r.idempotent { cache(mut state.world, s, req, grant, state.ctx.clock_ms, call.response)? }
 }
