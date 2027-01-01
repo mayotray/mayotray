@@ -104,8 +104,8 @@ The epoch is global to the log, including when it holds multiple actors.
   data. This package does not interpret or execute their source text. Do not
   store credentials in a block, and isolate and bound any application
   interpreter. The resolver must return one boolean per explicit candidate.
-- Supply `authorize`, `authorizeV2`, or both (both must allow). The legacy
-  actions are `read` and `apply`; `authorizeV2` receives `mayotray.selection`
+- Supply `authorize`, `authorizeOperation`, or both (both must allow). The legacy
+  actions are `read` and `apply`; `authorizeOperation` receives `mayotray.selection`
   listed resources with a JSON-encoded selection name, `define` or `refresh`
   edit ops, and request and commit phases for writes. Bind attribution through
   `authorizationContext` or pass it from trusted application code to a write.

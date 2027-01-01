@@ -31,7 +31,7 @@ export type AuthorizationContext = {
   relatedDocs?: readonly { doc: Doc; linkId?: string }[];
   onBehalfOf?: string;
 };
-export type AuthorizationV2 = Authorization & {
+export type OperationAuthorization = Authorization & {
   phase: "request" | "commit";
   engine: string;
   effects: readonly AuthorizationEffect[];

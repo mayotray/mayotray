@@ -10,7 +10,7 @@ import { durableFixtures, loadFixtureSdk, recordFixtures } from "./durable-fixtu
 const ctx = { clockMs: "0", seed: "1", timeZone: "UTC", tzVersion: "2026e" };
 const brain = createBrain({ wasm: loadBrainWasm() });
 
-/** An own, permissive authorize must never hide a stricter authorizeV2 that lives on the prototype. */
+/** An own, permissive authorize must never hide a stricter authorizeOperation that lives on the prototype. */
 class Store {
   doc = "sales";
   actor = "alex";
@@ -21,7 +21,7 @@ class Store {
   seen = [];
   #denied = "request";
   permit(denied) { this.#denied = denied; }
-  authorizeV2(input) {
+  authorizeOperation(input) {
     this.seen.push(input);
     return input.phase !== this.#denied;
   }
@@ -53,7 +53,7 @@ async function verify(store, host, engine, { init, edits, ops }) {
 }
 
 const factories = { ...durableFixtures, ...recordFixtures };
-it.each(Object.keys(factories))("%s enforces a prototype authorizeV2 on direct and session stores", async name => {
+it.each(Object.keys(factories))("%s enforces a prototype authorizeOperation on direct and session stores", async name => {
   const fixture = factories[name];
   const { sdk, wasm } = await loadFixtureSdk(name);
   const factory = sdk["createDurable" + name[0].toUpperCase() + name.slice(1)];
@@ -71,7 +71,7 @@ it.each(Object.keys(factories))("%s enforces a prototype authorizeV2 on direct a
     const engine = name === "sheet" ? host.info().engine : "mayotray." + name + "/1";
     await verify(store, host, engine, { init: fixture.init?.(sdk), edits, ops });
   }
-  for (const missing of [{}, { authorizeV2: undefined }, { authorizeV2: true }]) {
+  for (const missing of [{}, { authorizeOperation: undefined }, { authorizeOperation: true }]) {
     const { authorize: _, ...store } = { ...new Store(), sampleContext: () => ctx, ...missing };
     expect(() => factory({ wasm, store, ...extra })).toThrow(/InvalidSession|InvalidRequest/);
   }
@@ -93,7 +93,7 @@ it("timetravel names the clock command and forwards attribution", async () => {
   await expect(clock.send(advance)).rejects.toMatchObject({ code: "Forbidden" });
 });
 
-it("createWorkerHost keeps a prototype authorizeV2", async () => {
+it("createWorkerHost keeps a prototype authorizeOperation", async () => {
   const { sdk, wasm } = await loadFixtureSdk("ledger");
   const store = Object.assign(new Store(), { kit: sdk.createLedger({ wasm }), engine: "mayotray.ledger/1", tier: "full", build: "test" });
   const host = createWorkerHost(new WebAssembly.Module(loadBrainWasm()), store);
@@ -120,6 +120,6 @@ it("names action edits by their engine's own discriminant", async () => {
 it("keeps a workbook permissive only when no policy was supplied", async () => {
   const { sdk, wasm } = await loadFixtureSdk("sheet");
   await sdk.createWorkbook({ wasm }).create({ requestId: "init" });
-  expect(() => sdk.createWorkbook({ wasm, authorizeV2: undefined })).toThrow("InvalidRequest");
-  await expect(sdk.createWorkbook({ wasm, authorizeV2: () => false }).create({ requestId: "init" })).rejects.toThrow("Forbidden");
+  expect(() => sdk.createWorkbook({ wasm, authorizeOperation: undefined })).toThrow("InvalidRequest");
+  await expect(sdk.createWorkbook({ wasm, authorizeOperation: () => false }).create({ requestId: "init" })).rejects.toThrow("Forbidden");
 });

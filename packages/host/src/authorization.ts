@@ -2,7 +2,7 @@ import { fields, HostError } from "./brain.js";
 import { canonical, parseCanonical } from "./canonical.js";
 import type { DurableHostOptions } from "./commit.js";
 import type {
-  Action, AuthorizationContext, AuthorizationEffect, AuthorizationV2, BaseDiff, Doc, Kit, Patch,
+  Action, AuthorizationContext, AuthorizationEffect, OperationAuthorization, BaseDiff, Doc, Kit, Patch,
 } from "./types.js";
 
 const effects: Record<Action, readonly AuthorizationEffect[]> = {
@@ -16,7 +16,7 @@ const modes = ["inspect", "read", "export", "mutate"];
 // The record type makes a new host option a compile error until it is bound here.
 const storeKeys = Object.keys({
   doc: true, actor: true, brain: true, kit: true, storage: true, engine: true, build: true, requireBuild: true,
-  archive: true, resolveKit: true, tier: true, authorize: true, authorizeV2: true, authorizationContext: true,
+  archive: true, resolveKit: true, tier: true, authorize: true, authorizeOperation: true, authorizationContext: true,
   sampleContext: true, sampleRecordedAtMs: true,
 } satisfies Record<keyof DurableHostOptions<unknown, unknown, BaseDiff>, true>);
 
@@ -68,7 +68,7 @@ export function editOpsOf<E>(kit: Pick<Kit<unknown, E, unknown>, "editOp">, edit
 }
 
 /** List every changed row. Without a patch, a retained receipt can no longer prove which rows it touched. */
-export function affected(doc: Doc, patch: Patch[] | undefined): Pick<AuthorizationV2, "resources" | "scope"> {
+export function affected(doc: Doc, patch: Patch[] | undefined): Pick<OperationAuthorization, "resources" | "scope"> {
   if (!patch) return { resources: [{ doc }], scope: { kind: "listed", complete: false } };
   if (!patch.length) return { resources: [{ doc }], scope: { kind: "document" } };
   return {
@@ -77,15 +77,15 @@ export function affected(doc: Doc, patch: Patch[] | undefined): Pick<Authorizati
   };
 }
 
-type Detail = Partial<Pick<AuthorizationV2,
+type Detail = Partial<Pick<OperationAuthorization,
   "phase" | "editOps" | "resources" | "scope" | "base" | "relatedDocs" | "receiptDigest">>;
 
-export function createAuthorizer({ actor, doc, engine, authorize, authorizeV2, authorizationContext }: Pick<
+export function createAuthorizer({ actor, doc, engine, authorize, authorizeOperation, authorizationContext }: Pick<
   DurableHostOptions<never, never, BaseDiff>,
-  "actor" | "doc" | "engine" | "authorize" | "authorizeV2" | "authorizationContext">) {
-  if ((!authorize && !authorizeV2) ||
-      [authorize, authorizeV2].some(check => check !== undefined && typeof check !== "function")) {
-    throw new HostError("InvalidRequest", { field: "store.authorize", expected: "authorize or authorizeV2" });
+  "actor" | "doc" | "engine" | "authorize" | "authorizeOperation" | "authorizationContext">) {
+  if ((!authorize && !authorizeOperation) ||
+      [authorize, authorizeOperation].some(check => check !== undefined && typeof check !== "function")) {
+    throw new HostError("InvalidRequest", { field: "store.authorize", expected: "authorize or authorizeOperation" });
   }
   const bound = contextOf(authorizationContext);
 
@@ -93,7 +93,7 @@ export function createAuthorizer({ actor, doc, engine, authorize, authorizeV2, a
     if (!reads.has(action) && [bound.tool, call.tool].some(tool => tool && tool.mode !== "mutate")) {
       throw new HostError("Forbidden");
     }
-    if (!authorizeV2) {
+    if (!authorizeOperation) {
       // Hosts with only the original hook keep its single check before the queue.
       if (detail.phase !== "commit" && await authorize!({ actor, doc: target, action }) !== true) {
         throw new HostError("Forbidden");
@@ -104,7 +104,7 @@ export function createAuthorizer({ actor, doc, engine, authorize, authorizeV2, a
     const related = [...detail.relatedDocs ?? [], ...relatedDocs];
     let allowed: boolean;
     try {
-      allowed = (!authorize || await authorize({ actor, doc: target, action }) === true) && await authorizeV2({
+      allowed = (!authorize || await authorize({ actor, doc: target, action }) === true) && await authorizeOperation({
         phase: "request", editOps: [], resources: [{ doc: target }], scope: { kind: "document" }, base: null,
         ...detail,
         actor, doc: target, action, engine, origin, tool,

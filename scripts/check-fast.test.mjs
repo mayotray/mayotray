@@ -178,11 +178,11 @@ export interface Safe { authorize(done: () => void): boolean | Promise<boolean> 
     expect(f.check().filter(hit => hit.rule === "host-authorize-void").map(hit => hit.line)).toEqual([3, 4]);
   });
 
-  it("rejects void authorizeV2 hooks and durable factories that spread an unbound store", () => {
+  it("rejects void authorizeOperation hooks and durable factories that spread an unbound store", () => {
     const f = fixture();
     const host = "packages/host/src/options.ts";
     f.write("packages/host/package.json", { name: "@mayotray/host", private: true, license: "MIT" });
-    f.write(host, "export interface Unsafe { authorizeV2?: () => boolean | void }\n");
+    f.write(host, "export interface Unsafe { authorizeOperation?: () => boolean | void }\n");
     f.write(source, `import { createDurableHost } from "@mayotray/host";
 const kit = { validateDiff: () => true };
 export const open = (store: object) => createDurableHost({ ...store, kit });

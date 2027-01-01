@@ -65,9 +65,9 @@ type Options = {
 };
 
 export function namedSelections({ store, engine, exclusive, checkOpen, log, run, guard, emit }: Options) {
-  const { actor, brain, authorize, authorizeV2 } = store;
+  const { actor, brain, authorize, authorizeOperation } = store;
   const selections = createSelections<ElementRef>({
-    actor, brain, authorize, ...(authorizeV2 !== undefined && { authorizeV2 }),
+    actor, brain, authorize, ...(authorizeOperation !== undefined && { authorizeOperation }),
     authorizationContext: { origin: "tray" },
     exclusive, log,
     head: doc => engine(doc).host.pin(),

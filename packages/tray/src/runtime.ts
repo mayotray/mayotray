@@ -1,6 +1,6 @@
 import { createBrain } from "@mayotray/brain";
 import {
-  bindStore, canonical, MemoryStorage, type AuthorizationV2, type CommitPin, type Ctx, type Doc, type Finding, type Revision,
+  bindStore, canonical, MemoryStorage, type OperationAuthorization, type CommitPin, type Ctx, type Doc, type Finding, type Revision,
   type StorageAdapter,
 } from "@mayotray/host";
 import { createLink, LinkRefusal, type Endpoint, type LinkClient, type LinkRegistry, type LinkSpec } from "@mayotray/link";
@@ -37,7 +37,7 @@ export type TrayOptions = {
   coordinator?: TrayCoordinator;
   actor?: string;
   authorize?: (input: Authorization) => boolean | Promise<boolean>;
-  authorizeV2?: (input: AuthorizationV2) => boolean | Promise<boolean>;
+  authorizeOperation?: (input: OperationAuthorization) => boolean | Promise<boolean>;
   sampleContext?: () => Ctx | Promise<Ctx>;
   adapters?: EngineAdapter[];
   requireBuild?: boolean;
@@ -78,10 +78,10 @@ export type { CreateInit, EngineHandle, SheetHandle, SlotHandle };
 export async function openTray(options: TrayOptions): Promise<Tray> {
   const actor = options.actor ?? "local";
   const storage = options.storage ?? new MemoryStorage();
-  const { authorize = (input: Authorization) => input.actor === actor, authorizeV2,
+  const { authorize = (input: Authorization) => input.actor === actor, authorizeOperation,
     sampleContext = () => defaultTrayContext } = bindStore(options);
-  if ("authorizeV2" in options && authorizeV2 === undefined && options.authorize === undefined) {
-    throw new TrayError("InvalidRequest", { field: "authorizeV2" });
+  if ("authorizeOperation" in options && authorizeOperation === undefined && options.authorize === undefined) {
+    throw new TrayError("InvalidRequest", { field: "authorizeOperation" });
   }
   const requireBuild = options.requireBuild ?? true;
   const build = options.build ?? "@mayotray/tray@0.3.0";
@@ -96,7 +96,7 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
   const store: AdapterStore = {
     storage: fence.adapter, actor, brain, requireBuild, build, authorize,
     sampleContext: () => previewed ?? sampleContext(),
-    ...(authorizeV2 !== undefined && { authorizeV2 }), authorizationContext: { origin: "tray" },
+    ...(authorizeOperation !== undefined && { authorizeOperation }), authorizationContext: { origin: "tray" },
   };
   const adapters = new Map<EngineKind, EngineAdapter>();
   for (const adapter of options.adapters ?? [

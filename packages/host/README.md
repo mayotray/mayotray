@@ -68,17 +68,17 @@ Models that track external deliveries can disable in-place revert with `allowRev
 
 ## Authorization
 
-Every durable host needs `authorize`, `authorizeV2` or both. Opening one with neither throws.
+Every durable host needs `authorize`, `authorizeOperation` or both. Opening one with neither throws.
 With both, `authorize` runs first and each must return exactly `true`.
 Any other result, or a thrown error, becomes `Forbidden` with the original error as its `cause`.
 A host with only `authorize` keeps its original behavior: one check of `{ actor, doc, action }` before the request queues.
 `createWorkbook` in `@mayotray/sheet` still permits everything when given no policy at all. Use that only for scratch workbooks.
 
 ```ts
-import type { AuthorizationV2 } from "@mayotray/host"
+import type { OperationAuthorization } from "@mayotray/host"
 
 const bookkeeper = new Set(["post", "reverse"])
-function authorizeV2({ actor, doc, effects, editOps, phase, resources, scope }: AuthorizationV2) {
+function authorizeOperation({ actor, doc, effects, editOps, phase, resources, scope }: OperationAuthorization) {
   if (actor !== "casey" || doc !== "books") return false
   if (effects.every(effect => effect === "read")) return true
   return effects.every(effect => effect === "write") && editOps.every(op => bookkeeper.has(op)) &&
@@ -87,7 +87,7 @@ function authorizeV2({ actor, doc, effects, editOps, phase, resources, scope }: 
 }
 ```
 
-Host builds each `AuthorizationV2` from the operation it is about to run:
+Host builds each `OperationAuthorization` from the operation it is about to run:
 
 | Field | Meaning |
 | --- | --- |
@@ -575,7 +575,7 @@ can depend on it.
 [`@mayotray/tray`](../tray) uses this guard to check the coordinator version
 and source revisions inside a delivery commit. Its SQLite coordinator shares
 the Host connection. A single-document KV compare-and-set cannot replace
-that guard. Tray passes `origin: "tray"` to `authorizeV2` and identifies the
+that guard. Tray passes `origin: "tray"` to `authorizeOperation` and identifies the
 source document and link on each derived `apply`.
 
 ## Tool descriptors
@@ -628,7 +628,7 @@ persistent across process restarts.
 
 The local example assumes a single trusted user. Authenticate callers and
 authorize document reads, subscriptions and writes at your application
-boundary. Bind `actor`, `doc`, `authorize` and `authorizeV2` to that trusted context, not
+boundary. Bind `actor`, `doc`, `authorize` and `authorizeOperation` to that trusted context, not
 to client claims. Subscriptions use the existing `changesSince` permission;
 the client also needs `read` and, for saves, `apply`. Share a client only
 within one document and access scope. For a remote UI supply a transport

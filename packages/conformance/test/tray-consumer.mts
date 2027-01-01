@@ -13,7 +13,7 @@ const deliveries: string[] = [];
 const options: SqliteTrayOptions = {
   path: "tray.sqlite",
   wasm: { brain: loadBrainWasm(), link: loadLinkWasm(), sheet: loadSheetWasm("tier0_calc") },
-  authorizeV2(input) {
+  authorizeOperation(input) {
     if (input.phase === "commit" && input.relatedDocs?.[0]?.linkId) deliveries.push(input.relatedDocs[0].linkId);
     return input.origin === "tray";
   },

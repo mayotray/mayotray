@@ -137,7 +137,7 @@ describe.each(["memory", "sqlite"])("%s coordinator", backend => {
     if (directory) rmSync(directory, { recursive: true, force: true });
   });
 
-  async function open(options: Pick<TrayOptions, "actor" | "authorize" | "authorizeV2" | "sampleContext"> = {}, wasm = guests) {
+  async function open(options: Pick<TrayOptions, "actor" | "authorize" | "authorizeOperation" | "sampleContext"> = {}, wasm = guests) {
     const file = directory ? createSqliteStore({ path: join(directory, "test.sqlite") }) : undefined;
     const coordinator = { ...(file ? createSqliteCoordinator(file) : shared) };
     const tray = await openTray({ wasm, storage: file ?? memory, coordinator, ...options }).catch(error => {
@@ -386,7 +386,7 @@ describe.each(["memory", "sqlite"])("%s coordinator", backend => {
   it("cancels a denied setup before retrying with permitted edits", async () => {
     let denied = true;
     const { tray, coordinator } = await open({
-      authorizeV2: ({ action, phase }) => !(denied && action === "apply" && phase === "commit"),
+      authorizeOperation: ({ action, phase }) => !(denied && action === "apply" && phase === "commit"),
     });
     await expect(tray.create("sheet", "source", { edits: [edit("bad")] })).rejects.toMatchObject({ code: "Forbidden" });
     expect(coordinator.read().initializing).toEqual([]);

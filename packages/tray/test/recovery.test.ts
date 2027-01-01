@@ -2,7 +2,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { canonical, encodeSortableKey, parseCanonical, type AuthorizationV2 } from "@mayotray/host";
+import { canonical, encodeSortableKey, parseCanonical, type OperationAuthorization } from "@mayotray/host";
 import { createSqliteStore } from "@mayotray/host/sqlite";
 import { isSheetHandle, isSlotHandle, openTray } from "../src/index.js";
 import { createSqliteCoordinator, openSqliteTray } from "../src/sqlite.js";
@@ -15,8 +15,8 @@ it.each(["memory", "sqlite"])("preserves prototype authorization and isolates a 
     wasm = wasm();
     actor = "analyst";
     authorize = authorize;
-    checks: AuthorizationV2[] = [];
-    authorizeV2(input: AuthorizationV2) {
+    checks: OperationAuthorization[] = [];
+    authorizeOperation(input: OperationAuthorization) {
       this.checks.push(input);
       return !(input.doc === "memo" && input.phase === "commit" && input.resources.some(row =>
         row.namespace === "slot" && row.key === encodeSortableKey([{ kind: "str", value: "revenue" }])));
