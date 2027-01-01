@@ -1,4 +1,5 @@
 import type { Ctx, EngineInfo, Tx } from "@mayotray/host";
+import { normalizeFindingsReport } from "@mayotray/host";
 import { DocError, openEngine } from "./engine.js";
 import type { DocOptions } from "./engine.js";
 import { check, fields, kitId, mutationDiff, range, resolvedAst, snapshot, tx } from "./protocol.js";
@@ -21,7 +22,7 @@ const capabilities = [
 ] as const;
 
 export function createDoc(options: DocOptions) {
-  const { info, call } = openEngine(options, kitId, capabilities, DocError);
+  const { info, call } = openEngine<typeof kitId, typeof capabilities[number] | "findings">(options, kitId, capabilities, DocError);
 
   function genesis(op: "init" | "fork", input: { ctx: Ctx } | StateInput) {
     const value = call(op, input);
@@ -88,6 +89,9 @@ export function createDoc(options: DocOptions) {
       const value = call("diffRevisions", input);
       check(mutationDiff(value) && value.baseTx === input.before.tx && value.tx === input.after.tx);
       return value;
+    },
+    findings(input: StateInput) {
+      return normalizeFindingsReport(call("findings", input), kitId);
     },
   };
 }

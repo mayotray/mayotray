@@ -107,6 +107,42 @@ pub fn ack_observed(
     with_cursor(registry, move cursor)?
 }
 
+pub fn ack_held(registry: LinkRegistry, link_id: str, source_rev: Revision) -> LinkRegistry fails { LinkRefusal } {
+    let pins = validated_pins(registry)?
+    let link = registry.links[known_link(registry, link_id)?]
+    if !link.enabled || !valid_revision(source_rev) { fail .InvalidRequest }
+    let cursor = cursor_for(registry, link_id)
+    let .Some(last) = cursor.last_applied else { fail .InvalidRequest }
+    if last.target_rev.is_none() { fail .InvalidRequest }
+    remember_pin(mut pins, link.source.doc, source_rev)?
+    if cursor.observed_through == .Some(source_rev.clone()) { return registry.clone() }
+    if coverage(cursor) is .Some(tx) && source_rev.tx <= tx { fail .RegressiveDelivery { link_id: link_id.clone() } }
+    if cursor.retry is .Some(retry) && (source_rev.tx < retry.source_rev.tx ||
+        source_rev.tx == retry.source_rev.tx && retry.dead_letter) { fail .InvalidRequest }
+    cursor.retry = .None
+    cursor.observed_through = .Some(source_rev.clone())
+    with_cursor(registry, move cursor)?
+}
+
+/// Withdraws a hold or dead letter at exactly `source_rev`, so a changed policy decision can deliver that revision.
+pub fn reopen(registry: LinkRegistry, link_id: str, source_rev: Revision) -> LinkRegistry fails { LinkRefusal } {
+    let pins = validated_pins(registry)?
+    let link = registry.links[known_link(registry, link_id)?]
+    if !link.enabled || !valid_revision(source_rev) { fail .InvalidRequest }
+    remember_pin(mut pins, link.source.doc, source_rev)?
+    let cursor = cursor_for(registry, link_id)
+    if cursor.retry is .Some(retry) {
+        if !retry.dead_letter || retry.source_rev != source_rev { fail .InvalidRequest }
+        cursor.retry = .None
+    } else if cursor.observed_through == .Some(source_rev.clone()) {
+        cursor.observed_through = .None
+    } else { fail .InvalidRequest }
+    if cursor.last_applied.is_some() || cursor.observed_through.is_some() { return with_cursor(registry, move cursor)? }
+    let next = registry.clone()
+    let _ = next.cursors.try_remove(cursor_position(next.cursors, link_id))
+    next
+}
+
 priv fn observe(mut cursor: LinkCursor, source_rev: Revision) fails { LinkRefusal } {
     check_source(cursor, source_rev)?
     if cursor.observed_through == .Some(source_rev.clone()) { return }

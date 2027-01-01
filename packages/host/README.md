@@ -121,6 +121,72 @@ Hooks may be class methods. When writing a wrapper around `createDurableHost`, s
 `store`, because object spread drops prototype methods. A kit whose edits do not use a top-level `op` can
 provide `editOp(edit)`.
 
+## Shared findings
+
+Sheet, Doc and Slides expose a pure `kit.findings({ state })` read and a
+durable `await document.findings({ at: tx })` read. Both return the Blood
+`mayotray.abi` `FindingsReport` v1. This is separate from each engine's
+existing audit or integrity result and does not change ABI v1 discovery.
+
+```ts
+import { healthOf } from "@mayotray/host";
+
+const report = kit.findings({ state });
+if (report.coverage.kind !== "complete") {
+  throw new Error(`Unchecked: ${report.coverage.reason}`);
+}
+const health = healthOf(report.findings);
+```
+
+`healthOf` summarizes **only the supplied findings**. Notices alone are
+`ok`, warnings are `degraded` and errors are `failed`. Never treat a
+missing or refused read, `incomplete` coverage (reason, optional bound)
+or `truncated` coverage (reason and bound) as a clean scan, even if the
+array is empty. Coverage describes the engine's own checks, not permission
+to publish or proof of an external fact.
+
+Each `LocalFinding` has a severity, `issuer` such as `mayotray.sheet`,
+engine-owned `code`, unique semantic `causeKey`, and a `subject`. The
+subject locates the problem for display: `document: {}`, `sheetCell`,
+`sheetRange`, `sheetName` with optional numeric scope, or `resource` with
+a namespace, ordered path segments and optional `{ start, end }` span.
+Keep segments separate: one ID containing `/` is not two IDs. Route on the
+explicit `affectedSelectors` (`sheetCell`, `sheetRange`, unscoped
+`sheetName` or `named`), not by parsing a display path. `parents` and
+`root` refer to causes. Optional `evidence` holds witness IDs, related
+subjects or exact decimal strings with units. `detail` is short redacted
+display text, not identity or a machine-readable data channel.
+
+`normalizeFindingsReport(value, issuer)` checks the wire shape, version,
+coverage, issuer, selector bounds, duplicate causes and per-item limits,
+then returns a detached report. V1 permits 1,024 findings of up to 4,096
+canonical UTF-8 bytes each; per finding the limits include 16 selectors,
+16 parents, 8 evidence entries and 256 bytes of detail. A host `Finding`
+adds `origin: { kit, doc?, tx? }` and optionally up to 32 `via` hops with
+link ID, generation and both commit pins. `findingIdentity` distinguishes
+causes and routes without keying on display text or revision churn.
+`isFinding` checks structure; it does not authenticate pins or sources.
+
+For a new SDK, run the same real module against both an independently
+prepared positive snapshot and a clean negative snapshot:
+
+```ts
+import { runFindingsConformance } from "@mayotray/host";
+
+runFindingsConformance({
+  issuer: "mayotray.sheet",
+  wasm,
+  sdk: ({ state }) => kit.findings({ state }),
+  positive: stateWithErrors,
+  negative: cleanState,
+});
+```
+
+The helper calls the guest directly, checks discovery, requires complete
+coverage on both fixtures, and compares repeated SDK and Wasm reports in
+their original array order. It checks input immutability on fresh copies.
+Assert the engine-specific codes, subjects and causal links separately.
+
 ## Shared context
 
 For a `Ctx` shared across kits, use `timeZone: "UTC"` and `tzVersion` of

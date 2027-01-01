@@ -10,11 +10,22 @@ priv struct Arg {
     values: Vec<Value>
     ranged: bool = false
     reference: Option<Mention> = .None
+    error_parent: Option<Addr> = .None
     closure: Option<u64> = .None
 }
 
 priv fn scalar_arg(x: Value) -> Arg {
     Arg { values: [x.clone()] }
+}
+
+priv fn selected_arg(source: Arg, index: u64) -> Arg {
+    let result = scalar_arg(source.values[index])
+    if source.values[index] is .Error(_) {
+        result.error_parent = if source.reference is .Some(rect) {
+            .Some(reference_cell(rect, index))
+        } else { source.error_parent }
+    }
+    result
 }
 
 priv fn omitted_arg(arg: Arg) -> bool {

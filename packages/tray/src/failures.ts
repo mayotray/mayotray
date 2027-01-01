@@ -3,6 +3,7 @@ const terminalCodes = new Set([
   "InvalidTransform", "InvalidEndpoint", "IncompatibleLink", "DuplicateTarget", "CycleDetected",
   "InvalidRequest", "RequestMismatch", "InvalidEdit", "IncompleteDependencies", "UncertainDependency",
   "LimitExceeded", "FormulaNestingExceeded", "CapabilityNotInstalled", "LayoutOverflow", "ProposalRequired",
+  "PolicyBlocked", "EditRefused", "ProvenanceLimit",
 ]);
 
 export type FailureClass = "terminal" | "transient" | "authorization";

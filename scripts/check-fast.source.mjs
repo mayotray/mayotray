@@ -621,6 +621,12 @@ export function checkScripts(ws, packages, rootScripts = "") {
         }
       }
     }
+    for (const entry of Object.values(pkg.data.imports ?? {})) {
+      if (typeof entry?.node !== "string" || typeof entry.default !== "string") continue;
+      for (const [targets, target] of [[exemptions, entry.node], [browserEntries, entry.default]]) {
+        targets.add(runtimeModule(posix.join(pkg.path, target.replace(/^\.\/dist\//, "./src/"))));
+      }
+    }
     const isNodeEntry = file => {
       const name = runtimeModule(file);
       return [...exemptions].some(path => wildcardMatch(path, name)) &&

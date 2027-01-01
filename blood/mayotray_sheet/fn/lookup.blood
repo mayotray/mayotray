@@ -20,7 +20,7 @@ priv fn index_region(args: Vec<Arg>) -> Result<(u64, u64, u64, u64), Value> {
 
 priv fn lookup_region(source: Arg, row: u64, col: u64, height: u64, width: u64, mut work: u64, mut elements: u64) -> Arg fails { Refusal } {
     charge(mut work, height * width)?
-    if height == 1 && width == 1 { return scalar_arg(source.values[row * source.width + col]) }
+    if height == 1 && width == 1 { return selected_arg(source, row * source.width + col) }
     reserve_elements(mut elements, height * width)?
     let values = Vec.with_capacity<Value>(height * width)
     for r in row..row + height {
@@ -133,7 +133,7 @@ priv fn lookup_function(name: str, args: Vec<Arg>, mut work: u64, mut elements: 
         }
     }
     if args[0].values.len() != 1 { return scalar_arg(.Error("#VALUE!")) }
-    if args[0].values[0] is .Error(_) { return scalar_arg(args[0].values[0]) }
+    if args[0].values[0] is .Error(_) { return selected_arg(args[0], 0) }
     let plan = Lookup { columns: name == "HLOOKUP" }
     let field: u64 = 0
     if name == "MATCH" || name == "XLOOKUP" {
@@ -194,5 +194,5 @@ priv fn lookup_function(name: str, args: Vec<Arg>, mut work: u64, mut elements: 
         if plan.columns { return lookup_region(dest, 0, pos, dest.height, 1, mut work, mut elements)? }
         return lookup_region(dest, pos, 0, 1, dest.width, mut work, mut elements)?
     }
-    scalar_arg(table_arg(args[1], pass.ranges).values[table_offset(args[1], plan.columns, pos, field)])
+    selected_arg(table_arg(args[1], pass.ranges), table_offset(args[1], plan.columns, pos, field))
 }

@@ -1,8 +1,8 @@
 import { bindStore, canonical, parseCanonical } from "@mayotray/host";
 import { createSqliteStore, type SqliteStore } from "@mayotray/host/sqlite";
-import type { LinkRegistry } from "@mayotray/link";
 import { TrayError } from "./error.js";
 import { openTray, type Tray, type TrayOptions } from "./runtime.js";
+import { emptyOverlay, overlayOf } from "./overlay.js";
 import { coordinatorStore, kindsMatch, type CoordinatorSnapshot, type PendingSetup, type TrayCoordinator } from "./store.js";
 import type { DeliveryFailure, StagedDelivery } from "./types.js";
 
@@ -11,7 +11,8 @@ const schema = `
     id INTEGER PRIMARY KEY CHECK (id = 1),
     state TEXT NOT NULL,
     version INTEGER NOT NULL DEFAULT 0,
-    incarnations TEXT NOT NULL DEFAULT '[]'
+    incarnations TEXT NOT NULL DEFAULT '[]',
+    overlay TEXT NOT NULL DEFAULT '${canonical(emptyOverlay())}'
   ) STRICT;
   CREATE TABLE IF NOT EXISTS mayotray_tray_documents (
     doc TEXT PRIMARY KEY,
@@ -55,27 +56,17 @@ export function createSqliteCoordinator(storage: SqliteStore): TrayCoordinator {
 
   transaction("BEGIN IMMEDIATE", () => {
     database.exec(schema);
-    if (!database.prepare("PRAGMA table_info(mayotray_tray_registry)").all().some(row => row.name === "version")) {
-      database.exec(`
-        ALTER TABLE mayotray_tray_registry ADD COLUMN version INTEGER NOT NULL DEFAULT 0;
-        ALTER TABLE mayotray_tray_registry ADD COLUMN incarnations TEXT NOT NULL DEFAULT '[]';
-        ALTER TABLE mayotray_tray_documents ADD COLUMN setup TEXT;
-        DELETE FROM mayotray_tray_outbox WHERE receipt IS NOT NULL;
-      `);
-      const prior = database.prepare("SELECT state FROM mayotray_tray_registry WHERE id = 1").get();
-      if (prior) {
-        const links = decode<LinkRegistry>(prior.state).links;
-        database.prepare("UPDATE mayotray_tray_registry SET incarnations = ? WHERE id = 1")
-          .run(canonical(links.map(({ id }) => [id, crypto.randomUUID()])));
-      }
+    const columns = database.prepare("PRAGMA table_info(mayotray_tray_registry)").all();
+    if (!["version", "incarnations", "overlay"].every(key => columns.some(row => row.name === key))) {
+      throw new TrayError("UnsupportedCoordinatorSchema");
     }
     database.prepare("INSERT OR IGNORE INTO mayotray_tray_registry (id, state) VALUES (1, ?)")
       .run(canonical({ schema: 1, links: [], cursors: [] }));
   });
 
-  const select = database.prepare("SELECT state, version, incarnations FROM mayotray_tray_registry WHERE id = 1");
+  const select = database.prepare("SELECT state, version, incarnations, overlay FROM mayotray_tray_registry WHERE id = 1");
   const version = database.prepare("SELECT version FROM mayotray_tray_registry WHERE id = 1");
-  const save = database.prepare(`UPDATE mayotray_tray_registry SET state = ?, incarnations = ?, version = version + 1
+  const save = database.prepare(`UPDATE mayotray_tray_registry SET state = ?, incarnations = ?, overlay = ?, version = version + 1
     WHERE id = 1 AND version = ?`);
   const docs = database.prepare("SELECT doc, kind, setup FROM mayotray_tray_documents ORDER BY doc");
   const upsertDoc = database.prepare(`INSERT INTO mayotray_tray_documents(doc, kind, setup) VALUES (?, ?, ?)
@@ -94,6 +85,7 @@ export function createSqliteCoordinator(storage: SqliteStore): TrayCoordinator {
       const snapshot: CoordinatorSnapshot = {
         version: Number(row.version), registry: decode(row.state),
         incarnations: new Map(decode<[string, string][]>(row.incarnations)),
+        overlay: overlayOf(decode(row.overlay)),
         pending: pending.all().map(item => decode<StagedDelivery>(item.envelope)),
         failures: failures.all().map(item => decode<DeliveryFailure>(item.failure)),
         documents: [], initializing: [],
@@ -109,7 +101,7 @@ export function createSqliteCoordinator(storage: SqliteStore): TrayCoordinator {
 
   return coordinatorStore(read, () => Number(version.get()!.version), (before, after) => {
     transaction("BEGIN IMMEDIATE", () => {
-      if (save.run(canonical(after.registry), canonical([...after.incarnations]), before.version).changes !== 1) {
+      if (save.run(canonical(after.registry), canonical([...after.incarnations]), canonical(after.overlay), before.version).changes !== 1) {
         throw new TrayError("CoordinatorConflict");
       }
       for (const item of before.initializing) if (!after.initializing.includes(item)) deleteDoc.run(item.doc);

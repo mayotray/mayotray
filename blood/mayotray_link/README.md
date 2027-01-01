@@ -13,7 +13,7 @@
 - `link.add`, `link.validate` and `link.setEnabled` accept up to 1,024 optional
   `dependencies: [{doc, input, output}]`. Both selectors use the existing
   `ElementRef` format. For a formula in C1 reading A1:B1, input is the range
-  and output is C1. These edges participate in cycle preflight only. They
+  and output is C1. These edges participate in cycle preflight. They
   appear as `~0`, `~1`, … (array indices) in a witness, never as stored links.
   Supply the current edges again on each preflight.
 - On `link.recordDelivery`, an `applied` outcome may include `targetRev`
@@ -35,6 +35,27 @@
   `floatBits` is 16 lowercase hex digits, `i64Decimal` a canonical signed
   decimal string, and `errorCode` a nonempty code. There is no coercion of
   numbers, errors, units, dates or identities.
+
+## Delivery policy
+
+`validate_policy` / `link.validatePolicy` validates a `policy` with optional
+`expect`, `expectOutput`, `onError` and `onWarning`. `evaluate_policy` /
+`link.evaluatePolicy` takes the same policy, `source` and `output` scalars,
+the `link`, `findings` from the pinned source and optional `dependencies`.
+The caller maps the output and supplies complete coverage. The guest checks
+`expect` in original source units and `expectOutput` in output units. Plain
+decimal string limits use exact `decimal` parsing. Integers compare exactly.
+A finite binary64 value compares by its shortest round-tripping decimal, so
+`0.1` meets both limits of `"0.1"`; nonfinite inputs are refused.
+
+`sourceIndexes` parallels the returned `findings`: an index into the original
+array identifies an inherited cause; `null` identifies a new Link diagnostic.
+The guest projects onto the target subject and selector. Each hop derives a
+fixed-size `causeKey` from the previous one and names only that immediate
+parent, so a cause keeps its size however many links it crosses. The host binds each path to the exact delivery generation and
+commit pins. An invalid or over-budget projection refuses the whole decision.
+Both stages and routed findings contribute to `action` (`block` overrides
+`hold` overrides `pass`). `good` requires a pass free of errors.
 
 ## Observations without deliveries
 
@@ -83,6 +104,18 @@ with that exact target tx, digest and engine. It cannot skip a pending
 retry or dead letter. Only `observedThrough` advances; no new target
 receipt or provenance is fabricated. Link verifies pin equality, **not**
 the mapping or value comparison. The host must authenticate both reads.
+
+`ack_held` / `link.ackHeld` instead acknowledges an explicit policy hold
+against a full source snapshot. It requires a prior application with a target
+revision. A newer evaluated snapshot can supersede older retries; the same
+or a later outstanding retry cannot be skipped. This advances observation
+only. The host must independently verify that the prior good value still
+occupies the target and persist the held decision atomically with the cursor.
+Settlement does not mean the target is fresh or publishable.
+
+`reopen` / `link.reopen` withdraws a hold or dead letter at exactly
+`source_rev` and keeps `last_applied`. Use it when a new evaluation of that
+revision, such as after an inherited finding changed, reaches another action.
 
 ## Checking a cut
 

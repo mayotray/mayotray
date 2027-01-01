@@ -18,7 +18,9 @@ function slotOf(state: Snapshot, slotKey: string) {
       for (const row of block.rows) {
         for (const part of row) {
           if (part.kind !== "slot" || part.slot.slotKey !== slotKey) continue;
-          if (binding && binding.expected !== part.slot.expected) throw new TrayError("InvalidEndpoint", { slotKey });
+          if (binding && (binding.expected !== part.slot.expected || binding.format !== part.slot.format)) {
+            throw new TrayError("InvalidEndpoint", { slotKey });
+          }
           binding = part.slot;
         }
       }
@@ -65,6 +67,7 @@ export function createDocAdapter(wasm: WasmSource): EngineAdapter {
           return slotOf(state, slotKeyOf(element)).slot?.value ?? { kind: "blank" };
         },
         writeEdits: slotEdits,
+        audit: at => document.findings({ at }),
       };
     },
   };

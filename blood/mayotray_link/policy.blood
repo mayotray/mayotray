@@ -1,0 +1,83 @@
+namespace mayotray.link
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct PolicyDecision {
+    pub action: DeliveryAction
+    pub findings: Vec<mayotray.abi.LocalFinding>
+    pub good: bool
+    pub source_indexes: Vec<Option<u64>>
+}
+
+/// A fixed-size identity for a cause key of any length. It is not an integrity check.
+priv fn cause_digest(key: str) -> str {
+    let digest = ""
+    for seed in 0u64..2 {
+        let hash = std.hash.Xxh64.new(seed)
+        hash.update(key)
+        digest.push(std.text.fmt_hex_u64(hash.finish(), 16))
+    }
+    digest
+}
+
+priv fn project_finding(link: LinkSpec, finding: mayotray.abi.LocalFinding) -> mayotray.abi.LocalFinding {
+    mayotray.abi.LocalFinding {
+        cause_key: "link:${link.id}:via:${cause_digest(finding.cause_key)}",
+        severity: finding.severity, issuer: finding.issuer.clone(), code: finding.code.clone(),
+        subject: target_subject(link.target.element), affected_selectors: [target_selector(link.target.element)],
+        parents: [finding.cause_key.clone()], root: .Some(finding.root.clone() ?? finding.cause_key.clone()), detail: finding.detail.clone()
+    }
+}
+
+priv fn policy_failure(link: LinkSpec, stage: str, code: str, scalar: Scalar) -> mayotray.abi.LocalFinding {
+    let detail = stage.clone()
+    if code == "OutOfRange" && scalar is .I64Decimal { value } { detail = value.clone() }
+    mayotray.abi.LocalFinding {
+        cause_key: "link:${link.id}:$stage:$code", severity: .Error, issuer: "mayotray.link", code: code.clone(),
+        subject: target_subject(link.target.element), affected_selectors: [target_selector(link.target.element)],
+        detail: .Some(detail)
+    }
+}
+
+pub fn evaluate_policy(
+    policy: LinkPolicy, source: Scalar, output: Scalar, link: LinkSpec,
+    findings: Vec<mayotray.abi.LocalFinding>, dependencies: Vec<Dependency> = []
+) -> PolicyDecision fails { LinkRefusal } {
+    validate_link(link)?
+    if !link.enabled { fail .InvalidRequest }
+    let source_error = check_value(source, contract(policy.expect)?)?
+    let output_error = check_value(output, contract(policy.expect_output)?)?
+    if findings.len() > mayotray.abi.FINDINGS_LIMIT { fail .LimitExceeded }
+    let watched = watched_selectors(link.source, dependencies)?
+    let report = mayotray.abi.FindingsReport {}
+    let indexes: Vec<Option<u64>> = []
+    let causes: Set<str> = Set.new()
+    for i in 0..findings.len() {
+        let finding = findings[i]
+        if !mayotray.abi.valid_local_finding(finding) || !causes.insert(finding.cause_key.clone()) {
+            fail .InvalidRequest
+        }
+        if !routes_to(watched, finding) { continue }
+        if !mayotray.abi.add_finding(mut report, project_finding(link, finding)) { fail .LimitExceeded }
+        indexes.push(.Some(i))
+    }
+    if source_error is .Some(code) {
+        if !mayotray.abi.add_finding(mut report, policy_failure(link, "source", code, source)) { fail .LimitExceeded }
+        indexes.push(.None)
+    }
+    if output_error is .Some(code) {
+        if !mayotray.abi.add_finding(mut report, policy_failure(link, "output", code, output)) { fail .LimitExceeded }
+        indexes.push(.None)
+    }
+    if (source is .ErrorCode { .. } || output is .ErrorCode { .. }) && !report.findings.any({ f => f.severity == .Error }) {
+        let stage = if source is .ErrorCode { .. } { "source" } else { "output" }
+        if !mayotray.abi.add_finding(mut report, policy_failure(link, stage, "ScalarError", source)) { fail .LimitExceeded }
+        indexes.push(.None)
+    }
+    let error = report.findings.any { f => f.severity == .Error }
+    let warning = report.findings.any { f => f.severity == .Warning }
+    let action: DeliveryAction = .Pass
+    if error { action = policy.on_error ?? .Pass }
+    if warning { action = std.num.max(action, policy.on_warning ?? .Pass) }
+    PolicyDecision { action, findings: report.findings, good: action == .Pass && !error, source_indexes: indexes }
+}

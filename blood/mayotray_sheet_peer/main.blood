@@ -6,6 +6,7 @@ priv enum Request {
     Init { v: u32, names: Vec<mayotray.sheet.Name>, ctx: mayotray.sheet.JsonContext }
     Apply { v: u32, base_tx: str, ctx: mayotray.sheet.JsonContext, edits: Vec<mayotray.sheet.Edit> }
     Integrity { v: u32 }
+    Findings { v: u32 }
     Validate { v: u32 }
 }
 
@@ -41,6 +42,10 @@ priv fn respond(mut book: Option<mayotray.sheet.Snapshot>, line: [u8]) -> str fa
         .Integrity { v: 1 } => {
             let .Some(state) = book else { fail .InvalidRequest }
             success(mayotray.sheet.json_integrity(mayotray.sheet.integrity(state)?))
+        }
+        .Findings { v: 1 } => {
+            let .Some(state) = book else { fail .InvalidRequest }
+            success(mayotray.sheet.findings(state)?)
         }
         .Validate { v: 1 } => {
             let .Some(state) = book else { fail .InvalidRequest }

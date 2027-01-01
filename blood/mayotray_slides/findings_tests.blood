@@ -1,0 +1,36 @@
+namespace mayotray.slides
+
+test "shared diagnostics retain the display path but route through the content slot" {
+    let state = init()
+    let tile = audit_tile("badge")
+    tile.content = .LinkSlot { slot_key: "check" }
+    state.slides = [Slide { id: "cover", elements: [tile] }]
+    state.slots = [Slot { slot_key: "check", source_doc: "model",
+        source_rev: Revision { tx: "1", engine: "mayotray.sheet/1",
+            digest: "abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd" },
+        value: .Text { value: "Too long" } }]
+    let report = findings(state)?
+    assert mayotray.abi.valid_findings_report(report)
+    assert report.coverage.kind == .Complete && report.findings.len() == 1
+    let item = report.findings[0]
+    assert item.code == "text_overflow" && item.severity == .Error
+    assert item.subject == .Resource { r#namespace: "mayotray.slides", segments: ["slides", "cover", "elements", "badge"] }
+    assert item.affected_selectors == [.Named { r#namespace: "mayotray.slides", key: "slot/check" }]
+    state.slots[0].value = .ErrorCode { value: "#REF!" }
+    let blocked = findings(state)?.findings[0]
+    assert blocked.code == "slot_error" && blocked.subject == item.subject
+    assert blocked.affected_selectors == item.affected_selectors && blocked.cause_key != item.cause_key
+    assert audit(state)? == [Finding { code: "slot_error", location: "slides/cover/elements/badge", detail: "check: #REF!" }]
+}
+
+test "quadratic overlap is truncated in shared reports but still refuses an excessive legacy audit" {
+    let state = init()
+    let slide = Slide { id: "s" }
+    for i in 0..130 { slide.elements.push(audit_tile("tile$i")) }
+    state.slides.push(slide)
+    let report = findings(state)?
+    assert mayotray.abi.valid_findings_report(report)
+    assert report.coverage.kind == .Truncated && report.coverage.bound == .Some(mayotray.abi.FINDINGS_LIMIT)
+    assert report.findings.len() == mayotray.abi.FINDINGS_LIMIT
+    assert (try audit(state)) is .Err(.LimitExceeded)
+}

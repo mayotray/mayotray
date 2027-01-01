@@ -200,6 +200,28 @@ The selectors are Link changes, ready for a downstream plan or search projection
 
 Create an unrelated Ledger account after the reversal, then explicitly resync the sales link from that new revision. Ordinary change-driven planning does not select `balance/sales` for this account-only edit. After resync, both deck revisions still render `USD 0.00`, byte for byte. Compare `renderResolvedAst({ at })` for the two deck transactions: `finance → amount → rows[1][0].provenance.sourceRev` now points at the newer Ledger revision. `diffRevisions` still lists `finance`/`amount` and `slot/revenue`. Equality of Markdown is not equality of evidence; neither is a recorded revision proof that the source was authorized or true.
 
+### Check a draft or retained revision
+
+`doc.findings({ state })` and `await deck.findings({ at })` return a version 1
+`FindingsReport` from the same Blood resolver that renders the AST. The
+resolver checks **each occurrence**, even when a key appears twice with
+different expectations. `subject.resource.segments` identifies the node,
+block, zero-based row and part; `affectedSelectors` names `slot/<key>` in
+`mayotray.doc`. Neither call changes the snapshot.
+
+An absent or blank-bound value using a valid fallback emits a `FallbackUsed`
+notice. Without a fallback it emits `UnboundSlot`. Draft errors include
+`ErrorValue` (even with fallback), `TypeMismatch` (including invalid dates
+and asset identifiers) and `InvalidFormat` (such as noncanonical minor units
+or a malformed currency code). The renderer and `apply` still refuse invalid
+values instead of publishing a partial document.
+
+Inspect `coverage.kind` before using the result: reports stop at 1,024
+findings, and a resolution limit can leave even an empty list incomplete.
+Only `complete` covers all parts. Invalid snapshot structure can still
+raise a `DocError`. Use the matching Wasm build; the additive `findings`
+operation does not change ABI v1 discovery.
+
 ## Wire and publication rules
 
 - Documents contain sections; decks contain slides. Node, block, and row order is preserved. Paragraphs, headings, and callouts concatenate parts in one row. Bullets use one row per item; tables are rectangular with a header row. An asset reference has one part and accepts only the engine's restricted `brand:`, `asset:`, or `https://` identifiers.

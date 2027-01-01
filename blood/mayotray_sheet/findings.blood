@@ -1,0 +1,125 @@
+namespace mayotray.sheet
+
+priv fn cell_subject(key: Addr) -> mayotray.abi.Subject {
+    .SheetCell { sheet_id: key.sheet_id, row: key.row, col: key.col }
+}
+
+priv fn finding_key(code: str, key: Addr) -> str from {} {
+    "$code:${key.sheet_id}:${key.row}:${key.col}"
+}
+
+priv fn cell_finding(key: Addr, code: str, severity: mayotray.abi.Severity) -> mayotray.abi.LocalFinding from {} {
+    mayotray.abi.LocalFinding {
+        issuer: "mayotray.sheet", code: code.clone(), severity,
+        cause_key: finding_key(code, key), subject: cell_subject(key)
+    }
+}
+
+priv fn report_cycles(
+    cycles: Vec<Vec<Addr>>, mut roots: Map<Addr, str>, mut report: mayotray.abi.FindingsReport
+) -> bool {
+    for group in cycles {
+        let root = finding_key("Cycle", group[0])
+        for key in group {
+            let item = cell_finding(key, "Cycle", .Error)
+            item.root = .Some(root.clone())
+            if key != group[0] { item.parents.push(root.clone()) }
+            if !mayotray.abi.add_finding(mut report, move item) { return false }
+            roots.insert(key, root.clone())
+        }
+    }
+    true
+}
+
+priv fn report_errors(calc: Calculation, cycles: Map<Addr, str>, mut report: mayotray.abi.FindingsReport) -> bool {
+    let roots: Map<Addr, str> = []
+    for key in calc.values.keys_view() {
+        let .Some(.Error(raw)) = calc.values.get_view(key) else { continue }
+        let code = raw.clone()
+        let item = cell_finding(key, code, .Error)
+        let root = item.cause_key.clone()
+        if calc.pinned.contains(key) {
+            if cycles.lookup(key) is .Some(representative) {
+                root = representative.clone()
+                item.parents.push(finding_key("Cycle", key))
+            }
+        } else if calc.pass.error_parents.lookup(key) is .Some(parent) &&
+            roots.lookup(parent) is .Some(cause) && calc.values.get_view(parent) is .Some(.Error(source)) && source == code {
+            root = cause.clone()
+            item.parents.push(finding_key(code, parent))
+        }
+        roots.insert(key, root.clone())
+        item.root = .Some(move root)
+        if !mayotray.abi.add_finding(mut report, move item) { return false }
+    }
+    true
+}
+
+priv fn report_stored(state: Snapshot, errors: bool, mut report: mayotray.abi.FindingsReport) -> bool {
+    for cell in state.cells {
+        if errors && cell.value is .Error(code) {
+            if !mayotray.abi.add_finding(mut report, cell_finding(cell_key(cell), code, .Error)) { return false }
+        } else if cell.kind == .Literal && cell.value is .Text(text) && decimal_literal(text.trim_view()) {
+            if !mayotray.abi.add_finding(mut report, cell_finding(cell_key(cell), "NumericText", .Warning)) { return false }
+        }
+    }
+    true
+}
+
+priv fn matches_stored(state: Snapshot, calc: Calculation, layout: Footprints) -> bool {
+    if state.spills != layout.spills || state.cells.len() != calc.values.len() { return false }
+    for cell in state.cells {
+        let .Some(value) = calc.values.get_view(cell_key(cell)) else { return false }
+        if !same_value(cell.value, value) { return false }
+    }
+    true
+}
+
+pub fn findings(state: Snapshot) -> mayotray.abi.FindingsReport fails { Refusal } {
+    let e = Linked { tier: TIER }
+    let sources = open_sources(e, state)?
+    let report = mayotray.abi.FindingsReport {}
+    let index = dependencies(sources) catch {
+        Refusal.LimitExceeded { .. } => {
+            let _ = report_stored(state, true, mut report)
+            mayotray.abi.truncate_findings(mut report, "DependencyWork", SHEET_WORK_LIMIT)
+            return report
+        }
+        reason => fail reason
+    }
+    let cycles: Map<Addr, str> = []
+    if !report_cycles(index.cycles, mut cycles, mut report) { return report }
+    let work = SHEET_WORK_LIMIT
+    let (calc, layout) = evaluate_cells(e, sources, state, .None, mut work, [], true) catch {
+        Refusal.LimitExceeded { .. } => {
+            let _ = report_stored(state, true, mut report)
+            mayotray.abi.truncate_findings(mut report, "EvaluationWork", SHEET_WORK_LIMIT)
+            return report
+        }
+        reason => fail reason
+    }
+    if !matches_stored(state, calc, layout) {
+        let _ = report_stored(state, true, mut report)
+        mayotray.abi.incomplete_findings(mut report, "StoredValueMismatch")
+        return report
+    }
+    if !report_errors(calc, cycles, mut report) || !report_stored(state, false, mut report) { return report }
+    for read in calc.pass.empty_reads.keys_view() {
+        let item = cell_finding(read.output, "FormulaReadsEmpty", .Warning)
+        let first = read.input.first
+        let last = read.input.last
+        item.cause_key.push(finding_key(":input", first))
+        if first == last {
+            item.evidence.push(.Related { subject: cell_subject(first) })
+        } else {
+            item.cause_key.push(":${last.row}:${last.col}")
+            item.evidence.push(.Related { subject: .SheetRange {
+                sheet_id: first.sheet_id, r1: first.row, c1: first.col, r2: last.row, c2: last.col
+            } })
+            let blanks = calc.pass.empty_reads.lookup(read) ?? 0
+            item.evidence.push(.Quantity { unit: "blankCells", value: "$blanks" })
+        }
+        if !mayotray.abi.add_finding(mut report, move item) { break }
+    }
+    report
+}

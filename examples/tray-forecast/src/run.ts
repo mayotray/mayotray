@@ -60,6 +60,11 @@ export async function runScenario() {
       doc: loadDocWasm(),
     },
   });
+  const raised: string[] = [];
+  tray.handle({ types: ["findingRaised", "deliveryFailed"] }, event => {
+    if (event.type === "findingRaised") raised.push(event.finding.code);
+    if (event.type === "deliveryFailed") raised.push(event.failure.code);
+  });
   const model = await tray.create("sheet", "model");
   const q1 = await tray.create("slides", "q1", { edits: [cover("Q1 review")] });
   const board = await tray.create("slides", "board", { edits: [cover("Board pack")] });
@@ -70,7 +75,10 @@ export async function runScenario() {
     links: [
       { source: { doc: "model", cell: "B4" }, target: { doc: "q1", slot: "revenue" } },
       { source: { doc: "model", cell: "B4" }, target: { doc: "board", slot: "revenue" } },
-      { source: { doc: "model", cell: "B4" }, target: { doc: "memo", slot: "revenue" }, transform: "currency:USD" },
+      {
+        source: { doc: "model", cell: "B4" }, target: { doc: "memo", slot: "revenue" },
+        transform: "currency:USD", expect: { type: "number", min: "0" }, expectOutput: { type: "text" },
+      },
       { source: { doc: "model", cell: "B5" }, target: { doc: "q1", slot: "check" } },
       { source: { doc: "model", cell: "B5" }, target: { doc: "board", slot: "check" } },
       { source: { doc: "model", cell: "B5" }, target: { doc: "memo", slot: "status" }, transform: "number:2" },
@@ -95,14 +103,23 @@ export async function runScenario() {
     if (!(error instanceof PptxError)) throw error;
     blocked = error.code;
   }
+  const dividedStatus = await tray.status();
   const divided = {
     check: await q1.read("check"),
-    failed: (await tray.status()).failed.map(item => item.code),
+    failed: dividedStatus.failed.map(item => item.code),
     blocked,
+    health: dividedStatus.health,
+    publishable: dividedStatus.publishable,
+    boardReady: await tray.canPublish("board"),
+    raised: [...new Set(raised)],
   };
   await model.set("B2", "10");
+  const recoveredStatus = await tray.status();
   const recovered = {
-    settled: (await tray.status()).settled,
+    settled: recoveredStatus.settled,
+    health: recoveredStatus.health,
+    publishable: recoveredStatus.publishable,
+    boardReady: await tray.canPublish("board"),
     memo: await doc.read("status"),
     pptx: codec.export((await board.host.read()).state as Parameters<typeof codec.export>[0]).bytes.length,
   };

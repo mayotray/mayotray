@@ -1,12 +1,18 @@
-import { canonical, parseCanonical, type Ctx, type Doc, type Revision, type StorageAdapter, type Tx } from "@mayotray/host";
-import type { Change, Delivery, LinkClient, LinkCursor, LinkRegistry, LinkSpec, RetryState } from "@mayotray/link";
+import { canonical, isFinding, parseCanonical, type Ctx, type Doc, type Revision, type StorageAdapter, type Tx } from "@mayotray/host";
+import { LinkRefusal, type Change, type Delivery, type LinkClient, type LinkCursor, type LinkRegistry, type LinkSpec,
+  type RetryState } from "@mayotray/link";
 import { sanitizeId } from "./endpoints.js";
 import { TrayError } from "./error.js";
+import { evaluate, inputsOf, type AuditCache } from "./evaluate.js";
 import { classifyFailure, codeOf, failureCode } from "./failures.js";
 import type { fencedStore } from "./host.js";
+import {
+  appliedOf, bindingOf, decisionOf, documentPolicy, finalize, mappingVersion, sameDecision, unavailable, type PolicyResult,
+} from "./overlay.js";
+import { guardEdits } from "./policies.js";
 import { scheduler, type Schedule } from "./schedule.js";
+import { retainsGood, revisionOfPin } from "./status.js";
 import type { CoordinatorSnapshot, Transition, TrayCoordinator } from "./store.js";
-import { mapScalar } from "./transforms.js";
 import type { DeliveryFailure, HostApply, OpenedEngine, StagedDelivery, TrayEvent } from "./types.js";
 
 export function revisionOf(receipt: string): Revision {
@@ -23,6 +29,16 @@ const covered = (cursor?: LinkCursor) => cursor?.observedThrough?.tx ?? cursor?.
 
 function retryFailure(linkId: string, retry: RetryState): DeliveryFailure {
   return { ...retry, linkId, code: retry.reason, class: classifyFailure(retry.reason) };
+}
+
+/** The failure a link's own state implies. A withheld revision that was already applied has no retry in Link. */
+function standingFailure(snapshot: CoordinatorSnapshot, linkId: string): DeliveryFailure | undefined {
+  const cursor = snapshot.registry.cursors.find(row => row.linkId === linkId);
+  if (cursor?.retry) return retryFailure(linkId, cursor.retry);
+  const decision = decisionOf(snapshot.overlay, linkId);
+  if (cursor && !cursor.observedThrough && cursor.lastApplied && unavailable(decision)) {
+    return retryFailure(linkId, { attempts: 1, deadLetter: true, reason: "PolicyBlocked", sourceRev: cursor.lastApplied.sourceRev });
+  }
 }
 
 async function projection(source: OpenedEngine, after: Tx | undefined, through: Tx) {
@@ -51,7 +67,7 @@ function gap(error: unknown) {
 }
 
 async function plan(link: LinkClient, state: LinkRegistry, spec: LinkSpec, source: OpenedEngine, sourceRev: Revision,
-  cursor: LinkCursor | undefined): Promise<{ delivery?: Delivery; observed?: LinkRegistry }> {
+  cursor: LinkCursor | undefined): Promise<{ delivery?: Delivery; observed?: LinkRegistry; resync?(): Delivery | undefined }> {
   const after = covered(cursor);
   if (after !== undefined && BigInt(sourceRev.tx) <= BigInt(after)) return {};
   const evidence = cursor?.retry ? undefined : await projection(source, after, sourceRev.tx);
@@ -74,7 +90,7 @@ async function plan(link: LinkClient, state: LinkRegistry, spec: LinkSpec, sourc
     const resync = route([], true);
     return resync ? { delivery: resync } : {};
   }
-  return { observed };
+  return { observed, resync: () => route([], true) };
 }
 
 type DeliveryRuntime = {
@@ -86,34 +102,35 @@ type DeliveryRuntime = {
   sampleContext(): Ctx | Promise<Ctx>;
   engine(doc: Doc): OpenedEngine;
   emit(event: TrayEvent): void;
+  onStale?(linkId: string): void;
+  reviewed: Map<string, string>;
 };
 
-async function prepare(runtime: DeliveryRuntime, delivery: Delivery, incarnation: string, heads: Map<Doc, Revision>,
-  cursor: LinkCursor | undefined) {
-  const { actor, link, engine } = runtime;
+async function prepare(runtime: DeliveryRuntime, delivery: Delivery, snapshot: CoordinatorSnapshot, graph: Schedule,
+  policyResult: PolicyResult): Promise<StagedDelivery> {
+  const { actor, engine } = runtime;
   const spec = delivery.link;
+  const incarnation = snapshot.incarnations.get(spec.id)!;
   const source = engine(spec.source.doc);
   const target = engine(spec.target.doc);
-  const sourceRev = heads.get(source.doc)!;
-  const targetBase = heads.get(target.doc)!;
-  const pin = await source.host.pin(sourceRev.tx);
-  const scalar = link.validateScalar(await source.readScalar(spec.source.element, sourceRev.tx));
-  const sourceHints = await source.targetHints?.(spec.source.element, sourceRev.tx) ?? {};
-  const targetHints = await target.targetHints?.(spec.target.element, targetBase.tx) ?? {};
+  const sourceRev = graph.heads.get(source.doc)!;
+  const targetBase = graph.heads.get(target.doc)!;
+  const { output, sourcePin, targetHints } = policyResult;
+  if (!output) throw new TrayError("InvalidScalar");
+  const cursor = snapshot.registry.cursors.find(row => row.linkId === spec.id);
   const rebind = !cursor?.lastApplied && targetHints.sourceDoc === source.doc &&
     targetHints.sourceRev?.tx === sourceRev.tx && targetHints.sourceRev.digest === sourceRev.digest &&
     targetHints.sourceRev.engine === sourceRev.engine;
-  const value = mapScalar(scalar, spec.transform, sourceHints, targetHints);
   const requestId = await sanitizeId(`delivery_${incarnation}_${delivery.requestId}`);
+  const edits = target.writeEdits(spec.target.element, output, source.doc, sourceRev, rebind);
+  const ctx = structuredClone(await runtime.sampleContext());
+  await guardEdits(target, targetBase, edits, ctx, documentPolicy(snapshot.overlay, target.doc).refuseOnError);
   const command: HostApply = {
-    requestId, baseTx: targetBase.tx,
-    edits: target.writeEdits(spec.target.element, value, source.doc, sourceRev, rebind),
-    txMeta: { cause: "derived", evidenceRefs: [pin.commitDigest] },
-    ctx: await runtime.sampleContext(),
+    requestId, baseTx: targetBase.tx, edits, ctx, txMeta: { cause: "derived", evidenceRefs: [sourcePin.commitDigest] },
   };
   return {
     requestId, actor, incarnation, action: delivery.action, linkId: spec.id,
-    sourceDoc: source.doc, sourceRev, targetDoc: target.doc, targetBase, command: canonical(command),
+    sourceDoc: source.doc, sourceRev, targetDoc: target.doc, targetBase, command: canonical(command), policyResult,
   };
 }
 
@@ -133,14 +150,22 @@ export async function deliver(runtime: DeliveryRuntime) {
   let snapshot = coordinator.read();
   const schedule = scheduler(snapshot.registry.links, engine);
   const skip = new Set<string>();
+  const unchecked = new Set<string>();
+  let interrupted: unknown;
+  const cache: AuditCache = new Map();
   function advance() {
     const version = snapshot.version;
     snapshot = coordinator.read();
     if (snapshot.version !== version + 1) throw new TrayError("CoordinatorConflict");
   }
-  function save(registry: LinkRegistry, change?: Transition) {
-    coordinator.saveRegistry(registry, snapshot.version, change);
-    advance();
+  function save(registry: LinkRegistry, change: Transition) {
+    try {
+      coordinator.saveRegistry(registry, snapshot.version, change);
+      advance();
+    } catch (error) {
+      if (codeOf(error) !== "LimitExceeded") interrupted = error;
+      throw error;
+    }
   }
   function blocked(linkId: string, code: string, sourceRev?: Revision) {
     skip.add(linkId);
@@ -152,9 +177,20 @@ export async function deliver(runtime: DeliveryRuntime) {
     save(snapshot.registry, { failure });
     emit({ type: "failed", failure });
   }
-  function failed(linkId: string, sourceRev: Revision, error: unknown, staged?: StagedDelivery) {
+  function report(failure: DeliveryFailure) {
+    skip.add(failure.linkId);
+    emit({ type: "failed", failure });
+  }
+  function failed(linkId: string, sourceRev: Revision, error: unknown, staged?: StagedDelivery,
+    overlay?: Transition["overlay"]) {
     const code = failureCode(error);
-    if (code === "CoordinatorConflict" || code === "WorkerMismatch") throw error;
+    if (code === "CoordinatorConflict" || code === "WorkerMismatch" || (interrupted && error === interrupted)) throw error;
+    const cursor = snapshot.registry.cursors.find(item => item.linkId === linkId);
+    if (BigInt(covered(cursor) ?? "-1") >= BigInt(sourceRev.tx)) {
+      unchecked.add(linkId);
+      blocked(linkId, code, sourceRev);
+      return;
+    }
     const kind = classifyFailure(code);
     const state = link.recordDelivery({
       state: snapshot.registry, linkId, sourceRev,
@@ -162,9 +198,12 @@ export async function deliver(runtime: DeliveryRuntime) {
     });
     const retry = state.cursors.find(item => item.linkId === linkId)!.retry!;
     const failure = retryFailure(linkId, retry);
-    save(state, { failure, ...(retry.deadLetter && staged && { acknowledge: staged.requestId }) });
-    skip.add(linkId);
-    emit({ type: "failed", failure });
+    save(state, {
+      failure,
+      ...(overlay && { overlay }),
+      ...(retry.deadLetter && staged && { acknowledge: staged.requestId }),
+    });
+    report(failure);
   }
   async function validate() {
     const graph = await schedule();
@@ -174,9 +213,9 @@ export async function deliver(runtime: DeliveryRuntime) {
       if (code) blocked(spec.id, code, graph.heads.get(spec.source.doc));
       else {
         const failure = snapshot.failures.find(row => row.linkId === spec.id);
-        const retry = snapshot.registry.cursors.find(cursor => cursor.linkId === spec.id)?.retry;
-        if (retry && !failure?.attempts) save(snapshot.registry, { failure: retryFailure(spec.id, retry) });
-        else if (!retry && failure) save(snapshot.registry, { clearFailure: spec.id });
+        const standing = standingFailure(snapshot, spec.id);
+        if (standing && !failure?.attempts) save(snapshot.registry, { failure: standing });
+        else if (!standing && failure && !unchecked.has(spec.id)) save(snapshot.registry, { clearFailure: spec.id });
       }
     }
     return graph;
@@ -187,6 +226,84 @@ export async function deliver(runtime: DeliveryRuntime) {
   }
 
   let graph: Schedule = await validate();
+  function renew(spec: LinkSpec, result: PolicyResult, registry: LinkRegistry) {
+    const { sourcePin, targetPin, ...mapped } = appliedOf(decisionOf(snapshot.overlay, spec.id))!;
+    const overlay = finalize(snapshot.overlay, spec.id, { ...result, ...mapped }, targetPin,
+      revisionOfPin(result.sourcePin), sourcePin);
+    save(registry, { clearFailure: spec.id, overlay });
+  }
+
+  async function withhold(spec: LinkSpec, result: PolicyResult, staged?: StagedDelivery) {
+    const linkId = spec.id;
+    const target = engine(spec.target.doc);
+    const sourceRev = graph.heads.get(spec.source.doc)!;
+    const cursor = snapshot.registry.cursors.find(row => row.linkId === linkId);
+    const targetPin = await target.host.pin(graph.heads.get(target.doc)!.tx);
+    const overlay = finalize(snapshot.overlay, linkId, result, targetPin, sourceRev);
+    const decision = decisionOf(overlay, linkId)!;
+    if (decision.action === "hold" && decision.lastGood &&
+        !await retainsGood(spec, target, targetPin, decision.lastGood, cursor)) delete decision.lastGood;
+    const acknowledge = staged && { acknowledge: staged.requestId };
+    const delivered = cursor?.lastApplied?.sourceRev.tx === sourceRev.tx;
+    if (!unavailable(decision)) {
+      const state = delivered ? snapshot.registry : link.ackHeld({ state: snapshot.registry, linkId, sourceRev });
+      save(state, { clearFailure: linkId, overlay, ...acknowledge });
+    } else if (delivered) {
+      const failure = standingFailure({ ...snapshot, overlay }, linkId)!;
+      save(snapshot.registry, { failure, overlay, ...acknowledge });
+      report(failure);
+    } else {
+      failed(linkId, sourceRev, new TrayError("PolicyBlocked"), staged, overlay);
+    }
+    if (decision.action === "hold") runtime.onStale?.(linkId);
+  }
+
+  /** Evaluates a revision Link already settled, whose inherited findings may have changed. Returns whether to plan it again. */
+  async function review(spec: LinkSpec, sourceRev: Revision, cursor: LinkCursor, dead: boolean): Promise<boolean> {
+    const linkId = spec.id;
+    const stored = decisionOf(snapshot.overlay, linkId);
+    const reason = cursor.retry?.reason;
+    if (dead ? reason !== "PolicyBlocked" && reason !== "ProvenanceLimit" : !stored) return false;
+    const inputs = inputsOf(snapshot, spec, sourceRev, graph);
+    if (runtime.reviewed.get(linkId) === inputs) return false;
+    const delivered = !dead && !cursor.observedThrough;
+    try {
+      const result = await evaluate(runtime, spec, snapshot, graph, cache,
+        delivered || stored?.action === "pass" ? appliedOf(stored) : undefined);
+      if (stored && reason !== "ProvenanceLimit" && sameDecision(stored, result)) {
+        runtime.reviewed.set(linkId, inputs);
+        return false;
+      }
+      if (!dead && result.action === "pass" && (delivered || stored?.action === "pass")) renew(spec, result, snapshot.registry);
+      else if (delivered) await withhold(spec, result);
+      else {
+        save(link.reopen({ state: snapshot.registry, linkId, sourceRev }), { clearFailure: linkId });
+        return true;
+      }
+    } catch (error) {
+      if (!dead) failed(linkId, sourceRev, error);
+      else if (failureCode(error) === "CoordinatorConflict" || error === interrupted) throw error;
+    }
+    return false;
+  }
+
+  /** Settles a revision that leaves the linked value unchanged. Returns a delivery when a withheld value may now pass. */
+  async function observe(spec: LinkSpec, { observed, resync }: Awaited<ReturnType<typeof plan>>) {
+    const stored = decisionOf(snapshot.overlay, spec.id);
+    if (!observed) return;
+    if (!stored) {
+      save(observed, { clearFailure: spec.id });
+      return;
+    }
+    const applied = appliedOf(stored);
+    const result = await evaluate(runtime, spec, snapshot, graph, cache, stored.action === "pass" ? applied : undefined);
+    if (!unavailable(stored) && sameDecision(stored, result)) save(observed, { clearFailure: spec.id });
+    else if (result.action !== "pass") await withhold(spec, result);
+    else if (applied && canonical([applied.source, applied.sourceHints]) === canonical([result.source, result.sourceHints])) {
+      renew(spec, result, observed);
+    } else return resync?.();
+  }
+
   async function process(spec: LinkSpec): Promise<boolean> {
     const source = engine(spec.source.doc);
     const target = engine(spec.target.doc);
@@ -195,33 +312,62 @@ export async function deliver(runtime: DeliveryRuntime) {
       if (skip.has(linkId)) return false;
       const sourceRev = graph.heads.get(source.doc)!;
       const cursor = snapshot.registry.cursors.find(row => row.linkId === linkId);
-      let staged = snapshot.pending.find(row => row.linkId === linkId);
-      if (staged && staged.sourceRev.tx !== sourceRev.tx && !await runtime.storage.receipt(target.doc, staged.requestId)) {
-        save(snapshot.registry, { acknowledge: staged.requestId });
-        staged = undefined;
+      const dead = !!cursor?.retry?.deadLetter && cursor.retry.sourceRev.tx === sourceRev.tx;
+      if (cursor && (dead || BigInt(covered(cursor) ?? "-1") >= BigInt(sourceRev.tx))) {
+        if (await review(spec, sourceRev, cursor, dead)) continue;
+        return false;
       }
-      if (!staged || attempt > 0) {
-        let next;
-        let prepared;
-        try {
-          next = await plan(link, snapshot.registry, spec, source, sourceRev, cursor);
-          if (next.delivery) prepared = await prepare(runtime, next.delivery, snapshot.incarnations.get(linkId)!, graph.heads, cursor);
-        } catch (error) {
-          if (gap(error) && attempt < 3) {
-            graph = await validate();
-            continue;
+      let staged = snapshot.pending.find(row => row.linkId === linkId);
+      let prepared: StagedDelivery | undefined;
+      try {
+        if (staged && !await runtime.storage.receipt(target.doc, staged.requestId)) {
+          const { policyResult } = staged;
+          const current = staged.sourceRev.tx === sourceRev.tx && policyResult && attempt === 0
+            ? await evaluate(runtime, spec, snapshot, graph, cache, policyResult) : undefined;
+          if (staged.sourceRev.tx !== sourceRev.tx ||
+              current && canonical([current.action, current.findings]) !== canonical([policyResult!.action, policyResult!.findings])) {
+            save(snapshot.registry, { acknowledge: staged.requestId });
+            staged = undefined;
           }
+        }
+        if (!staged || attempt > 0) {
+          const next = await plan(link, snapshot.registry, spec, source, sourceRev, cursor);
+          const delivery = next.delivery ?? await observe(spec, next);
+          if (!delivery) return false;
+          const result = await evaluate(runtime, spec, snapshot, graph, cache);
+          if (result.action !== "pass") {
+            await withhold(spec, result, staged);
+            return false;
+          }
+          prepared = await prepare(runtime, delivery, snapshot, graph, result);
+        }
+      } catch (error) {
+        if (gap(error) && attempt < 3) {
+          graph = await validate();
+          continue;
+        }
+        failed(linkId, sourceRev, error, staged);
+        return false;
+      }
+      if (prepared) {
+        try {
+          coordinator.stage(prepared, snapshot.version);
+        } catch (error) {
+          if (codeOf(error) !== "LimitExceeded") throw error;
           failed(linkId, sourceRev, error, staged);
           return false;
         }
-        if (next.observed) save(next.observed, { clearFailure: linkId });
-        if (!prepared) return false;
-        coordinator.stage(prepared, snapshot.version);
         advance();
         staged = prepared;
       }
-      if (obsolete(snapshot, staged)) throw new TrayError("CoordinatorConflict");
+      if (!staged || obsolete(snapshot, staged)) throw new TrayError("CoordinatorConflict");
       if (staged.actor !== actor) throw new TrayError("WorkerMismatch");
+      const result = staged.policyResult;
+      if (result?.schema !== 1 || result.action !== "pass" || !result.output || !result.targetHints ||
+          !result.source || !result.sourceHints || result.generation !== staged.incarnation ||
+          canonical(revisionOfPin(result.sourcePin)) !== canonical(staged.sourceRev) ||
+          result.mappingVersion !== mappingVersion || result.policyVersion !== bindingOf(snapshot.overlay, spec).policyVersion ||
+          !Array.isArray(result.findings) || !result.findings.every(isFinding)) throw new TrayError("ExpectationUnchecked");
       const command = parseCanonical(staged.command) as HostApply;
       let receipt: string;
       try {
@@ -238,14 +384,26 @@ export async function deliver(runtime: DeliveryRuntime) {
         return false;
       }
       const targetRev = revisionOf(receipt);
-      const state = link.recordDelivery({
-        state: snapshot.registry, linkId, sourceRev: staged.sourceRev,
-        outcome: {
-          kind: "applied", targetTx: targetRev.tx, targetRev, requestId: staged.requestId,
-          ...(spec.transform && { mappingVersion: spec.transform }),
-        },
+      const targetPin = await target.host.pin(targetRev.tx);
+      let state: LinkRegistry;
+      try {
+        state = link.recordDelivery({
+          state: snapshot.registry, linkId, sourceRev: staged.sourceRev,
+          outcome: {
+            kind: "applied", targetTx: targetRev.tx, targetRev, requestId: staged.requestId,
+            mappingVersion,
+          },
+        });
+      } catch (error) {
+        if (!(error instanceof LinkRefusal)) throw error;
+        unchecked.add(linkId);
+        blocked(linkId, failureCode(error), staged.sourceRev);
+        return false;
+      }
+      save(state, {
+        acknowledge: staged.requestId, clearFailure: linkId,
+        overlay: finalize(snapshot.overlay, linkId, result, targetPin, staged.sourceRev),
       });
-      save(state, { acknowledge: staged.requestId, clearFailure: linkId });
       emit({ type: "delivery", linkId, sourceRev: staged.sourceRev, targetRev });
       return true;
     }

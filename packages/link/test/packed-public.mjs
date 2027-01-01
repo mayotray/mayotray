@@ -33,6 +33,20 @@ export async function runPublicPackageChecks({ sheet, xlsx, link }) {
   registry = links.recordDelivery({
     state: registry, linkId: "a-b", sourceRev, outcome: { kind: "applied", targetTx: "0", targetRev: sourceRev },
   });
+  const policy = links.validatePolicy({ expect: { max: "9007199254740992" }, onError: "hold" });
+  const scalar = { kind: "i64Decimal", value: "9007199254740993" };
+  const decision = links.evaluatePolicy({ policy, link: registry.links[0], source: scalar, output: scalar, findings: [] });
+  if (decision.action !== "hold" || decision.good || decision.findings[0]?.code !== "OutOfRange") {
+    throw new Error("Packaged Link rounded an exact policy bound");
+  }
+  const held = links.ackHeld({ state: registry, linkId: "a-b", sourceRev: revision });
+  if (canonical(held.cursors[0].lastApplied) !== canonical(registry.cursors[0].lastApplied) ||
+      canonical(held.cursors[0].observedThrough) !== canonical(revision)) {
+    throw new Error("Packaged Link replaced the prior receipt during a hold");
+  }
+  if (canonical(links.reopen({ state: held, linkId: "a-b", sourceRev: revision })) !== canonical(registry)) {
+    throw new Error("Packaged Link kept a hold after reopening its revision");
+  }
   const unchanged = links.recordDeliveries({
     state: registry, deliveries: [
       { linkId: "a-b", sourceRev: revision, outcome: { kind: "unchanged", targetTx: "0", targetRev: sourceRev } },
@@ -47,5 +61,5 @@ export async function runPublicPackageChecks({ sheet, xlsx, link }) {
   if (!check.settled || registry.cursors[0]?.observedThrough?.digest !== revision.digest) {
     throw new Error("Packaged Link did not settle the cut after the observation");
   }
-  return { bytes, check, registry };
+  return { bytes, check, registry, decision, held };
 }

@@ -6,6 +6,7 @@ priv struct Accumulator {
     number: f64 = 0.0
     discount: f64 = 1.0
     error: Option<Value> = .None
+    error_parent: Option<Addr> = .None
 }
 
 priv fn accumulate(mut acc: Accumulator, v: Value, referenced: bool) {
@@ -53,9 +54,11 @@ priv fn round_value(x: f64, places: f64) -> Value {
 priv fn calc_function(name: str, args: Vec<Arg>) -> Arg {
     let arity: u64 = if name == "ABS" { 1 } else { 2 }
     if args.len() != arity { return scalar_arg(.Error("#ERROR!")) }
+    if args[0].values[0] is .Error(_) { return selected_arg(args[0], 0) }
     let first = to_number(args[0].values[0])
     let .Number(x) = first else { return scalar_arg(first) }
     if name == "ABS" { return scalar_arg(.Number(x.abs())) }
+    if args[1].values[0] is .Error(_) { return selected_arg(args[1], 0) }
     let second = to_number(args[1].values[0])
     let .Number(places) = second else { return scalar_arg(second) }
     scalar_arg(round_value(x, places))

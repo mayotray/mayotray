@@ -67,6 +67,60 @@
       "type": "array",
       "items": { "type": "array", "minItems": 1, "items": { "$ref": "#/definitions/Addr" } }
     },
+    "CellSubject": {
+      "type": "object", "additionalProperties": false, "required": ["sheetCell"],
+      "properties": { "sheetCell": { "$ref": "#/definitions/Addr" } }
+    },
+    "CauseKey": { "type": "string", "minLength": 1, "maxLength": 1024 },
+    "Finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["causeKey", "code", "issuer", "severity", "subject"],
+      "properties": {
+        "causeKey": { "$ref": "#/definitions/CauseKey" },
+        "code": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "issuer": { "const": "mayotray.sheet" },
+        "severity": { "enum": ["error", "warning"] },
+        "subject": { "$ref": "#/definitions/CellSubject" },
+        "parents": { "type": "array", "maxItems": 16, "items": { "$ref": "#/definitions/CauseKey" } },
+        "root": { "$ref": "#/definitions/CauseKey" },
+        "evidence": {
+          "type": "array", "maxItems": 8,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["related"],
+            "properties": {
+              "related": {
+                "type": "object", "additionalProperties": false, "required": ["subject"],
+                "properties": { "subject": { "$ref": "#/definitions/CellSubject" } }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Coverage": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind"],
+          "properties": { "kind": { "const": "complete" } }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "reason", "bound"],
+          "properties": {
+            "kind": { "const": "truncated" },
+            "reason": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "bound": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "reason"],
+          "properties": {
+            "kind": { "const": "incomplete" },
+            "reason": { "type": "string", "minLength": 1, "maxLength": 128 }
+          }
+        }
+      ]
+    },
     "FormulaRange": {
       "type": "object",
       "additionalProperties": false,
@@ -429,7 +483,7 @@
           "required": ["v", "op", "state"],
           "properties": {
             "v": { "const": 1 },
-            "op": { "enum": ["validate", "integrity", "formulaGraph", "fork"] },
+            "op": { "enum": ["validate", "integrity", "formulaGraph", "findings", "fork"] },
             "state": { "$ref": "#/definitions/Snapshot" }
           }
         },
@@ -561,6 +615,16 @@
           "additionalProperties": false,
           "required": ["cycles"],
           "properties": { "cycles": { "$ref": "#/definitions/Cycles" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["version", "coverage", "findings"],
+          "properties": {
+            "version": { "const": 1 },
+            "coverage": { "$ref": "#/definitions/Coverage" },
+            "findings": { "type": "array", "maxItems": 1024, "items": { "$ref": "#/definitions/Finding" } }
+          }
         },
         {
           "type": "object",

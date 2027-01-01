@@ -231,6 +231,19 @@ exports `slidesWasmUrl` and `slidesPptxWasmUrl` are package-relative URLs.
 The catalogs `@mayotray/slides/tools.json` and
 `@mayotray/slides/pptx/tools.json` are plain data for host-owned tools.
 
+`slides.findings({ state })` and `await durable.findings({ at })` run the
+same Blood checks as `audit` and return a version 1 `FindingsReport`.
+The existing `audit` and `preview` shapes stay unchanged. Use matching
+SDK and Wasm builds; ABI v1 discovery has not changed.
+
+For a `link_slot` named `check` on element `badge`, `text_overflow` and
+`slot_error` are errors with display path `["slides", "cover", "elements",
+"badge"]` in `subject.resource.segments`. Route them by `affectedSelectors`:
+`[{ named: { namespace: "mayotray.slides", key: "slot/check" } }]`, not by
+joining the display path. An overlap can affect both participants. Reports
+stop at 1,024 findings; `coverage.kind` of `truncated` or `incomplete` is
+not a clean result, even when `findings` is empty.
+
 ## Check a linked value before publication
 
 ```ts

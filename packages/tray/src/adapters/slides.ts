@@ -48,6 +48,7 @@ export function createSlidesAdapter(wasm: WasmSource): EngineAdapter {
           return slotOf(state, slotKeyOf(element))?.value ?? { kind: "blank" };
         },
         writeEdits: slotEdits,
+        audit: at => slides.findings({ at }),
       };
     },
   };

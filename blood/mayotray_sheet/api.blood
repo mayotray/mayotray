@@ -83,7 +83,10 @@ impl CellEvaluator<CompiledPlan, EvalFrame> for Linked {
         _e: Linked, mut frame: EvalFrame, answer: Option<Value>, spills: Vec<Spill>, occupied: Vec<Addr>,
         book: BookInfo, mut pass: RecalcPass
     ) -> Step fails { Refusal } {
-        advance_in_pass(installed_functions(), mut frame, answer, spills, occupied, true, book, mut pass)?
+        let before = frame.work
+        let step = advance_in_pass(installed_functions(), mut frame, answer, spills, occupied, true, book, mut pass)?
+        if pass.tracing { pass.skipped += frame.work - before }
+        step
     }
 }
 

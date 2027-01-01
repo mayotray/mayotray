@@ -1,5 +1,5 @@
-import { canonical, createWasmBrainPort, EngineError, HostError, isPortableTzVersion, loadEngine, resolveBuild, run } from "@mayotray/host";
-import type { BrainPort, Ctx, Kit, Tx } from "@mayotray/host";
+import { canonical, createWasmBrainPort, EngineError, HostError, isPortableTzVersion, loadEngine, normalizeFindingsReport, resolveBuild, run } from "@mayotray/host";
+import type { BrainPort, Ctx, FindingsReport, Kit, Tx } from "@mayotray/host";
 import { fromRows, toRows } from "./codec.js";
 import type { Addr, CellError, Edit, MutationDiff, Name, Snapshot, Value } from "./codec.js";
 import type { FormulaGraph } from "./graph.js";
@@ -13,6 +13,7 @@ export interface SheetKit extends Kit<Snapshot, Edit, MutationDiff, Name> {
   info(): Info;
   integrity(input: { state: Snapshot }): { cycles: Addr[][] };
   formulaGraph(input: { state: Snapshot }): FormulaGraph;
+  findings(input: { state: Snapshot }): FindingsReport;
   read(input: Addr & { state: Snapshot; height: number; width: number; display?: boolean; formats?: boolean }): {
     tx: Tx;
     rows: Value[][];
@@ -264,6 +265,9 @@ export function createSheetKit(source: WasmSource | { wasm: WasmSource }): Sheet
       const value = call(module, "formulaGraph", input);
       check(formulaGraph(value));
       return value;
+    },
+    findings(input) {
+      return normalizeFindingsReport(call(module, "findings", input), "mayotray.sheet");
     },
     read(input) {
       const value = call(module, "read", input);

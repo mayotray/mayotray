@@ -447,6 +447,28 @@ describe("workspace boundaries", () => {
     hasRule(f, "js-browser-node", source, 1);
   });
 
+  it("exempts a node import condition only when browsers get a checked default", () => {
+    const f = fixture();
+    const conditional = `${calc}/src/context-node.ts`;
+    const fallback = `${calc}/src/context.ts`;
+    const condition = value => f.update(manifest, data => {
+      data.imports = { "#context": { node: "./dist/context-node.js", default: value } };
+    });
+    f.write(conditional, 'export { AsyncLocalStorage } from "node:async_hooks";\n');
+    f.write(fallback, "export const AsyncLocalStorage = undefined;\n");
+    f.write(source, 'export * from "#context";\n');
+    hasRule(f, "js-browser-node", conditional, 1);
+    condition(null);
+    hasRule(f, "js-browser-node", conditional, 1);
+    condition("./dist/context.js");
+    expect(f.check()).toEqual([]);
+    f.write(source, 'export * from "./context-node.js";\n');
+    hasRule(f, "js-browser-node", source, 1);
+    f.write(source, 'export * from "#context";\n');
+    f.write(fallback, "export const AsyncLocalStorage = process.argv;\n");
+    hasRule(f, "js-browser-node", fallback, 1);
+  });
+
   it("rejects mayotray dev dependencies in the root manifest", () => {
     const f = fixture();
     f.write("package.json", { devDependencies: { vitest: "^5.0.0", "@mayotray/calc": "workspace:*" }, license: "MIT" });

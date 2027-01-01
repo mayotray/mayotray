@@ -79,6 +79,42 @@ work exceeds the cycle analysis limit or 32,768 formula, spill and reference
 occurrences combined, `incomplete` is true and no partial edge list is returned.
 Do not infer independence from an incomplete graph or an uncertain output.
 
+### Findings at a revision
+
+```ts
+const report = await book.findings({ at: snapshot.tx });
+// Equivalent detached read: book.kit.findings({ state: snapshot })
+if (report.coverage.kind !== "complete") throw new Error(report.coverage.reason);
+for (const { subject, code, root } of report.findings) console.log(subject, code, root);
+```
+
+All four tiers implement the read-only `findings` request. It returns a
+version 1 `FindingsReport` from `@mayotray/host`, not the CLI audit item shape.
+It re-evaluates with the snapshot's own `ctx` and `calcTx`, never advancing
+the revision. Findings identify cells without including formulas or text.
+
+- `Cycle` describes a static component, even in a dormant branch. Its root
+  is the numerically first `(sheetId, row, col)` member. Realized errors
+  have their own codes, including literal `#CIRC!` and downstream errors.
+  `parents` holds direct cause keys; `root` points to the originating key.
+  For `A6 = 1/0`, `A7 = A6`, `A8 = A7`, A8 points to A7 and back to A6.
+  Provenance follows forwarded values, not every potential dependency:
+  functions that produce a fresh error can start a new chain.
+- `FormulaReadsEmpty` warns once per formula and distinct blank input.
+  A single cell is identified in `evidence`. A multi-cell range gives one
+  warning with the range and its `blankCells` count, however sparse it is.
+  Untaken branches, `ISBLANK` probes, holes skipped by aggregates, and
+  blanks inside lookup, criteria, database and `SUMPRODUCT` ranges don't count.
+  `NumericText` warns about literal text matching the decimal lexer,
+  including leading zeroes, signs and exponents. It can be intentional.
+
+At most 1,024 findings are returned. A count or analysis work limit sets
+`coverage.kind` to `truncated` with a reason and bound. If stored values
+disagree with recalculation, coverage is `incomplete`: stored errors remain
+visible but the engine does not attribute them to an unverified execution.
+Never treat partial coverage as a clean result. `integrity`, `formulaGraph`
+and the CLI `audit` report retain their existing shapes.
+
 ## Import and export XLSX
 
 `@mayotray/sheet/xlsx` has no filesystem, network or platform-specific

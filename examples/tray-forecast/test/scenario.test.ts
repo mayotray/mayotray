@@ -11,7 +11,13 @@ test("one sheet updates two decks and a doc, then recovers from #DIV/0!", async 
   expect(divided.check).toEqual({ kind: "errorCode", value: "#DIV/0!" });
   expect(divided.blocked).toBe("ErrorValueBlocked");
   expect(divided.failed).toContain("ErrorValueBlocked");
+  expect(divided.health).toBe("failed");
+  expect(divided.publishable).toBe(false);
+  expect(divided.boardReady).toBe(false);
+  expect(divided.raised).toContain("#DIV/0!");
   expect(recovered.settled).toBe(true);
+  expect(recovered.publishable).toBe(true);
+  expect(recovered.boardReady).toBe(true);
   expect(recovered.memo).toEqual({ kind: "text", value: "120.00" });
   expect(recovered.pptx).toBeGreaterThan(0);
 }, 30_000);

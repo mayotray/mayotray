@@ -1,0 +1,137 @@
+namespace mayotray.abi
+
+priv fn sample_finding(key: str = "slot/a") -> LocalFinding {
+    LocalFinding {
+        issuer: "mayotray.example", severity: .Warning, code: "Missing", cause_key: key.clone(),
+        subject: .Resource {
+            r#namespace: "mayotray.example", segments: ["slots", "a/b"],
+            span: .Some(FindingSpan { start: 0, end: 2 })
+        },
+        affected_selectors: [.Named { r#namespace: "mayotray.example", key: "slot/a/b" }]
+    }
+}
+
+test "document findings have a structural subject and explicit coverage" {
+    let report = FindingsReport {}
+    assert add_finding(mut report, LocalFinding {
+        issuer: "mayotray.example", code: "Missing", cause_key: "missing", severity: .Error,
+        subject: .Document {}
+    })
+    let wire = r#"{"coverage":{"kind":"complete"},"findings":[{"causeKey":"missing","code":"Missing","issuer":"mayotray.example","severity":"error","subject":{"document":{}}}],"version":1}"#
+    assert std.json.encode(report) == wire
+    assert (std.json.decode<FindingsReport>(wire) ?? FindingsReport {}) == report
+}
+
+test "causal references and exact evidence round-trip without parsing presentation text" {
+    let finding = sample_finding()
+    finding.detail = .Some("No value")
+    finding.parents = ["a", "b"]
+    finding.root = .Some("a")
+    finding.evidence = [
+        .Witness { id: "p-17" },
+        .Quantity { unit: "minor", value: "9007199254740993" },
+        .Related { subject: .SheetName { name: "limit", scope: .Some(2) } }
+    ]
+    let report = FindingsReport {}
+    assert add_finding(mut report, sample_finding("a"))
+    assert add_finding(mut report, sample_finding("b"))
+    assert add_finding(mut report, finding.clone())
+    assert valid_findings_report(report)
+    let wire = std.json.encode(report)
+    assert wire.contains(r#""affectedSelectors":[{"named":{"key":"slot/a/b","namespace":"mayotray.example"}}]"#)
+    assert wire.contains(r#""resource":{"namespace":"mayotray.example","segments":["slots","a/b"],"span":{"end":2,"start":0}}"#)
+    assert wire.contains(r#""quantity":{"unit":"minor","value":"9007199254740993"}"#)
+    assert wire.contains(r#""sheetName":{"name":"limit","scope":2}"#)
+    assert std.json.decode<FindingsReport>(wire)? == report
+    for value in ["", " 1", "1 ", "01", "+2", "1.2.3", "1e3", "1E4", "NaN", "false"] {
+        finding.evidence = [.Quantity { unit: "minor", value: value.clone() }]
+        assert !valid_local_finding(finding)
+    }
+    finding.evidence = [.Quantity { unit: "ratio", value: "-0.0125" }]
+    assert valid_local_finding(finding)
+    finding.evidence = Vec.filled(9, .Witness { id: "a" })
+    assert !valid_local_finding(finding)
+}
+
+test "subjects and routable selectors enforce the grid, name and key budgets" {
+    assert valid_subject(.SheetCell { sheet_id: std.u32.MAX, row: 1048576, col: 16384 })
+    assert !valid_subject(.SheetCell { sheet_id: 1, row: 99999999, col: 1 })
+    assert !valid_subject(.SheetRange { sheet_id: 1, r1: 1, c1: 2, r2: 3, c2: 1 })
+    assert !valid_subject(.SheetName { name: "limit", scope: .Some(0) })
+    assert !valid_subject(.Document { reserved: .Some(false) })
+    assert !valid_subject(.Resource { r#namespace: "test", segments: [] })
+    assert !valid_subject(.Resource { r#namespace: "test", segments: Vec.filled(17, "a") })
+    assert !valid_subject(.Resource {
+        r#namespace: "test", segments: ["a"], span: .Some(FindingSpan { start: 2, end: 1 })
+    })
+    assert valid_finding_element(.SheetRange { sheet_id: 1, r1: 1, c1: 1, r2: 1048576, c2: 16384 })
+    assert !valid_finding_element(.SheetRange { sheet_id: 1, r1: 2, c1: 1, r2: 1, c2: 2 })
+    assert !valid_finding_element(.SheetCell { sheet_id: 1, row: 1, col: 16385 })
+    assert !valid_finding_element(.SheetCell { sheet_id: 0, row: 1, col: 1 })
+    assert !valid_finding_element(.SheetName { name: std.text.repeat("é", 513) })
+    assert valid_finding_element(.SheetName { name: std.text.repeat("ǰ", 342) })
+    assert !valid_finding_element(.SheetName { name: std.text.repeat("ȿ", 342) })
+    for key in ["", " x", "x ", "a\nb", "a\x7fb", std.text.repeat("a", 1025)] {
+        assert !valid_finding_element(.Named { r#namespace: "test", key: key.clone() })
+    }
+    for domain in ["", "9test", "Test", "a:b", std.text.repeat("a", 65)] {
+        assert !valid_finding_element(.Named { r#namespace: domain.clone(), key: "x" })
+    }
+}
+
+test "invalid or duplicate causes stop collection without losing earlier diagnostics" {
+    let report = FindingsReport {}
+    assert add_finding(mut report, sample_finding())
+    assert !add_finding(mut report, sample_finding())
+    assert report.findings.len() == 1
+    assert report.coverage == Coverage { kind: .Incomplete, reason: .Some("DuplicateCause") }
+    truncate_findings(mut report, "Count", 1)
+    assert !add_finding(mut report, sample_finding("b"))
+    assert report.coverage.kind == .Incomplete
+    assert valid_findings_report(report)
+    report.findings.push(sample_finding())
+    assert !valid_findings_report(report)
+    let bad = sample_finding()
+    for issuer in ["", "example", "mayotray.", "mayotray..", "mayotray.1"] {
+        bad.issuer = issuer.clone()
+        assert !valid_local_finding(bad)
+    }
+    bad = sample_finding()
+    bad.detail = .Some(std.text.repeat("é", 129))
+    report = FindingsReport {}
+    assert !add_finding(mut report, move bad)
+    assert report.coverage == Coverage { kind: .Incomplete, reason: .Some("InvalidFinding") }
+    assert report.findings.is_empty()
+}
+
+test "finding count and serialized byte limits report truncation at the first omission" {
+    let report = FindingsReport {}
+    for i in 0..FINDINGS_LIMIT { assert add_finding(mut report, sample_finding("slot/$i")) }
+    assert report.coverage.kind == .Complete
+    assert !add_finding(mut report, sample_finding("next"))
+    assert report.coverage == Coverage { kind: .Truncated, reason: .Some("FindingCount"), bound: .Some(FINDINGS_LIMIT) }
+    assert valid_findings_report(report)
+    report.findings.push(sample_finding("other"))
+    assert !valid_findings_report(report)
+    let large = sample_finding()
+    large.parents = Vec.filled(4, std.text.repeat("x", 1024))
+    assert !valid_local_finding(large)
+    report = FindingsReport {}
+    assert !add_finding(mut report, move large)
+    assert report.coverage == Coverage { kind: .Truncated, reason: .Some("FindingBytes"), bound: .Some(FINDING_BYTES) }
+    assert valid_findings_report(report)
+}
+
+test "coverage cannot silently downgrade an incomplete scan" {
+    assert !valid_findings_report(FindingsReport { version: 2 })
+    assert !valid_coverage(Coverage { reason: .Some("Limit") })
+    assert !valid_coverage(Coverage { kind: .Incomplete })
+    assert !valid_coverage(Coverage { kind: .Truncated, reason: .Some("Limit") })
+    assert !valid_coverage(Coverage { kind: .Truncated, reason: .Some("Limit"), bound: .Some(0) })
+    let report = FindingsReport {}
+    truncate_findings(mut report, "Limit", std.u64.MAX)
+    assert report.coverage.kind == .Incomplete
+    assert valid_findings_report(report)
+    assert (try std.json.decode<Coverage>(r#"{"kind":"complete","extra":1}"#)).is_err()
+    assert (try std.json.decode<FindingElement>(r#"{"sheetName":{"name":"a","scope":1}}"#)).is_err()
+}

@@ -57,6 +57,10 @@ export function createDurableDoc({ wasm, store }: DurableDocOptions) {
       const [left, right] = await Promise.all([host.read({ at: before }), host.read({ at: after })]);
       return doc.diffRevisions({ before: left.state, after: right.state });
     },
+    async findings(input: { at?: Tx } = {}) {
+      const { state } = await host.read(input);
+      return doc.findings({ state });
+    },
   };
 }
 

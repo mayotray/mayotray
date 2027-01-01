@@ -3,9 +3,17 @@ namespace mayotray.slides
 priv struct Review {
     findings: Vec<Finding> = []
     slot_bytes: u64 = 0
+    shared: bool = false
+    diagnostics: mayotray.abi.FindingsReport = mayotray.abi.FindingsReport {}
+    occurrences: Map<str, u64> = Map.new()
+    selector: str = ""
 }
 
-priv fn Review.report(mut review: Review, code: str, location: str, detail: str) fails { Refusal } {
+priv fn Review.report(mut review: Review, code: str, location: str, detail: str, related: Option<str> = .None) fails { Refusal } {
+    if review.shared {
+        diagnose(mut review, code, location, detail, related)?
+        return
+    }
     if review.findings.len() >= 8192 { fail .LimitExceeded }
     review.findings.push(Finding { code: code.clone(), location: location.clone(), detail: detail.clone() })
 }
@@ -35,16 +43,19 @@ priv fn audit_bounds(mut review: Review, deck: Deck, b: Bounds, at: str) fails {
 priv fn audit_templates(mut review: Review, state: Snapshot) fails { Refusal } {
     let keys: Set<str> = Set.new()
     for token in state.deck.theme {
+        review.selector = "theme/${token.key}"
         unique_id(mut review, mut keys, token.key, "theme/${token.key}")?
     }
     let masters: Set<str> = Set.new()
     for master in state.deck.masters {
+        review.selector = "master/${master.id}"
         let at = "masters/${master.id}"
         unique_id(mut review, mut masters, master.id, at)?
         audit_token(mut review, state, master.background, .Color, at)?
     }
     let layouts: Set<str> = Set.new()
     for layout in state.deck.layouts {
+        review.selector = "layout/${layout.id}"
         let at = "layouts/${layout.id}"
         unique_id(mut review, mut layouts, layout.id, at)?
         if !masters.contains(layout.master_id) { review.report("missing_master", at, layout.master_id)? }
@@ -118,16 +129,23 @@ priv fn intersects(a: Bounds, b: Bounds) -> bool {
 }
 
 pub fn audit(state: Snapshot) -> Vec<Finding> fails { Refusal } {
-    let _ = validate_draft(state)?
     let review = Review {}
+    review_draft(mut review, state)?
+    review.findings
+}
+
+priv fn review_draft(mut review: Review, state: Snapshot) fails { Refusal } {
+    let _ = validate_draft(state)?
     audit_templates(mut review, state)?
     let slots: Set<str> = Set.new()
     for slot in state.slots {
+        review.selector = "slot/${slot.slot_key}"
         unique_id(mut review, mut slots, slot.slot_key, "slots/${slot.slot_key}")?
     }
     let slides: Set<str> = Set.new()
     let elements: Set<str> = Set.new()
     for slide in state.slides {
+        review.selector = "slide/${slide.id}"
         let path = "slides/${slide.id}"
         unique_id(mut review, mut slides, slide.id, path)?
         audit_token(mut review, state, slide.background, .Color, path)?
@@ -146,6 +164,7 @@ pub fn audit(state: Snapshot) -> Vec<Finding> fails { Refusal } {
         let siblings: Vec<u64> = []
         for i in 0..slide.elements.len() {
             let e = slide.elements[i]
+            review.selector = element_selector(e)
             let at = "$path/elements/${e.id}"
             unique_id(mut review, mut elements, e.id, at)?
             if !e.placeholder.is_empty() && !placeholders.contains(e.placeholder) {
@@ -157,12 +176,13 @@ pub fn audit(state: Snapshot) -> Vec<Finding> fails { Refusal } {
             if e.allow_overlap || e.background || b.width <= 0 || b.height <= 0 { continue }
             for j in 0..boxes.len() {
                 if intersects(b, boxes[j]) {
-                    review.report("overlap", at, slide.elements[siblings[j]].id)?
+                    let other = siblings[j]
+                    let related: Option<str> = if review.shared { .Some(element_selector(slide.elements[other])) } else { .None }
+                    review.report("overlap", at, slide.elements[other].id, related)?
                 }
             }
             boxes.push(b)
             siblings.push(i)
         }
     }
-    review.findings
 }

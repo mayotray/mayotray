@@ -11,7 +11,7 @@ priv fn unsigned(text: str) -> u64 fails { Refusal } {
     n
 }
 
-priv fn check_slot(slot: Slot) fails { Refusal } {
+priv fn check_slot(slot: Slot, check_value: bool = true) fails { Refusal } {
     check_key(slot.slot_key)?
     check_key(slot.source_doc, 512)?
     check_key(slot.source_rev.engine, 128)?
@@ -22,10 +22,10 @@ priv fn check_slot(slot: Slot) fails { Refusal } {
         let c = digest.byte(i)
         if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { fail .InvalidRequest }
     }
-    mayotray.link.validate_scalar(slot.value) catch { _ => fail .InvalidRequest }
+    if check_value { mayotray.link.validate_scalar(slot.value) catch { _ => fail .InvalidRequest } }
 }
 
-priv fn check_header(state: Snapshot) fails { Refusal } {
+priv fn check_header(state: Snapshot, check_values: bool) fails { Refusal } {
     if state.schema != SCHEMA { fail .UnsupportedVersion }
     if state.engine != ENGINE { fail .EngineMismatch }
     let _ = unsigned(state.tx)?
@@ -41,7 +41,7 @@ priv fn check_header(state: Snapshot) fails { Refusal } {
     }
     previous = ""
     for slot in state.doc_slots {
-        check_slot(slot)?
+        check_slot(slot, check_values)?
         if !(std.text.cmp(previous, slot.slot_key) is .Less) { fail .InvalidRequest }
         previous = slot.slot_key.clone()
     }

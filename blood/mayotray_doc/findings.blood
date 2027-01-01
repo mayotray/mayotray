@@ -1,0 +1,47 @@
+namespace mayotray.doc
+
+priv struct Resolution {
+    diagnose: bool = false
+    report: mayotray.abi.FindingsReport = mayotray.abi.FindingsReport {}
+}
+
+priv fn record_slot(mut pass: Resolution, code: str, node: str, block: str, row: u64, col: u64,
+    key: str, move detail: Option<str> = .None) fails { Refusal } {
+    let item = mayotray.abi.LocalFinding {
+        issuer: "mayotray.doc", code: code.clone(), detail,
+        severity: if code == "FallbackUsed" { .Notice } else { .Error },
+        cause_key: "$code:${block.len()}:$block:$row:$col:$key",
+        subject: .Resource { r#namespace: "mayotray.doc",
+            segments: ["nodes", node.clone(), "blocks", block.clone(), "rows", "$row", "$col"] },
+        affected_selectors: [.Named { r#namespace: "mayotray.doc", key: "slot/$key" }]
+    }
+    if !mayotray.abi.add_finding(mut pass.report, move item) { fail .LimitExceeded }
+}
+
+priv fn refused_slot(mut pass: Resolution, move reason: Refusal, node: str, block: str,
+    row: u64, col: u64, key: str) fails { Refusal } {
+    let detail: Option<str> = .None
+    let code = match move reason {
+        .UnboundSlot { .. } => "UnboundSlot"
+        .TypeMismatch { .. } => "TypeMismatch"
+        .InvalidRequest => "InvalidFormat"
+        .ErrorValueBlocked { error_code, .. } => {
+            if error_token(error_code) { detail = .Some(error_code) }
+            "ErrorValue"
+        }
+        other => fail other
+    }
+    record_slot(mut pass, code, node, block, row, col, key, move detail)?
+}
+
+pub fn findings(state: Snapshot) -> mayotray.abi.FindingsReport fails { Refusal } {
+    let pass = Resolution { diagnose: true }
+    let _ = resolve_document(state, mut pass) catch {
+        Refusal.LimitExceeded => {
+            mayotray.abi.incomplete_findings(mut pass.report, "ResolutionLimit")
+            return pass.report
+        }
+        _ => ?
+    }
+    pass.report
+}
