@@ -1,5 +1,5 @@
-import { canonical, createDurableHost, HostError, parseCanonical } from "@mayotray/host";
-import type { DurableHostOptions, Tx } from "@mayotray/host";
+import { bindStore, canonical, createDurableHost, HostError, parseCanonical } from "@mayotray/host";
+import type { AuthorizationContext, DurableHostOptions, Tx } from "@mayotray/host";
 import { createPlan } from "./plan.js";
 import { diff, engineId } from "./protocol.js";
 import type { CalendarInput, Edit, MutationDiff, Snapshot, WasmSource } from "./types.js";
@@ -12,7 +12,7 @@ export function createDurablePlan({ wasm, store, calendar }: DurablePlanOptions)
   const kit = createPlan({ wasm });
   const initialCalendar = parseCanonical(canonical(calendar)) as CalendarInput;
   const host = createDurableHost<Snapshot, Edit, MutationDiff, CalendarInput>({
-    ...store,
+    ...bindStore(store),
     engine: engineId,
     tier: "core",
     build: store.build ?? "@mayotray/plan@0.3.0",
@@ -31,8 +31,8 @@ export function createDurablePlan({ wasm, store, calendar }: DurablePlanOptions)
     info: kit.info,
     kit,
     snapshot: host.read,
-    create(input: Omit<Parameters<typeof host.create>[0], "names">) {
-      return host.create({ ...input, names: [initialCalendar] });
+    create(input: Omit<Parameters<typeof host.create>[0], "names">, attribution?: AuthorizationContext) {
+      return host.create({ ...input, names: [initialCalendar] }, attribution);
     },
     async schedule(input?: { at?: Tx }) {
       const { state } = await host.read(input);

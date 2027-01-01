@@ -1,4 +1,4 @@
-import { createDurableHost, HostError, type DurableHostOptions, type Tx } from "@mayotray/host";
+import { bindStore, createDurableHost, HostError, type DurableHostOptions, type Tx } from "@mayotray/host";
 import { createAllocations } from "./allocations.js";
 import { diff, engineId } from "./protocol.js";
 import type { Edit, MutationDiff, Snapshot, WasmSource } from "./types.js";
@@ -9,7 +9,7 @@ export type DurableAllocationsOptions = { wasm: WasmSource; store: DurableKitOpt
 
 export function createDurableAllocations({ wasm, store }: DurableAllocationsOptions) {
   const client = createAllocations({ wasm });
-  const { build = "@mayotray/allocations@0.3.0", ...config } = store;
+  const { build = "@mayotray/allocations@0.3.0", ...config } = bindStore(store);
   const kit: HostOptions["kit"] = {
     init({ ctx, names }) {
       if (names.length) throw new HostError("InvalidRequest");

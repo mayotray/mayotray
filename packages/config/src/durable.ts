@@ -1,4 +1,4 @@
-import { createDurableHost } from "@mayotray/host";
+import { bindStore, createDurableHost } from "@mayotray/host";
 import type { Ctx, DurableHostOptions, Tx } from "@mayotray/host";
 import { ConfigError } from "./engine.js";
 import { engineId, mutationDiff, tx } from "./protocol.js";
@@ -31,7 +31,7 @@ export function createDurableConfig(options: DurableConfigOptions): DurableConfi
 
 function openDurableConfig({ wasm, store }: DurableConfigOptions) {
   const kit = createConfigKit({ wasm });
-  const { build = "@mayotray/config@0.3.0", ...config } = store;
+  const { build = "@mayotray/config@0.3.0", ...config } = bindStore(store);
   const host = createDurableHost<Snapshot, Edit, MutationDiff, never>({ ...config, engine: engineId, tier: "full", build, kit });
   const stateAt = async (input: Read) => (await host.read(input)).state;
   return {

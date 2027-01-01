@@ -1,4 +1,4 @@
-import { createDurableHost, type DurableHostOptions, type Tx } from "@mayotray/host";
+import { bindStore, createDurableHost, type DurableHostOptions, type Tx } from "@mayotray/host";
 import { createMarkdown, MarkdownError } from "./markdown.js";
 import { diff, engineId } from "./protocol.js";
 import type { Edit, MutationDiff, Snapshot, StateInput, WasmSource } from "./types.js";
@@ -9,7 +9,7 @@ export type DurableMarkdownOptions = { wasm: WasmSource; store: DurableKitOption
 
 export function createDurableMarkdown({ wasm, store }: DurableMarkdownOptions) {
   const client = createMarkdown({ wasm });
-  const { build = "@mayotray/markdown@0.3.0", ...config } = store;
+  const { build = "@mayotray/markdown@0.3.0", ...config } = bindStore(store);
   const kit: HostOptions["kit"] = {
     init({ ctx, names }) {
       if (names.length) throw new MarkdownError("InvalidRequest");

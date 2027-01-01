@@ -1,4 +1,4 @@
-import { createDurableHost, HostError, type DurableHostOptions, type Tx } from "@mayotray/host";
+import { bindStore, createDurableHost, HostError, type DurableHostOptions, type Tx } from "@mayotray/host";
 import { createRates } from "./rates.js";
 import { diff, engineId } from "./protocol.js";
 import type { Edit, MutationDiff, Quote, Snapshot, Tax, WasmSource } from "./types.js";
@@ -9,7 +9,7 @@ export type DurableRatesOptions = { wasm: WasmSource; store: DurableKitOptions }
 
 export function createDurableRates({ wasm, store }: DurableRatesOptions) {
   const client = createRates({ wasm });
-  const { build = "@mayotray/rates@0.3.0", ...config } = store;
+  const { build = "@mayotray/rates@0.3.0", ...config } = bindStore(store);
   const kit: HostOptions["kit"] = {
     init({ ctx, names }) {
       if (names.length) throw new HostError("InvalidRequest");

@@ -1,4 +1,4 @@
-import { createDurableHost, createWasmBrainPort, HostError } from "@mayotray/host";
+import { bindStore, createDurableHost, createWasmBrainPort, HostError } from "@mayotray/host";
 import type { BaseDiff, Doc, DurableHostOptions, StorageAdapter } from "@mayotray/host";
 
 export interface DocumentObjects<Stub> {
@@ -85,5 +85,5 @@ export function createWorkerHost<S, E, D extends BaseDiff, N = unknown>(
   module: WebAssembly.Module,
   options: Omit<DurableHostOptions<S, E, D, N>, "brain">,
 ) {
-  return createDurableHost({ ...options, brain: createWasmBrainPort(module) });
+  return createDurableHost({ ...bindStore(options), brain: createWasmBrainPort(module) });
 }

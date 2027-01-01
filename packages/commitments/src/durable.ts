@@ -1,4 +1,4 @@
-import { createDurableHost, HostError, type DurableHostOptions, type Tx } from "@mayotray/host";
+import { bindStore, createDurableHost, HostError, type DurableHostOptions, type Tx } from "@mayotray/host";
 import { createCommitments } from "./commitments.js";
 import { diff, engineId } from "./protocol.js";
 import type { PositionsQuery, Edit, StandingQuery, MutationDiff, MovementQuery, Snapshot, WasmSource } from "./types.js";
@@ -10,7 +10,7 @@ type At = { at?: Tx };
 
 export function createDurableCommitments({ wasm, store }: DurableCommitmentsOptions) {
   const kit = createCommitments({ wasm });
-  const { build = "@mayotray/commitments@0.3.0", ...config } = store;
+  const { build = "@mayotray/commitments@0.3.0", ...config } = bindStore(store);
   const adapter: HostOptions["kit"] = {
     init({ ctx, names }) {
       if (names.length) throw new HostError("InvalidRequest");
@@ -18,6 +18,7 @@ export function createDurableCommitments({ wasm, store }: DurableCommitmentsOpti
     },
     validate: kit.validate,
     validateDiff: diff,
+    editOp: edit => edit.action,
     apply: kit.apply,
     transition: kit.transition,
     fork: kit.fork,

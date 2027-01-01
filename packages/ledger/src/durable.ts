@@ -1,4 +1,4 @@
-import { createDurableHost, HostError } from "@mayotray/host";
+import { bindStore, createDurableHost, HostError } from "@mayotray/host";
 import type { DurableHostOptions, Tx } from "@mayotray/host";
 import { createLedger } from "./ledger.js";
 import { diff, engineId } from "./protocol.js";
@@ -10,7 +10,7 @@ export type DurableLedgerOptions = { wasm: WasmSource; store: DurableKitOptions 
 
 export function createDurableLedger({ wasm, store }: DurableLedgerOptions) {
   const ledger = createLedger({ wasm });
-  const { build = "@mayotray/ledger@0.3.0", ...config } = store;
+  const { build = "@mayotray/ledger@0.3.0", ...config } = bindStore(store);
   const kit: HostOptions["kit"] = {
     init({ ctx, names }) {
       if (names.length !== 0) throw new HostError("InvalidRequest");

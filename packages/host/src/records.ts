@@ -1,4 +1,5 @@
 import { fields, HostError, isTx } from "./brain.js";
+import { bindStore } from "./authorization.js";
 import { canonical, parseCanonical } from "./canonical.js";
 import { createDurableHost, type DurableHostOptions } from "./commit.js";
 import type { BaseDiff, Kit, Row } from "./types.js";
@@ -98,6 +99,6 @@ export function createRecordHost<T, E>(store: RecordHostOptions<T, E>, model: Re
       return value.changedKeys.every((key, i, list) => typeof key === "string" && key && (!i || key > list[i - 1]));
     },
   };
-  const host = createDurableHost({ ...store, engine, build, tier: "full", kit, requireBuild: true });
+  const host = createDurableHost({ ...bindStore(store), engine, build, tier: "full", kit, requireBuild: true });
   return { ...host, snapshot: host.read, kit };
 }

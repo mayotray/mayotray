@@ -1,4 +1,4 @@
-import { createDurableHost } from "@mayotray/host";
+import { bindStore, createDurableHost } from "@mayotray/host";
 import type { DurableHostOptions } from "@mayotray/host";
 import { createVideo } from "./kit.js";
 import { ENGINE } from "./types.js";
@@ -12,7 +12,7 @@ export type DurableKitOptions = Omit<HostOptions, "kit" | "engine" | "tier" | "b
 export function createDurableVideo({ wasm, store }: { wasm: WasmSource; store: DurableKitOptions }) {
   const kit = createVideo({ wasm });
   const host = createDurableHost({
-    ...store,
+    ...bindStore(store),
     build: store.build ?? "@mayotray/video@0.3.0",
     engine: ENGINE,
     tier: "core",

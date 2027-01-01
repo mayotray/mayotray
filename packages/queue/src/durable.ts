@@ -1,4 +1,4 @@
-import { createDurableHost, type DurableHostOptions, type Tx } from "@mayotray/host";
+import { bindStore, createDurableHost, type DurableHostOptions, type Tx } from "@mayotray/host";
 import { createQueue } from "./queue.js";
 import { ENGINE, type Dispatch, type Edit, type MutationDiff, type Snapshot, type WasmSource } from "./types.js";
 
@@ -9,7 +9,7 @@ export type DurableQueueOptions = { wasm: WasmSource; store: QueueStoreOptions }
 export function createDurableQueue({ wasm, store }: DurableQueueOptions) {
   const kit = createQueue({ wasm });
   const host = createDurableHost({
-    ...store,
+    ...bindStore(store),
     engine: ENGINE,
     tier: "core",
     build: store.build ?? "@mayotray/queue@0.3.0",

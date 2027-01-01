@@ -1,5 +1,5 @@
-import { canonical, createDurableHost, HostError, parseCanonical } from "@mayotray/host";
-import type { DurableHostOptions, Tx } from "@mayotray/host";
+import { bindStore, canonical, createDurableHost, HostError, parseCanonical } from "@mayotray/host";
+import type { AuthorizationContext, DurableHostOptions, Tx } from "@mayotray/host";
 import { createWorkflow } from "./workflow.js";
 import { diff, engineId } from "./protocol.js";
 import type { Blueprint, Edit, MutationDiff, Snapshot, WasmSource } from "./types.js";
@@ -12,7 +12,7 @@ export function createDurableWorkflow({ wasm, store, blueprint }: DurableWorkflo
   const kit = createWorkflow({ wasm });
   const initialBlueprint = parseCanonical(canonical(blueprint)) as Blueprint;
   const host = createDurableHost<Snapshot, Edit, MutationDiff, Blueprint>({
-    ...store,
+    ...bindStore(store),
     engine: engineId,
     tier: "core",
     build: store.build ?? "@mayotray/workflow@0.3.0",
@@ -31,8 +31,8 @@ export function createDurableWorkflow({ wasm, store, blueprint }: DurableWorkflo
     info: kit.info,
     kit,
     snapshot: host.read,
-    create(input: Omit<Parameters<typeof host.create>[0], "names">) {
-      return host.create({ ...input, names: [initialBlueprint] });
+    create(input: Omit<Parameters<typeof host.create>[0], "names">, attribution?: AuthorizationContext) {
+      return host.create({ ...input, names: [initialBlueprint] }, attribution);
     },
     async checkSlas(atUtc: number, input?: { at?: Tx }) {
       const { state } = await host.read(input);

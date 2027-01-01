@@ -16,6 +16,35 @@ export type TxMeta = {
 export type CommitPin = {
   doc: Doc; engine: string; tx: Tx; stateDigest: string; commitDigest: string; buildDigest: string;
 };
+export type Action = "create" | "apply" | "revertTo" | "fork" | "head" | "read" | "changesSince" | "seal" | "compact";
+export type Authorization = { doc: Doc; actor: string; action: Action };
+/** Host never emits `preview` or `export`. They are reserved for adapters that check access in front of Host. */
+export type AuthorizationEffect = "read" | "preview" | "export" | "write" | "revert" | "fork" | "seal" | "compact";
+/** `namespace` is the row relation. `key` is the canonical JSON text of the row key. */
+export type AuthorizationResource = { doc: Doc; namespace?: string; key?: string };
+export type AuthorizationOrigin = "sdk" | "gateway" | "link" | "tray";
+export type AuthorizationTool = { name: string; mode: "inspect" | "read" | "export" | "mutate" };
+/** Trusted attribution from the application. Never copy it from a client request. */
+export type AuthorizationContext = {
+  origin?: AuthorizationOrigin;
+  tool?: AuthorizationTool | null;
+  relatedDocs?: readonly { doc: Doc; linkId?: string }[];
+  onBehalfOf?: string;
+};
+export type AuthorizationV2 = Authorization & {
+  phase: "request" | "commit";
+  engine: string;
+  effects: readonly AuthorizationEffect[];
+  editOps: readonly string[];
+  resources: readonly AuthorizationResource[];
+  scope: { kind: "document" } | { kind: "listed"; complete: boolean };
+  base: CommitPin | null;
+  origin: AuthorizationOrigin;
+  tool: AuthorizationTool | null;
+  relatedDocs?: readonly { doc: Doc; linkId?: string }[];
+  onBehalfOf?: string;
+  receiptDigest?: string;
+};
 export type CommitHeader = {
   schema: "mayotray.commit/1";
   recordedAtMs?: string;
@@ -126,5 +155,7 @@ export interface Kit<S, E, D, N = unknown> {
   validateDiff?(diff: unknown, baseTx: Tx, tx: Tx): boolean;
   receiptState?(diff: D): S;
   countDiff?(diff: D): number;
+  /** Name an edit for authorization when its operation is not a top-level `op`. */
+  editOp?(edit: E): string;
   projectPatch?(input: { before: S; state: S; diff: D }): Patch[] | undefined;
 }

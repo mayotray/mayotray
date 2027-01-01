@@ -10,6 +10,7 @@ export type { ExecutableSlice, ReplayGrade, ResolveKit, SealedSlice, SliceArchiv
 export * from "./sortable-key.js";
 export { runRevisionHooks } from "./revision-hooks.js";
 export { createWasmBrainPort, HostError } from "./brain.js";
+export { bindStore } from "./authorization.js";
 export { createDurableHost } from "./commit.js";
 export { createRecordHost } from "./records.js";
 export type { RecordHostOptions, RecordDiff, RecordModel, RecordState } from "./records.js";

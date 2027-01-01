@@ -4,8 +4,8 @@ import { MemoryStorage } from "./memory.js";
 import type { BaseDiff, BrainPort } from "./types.js";
 
 export type SessionOptions<S = never, E = never, D extends BaseDiff = never> = Pick<DurableHostOptions<S, E, D>,
-  "actor" | "authorize" | "brain" | "storage" | "sampleContext" | "sampleRecordedAtMs" | "requireBuild" |
-  "archive" | "resolveKit"> & { clock?(): string | Promise<string> };
+  "actor" | "authorize" | "authorizeV2" | "authorizationContext" | "brain" | "storage" | "sampleContext" |
+  "sampleRecordedAtMs" | "requireBuild" | "archive" | "resolveKit"> & { clock?(): string | Promise<string> };
 export type SessionStore<S = never, E = never, D extends BaseDiff = never> = SessionOptions<S, E, D> & { doc: string };
 
 type OpenInput<F> = F extends { (options: infer O): unknown; (...args: never[]): unknown }
@@ -15,18 +15,22 @@ type OpenInput<F> = F extends { (options: infer O): unknown; (...args: never[]):
 /** Bind shared services once. Opening a handle never creates, copies or links a document. */
 export function createSession<S = never, E = never, D extends BaseDiff = never>(options: SessionOptions<S, E, D>) {
   if (!options) throw new HostError("InvalidSession");
-  const { actor, brain, storage, authorize, sampleContext, sampleRecordedAtMs, requireBuild, archive, resolveKit, clock } = options;
+  const { actor, brain, storage, authorize, authorizeV2, authorizationContext, sampleContext, sampleRecordedAtMs,
+    requireBuild, archive, resolveKit, clock } = options;
   if (typeof actor !== "string" || !actor ||
       [brain?.plan, brain?.verify, brain?.window, storage?.commit, storage?.head, storage?.load,
-        storage?.range, storage?.receipt, authorize, sampleContext].some(fn => typeof fn !== "function") ||
-      [sampleRecordedAtMs, resolveKit, clock].some(fn => fn !== undefined && typeof fn !== "function") ||
+        storage?.range, storage?.receipt, authorize ?? authorizeV2, sampleContext].some(fn => typeof fn !== "function") ||
+      [authorize, authorizeV2, sampleRecordedAtMs, resolveKit, clock].some(fn => fn !== undefined && typeof fn !== "function") ||
       (archive !== undefined && (typeof archive?.get !== "function" || typeof archive?.put !== "function")) ||
       (requireBuild !== undefined && typeof requireBuild !== "boolean")) {
     throw new HostError("InvalidSession");
   }
   const services: SessionOptions<S, E, D> = {
-    actor, brain, storage, authorize: authorize.bind(options), sampleContext: sampleContext.bind(options),
+    actor, brain, storage, sampleContext: sampleContext.bind(options),
   };
+  if (authorize) services.authorize = authorize.bind(options);
+  if (authorizeV2) services.authorizeV2 = authorizeV2.bind(options);
+  if (authorizationContext !== undefined) services.authorizationContext = authorizationContext;
   if (sampleRecordedAtMs) services.sampleRecordedAtMs = sampleRecordedAtMs.bind(options);
   if (clock) services.clock = clock.bind(options);
   if (resolveKit) services.resolveKit = resolveKit.bind(options);

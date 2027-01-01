@@ -1,5 +1,5 @@
-import { canonical, createDurableHost, HostError, parseCanonical, resolveBuild } from "@mayotray/host";
-import type { BaseDiff, DurableHostOptions, Kit, TxMeta } from "@mayotray/host";
+import { bindStore, canonical, createDurableHost, HostError, parseCanonical, resolveBuild } from "@mayotray/host";
+import type { AuthorizationContext, BaseDiff, DurableHostOptions, Kit, TxMeta } from "@mayotray/host";
 import { createTimeTravel, type Clock, type Origin, type Pending, type Request } from "./index.js";
 
 type CalendarSample = { tzVersion: string; positionMs: string };
@@ -35,6 +35,7 @@ export function createDurableTimeTravel({ wasm, store }: {
       return { state: time.create(names[0]!) };
     },
     validate: ({ state }) => check(state),
+    editOp: ({ command }) => command.op,
     apply({ state, edits, baseTx }) {
       if (edits.length !== 1 || baseTx !== state.step) invalid();
       const { command, events, calendarSample } = edits[0]!;
@@ -67,16 +68,17 @@ export function createDurableTimeTravel({ wasm, store }: {
       return true;
     },
   };
-  const host = createDurableHost({ ...store, engine: "mayotray.timetravel/1", build: "@mayotray/timetravel@0.3.0",
+  const host = createDurableHost({ ...bindStore(store), engine: "mayotray.timetravel/1", build: "@mayotray/timetravel@0.3.0",
     tier: "full", requireBuild: true, kit });
   return {
     ...host, kit, snapshot: host.read,
-    create({ origin, ...request }: { origin: Origin; requestId: string; txMeta?: Partial<TxMeta> }) {
-      return host.create({ ...request, names: [origin] });
+    create({ origin, ...request }: { origin: Origin; requestId: string; txMeta?: Partial<TxMeta> },
+      attribution?: AuthorizationContext) {
+      return host.create({ ...request, names: [origin] }, attribution);
     },
     async sample(at?: string) { return (await host.read(at === undefined ? {} : { at })).state; },
-    async send({ requestId, expectedStep, ...edit }: ClockRequest): Promise<Result> {
-      const receipt = await host.apply({ requestId, baseTx: expectedStep, edits: [edit] });
+    async send({ requestId, expectedStep, ...edit }: ClockRequest, attribution?: AuthorizationContext): Promise<Result> {
+      const receipt = await host.apply({ requestId, baseTx: expectedStep, edits: [edit] }, attribution);
       const { value } = parseCanonical(receipt) as { value: { changes: Diff } };
       const { clock, crossed } = value.changes;
       return { clock, crossed };

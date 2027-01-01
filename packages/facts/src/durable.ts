@@ -1,4 +1,4 @@
-import { canonical, createDurableHost } from "@mayotray/host";
+import { bindStore, canonical, createDurableHost } from "@mayotray/host";
 import type { DurableHostOptions, Tx } from "@mayotray/host";
 import { diff as wireDiff, fields, fromRows, toRows } from "./codec.js";
 import { createFacts, FactsRefusal } from "./client.js";
@@ -49,10 +49,8 @@ export function createDurableFacts(...args: [DurableFactsOptions] | [WasmSource,
   return args.length === 1 ? openDurableFacts(args[0].wasm, args[0].store) : openDurableFacts(...args);
 }
 
-function openDurableFacts(wasm: WasmSource, {
-  build = "@mayotray/facts@0.3.0",
-  ...options
-}: DurableKitOptions) {
+function openDurableFacts(wasm: WasmSource, store: DurableKitOptions) {
+  const { build = "@mayotray/facts@0.3.0", ...options } = bindStore(store);
   const facts = createFacts({ wasm });
   const kit: HostOptions["kit"] & Pick<typeof facts, "info" | "query" | "explain" | "derived"> = {
     ...facts,

@@ -1,4 +1,5 @@
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { bindStore } from "./authorization.js";
 import { HostError, isDigest, isRevision, isTx } from "./brain.js";
 import { canonical, parseCanonical } from "./canonical.js";
 import * as durable from "./commit.js";
@@ -312,7 +313,7 @@ export function openSqliteDurableHost<S, E, D extends BaseDiff, N>(
 ) {
   const storage = createSqliteStore(options);
   try {
-    const host = durable.createDurableHost({ ...options, storage });
+    const host = durable.createDurableHost({ ...bindStore(options), storage });
     return { ...host, close: storage.close, [Symbol.dispose]: storage.close };
   } catch (error) {
     storage.close();

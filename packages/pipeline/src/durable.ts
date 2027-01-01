@@ -1,4 +1,4 @@
-import { createDurableHost } from "@mayotray/host";
+import { bindStore, createDurableHost } from "@mayotray/host";
 import type { Ctx, DurableHostOptions, Tx } from "@mayotray/host";
 import { createPipeline, PipelineError } from "./pipeline.js";
 import type { ImpactTarget, TraceTarget } from "./pipeline.js";
@@ -31,7 +31,7 @@ export function createDurablePipeline(options: DurablePipelineOptions): DurableP
 
 function openDurablePipeline({ wasm, store }: DurablePipelineOptions) {
   const kit = createPipelineKit({ wasm });
-  const { build = "@mayotray/pipeline@0.3.0", ...config } = store;
+  const { build = "@mayotray/pipeline@0.3.0", ...config } = bindStore(store);
   const host = createDurableHost<Snapshot, Edit, MutationDiff, never>({ ...config, engine: engineId, tier: "full", build, kit });
   const stateAt = async (input: Read) => (await host.read(input)).state;
   return {
