@@ -136,6 +136,20 @@ it("rejects overlapping raw punches with both witnesses and reapplies approvals 
   expect(kit.summarizePeriod({ state }).workers[0].regularMin).toBe(240);
 });
 
+it("reserves the last journal slot for outstanding approvals, including across a batch", () => {
+  const actor = "lead";
+  const events = Array.from({ length: 16382 }, (_, throughDay) => ({ action: "lockPeriod", actor, throughDay }));
+  const state = { ...root({ requireApproval: true }), events };
+  const entry = record(shift(16384, 60));
+  const lock = { op: "lockPeriod", actor, throughDay: 16382 };
+  const limit = { reason: "events", observed: 16385, limit: 16384 };
+  refusal(() => apply(state, lock, entry), "LimitExceeded", limit);
+  const pending = apply(state, entry);
+  refusal(() => apply(pending, lock), "LimitExceeded", limit);
+  expect(apply(pending, { op: "approveEntries", actor, entryIds: ["e16384"] }).events).toHaveLength(16384);
+  expect(apply({ ...root(), events }, lock, entry).events).toHaveLength(16384);
+});
+
 it("round-trips sparse rows and canonicalizes metadata in unsorted raw apply, amend and fork frames", () => {
   const metadata = { z: "last", a: "α" };
   const entry = shift(0, 60, { metadata });

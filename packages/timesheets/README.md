@@ -162,6 +162,9 @@ preview, and both period reads. The offline CLI accepts the five common verbs,
 e.g. `mayotray trace shift.json --target alex --json`. Audit treats missing
 meals and unapproved entries as findings. Preview uses one `--set` edit.
 
+When approval is required, a batch cannot fill the last journal slot while
+any entry still needs approval. One `approveEntries` event can approve them all.
+
 Limits: 1,024 edits per request, 16,384 journal events, 16,384 IDs per batch
 approval, 2 MiB snapshot, 32 shift differentials, 16 meal rules and 16
 metadata pairs per entry. IDs are 1–64 ASCII letters, digits,

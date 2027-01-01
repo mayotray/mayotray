@@ -78,6 +78,11 @@ With A1 = 2, B1 = `=6/$A$1` and C1 = `=SUM(B1:B1)`, setting A1 to zero previews 
 
 `render` accepts an `@mayotray/pdf` document such as `{"kind":"layout","blocks":[{"kind":"text","text":"Quarterly review"}]}` or a native `doc`, `slides`, `ledger` or `sheet` snapshot. Use `--at` with trusted pins to render a verified historical snapshot. Only `render` writes a file: `--out` must be a new path, never `-`. Reports contain `counts.pages`, `counts.bytes` and the input digest, not the binary. `inspect` on a PDF document (or `inspect --kind pdf` on a native snapshot) measures without writing. Neither command imports existing PDFs or accepts `--partial`.
 
+The CLI writes a private temporary file beside the destination, then publishes
+the complete PDF with an exclusive hard link. This requires a filesystem that
+supports hard links. A failed write leaves the output path free for a retry;
+an existing destination is never replaced.
+
 Pass a public SDK snapshot (the `.state` object from `host.read()`, not the whole result). Detection uses content except for CSV, which has no reliable signature. `--kind` asserts a kit name below, `xlsx`, `pptx`, `docx`, `n8n`, `ics`, `slice` or `brain`, or selects a CSV or PDF codec; with `--at` it asserts the selected kit. `mayotray --help` lists all valid kinds. Native snapshots work without history. `inspect` shows structure and counts, `audit` checks validation and invariants, and `trace` and `impact` accept `--target ID` or a JSON object. JSON selects and edits use the corresponding public SDK types, including tagged values and decimal strings.
 
 `preview --set EDIT` takes one SDK edit as JSON (Sheet: `A1=input`, empty input clears, a second `=` starts a formula). A successful detached apply returns the native `diff` and a nested `audit` report for the resulting state. The audit checks **all** findings, including pre-existing ones, before paging. Refused edits have no resulting state or diff.

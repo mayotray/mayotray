@@ -14,8 +14,12 @@ is at or below the higher of the safety stock and reorder point.
 
 Quantities, minor-unit costs and epoch milliseconds use `exact(i64)` and
 canonical decimal strings over ABI v1. FIFO uses receipt order; FEFO breaks
-expiry ties by that order. Both skip expired lots at the supplied shipment
-instant. A shipment emits per-lot valuations and balanced ledger lines.
+expiry ties by that order. Both exclude expired lots at the shipment
+instant before protecting prior holds. For new reservations, transfers and
+losses, pass `.Some(clock_ms)` as the fifth `apply` argument to protect holds
+using unexpired stock. The ABI supplies `ctx.clockMs`; without a clock the
+native call checks physical quantities. Existing v1 events replay under the
+original stock checks. A shipment emits per-lot valuations and balanced ledger lines.
 All external storage, concurrency control and posting belong to the host.
 
 `checkpoint(state, base_tx, mut details)` is an explicit forward mutation.

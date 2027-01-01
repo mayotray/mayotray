@@ -95,14 +95,15 @@ priv fn toggle(body: str, blocks: Vec<Block>, index: u64, checked: Option<bool>)
 
 priv fn splice(body: str, start: u64, end: u64, replacement: str) -> str fails { Refusal, Bound } {
     if start > end || end > body.len() || !body.is_char_boundary(start) || !body.is_char_boundary(end) { fail .InvalidEdit }
+    if start == end && replacement.is_empty() { return body.clone() }
     bound("sourceBytes", replacement.len(), MAX_SOURCE)?
     let out = body[0..start].clone()
     if !replacement.is_empty() {
         if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
         if !out.is_empty() && !out.ends_with("\n\n") { out.push("\n") }
         out.push(normalized(replacement))
-        if end < body.len() && !out.ends_with("\n\n") && body.byte(end) != '\n' { out.push("\n") }
     }
+    if !out.is_empty() && end < body.len() && !out.ends_with("\n\n") && body.byte(end) != '\n' { out.push("\n") }
     out.push(body[end..body.len()])
     bound("sourceBytes", out.len(), MAX_SOURCE)?
     out
@@ -121,6 +122,7 @@ priv fn fence_start(body: str, start: u64, end: u64) -> u64 {
 }
 
 priv fn closer(body: str, node: Block) -> str {
+    if node.parent.is_some() { return "" }
     let start = fence_start(body, line_start(body, node.start_byte), node.end_byte)
     if start >= node.end_byte { return "" }
     if node.kind == "html" && body[start..node.end_byte].starts_with("<!--") &&
@@ -146,31 +148,34 @@ priv fn closer(body: str, node: Block) -> str {
     body[start..after].clone()
 }
 
+priv fn append_body(body: str, blocks: Vec<Block>, markdown: str) -> str fails { Refusal, Bound } {
+    if !markdown.is_empty() && !blocks.is_empty() {
+        let close = closer(body, blocks[blocks.len() - 1])
+        if !close.is_empty() {
+            let closed = body.clone()
+            if !closed.ends_with("\n") { closed.push("\n") }
+            closed.push(close)
+            closed.push("\n")
+            return splice(closed, closed.len(), closed.len(), markdown)?
+        }
+    }
+    splice(body, body.len(), body.len(), markdown)?
+}
+
 priv fn section_edit(body: str, blocks: Vec<Block>, id: str, markdown: str, append: bool) -> str fails { Refusal, Bound } {
     for heading in blocks {
         let .Some(name) = heading.slug else { continue }
         if name != id { continue }
         if heading.parent.is_some() { fail .InvalidEdit }
         let end = body.len()
-        let tail = heading.block_index
         for i in heading.block_index + 1..blocks.len() {
             if blocks[i].parent.is_some() { continue }
             if (blocks[i].depth ?? 7) <= (heading.depth ?? 1) {
                 end = line_start(body, blocks[i].start_byte)
                 break
             }
-            tail = i
         }
-        if append && end == body.len() && !markdown.is_empty() {
-            let close = closer(body, blocks[tail])
-            if !close.is_empty() {
-                let closed = body.clone()
-                if !closed.ends_with("\n") { closed.push("\n") }
-                closed.push(close)
-                closed.push("\n")
-                return splice(closed, closed.len(), closed.len(), markdown)?
-            }
-        }
+        if append && end == body.len() { return append_body(body, blocks, markdown)? }
         let start = if append { end } else { line_start(body, heading.start_byte) }
         return splice(body, start, end, markdown)?
     }
@@ -178,7 +183,7 @@ priv fn section_edit(body: str, blocks: Vec<Block>, id: str, markdown: str, appe
 }
 
 priv fn block_edit(body: str, blocks: Vec<Block>, index: u64, markdown: str, insert: bool) -> str fails { Refusal, Bound } {
-    if insert && index == blocks.len() { return splice(body, body.len(), body.len(), markdown)? }
+    if insert && index == blocks.len() { return append_body(body, blocks, markdown)? }
     let .Some(node) = blocks.get_view(index) else { fail .UnknownBlock }
     if node.parent.is_some() { fail .InvalidEdit }
     let start = line_start(body, node.start_byte)

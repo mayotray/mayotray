@@ -56,7 +56,10 @@ priv fn agreement_id(edit: Edit) -> view str {
     }
 }
 
-priv fn stage(mut book: Book, edit: Edit, now: i64, mut output: Output, mut details: Details) fails { Refusal } {
+@derive(Copy)
+priv enum Phase { Replay, Append }
+
+priv fn stage(mut book: Book, edit: Edit, now: i64, phase: Phase, mut output: Output, mut details: Details) fails { Refusal } {
     let key = agreement_id(edit)
     if edit is .Offer { counterparty_id, currency, lines, valid_until_ms, value_ceiling_minor, .. } {
         identify(key, mut details)?
@@ -72,7 +75,7 @@ priv fn stage(mut book: Book, edit: Edit, now: i64, mut output: Output, mut deta
         } else if book.orders[i].counterparty_id != counterparty_id || book.orders[i].currency != currency {
             fail .TermsImmutable
         }
-        offer(mut book.orders[i], lines, valid_until_ms, value_ceiling_minor, mut output, mut details)?
+        offer(mut book.orders[i], lines, valid_until_ms, value_ceiling_minor, phase, mut output, mut details)?
         return
     }
     let i = book.positions.get(key) ?? fail .NotFound
@@ -112,7 +115,7 @@ priv fn replay(state: Snapshot, target: Option<u64>, mut output: Output, mut det
         let event = state.events[i]
         output.index = i
         output.capture = target == .Some(i)
-        stage(mut book, event.edit, event.clock_ms.value, mut output, mut details)?
+        stage(mut book, event.edit, event.clock_ms.value, .Replay, mut output, mut details)?
     }
     book
 }
@@ -154,7 +157,7 @@ pub fn apply(state: Snapshot, base_tx: u64, now: i64, edits: Vec<Edit>, mut deta
     for i in 0..edits.len() {
         details.edit_index = .Some(i)
         let edit = edits[i]
-        stage(mut book, edit, now, mut output, mut details)?
+        stage(mut book, edit, now, .Append, mut output, mut details)?
         let id = agreement_id(edit)
         let _ = inputs.insert("agreement/$id")
         let _ = dependents.insert("positions/$id")

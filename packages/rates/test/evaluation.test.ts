@@ -14,6 +14,39 @@ const line = { id: "a", dimensions: {}, qty: "1", qtyScale: "1" };
 const catalog = (taxRules: TaxRule[], rules: RateRule[] = [price], options: Partial<RateTable> = {}) =>
   kit.append({ ...kit.init({ ctx }), ctx, baseTx: "0", table: { ...table, rules, taxRules, ...options } }).state;
 
+it("checks quote and assessment totals after all debits, credits and discounts", () => {
+  const state = catalog([], [{ ...price, price: { mode: "flat_unit", unitRateMinor: "1" } }]);
+  const max = (1n << 63n) - 1n;
+  for (const sign of [1n, -1n]) {
+    const edge = sign * max;
+    const step = sign === 1n ? 1n : -2n;
+    for (const amounts of [[edge, step, -step], [edge, -step, step]]) {
+      const lines = amounts.map((n, i) => ({ ...line, id: `l${i}`, qty: String(n), baseMinor: String(n) }));
+      for (const evaluate of [kit.evaluateTax, kit.evaluateQuote]) {
+        expect(evaluate({ ...terms, state, lines })).toMatchObject({ subtotalMinor: String(edge), totalMinor: String(edge) });
+        const discounted = lines.map(l => ({ ...l, discountMinor: l.baseMinor }));
+        expect(evaluate({ ...terms, state, lines: discounted })).toMatchObject({ discountMinor: String(edge), totalMinor: "0" });
+      }
+    }
+  }
+});
+
+it.each(["per_line", "document_aggregate"] as const)("nets mixed-sign taxes by rule, jurisdiction and document (%s)", taxRounding => {
+  const third = ((1n << 63n) - 1n) / 3n;
+  const amounts = [third, third, -third, -third];
+  const lines = amounts.map((n, i) => ({ id: `l${i}`, dimensions: { zone: String(i) }, baseMinor: String(n) }));
+  const rule = { ...vat, ratePpm: "2000000" };
+  for (const rules of [[rule], lines.map(({ id, dimensions }) => ({ ...rule, id, dimensions }))]) {
+    const state = catalog(rules);
+    for (const order of [lines, lines.toReversed()]) {
+      const quote = kit.evaluateTax({ ...terms, state, taxRounding, lines: order });
+      expect(quote).toMatchObject({ totalMinor: "0", taxMinor: "0", jurisdictions: [{ jurisdiction: "GB", taxMinor: "0" }] });
+      expect(quote.trace.taxes.map(t => t.taxMinor)).toEqual(rules.length === 1 ? ["0"] : amounts.map(n => String(n * 2n)));
+    }
+    expect(() => kit.evaluateTax({ ...terms, state, taxRounding, lines: lines.slice(0, 2) })).toThrow("Overflow");
+  }
+});
+
 it.each(["half_even", "half_up", "ceil", "floor"] as const)("extracts exact VAT in %s, including discounted and signed gross prices", rounding => {
   const state = catalog([vat]);
   const input = { ...terms, state, rounding, taxInclusive: true };

@@ -1,4 +1,4 @@
-import { canonical, createRecordHost, HostError, loadEngine, type CommitPin, type RecordHostOptions, type TxMeta } from "@mayotray/host";
+import { canonical, createRecordHost, HostError, loadEngine, parseCanonical, type CommitPin, type RecordHostOptions, type TxMeta } from "@mayotray/host";
 import { paletteModel, type PaletteEdit, type PaletteState } from "./records.js";
 import { query, type Gesture, type Mark, type Journal, validateGesture } from "./recall.js";
 export * from "./recall.js";
@@ -72,8 +72,25 @@ export function createPalette({ wasm }: { wasm: WebAssembly.Module | BufferSourc
 type JournalSource = {
   historyBounds(): Promise<{ doc: string; head: { tx: string }; floor: string }>;
   pin?(tx: string): Promise<CommitPin>;
-  revisionAt(tx: string): Promise<{ recordedAtMs: string | null; txMeta: TxMeta | null; revision: { tx: string } }>;
+  slice?(fromTx: string, toTx: string): Promise<{ tail: { operation: string }[] }>;
+  revisionAt(tx: string): Promise<{
+    recordedAtMs: string | null; clockMs?: string | null; txMeta: TxMeta | null; revision: { tx: string };
+  }>;
 };
+
+async function revertTarget(source: JournalSource, tx: bigint) {
+  if (!source.slice) return null;
+  try {
+    const { tail } = await source.slice(String(tx - 1n), String(tx));
+    if (tail.length !== 1) throw new HostError("CorruptHistory");
+    const { op, target } = parseCanonical(tail[0]!.operation) as { op: string; target?: { tx: string } };
+    if (op !== "transition" || !target) throw new HostError("CorruptHistory");
+    return target.tx;
+  } catch (error) {
+    if (error instanceof HostError && error.code === "BuildUnavailable") return null;
+    throw error;
+  }
+}
 
 /** Read only accessible sources. Use a fresh call for each viewer and export. */
 export async function readJournal(source: JournalSource, coverage: { startMs: string; endMs: string },
@@ -86,26 +103,33 @@ export async function readJournal(source: JournalSource, coverage: { startMs: st
     }
     const throughTx = pin?.tx ?? head.tx;
     const actions: Journal["actions"] = [];
+    const reverts: NonNullable<Journal["reverts"]> = [];
+    let baselineUnknown = floor !== "0";
     let start = BigInt(coverage.startMs);
     let dated = false;
     for (let tx = BigInt(floor); tx <= BigInt(throughTx); tx++) {
-      const { recordedAtMs, txMeta, revision } = await source.revisionAt(String(tx));
+      const { recordedAtMs, clockMs, txMeta, revision } = await source.revisionAt(String(tx));
+      if (tx === 0n && clockMs === null) baselineUnknown = true;
       if (recordedAtMs === null || !txMeta) {
         if (dated) throw new HostError("TimeUnavailable");
+        baselineUnknown = true;
         continue;
       }
       if (!dated && BigInt(recordedAtMs) > start) start = BigInt(recordedAtMs);
       // Tied commits before a compacted anchor may be missing.
       if (!dated && tx > 0n && start === BigInt(recordedAtMs)) start++;
       dated = true;
+      if (txMeta.cause === "revert" && tx > BigInt(floor)) {
+        reverts.push({ tx: revision.tx, targetTx: await revertTarget(source, tx) });
+      }
       const raw = txMeta.inputTags?.["palette.v1"];
       if (raw === undefined) continue;
       const gesture = JSON.parse(raw) as Gesture;
       validateGesture(gesture);
       actions.push({ ...gesture, actor: txMeta.actor, tx: revision.tx, recordedAtMs });
     }
-    return { source: doc, throughTx, baselineUnknown: floor !== "0", startMs: dated ? String(start) : coverage.endMs,
-      endMs: coverage.endMs, actions };
+    return { source: doc, throughTx, baselineUnknown, startMs: dated ? String(start) : coverage.endMs,
+      endMs: coverage.endMs, actions, ...(reverts.length && { reverts }) };
   } catch (error) {
     if (error instanceof HostError && error.code === "Forbidden") return null;
     throw error;

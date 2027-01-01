@@ -42,9 +42,31 @@ The host helper `reviewPeriods(nowMs, timeZone)` resolves the previous week and 
 Save both boundaries to reproduce a query across timezone database updates.
 Pass a History pin as the third argument to `readJournal` for an earlier cut. That query requires the retained actions.
 A tag alone preserves endpoint state.
-After compaction, the first retained highlight on a target may have repeated a
-pruned mark. A qualifying write with no known predecessor appears in `uncertain`,
-not in `results`, and coverage is `partial`.
+
+### Missing highlight history
+
+The first retained highlight on a target may repeat an earlier mark. `readJournal`
+starts with an unknown baseline after compaction, after skipping an undated or
+unannotated prefix, or on a fork (Host reports `clockMs: null` at transaction zero).
+Custom sources should preserve that clock field. A dated, unrelated commit does
+not establish a target's previous mark. Missing recording time or transaction
+metadata after the first dated commit still raises `TimeUnavailable`.
+
+A revert preserves earlier evidence but can invalidate the inferred mark. When a
+Host slice is available, `readJournal` reads the single transition and invalidates
+only targets with highlight writes after the revert destination. Without `slice`
+or a measured build, it invalidates all previously tracked highlights in that
+source. A revert at the compaction floor already has an unknown baseline; no
+slice below the floor is needed.
+
+A qualifying, accessible write with an unknown predecessor appears in `uncertain`,
+not in `results`, and makes coverage `partial`. Any recorded highlight write,
+including a clear or an uncertain write, establishes the mark for the next
+comparison on that target. A fill does not. For a past match invalidated by a
+later revert, `current` is `null`, `state` is `"unknown"` and coverage is
+`partial` unless the locator supplies a current mark, an explicit clear
+(`current: null`), or a tombstone. An explicit current mark cannot prove an
+unknown historical change.
 
 Use stable IDs across moves. The locator returns an authorized current address or a permitted tombstone.
 An undefined locator excludes the target. Rebuild the view for each viewer.

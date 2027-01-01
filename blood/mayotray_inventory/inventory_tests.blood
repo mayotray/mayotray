@@ -54,6 +54,20 @@ test "backorders cannot steal an earlier hold and never drive physical stock neg
     assert stock(done.state, "bolt", "A")?.on_hand.value == 2
 }
 
+test "a shipment always checks its own instant even when the native reservation had no clock" {
+    let d = Details {}
+    let state = apply(init(), 0, [
+        receipt("expiring", 2, 1, .Some(exact(20))), receipt("fresh", 4), hold("first", 2)
+    ], mut d)?.state
+    assert (try apply(state, 1, [hold("later", 3)], mut d, .Some(20))).err() is .Some(.Shortage)
+    assert d.shortage is .Some(s) && s.available.value == 2 && s.missing.value == 1
+    let held = apply(state, 1, [hold("later", 3)], mut d)?.state
+    assert (try apply(held, 2, [shipment(3, .Fifo, .Some("later"))], mut d)).err() is .Some(.Shortage)
+    let partial = apply(held, 2, [shipment(2, .Fifo, .Some("later"))], mut d)?
+    assert partial.diff.shipments[0].valuation[0].lot.lot_id == "fresh"
+    assert stock(partial.state, "bolt", "A")?.reserved.value == 3
+}
+
 test "expiry boundary, nonexpiring stock and receipt-order ties are deterministic" {
     let d = Details {}
     let state = apply(init(), 0, [

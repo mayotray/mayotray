@@ -9,7 +9,10 @@ export type Gesture = {
   channel: "highlight" | "fill"; after: Mark | null; causedBy?: string;
 };
 export type Action = Gesture & { actor: string; recordedAtMs: string; tx: string };
-export type Journal = Period & { source: string; throughTx: string; baselineUnknown?: boolean; actions: Action[] };
+export type Journal = Period & {
+  source: string; throughTx: string; baselineUnknown?: boolean; actions: Action[];
+  reverts?: { tx: string; targetTx: string | null }[];
+};
 export type Ref = { source: string; id: string };
 export type Evidence = Omit<Action, "targets"> & { original: string };
 export type Match = Ref & { evidence: Evidence[]; open: string | null; state: string; current: Mark | null };
@@ -61,7 +64,7 @@ export function query(plan: Plan, journals: readonly Journal[], locate: Access) 
   const selected = new Map<string, Match>();
   const gestures = new Set<string>();
   const uncertain: (Ref & { eventId: string })[] = [];
-  let missingBaseline = false;
+  let missingMark = false;
   let targetMatchCount = 0;
   for (const journal of journals) {
     const { source, throughTx } = journal;
@@ -74,9 +77,24 @@ export function query(plan: Plan, journals: readonly Journal[], locate: Access) 
       if (high < end) gaps.push({ source, startMs: String(high), endMs: plan.endMs });
     }
     const seen = new Map<string, string>();
-    const marks = new Map<string, Mark | null>();
+    const marks = new Map<string, { tx: bigint; mark: Mark | null | undefined }>();
+    const through = integer(throughTx);
+    const entries = [
+      ...(journal.reverts ?? []).map(({ tx, targetTx }) => ({
+        tx: integer(tx), target: targetTx === null ? -1n : integer(targetTx),
+      })),
+      ...journal.actions.map(action => ({ tx: integer(action.tx), action })),
+    ];
     let last = -1n;
-    for (const action of journal.actions.toSorted((a, b) => Number(integer(a.tx) - integer(b.tx)))) {
+    for (const entry of entries.sort((a, b) => Number(a.tx - b.tx))) {
+      const { tx } = entry;
+      check(tx <= through);
+      if ("target" in entry) {
+        check(tx > 0n && entry.target < tx);
+        for (const item of marks.values()) if (item.tx > entry.target) item.mark = undefined;
+        continue;
+      }
+      const { action } = entry;
       validateGesture(action);
       const encoded = canonical(action);
       if (seen.has(action.eventId)) {
@@ -84,8 +102,8 @@ export function query(plan: Plan, journals: readonly Journal[], locate: Access) 
         continue;
       }
       seen.set(action.eventId, encoded);
-      check(text(action.actor) && integer(action.tx) > last && integer(action.tx) <= integer(throughTx));
-      last = integer(action.tx);
+      check(text(action.actor) && tx > last);
+      last = tx;
       if (action.channel !== "highlight") continue;
       const time = integer(plan.basis === "recorded" ? action.recordedAtMs : action.occurredAtMs);
       const { targets, ...event } = structuredClone(action);
@@ -93,17 +111,17 @@ export function query(plan: Plan, journals: readonly Journal[], locate: Access) 
         const ref = { source, id };
         const key = keyOf(ref);
         const previous = marks.get(id);
-        marks.set(id, action.after);
+        marks.set(id, { tx, mark: action.after });
         if (!action.after || action.actor !== plan.actor || action.origin !== "manual" ||
             !["apply", "replace"].includes(action.operation) || time < start || time >= end ||
-            (previous && canonical(previous) === canonical(action.after))) continue;
+            (previous?.mark && canonical(previous.mark) === canonical(action.after))) continue;
         const location = locate(ref);
         if (!location) continue;
         const unknownColor = "family" in plan.color && action.after.family === "unknown";
         if (!unknownColor && !matches(action.after, plan.color)) continue;
-        const unknownChange = journal.baselineUnknown && previous === undefined;
+        const unknownChange = previous ? previous.mark === undefined : journal.baselineUnknown;
         if (unknownChange || unknownColor) {
-          if (unknownChange) missingBaseline = true;
+          if (unknownChange) missingMark = true;
           uncertain.push({ ...ref, eventId: action.eventId });
           continue;
         }
@@ -114,17 +132,19 @@ export function query(plan: Plan, journals: readonly Journal[], locate: Access) 
         targetMatchCount++;
       }
     }
-    for (const [id, lastMark] of marks) {
+    for (const [id, { mark }] of marks) {
       const match = selected.get(keyOf({ source, id }));
       if (!match) continue;
       const location = locate(match);
       check(location);
-      match.current = location.open === null ? null : structuredClone(location.current === undefined ? lastMark : location.current);
-      match.state = location.open === null ? "deleted" : match.current?.family ?? "cleared";
+      const current = location.current === undefined ? mark : location.current;
+      if (location.open !== null && current === undefined) missingMark = true;
+      match.current = location.open === null ? null : structuredClone(current ?? null);
+      match.state = location.open === null ? "deleted" : current === undefined ? "unknown" : current?.family ?? "cleared";
     }
   }
   const results = [...selected.values()];
   return { plan: structuredClone(plan), results, uncertain, gaps, revisions: Object.fromEntries(revisions),
-    coverage: gaps.length || missingBaseline ? "partial" : "complete", gestureCount: gestures.size, targetMatchCount,
+    coverage: gaps.length || missingMark ? "partial" : "complete", gestureCount: gestures.size, targetMatchCount,
     distinctTargetCount: results.length };
 }

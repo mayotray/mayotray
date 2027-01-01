@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
-import { canonical } from "@mayotray/host";
-import { createVideo, renderCacheKey, TICKS_PER_SECOND as second, VideoError } from "@mayotray/video";
+import { createBrain } from "@mayotray/brain";
+import { loadBrainWasm } from "@mayotray/brain/node";
+import { canonical, compileBuild, MemoryStorage } from "@mayotray/host";
+import { createDurableVideo, createVideo, renderCacheKey, TICKS_PER_SECOND as second, VideoError } from "@mayotray/video";
 import type { ClipInput, Edit, Interpolation, Profile, Snapshot } from "@mayotray/video";
 import { loadVideoWasm } from "@mayotray/video/node";
 import { expect, it } from "vitest";
@@ -88,6 +90,52 @@ it("canonicalizes asset order and pins only rendered content, geometry, edits an
   const replacement = apply(initial, spare, ...clips.map(e =>
     e.op === "placeClip" ? place({ ...e.clip, digest: other.digest }) : e));
   expect(await renderCacheKey(video.compile({ state: replacement.state, profile }))).not.toBe(key);
+});
+
+it("reverts and replays a digest re-added with a different duration", async () => {
+  const live = createDurableVideo({ wasm: compileBuild(loadVideoWasm()), store: {
+    storage: new MemoryStorage(), doc: "cut", actor: "editor", requireBuild: true, authorize: () => true,
+    brain: createBrain({ wasm: loadBrainWasm() }), sampleContext: () => ctx,
+  } });
+  const original = { ...asset, duration: 100 };
+  const later = { ...asset, duration: 200 };
+  await live.create({ requestId: "create" });
+  const start = await live.pin();
+  await live.apply({ requestId: "first", baseTx: "0", edits: [{ op: "addAsset", asset: original }] });
+  await live.revertTo({ requestId: "clear", baseTx: "1", tx: "0" });
+  await live.apply({ requestId: "second", baseTx: "2", edits: [{ op: "addAsset", asset: later }] });
+  await live.revertTo({ requestId: "restore", baseTx: "3", tx: "1" });
+  const snapshot = await live.snapshot();
+  expect(snapshot.state).toEqual({ ...initial, assets: [original], tx: "4" });
+  const { changes } = await live.changesSince({ tx: "3" });
+  expect(changes[0]!.diff).toMatchObject({
+    assets: [{ id: digest, before: later, after: original }], clips: [], markers: [],
+    changedInputs: [{ element: { named: { namespace: "mayotray.video.asset", key: digest } } }],
+    recomputedDependents: [],
+  });
+  const end = await live.pin();
+  expect(await live.reexecute(await live.slice(start.tx), { start, end })).toEqual({ grade: "re-execute", ...snapshot });
+  expect(() => apply(snapshot.state, { op: "addAsset", asset: later }))
+    .toThrowError(expect.objectContaining({ code: "DuplicateId" }));
+});
+
+it("invalidates segments using restored geometry without rewriting their clips and guards the inverse", () => {
+  const other = { ...asset, digest: `sha256:${"b".repeat(64)}` };
+  const shared: Edit[] = [{ op: "addAsset", asset: other }, place(), place({ id: "c", digest: other.digest, lane: 2 })];
+  const { state } = apply(initial, add, ...shared, place({ id: "b", lane: 1 }));
+  const resized = { ...asset, geometry: { ...geometry, width: 800 } };
+  const target = apply(initial, { op: "addAsset", asset: resized }, ...shared, place({ id: "b", lane: 3 })).state;
+  const restored = video.transition({ state, baseTx: state.tx, ctx, target });
+  const { clips, recomputedDependents } = restored.diff;
+  expect(clips.map(change => change.id)).toEqual(["b"]);
+  expect(recomputedDependents.map(change => change.element.named.key)).toEqual(["a", "b"]);
+  expect(video.validateDiff!(restored.diff, "1", "2")).toBe(true);
+  const missing = { ...restored.diff, recomputedDependents: recomputedDependents.slice(0, 1) };
+  expect(video.validateDiff!(missing, "1", "2")).toBe(false);
+  expect(video.compile({ state: restored.state, profile }).segments[0]!.geometry.width).toBe(800);
+  expect(apply(restored.state, ...restored.inverse).state).toEqual({ ...state, tx: "3" });
+  expect(() => apply({ ...restored.state, assets: state.assets }, ...restored.inverse))
+    .toThrowError(expect.objectContaining({ code: "InvalidRestore" }));
 });
 
 it("projects source intersections across uses; source markers follow content and timeline markers stay put", () => {
