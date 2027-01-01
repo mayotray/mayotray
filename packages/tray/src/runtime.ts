@@ -7,14 +7,14 @@ import { createLink, LinkRefusal, type Endpoint, type LinkClient, type LinkRegis
 import { createDocAdapter } from "./adapters/doc.js";
 import { createSheetAdapter } from "./adapters/sheet.js";
 import { createSlidesAdapter } from "./adapters/slides.js";
-import { causedBy, currentCause, independent, looping, runCaused, type Cause } from "./causes.js";
+import { causedBy, currentCause, independent, looping, rootCause, runCaused, takeBatch, type Cause } from "./causes.js";
 import { deliver } from "./delivery.js";
 import { addrOf, checkEndpoint, linkId, resolveDecl, sanitizeId, sheetCell, slotElement } from "./endpoints.js";
 import { TrayError } from "./error.js";
 import { classifyFailure, codeOf, failureCode } from "./failures.js";
 import {
   copyFilter, diffFindings, dispatchHandlers, handlerError, immutable, type HandlerErrorSink,
-  type HandlerEvent, type HandlerFilter, type TrayHandler,
+  type HandlerEntry, type HandlerEvent, type HandlerFilter, type TrayHandler,
 } from "./handlers.js";
 import { fencedStore } from "./host.js";
 import { bindingFor, documentPolicy, overlayOf, withDocumentPolicy } from "./overlay.js";
@@ -108,7 +108,7 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
   const deniedRetries = new Map<Doc, PendingSetup>();
   const feeds = new Map<Doc, ReturnType<DurableEngine["subscribe"]>>();
   const listeners = new Map<TraySubscription, (event: TrayEvent) => void | Promise<void>>();
-  const handlers: { filter: HandlerFilter; handler: TrayHandler }[] = [];
+  const handlers = new Set<HandlerEntry>();
   const batches: { cause: Cause; events: HandlerEvent[] }[] = [];
   const reviewed = new Map<string, string>();
   let pendingHandlerEvents: HandlerEvent[] = [];
@@ -129,13 +129,15 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
 
   function emit(event: TrayEvent, cause = mutationCause) {
     if (event.type === "failed") pendingHandlerEvents.push({ type: "deliveryFailed", failure: event.failure });
-    for (const listener of [...listeners.values()]) {
+    for (const [subscription, listener] of [...listeners]) {
       const failed = (error: unknown) => handlerError(options.onHandlerError, error, event, cause);
       if (looping(cause, listener)) {
         void failed(new TrayError("HandlerLoop"));
         continue;
       }
-      const notify = async () => runCaused(causedBy(cause, listener), () => listener(immutable(event)));
+      const notify = async () => {
+        if (listeners.has(subscription)) return runCaused(causedBy(cause, listener), () => listener(immutable(event)));
+      };
       void (event.type === "settled" ? notify() : Promise.resolve().then(notify)).catch(failed);
     }
   }
@@ -153,7 +155,7 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
   function close() {
     closed = true;
     deniedRetries.clear();
-    handlers.length = 0;
+    handlers.clear();
     batches.length = 0;
     for (const subscription of listeners.keys()) subscription.unsubscribe();
     for (const feed of feeds.values()) feed.unsubscribe();
@@ -182,7 +184,8 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
   }
 
   function exclusive<T>(run: () => Promise<T>): Promise<T> {
-    const cause = currentCause();
+    const current = currentCause();
+    const cause = current === independent ? rootCause() : current;
     const job = busy.then(async () => {
       checkOpen();
       mutationCause = cause;
@@ -248,7 +251,7 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
         const { cause, events } = batches.shift()!;
         const settled = events.at(-1);
         if (settled?.type === "settled") emit(settled, cause);
-        await dispatchHandlers([...handlers], events, cause, attributed, options.onHandlerError);
+        await dispatchHandlers(handlers, events, cause, attributed, options.onHandlerError);
       }
     } finally {
       dispatching = false;
@@ -308,8 +311,11 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
     const events: HandlerEvent[] = [...changes, ...pendingHandlerEvents];
     pendingHandlerEvents = [];
     if (status.settled) events.push({ type: "settled", status });
-    if (events.length && (handlers.length || listeners.size)) {
-      batches.push({ cause: mutationCause, events: immutable(events) });
+    if (events.length && (handlers.size || listeners.size)) {
+      if (takeBatch(mutationCause)) batches.push({ cause: mutationCause, events: immutable(events) });
+      else if (mutationCause.chain.at(-1) !== options.onHandlerError) {
+        void handlerError(options.onHandlerError, new TrayError("HandlerLoop"), events[0]!, mutationCause);
+      }
     }
     return immutable(status);
   }
@@ -427,19 +433,30 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
     const { requestId, setup, policy } = intent;
     watch(opened);
     let created = false;
+    async function superseded() {
+      if (!setup) return false;
+      const head = await storage.head(doc);
+      return head !== null && head.tx !== setup.baseTx && !await storage.receipt(doc, setup.requestId);
+    }
     try {
       if (listeners.size) await feeds.get(doc)?.ready;
       if (intent.existing) await opened.host.head();
       else await opened.host.create({ requestId });
       created = true;
       if (setup) {
+        if (await superseded()) throw new TrayError("SetupSuperseded", { doc });
         if (storage.supportsCommitGuard) await fence.apply(opened.host, setup, version, new Map());
         else await opened.host.apply(setup);
       }
     } catch (error) {
       feeds.get(doc)?.unsubscribe();
       feeds.delete(doc);
-      const failure = classifyFailure(failureCode(error));
+      const code = failureCode(error);
+      if (code === "SetupSuperseded" || (created && (code === "Conflict" || code === "BelowFloor") && await superseded())) {
+        coordinator.saveRegistry(registry, version, { cancelSetup: doc });
+        throw new TrayError("SetupSuperseded", { doc });
+      }
+      const failure = classifyFailure(code);
       if (mode !== "restore" && failure !== "transient") {
         const head = await storage.head(doc);
         if (!head || head.tx === "0") {
@@ -552,16 +569,9 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
     },
     unlink(id) {
       return mutate(async () => {
-        const { registry, version, overlay } = coordinator.read();
+        const { registry, version } = coordinator.read();
         coordinator.saveRegistry(link.remove(registry, id), version, { clearFailure: id, dropPending: id });
-        const inherited = Object.entries(overlay.decisions).some(([linkId, decision]) => linkId !== id &&
-          decision.findings.some(item => item.via?.some(hop => hop.linkId === id)));
-        if (inherited) {
-          await drain();
-          return;
-        }
-        pendingHandlerEvents = [];
-        await report();
+        await drain();
       });
     },
     install({ links }) {
@@ -576,11 +586,10 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
     handle(filter, handler) {
       if (closed) throw new TrayError("Closed");
       const entry = { filter: copyFilter(filter), handler };
-      handlers.push(entry);
+      handlers.add(entry);
       return {
         unsubscribe() {
-          const index = handlers.indexOf(entry);
-          if (index >= 0) handlers.splice(index, 1);
+          handlers.delete(entry);
         },
       };
     },

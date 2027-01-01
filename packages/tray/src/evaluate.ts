@@ -1,6 +1,7 @@
 import { canonical, isFinding, type CommitPin, type Doc, type Finding, type FindingsReport, type Revision, type Tx } from "@mayotray/host";
 import type { LinkClient, LinkSpec, Scalar } from "@mayotray/link";
 import { TrayError } from "./error.js";
+import { codeOf } from "./failures.js";
 import { bindingOf, decisionOf, mappingVersion, type Mapped, type PolicyResult } from "./overlay.js";
 import type { Schedule } from "./schedule.js";
 import { auditEngine, diagnostic } from "./status.js";
@@ -44,6 +45,7 @@ async function inbound(source: OpenedEngine, pin: CommitPin, snapshot: Coordinat
 export function inputsOf(snapshot: CoordinatorSnapshot, spec: LinkSpec, sourceRev: Revision, graph: Schedule): string {
   return canonical({
     generation: snapshot.incarnations.get(spec.id) ?? null, sourceRev,
+    targetRev: graph.heads.get(spec.target.doc),
     decision: decisionOf(snapshot.overlay, spec.id) ?? null,
     retry: snapshot.registry.cursors.find(cursor => cursor.linkId === spec.id)?.retry ?? null,
     dependencies: graph.dependencies.filter(item => item.doc === spec.source.doc),
@@ -55,15 +57,15 @@ export function inputsOf(snapshot: CoordinatorSnapshot, spec: LinkSpec, sourceRe
   });
 }
 
-/** Evaluates the link's policy at the scheduled source head. `mapped` reuses a value already known to be unchanged. */
+/** Evaluates the link's policy at the scheduled source head. */
 export async function evaluate({ link, engine }: Evaluator, spec: LinkSpec, snapshot: CoordinatorSnapshot, graph: Schedule,
-  cache: AuditCache, mapped?: Mapped): Promise<PolicyResult> {
+  cache: AuditCache, { sourcePin, mapped }: { sourcePin?: CommitPin; mapped?: Mapped | undefined } = {}): Promise<PolicyResult> {
   const { policy, policyVersion } = bindingOf(snapshot.overlay, spec);
   const source = engine(spec.source.doc);
   const target = engine(spec.target.doc);
   const sourceRev = graph.heads.get(source.doc)!;
   const targetBase = graph.heads.get(target.doc)!;
-  const pin = await source.host.pin(sourceRev.tx);
+  const pin = sourcePin ?? await source.host.pin(sourceRev.tx);
   const scalar = mapped?.source ?? link.validateScalar(await source.readScalar(spec.source.element, sourceRev.tx));
   const sourceHints = mapped?.sourceHints ?? await source.targetHints?.(spec.source.element, sourceRev.tx) ?? {};
   const targetHints = mapped?.targetHints ?? await target.targetHints?.(spec.target.element, targetBase.tx) ?? {};
@@ -76,13 +78,20 @@ export async function evaluate({ link, engine }: Evaluator, spec: LinkSpec, snap
   const { expectOutput, ...sourcePolicy } = policy;
   let decision = link.evaluatePolicy({ ...request, policy: sourcePolicy, output: scalar });
   let output: Scalar | undefined;
-  if (decision.action === "pass" || (decision.action === "hold" && expectOutput && policy.onError === "block")) {
+  let failure: PolicyResult["failure"];
+  if (decision.action === "pass" || (decision.action === "hold" &&
+      (!decision.findings.some(item => item.severity === "error") || expectOutput && policy.onError === "block"))) {
     try {
       output = mapped?.output ?? mapScalar(scalar, spec.transform, sourceHints, targetHints);
     } catch (error) {
-      if (decision.action === "pass") throw error;
+      if (decision.action === "pass") {
+        if (codeOf(error) !== "InvalidTransform") throw error;
+        failure = "InvalidTransform";
+      }
     }
-    if (output && expectOutput) decision = link.evaluatePolicy({ ...request, policy, output });
+    if (output && expectOutput && (decision.action === "pass" || policy.onError === "block")) {
+      decision = link.evaluatePolicy({ ...request, policy, output });
+    }
   }
   const findings = decision.findings.map((item, index) => {
     const parent = decision.sourceIndexes[index];
@@ -92,7 +101,7 @@ export async function evaluate({ link, engine }: Evaluator, spec: LinkSpec, snap
   });
   return {
     schema: 1, generation: snapshot.incarnations.get(spec.id)!, policyVersion, mappingVersion,
-    action: decision.action, good: decision.good, sourcePin: pin, source: scalar, sourceHints,
-    ...(output && { output }), targetHints, findings,
+    action: failure ? "block" : decision.action, good: !failure && decision.good, sourcePin: pin, source: scalar, sourceHints,
+    ...(output && { output }), ...(failure && { failure }), targetHints, findings,
   };
 }
