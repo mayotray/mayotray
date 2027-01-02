@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import Ajv2020 from "ajv/dist/2020.js";
 import { parseAst } from "rolldown/parseAst";
+import { checkWasmNotices } from "./check-fast.notices.mjs";
 import { nodes, propertyName } from "./check-fast.source.mjs";
+import { runtimeNotice, sheetNotice, zoneNotices } from "./wasm-notices.mjs";
 
 const sdk = "@mayotray/";
 const infra = new Set(["host", "cloudflare", "kv", "selection", "tray"]);
@@ -213,10 +215,15 @@ function checkReleaseNotices(ws) {
         "Keep release notice staging independent of generated Wasm.");
       return;
     }
+    const sources = new Map([["LICENSE", "LICENSE"], ["NOTICE-runtime", runtimeNotice], ["NOTICE-sheet", sheetNotice],
+      ...Object.entries(zoneNotices)]);
     for (const file of notices) {
       const dir = basename(file.parentPath);
       const source = `packages/${dir}/${file.name}`;
       const asset = file.name.replace(/^NOTICE/, `NOTICE-${dir}`);
+      sources.set(asset, source);
+    }
+    for (const [asset, source] of sources) {
       const staged = join(directory, asset);
       if (!existsSync(staged) || !readFileSync(staged).equals(readFileSync(join(ws.root, source)))) {
         ws.report(source, 0, "wasm-release-notice", `Missing or changed release asset ${asset}`,
@@ -502,17 +509,7 @@ export function checkContracts(ws, packages) {
     }
     const shipsWasm = [...exportLeaves(data.exports)].some(({ target }) => typeof target === "string" && target.endsWith(".wasm")) ||
       Array.isArray(data.files) && data.files.some(file => typeof file === "string" && file.endsWith(".wasm"));
-    if (shipsWasm) {
-      const source = dir === "sheet" ? "blood/mayotray_sheet/NOTICE" : `${path}/NOTICE`;
-      if (!nonempty(ws.read(source)) || !Array.isArray(data.files) || !data.files.includes("NOTICE")) {
-        report(["files"], "wasm-notice-complete", `Missing or unpublished ${source}`,
-          "Include a non-empty NOTICE and list NOTICE in package.json files.");
-      }
-      if (dir === "sheet" && (!nonempty(ws.read(`${path}/NOTICE-blood`)) || !Array.isArray(data.files) ||
-          !data.files.includes("NOTICE-blood"))) {
-        report(["files"], "wasm-notice-complete", "Missing Sheet runtime attribution", "Ship the supplemental NOTICE-blood.");
-      }
-    }
+    if (shipsWasm) checkWasmNotices(ws, pkg, packages);
     if (!nonempty(data.repository) && !nonempty(data.repository?.url)) {
       report(["repository"], "pkg-public-contract", "Public package has no repository URL", "Declare repository with a URL.");
     }

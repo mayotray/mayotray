@@ -6,21 +6,10 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { brotliCompressSync, constants } from "node:zlib";
 import { expectedPaths, toolchain } from "./wasm-manifest.mjs";
+import { bloodClosure, copyWasmNotices } from "./wasm-notices.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const directory = id => join("blood", id.replaceAll(".", "_"));
-
-function closure(ids) {
-  const found = new Set();
-  function visit(id) {
-    if (found.has(id)) return;
-    found.add(id);
-    const manifest = readFileSync(join(root, directory(id), "package.blood"), "utf8");
-    for (const [, dependency] of manifest.matchAll(/\bDep\s*\{\s*name\s*:\s*"(mayotray\.[^"]+)"/g)) visit(dependency);
-  }
-  ids.forEach(visit);
-  return found;
-}
 
 export function outputDirectory(kit, [output, ...extra] = process.argv.slice(2)) {
   assert(!extra.length && !output?.startsWith("-") && (output || kit),
@@ -70,8 +59,9 @@ export async function withWasmWorkspace(packages, build) {
   }
   try {
     for (const name of ["workspace.blood", "package.lock", "LICENSE"]) cpSync(join(root, name), join(cwd, name));
-    for (const id of closure(packages)) cpSync(join(root, directory(id)), join(cwd, directory(id)), { recursive: true });
-    return await build({ cwd, blood, compile });
+    const { local } = bloodClosure(packages, path => readFileSync(join(root, path), "utf8"));
+    for (const id of local) cpSync(join(root, directory(id)), join(cwd, directory(id)), { recursive: true });
+    return await build({ cwd, blood, compile, copyNotices: output => copyWasmNotices(output, packages, local) });
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
@@ -84,8 +74,8 @@ export async function buildWasm({ kit, artifacts, entrypoint, brotli = false }) 
   }
   const output = outputDirectory(kit);
   mkdirSync(output, { recursive: true });
-  cpSync(join(root, "blood/NOTICE-runtime"), join(output, "NOTICE-runtime"));
-  await withWasmWorkspace(Object.values(artifacts), async ({ blood, compile }) => {
+  await withWasmWorkspace(Object.values(artifacts), async ({ blood, compile, copyNotices }) => {
+    copyNotices(output);
     await blood("pkg", "fetch");
     for (const [filename, id] of Object.entries(artifacts)) {
       const bytes = await compile(id, entrypoint);

@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { runtimeNotice, sheetNotice, zoneNotices } from "./wasm-notices.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const repository = "https://github.com/mayotray/mayotray";
@@ -150,11 +151,8 @@ export function buildManifest({ commit, baseUrl, release = false, allowPartial =
 
 export function stageAssets(manifest, destination) {
   mkdirSync(destination, { recursive: true });
-  const notices = new Map([["LICENSE", "LICENSE"], ["NOTICE-runtime", "blood/NOTICE-runtime"]]);
-  if (manifest.artifacts.some(({ mayotray }) => ["@mayotray/sheet", "@mayotray/cloudflare"].includes(mayotray.package))) {
-    notices.set("NOTICE-sheet", "blood/mayotray_sheet/NOTICE");
-    notices.set("NOTICE-sheet-zone-data", "blood/mayotray_sheet/zone-data/NOTICE");
-  }
+  const notices = new Map([["LICENSE", "LICENSE"], ["NOTICE-runtime", runtimeNotice], ["NOTICE-sheet", sheetNotice],
+    ...Object.entries(zoneNotices)]);
   for (const dir of entries("packages").filter(entry => entry.isDirectory())) {
     const path = `packages/${dir.name}`;
     for (const file of entries(path)) {
