@@ -175,11 +175,29 @@ priv fn fixed_text(n: f64, mask: str) -> Option<str> fails { Refusal } {
     let parts = mask.splitn(".", 3)
     if parts.len() > 2 { return .None }
     let whole = parts[0].count("0")
-    let grouped = parts[0].contains(",")
-    let places: u64 = if parts.len() == 2 { parts[1].len() } else { 0 }
-    if places > 18 || (parts.len() == 2 && parts[1].contains(",")) { return .None }
+    let toks = tokenize_num_section(mask)
+    let (grouped, int_scale) = number_part_commas(toks, 0, parts[0].len())
+    let frac_scale: u64 = 0
+    let places: u64 = 0
+    if parts.len() == 2 {
+        let (_, scaling) = number_part_commas(toks, parts[0].len() + 1, toks.len())
+        frac_scale = scaling
+        places = parts[1].len() - frac_scale
+        if parts[1][0..places].contains(",") { return .None }
+    }
+    if places > 18 { return .None }
     let required: u64 = if places > 0 { parts[1].count("0") } else { 0 }
-    let digits = std.text.fmt_f64_fixed(n, places)
+    let scale = int_scale + frac_scale
+    let digits = if scale == 0 {
+        std.text.fmt_f64_fixed(n, places)
+    } else {
+        let (scaled, fractional, _) = round_fixed(n, places, scale)
+        if places > 0 {
+            scaled.push(".")
+            scaled.push(fractional)
+        }
+        move scaled
+    }
     let point = digits.find(".") ?? digits.len()
     let integer: str = ""
     if whole != 0 || digits[0..point] != "0" {

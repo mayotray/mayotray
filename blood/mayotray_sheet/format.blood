@@ -82,11 +82,12 @@ priv fn round_sig(d: DecimalDigits, sig: u64) -> DecimalDigits {
 
 // Format non-negative number fixed to `places` decimal digits with half-away-from-zero rounding.
 // Returns (whole_digits, frac_digits, is_zero).
-priv fn round_fixed(n: f64, places: u64) -> (str, str, bool) {
+priv fn round_fixed(n: f64, places: u64, scale_commas: u64 = 0) -> (str, str, bool) {
     if n == 0.0 || !n.is_finite() {
         return ("0", std.text.repeat("0", places), true)
     }
     let d = decimal_decompose(n)
+    d.exp -= 3 * scale_commas.to_i64()
     // Position of last kept digit relative to d.digits[0]: index = d.exp + places.
     let keep = d.exp + places.to_i64() + 1
     if keep <= 0 {
@@ -746,6 +747,30 @@ priv fn tokenize_num_section(section: str) -> Vec<NumTok> {
     toks
 }
 
+priv fn number_part_commas(toks: Vec<NumTok>, start: u64, end: u64) -> (bool, u64) {
+    let have_digit = false
+    let have_comma = false
+    let grouped = false
+    let adjacent = false
+    let scaling: u64 = 0
+    for i in start..end {
+        match toks[i] {
+            .Digit(_) => {
+                grouped = grouped || have_comma
+                have_digit = true
+                adjacent = true
+                scaling = 0
+            }
+            .Comma => {
+                have_comma = have_digit
+                if adjacent { scaling += 1 }
+            }
+            _ => { adjacent = false }
+        }
+    }
+    (grouped, scaling)
+}
+
 priv fn format_numeric_section(n: f64, section: str, add_minus: bool) -> str {
     if is_general_code(section) {
         return general_display(if add_minus { n } else { n.abs() })
@@ -800,37 +825,15 @@ priv fn format_numeric_section(n: f64, section: str, add_minus: bool) -> str {
         return out
     }
     let last_d = last_num ?? first_d
-    // Count scaling commas immediately after the last integer digit (or last digit before dot/end)
-    // and detect thousands grouping commas between digit placeholders.
     let int_end = dot_pos ?? (exp_pos ?? toks.len())
-    let last_int_d: Option<u64> = .None
-    for i in 0..int_end {
-        if toks[i] is .Digit(_) { last_int_d = .Some(i) }
-    }
-    let scale_commas: u64 = 0
-    let grouped = false
-    if last_int_d is .Some(lid) {
-        let j = lid + 1
-        while j < int_end && toks[j] is .Comma {
-            scale_commas += 1
-            j += 1
-        }
-        let saw_digit = false
-        for i in 0..lid {
-            match toks[i] {
-                .Digit(_) => { saw_digit = true }
-                .Comma => { if saw_digit { grouped = true } }
-                _ => {}
-            }
-        }
-    }
+    let (grouped, int_scale) = number_part_commas(toks, 0, int_end)
     let x = n.abs()
     for _ in 0..pct_count { x *= 100.0 }
-    for _ in 0..scale_commas { x /= 1000.0 }
     if !x.is_finite() { return "#NUM!" }
 
     // Scientific notation path.
     if exp_pos is .Some(ep) {
+        for _ in 0..int_scale { x /= 1000.0 }
         let min_int: u64 = 0
         for i in 0..int_end {
             if toks[i] is .Digit('0') | .Digit('?') { min_int += 1 }
@@ -877,16 +880,19 @@ priv fn format_numeric_section(n: f64, section: str, add_minus: bool) -> str {
     // Standard fixed/grouped decimal path.
     let int_slots: Vec<u8> = []
     let frac_slots: Vec<u8> = []
+    let frac_scale: u64 = 0
     for i in 0..int_end {
         if toks[i] is .Digit(ch) { int_slots.push(ch) }
     }
     if dot_pos is .Some(dp) {
+        let (_, scaling) = number_part_commas(toks, dp + 1, toks.len())
+        frac_scale = scaling
         for i in dp + 1..toks.len() {
             if toks[i] is .Digit(ch) { frac_slots.push(ch) }
         }
     }
     let places = frac_slots.len()
-    let (whole_raw, frac_raw, is_zero) = round_fixed(x, places)
+    let (whole_raw, frac_raw, is_zero) = round_fixed(x, places, int_scale + frac_scale)
     let min_zero_int: u64 = 0
     for ch in int_slots { if ch == '0' { min_zero_int += 1 } }
     let whole_digits = if whole_raw == "0" && min_zero_int == 0 { "" } else { whole_raw.clone() }
@@ -923,18 +929,19 @@ priv fn format_numeric_section(n: f64, section: str, add_minus: bool) -> str {
         }
     }
     // Assemble prefix literals + formatted number + suffix literals.
-    let body_end = std.num.max(last_d, dot_pos ?? last_d)
-    // Advance past scaling commas after last_int_d if no dot.
-    if dot_pos.is_none() && last_int_d is .Some(lid) {
-        body_end = lid + scale_commas
-    }
+    let body_end = if dot_pos is .Some(dp) { std.num.max(last_d, dp) + frac_scale } else { last_d + int_scale }
     let out = ""
     if add_minus && !is_zero { out.push("-") }
     for i in 0..first_d {
         match toks[i] {
             .Lit(s) => out.push(s)
             .Percent => out.push("%")
+            .Dot if frac_scale > 0 && dot_pos == .Some(i) => {
+                out.push(formatted_int)
+                if !formatted_frac.is_empty() { out.push(".") }
+            }
             .Dot => out.push(".")
+            .Comma => out.push(",")
             _ => {}
         }
     }
@@ -954,6 +961,7 @@ priv fn format_numeric_section(n: f64, section: str, add_minus: bool) -> str {
             .Lit(s) => out.push(s)
             .Percent => out.push("%")
             .Dot => out.push(".")
+            .Comma => out.push(",")
             _ => {}
         }
     }

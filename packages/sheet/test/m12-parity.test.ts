@@ -49,6 +49,45 @@ describe("@mayotray/sheet M12 parity", () => {
     expect(imported.cells).toStrictEqual(s1.cells);
   });
 
+  it("distinguishes grouping, scaling and literal commas in display and TEXT", () => {
+    const kit = createSheetKit(loadSheetWasm("tier3_full"));
+    const cases = [
+      ["1234567.891", '$#,##0.0,"K"', "$1,234.6K"],
+      ["1234567.891", '$#,##0.0,,"M"', "$1.2M"],
+      ["1234567.891", '.0,,"M"', "1.2M"],
+      ["234567.891", '.0,,"M"', ".2M"],
+      ["1234567.891", '#,##0,"K"', "1,235K"],
+      ["1234567.891", '0,,"M"', "1M"],
+      ["-845000", '$#,##0.0,"K"', "-$845.0K"],
+      ["-1234567.891", '0.00,,"M";($0.00,,"M")', "($1.23M)"],
+      ["999950", '#,##0.0,"K"', "1,000.0K"],
+      ["1005000", '0.00,,"M"', "1.01M"],
+      ["1234567.891", "$#,##0.0", "$1,234,567.9"],
+      ["1234567.891", '0.0","', "1234567.9,"],
+      ["1234567.891", "0.0\\,", "1234567.9,"],
+      ["1234567.891", '0.0"x",', "1234567.9x,"],
+      ["1234567.891", '0.0,"K,"', "1234.6K,"],
+      ["1234567.891", ",0.0", ",1234567.9"],
+      ["0.125", "0.0%", "12.5%"],
+      ["1234567.891", "0.00,%", "123456.79%"],
+    ] as const;
+    const { state: initial } = kit.init({ names: [], ctx });
+    const { state } = kit.apply({
+      state: initial, baseTx: initial.tx, ctx,
+      edits: cases.flatMap(([input, format], i) => {
+        const addr = { sheetId: 1, row: i + 1, col: 1 };
+        return [
+          { op: "set" as const, ...addr, input },
+          { op: "setFormat" as const, ...addr, height: 1, width: 1, format },
+          { op: "set" as const, ...addr, col: 2, input: `=TEXT(A${addr.row},"${format.replaceAll('"', '""')}")` },
+        ];
+      }),
+    });
+    const read = kit.read({ state, sheetId: 1, row: 1, col: 1, height: cases.length, width: 2, display: true });
+    expect(read.display).toEqual(cases.map(([, , expected]) => [expected, expected]));
+    expect(read.rows.map(row => row[1])).toEqual(cases.map(([, , expected]) => ["text", expected]));
+  });
+
   it("supports structural row/column/tab edits and worksheet-scoped defined names with XLSX round-trip", () => {
     const kit = createSheetKit(loadSheetWasm("tier3_full"));
     const xlsx = createXlsxCodec(loadXlsxWasm());
