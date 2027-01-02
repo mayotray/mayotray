@@ -7,13 +7,7 @@ priv fn needs_quote(text: str) -> bool {
     if std.text.eq_ignore_ascii_case(trimmed, "true") || std.text.eq_ignore_ascii_case(trimmed, "false") {
         return true
     }
-    if trimmed.starts_with("#") {
-        return match std.text.ascii_upper_str(trimmed) {
-            "#REF!" | "#NAME?" | "#VALUE!" | "#DIV/0!" | "#N/A" | "#NUM!" | "#ERROR!" |
-            "#N/IMPL!" | "#SPILL!" | "#CALC!" | "#CIRC!" | "#NULL!" => true
-            _ => false
-        }
-    }
+    if trimmed.starts_with("#") { return error_end(trimmed, 0) == trimmed.len() }
     if (try std.num.parse_f64(trimmed)) is .Ok(n) { return std.f64.is_finite(n) }
     false
 }
@@ -86,6 +80,7 @@ priv fn string_value(doc: Document, node: u64) -> str fails { XlsxError } {
     text
 }
 
+// Ends the open tag. `m:input` keeps the authored text when the stored text differs.
 priv fn write_formula(mut out: std.bytes.Bytes, input: str) fails { XlsxError } {
     let offset: u64 = if input.starts_with("=") { 1 } else { 0 }
     if input.len() == offset { fail .InvalidCell }
@@ -93,13 +88,23 @@ priv fn write_formula(mut out: std.bytes.Bytes, input: str) fails { XlsxError } 
     for c in input.chars() {
         if (c < 32 && !(c is '\n' | '\t' | '\r')) || c == 0xfffe || c == 0xffff { fail .InvalidCell }
     }
-    xml.escape_text(mut out, input[offset..input.len()])
+    let source = input[offset..input.len()].clone()
+    let stored = stored_formula(source)
+    if stored.len() > MAX_FORMULA { fail .LimitExceeded }
+    if stored != source {
+        out.push_str(" m:input=\"")
+        xml.escape_attr(mut out, source)
+        out.push_str("\"")
+    }
+    out.push_str(">")
+    xml.escape_text(mut out, stored)
 }
 
 priv fn read_formula(doc: Document, node: u64) -> str fails { XlsxError } {
     let text = only_text(doc, node)?
     if text.is_empty() || text == "=" { fail .InvalidCell }
     if text.len() > MAX_FORMULA { fail .LimitExceeded }
+    if extension(doc, node, "input") is .Some(source) && stored_formula(source) == text { text = move source }
     if text.starts_with("=") || extension(doc, node, "bare") == .Some("1") { return text }
     "=$text"
 }

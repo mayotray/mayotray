@@ -1,0 +1,218 @@
+namespace mayotray.sheet.xlsx
+
+priv const ERRORS: [str; 12] = [
+    "#REF!", "#NAME?", "#VALUE!", "#DIV/0!", "#N/A", "#NUM!",
+    "#ERROR!", "#N/IMPL!", "#SPILL!", "#CALC!", "#CIRC!", "#NULL!"
+]
+
+priv struct Local {
+    key: str
+    spelling: str
+    previous: Option<u64>
+}
+
+priv struct Locals {
+    items: Vec<Local> = []
+    index: Map<str, u64> = []
+}
+
+priv struct ArgumentScope {
+    function: str
+    base: u64
+    argument: u64 = 0
+    fresh: bool = true
+    pending: str = ""
+}
+
+// [MS-XLSX] 2.2.3, plus later functions as Excel writes them. ECMA.CEILING,
+// ISO.CEILING, NETWORKDAYS.INTL and WORKDAY.INTL are newer too but stored bare.
+priv fn function_prefix(name: str) -> str {
+    match name {
+        "FILTER" | "SORT" => "_xlfn._xlws."
+        "ACOT" | "ACOTH" | "ARABIC" | "ARRAYTOTEXT" | "BASE" | "BETA.DIST" | "BETA.INV" | "BINOM.DIST"
+            | "BINOM.DIST.RANGE" | "BINOM.INV" | "BITAND" | "BITLSHIFT" | "BITOR" | "BITRSHIFT"
+            | "BITXOR" | "BYCOL" | "BYROW" | "CEILING.MATH" | "CEILING.PRECISE" | "CHISQ.DIST"
+            | "CHISQ.DIST.RT" | "CHISQ.INV" | "CHISQ.INV.RT" | "CHISQ.TEST" | "CHOOSECOLS"
+            | "CHOOSEROWS" | "COMBINA" | "CONCAT" | "CONFIDENCE.NORM" | "CONFIDENCE.T" | "COT" | "COTH"
+            | "COVARIANCE.P" | "COVARIANCE.S" | "CSC" | "CSCH" | "DAYS" | "DECIMAL" | "DROP"
+            | "ENCODEURL" | "ERF.PRECISE" | "ERFC.PRECISE" | "EXPAND" | "EXPON.DIST" | "F.DIST"
+            | "F.DIST.RT" | "F.INV" | "F.INV.RT" | "F.TEST" | "FLOOR.MATH" | "FLOOR.PRECISE"
+            | "FORECAST.ETS" | "FORECAST.ETS.CONFINT" | "FORECAST.ETS.SEASONALITY" | "FORECAST.ETS.STAT"
+            | "FORECAST.LINEAR" | "FORMULATEXT" | "GAMMA" | "GAMMA.DIST" | "GAMMA.INV"
+            | "GAMMALN.PRECISE" | "GAUSS" | "HSTACK" | "HYPGEOM.DIST" | "IFNA" | "IFS" | "IMCOSH"
+            | "IMCOT" | "IMCSC" | "IMCSCH" | "IMSEC" | "IMSECH" | "IMSINH" | "IMTAN" | "ISFORMULA"
+            | "ISOMITTED" | "ISOWEEKNUM" | "LAMBDA" | "LET" | "LOGNORM.DIST" | "LOGNORM.INV"
+            | "MAKEARRAY" | "MAP" | "MAXIFS" | "MINIFS" | "MODE.MULT" | "MODE.SNGL" | "MUNIT"
+            | "NEGBINOM.DIST" | "NORM.DIST" | "NORM.INV" | "NORM.S.DIST" | "NORM.S.INV" | "NUMBERVALUE"
+            | "PDURATION" | "PERCENTILE.EXC" | "PERCENTILE.INC" | "PERCENTOF" | "PERCENTRANK.EXC"
+            | "PERCENTRANK.INC" | "PERMUTATIONA" | "PHI" | "POISSON.DIST" | "QUARTILE.EXC"
+            | "QUARTILE.INC" | "RANDARRAY" | "RANK.AVG" | "RANK.EQ" | "REDUCE" | "REGEXEXTRACT"
+            | "REGEXREPLACE" | "REGEXTEST" | "RRI" | "SCAN" | "SEC" | "SECH" | "SEQUENCE" | "SHEET"
+            | "SHEETS" | "SKEW.P" | "SORTBY" | "STDEV.P" | "STDEV.S" | "SWITCH" | "T.DIST" | "T.DIST.2T"
+            | "T.DIST.RT" | "T.INV" | "T.INV.2T" | "T.TEST" | "TAKE" | "TEXTAFTER" | "TEXTBEFORE"
+            | "TEXTJOIN" | "TEXTSPLIT" | "TOCOL" | "TOROW" | "TRIMRANGE" | "UNICHAR" | "UNICODE"
+            | "UNIQUE" | "VALUETOTEXT" | "VAR.P" | "VAR.S" | "VSTACK" | "WEIBULL.DIST" | "WRAPCOLS"
+            | "WRAPROWS" | "XLOOKUP" | "XMATCH" | "XOR" | "Z.TEST" => "_xlfn."
+        _ => ""
+    }
+}
+
+priv fn function_name(upper: str) -> str {
+    if upper.starts_with("_XLFN._XLWS.") { return upper[12..].clone() }
+    if upper.starts_with("_XLFN.") { return upper[6..].clone() }
+    upper.clone()
+}
+
+priv fn error_end(s: str, at: u64) -> u64 {
+    for code in ERRORS {
+        let end = at + code.len()
+        if end <= s.len() && s.is_char_boundary(end) && std.text.eq_ignore_ascii_case(s[at..end], code) { return end }
+    }
+    at
+}
+
+priv fn leave_scope(mut locals: Locals, base: u64) {
+    while locals.items.len() > base {
+        let item = locals.items.pop() catch { NotFound {} => return }
+        if item.previous is .Some(at) {
+            locals.index.insert(item.key.clone(), at)
+        } else {
+            let _ = locals.index.remove(item.key)
+        }
+    }
+}
+
+// A LET name is in scope after its value, a LAMBDA parameter after itself.
+priv fn finish_argument(mut scope: ArgumentScope, mut locals: Locals) {
+    if !scope.pending.is_empty() && (scope.function == "LAMBDA" || scope.argument % 2 == 1) {
+        let key = std.text.upper(scope.pending)
+        let previous = locals.index.lookup(key)
+        locals.index.insert(key.clone(), locals.items.len())
+        locals.items.push(Local { key, spelling: scope.pending.clone(), previous })
+        scope.pending = ""
+    }
+    scope.argument += 1
+    scope.fresh = true
+}
+
+priv fn local_spelling(locals: Locals, key: str) -> Option<str> {
+    let .Some(at) = locals.index.lookup(key) else { return .None }
+    .Some(locals.items[at].spelling.clone())
+}
+
+priv fn declares(scope: ArgumentScope, s: str, start: u64, end: u64) -> bool {
+    if scope.function != "LAMBDA" && !(scope.function == "LET" && scope.argument % 2 == 0) { return false }
+    let name = s[start..end]
+    if !at_byte(s, after_space(s, end), ',') || name.contains("$") ||
+        std.text.eq_ignore_ascii_case(name, "TRUE") || std.text.eq_ignore_ascii_case(name, "FALSE") { return false }
+    !(formula_point(s, start, end) is .Some(point) && point.row != 0 && point.col != 0)
+}
+
+priv fn optional_parameter(s: str, open: u64) -> Option<(u64, u64, u64)> {
+    let start = after_space(s, open + 1)
+    let end = word_end(s, start)
+    let close = after_space(s, end)
+    if end == start || std.text.is_ascii_digit(s.byte(start)) || s[start..end].contains("$") ||
+        !at_byte(s, close, ']') || !at_byte(s, after_space(s, close + 1), ',') { return .None }
+    .Some((start, end, close + 1))
+}
+
+// The spelling spreadsheet files use: newer functions carry `_xlfn.`, and names
+// bound by LET or LAMBDA carry `_xlpm.` (`_xlop.` where an optional one is declared).
+priv fn stored_formula(s: str) -> str {
+    if !s.contains("(") { return s.clone() }
+    let out = ""
+    let copied: u64 = 0
+    let i: u64 = 0
+    let qualified = false
+    let locals = Locals {}
+    let scopes: Vec<ArgumentScope> = [ArgumentScope { function: "", base: 0 }]
+    loop {
+        i = after_space(s, i)
+        if i >= s.len() { break }
+        let start = i
+        let b = s.byte(start)
+        let top = scopes.len() - 1
+        if b == ',' {
+            finish_argument(mut scopes[top], mut locals)
+            i += 1
+            continue
+        }
+        let fresh = scopes[top].fresh
+        scopes[top].fresh = false
+        let skip = qualified
+        qualified = b == '!'
+        if b is '(' | '{' {
+            scopes.push(ArgumentScope { function: "", base: locals.items.len() })
+            i += 1
+            continue
+        }
+        if b is ')' | '}' {
+            if top > 0 {
+                leave_scope(mut locals, scopes[top].base)
+                scopes.truncate(top)
+            }
+            i += 1
+            continue
+        }
+        if b is '"' | '\'' {
+            i = quoted_end(s, start)
+            continue
+        }
+        if b == '[' {
+            if fresh && scopes[top].function == "LAMBDA" && optional_parameter(s, start) is .Some((from, to, next)) {
+                out.push(s[copied..start])
+                out.push("_xlop.")
+                out.push(s[from..to])
+                scopes[top].pending = s[from..to].clone()
+                i = next
+                copied = next
+            } else { i = bracket_end(s, start) }
+            continue
+        }
+        if b == '#' {
+            i = error_end(s, start)
+            qualified = i > start
+            if !qualified { i += 1 }
+            continue
+        }
+        let end = word_end(s, start)
+        if end == start {
+            i += std.text.scalar_len(b)
+            continue
+        }
+        i = end
+        let next = after_space(s, end)
+        if skip || std.text.is_ascii_digit(b) || at_byte(s, next, '!') || at_byte(s, next, '[') { continue }
+        let key = std.text.upper(s[start..end])
+        let stored = ""
+        if at_byte(s, next, '(') && !key.contains("$") {
+            let function = ""
+            if local_spelling(locals, key) is .Some(spelling) {
+                stored = "_xlpm.$spelling"
+            } else {
+                function = function_name(key)
+                let prefix = function_prefix(function)
+                if !prefix.is_empty() { stored = "$prefix$function" }
+            }
+            scopes.push(ArgumentScope { function, base: locals.items.len() })
+            i = next + 1
+        } else if fresh && declares(scopes[top], s, start, end) {
+            if !key.starts_with("_XLPM.") && !key.starts_with("_XLOP.") {
+                scopes[top].pending = s[start..end].clone()
+                stored = "_xlpm.${scopes[top].pending}"
+            } else if scopes[top].function == "LAMBDA" {
+                scopes[top].pending = s[start + 6..end].clone()
+            }
+        } else if local_spelling(locals, key) is .Some(spelling) {
+            stored = "_xlpm.$spelling"
+        }
+        if !stored.is_empty() {
+            out.push(s[copied..start])
+            out.push(stored)
+            copied = end
+        }
+    }
+    out.push(s[copied..s.len()])
+    out
+}
