@@ -112,6 +112,13 @@ At most 1,024 findings are returned. A count or analysis work limit sets
 `coverage.kind` to `truncated` with a reason and bound. If stored values
 disagree with recalculation, coverage is `incomplete`: stored errors remain
 visible but the engine does not attribute them to an unverified execution.
+`kit.auditSummary({ state })` is the bounded, read-only calculation used by the
+CLI's Sheet audit. It ignores cached values when reporting errors, includes
+static cycle groups, and returns a cell count and only the affected cells
+rather than a new snapshot or diff. A `null` result means the input or
+recalculated snapshot needs the full `transition` and `integrity` path, not a
+clean audit. Unlike `findings`, this summary does not report warnings.
+
 Never treat partial coverage as a clean result. `integrity`, `formulaGraph`
 and the CLI `audit` report retain their existing shapes.
 

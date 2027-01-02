@@ -82,10 +82,44 @@ Each projection is a report, not a replica of an editor view:
 | --- | --- |
 | `doc` | Resolved titles, headings, paragraphs, lists, callouts and tables. Assets are unsupported. Deck nodes start new pages. |
 | `slides` | Landscape handout of visible slides, in order. Each starts a fresh page. Reflows uniform text runs, scalar slots, rectangles, tables and integer bar series. It does not reproduce positions, colors, master backgrounds or speaker notes. Other shapes, plots, mixed face/size runs, italics and assets are unsupported. |
-| `sheet` | Each tab starts a fresh page. A full first row of text above data becomes the repeating header; otherwise column letters are used. Publishes cached results with Sheet display formats on body cells and headers, **not** a recalculation. Supply a trusted calculated snapshot. Missing formula or spill caches, masked numbers (`###`), and formats that hide a number or nonempty text refuse export. Limits: 32 tabs, A–J, 10,000 rectangular cells including gaps across tabs and a bounded formula-validation budget. |
+| `sheet` | Each tab starts a fresh page. A full first row of text above data becomes the repeating header; otherwise column letters are used. Publishes cached results with Sheet display formats on body cells and headers, **not** a recalculation. Supply a trusted calculated snapshot. Missing formula or spill caches, masked numbers (`###`), and formats that hide a number or nonempty text refuse export. Limits: 32 tabs, A–J, **10,000 rectangular slots across tabs**, and a bounded formula-validation budget. |
 | `ledger` | Trial balance for all postings, with signed normal-side balances and debit/credit totals per currency. Amounts stay in exact minor units. |
 
 Unpublishable values, including tagged errors in the published content, refuse the export. No value is substituted for missing glyphs.
+
+### Export selected worksheets
+
+The slot budget is the sum of `last populated row × last populated column` for
+each exported tab, measured from A1. Empty tabs use no slots, but gaps inside
+nonempty rectangles count: a single populated J1000 uses all 10,000 slots.
+An oversized selection returns `LimitExceeded` before cell values are decoded.
+
+For larger workbooks, calculate the full workbook first, then render separate
+scoped snapshots. Keep the original coordinates and cached results, including
+cross-sheet formulas; do not delete source tabs and recalculate the scoped copy.
+Each render gets its own slot budget.
+
+```ts
+function renderTabs(ids: readonly number[]) {
+  const selected = new Set(ids);
+  const included = ({ sheetId }: { sheetId: number }) => selected.has(sheetId);
+  return pdf.render({
+    kind: "sheet",
+    snapshot: {
+      ...state,
+      sheets: state.sheets.filter(included),
+      cells: state.cells.filter(included),
+      spills: state.spills.filter(included),
+      names: state.names.filter(name => name.scope === undefined || selected.has(name.scope)),
+      ...(state.formats && { formats: state.formats.filter(included) }),
+    },
+  });
+}
+```
+
+Pass at least one existing tab ID. If one tab by itself exceeds the budget, use
+bounded layout tables for explicit row or column sections rather than dropping
+rows from the native export.
 
 ## Layout and limits
 

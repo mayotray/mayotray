@@ -419,6 +419,24 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
       check(["trace", "-", "--target", "A1", "--kind", "docx"], withDecoy, 1, { summary: "DOCX supports inspect and audit only" });
       state.cells[0].value = ["blank"];
       check(["audit", "-"], state, 2, { ...result, digest: hash(state) });
+      const staticCycle = ["=IF(FALSE,B1,2)", "=A1", "={1,#N/A}"];
+      const { state: cycleAndSpill } = await (await book(...staticCycle)).snapshot();
+      check(["audit", "-"], cycleAndSpill, 2, {
+        summary: result.summary, counts: { total: 3, errors: 3, cycles: 1, cells: 4 }, digest: hash(cycleAndSpill),
+        items: [
+          { cell: "Sheet1!A1", input: staticCycle[0], error: "#CIRC!", cycle: 1 },
+          { cell: "Sheet1!B1", input: staticCycle[1], error: "#CIRC!", cycle: 1 },
+          { cell: "Sheet1!D1", input: null, error: "#N/A", cycle: null },
+        ],
+      });
+      check(["audit", "-"], { ...cycleAndSpill, calcTx: "01" }, 2, { summary: "InvalidRequest" });
+      const long = "x".repeat(30_000);
+      const large = { ...cycleAndSpill, cells: [...cycleAndSpill.cells, ...Array.from({ length: 36 }, (_, i) => ({
+        sheetId: 1, row: i + 2, col: 1, input: long, value: ["text", long], kind: "literal", anchor: null,
+      }))] };
+      const fallback = run(["audit", "-"], large, 2);
+      const compact = run(["audit", "-"], cycleAndSpill, 2);
+      assert.deepEqual(fallback, { ...compact, digest: hash(large), counts: { ...compact.counts, cells: 40 } });
       const stale = readFileSync(new URL("./uncached.xlsx", import.meta.url));
       const imported = createXlsxCodec(load(xlsxWasmUrl)).import(stale, ctx, { partial: true });
       check(["audit", "-"], stale, 2, { summary: "Missing or stale XLSX formula caches; use --partial to recalculate" });

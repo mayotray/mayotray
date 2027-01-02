@@ -1,0 +1,39 @@
+namespace mayotray.sheet
+
+priv const AUDIT_SUMMARY_ENTRY_LIMIT: u64 = 20000
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct JsonAuditItem { col: u32, error: str, input: Option<str>, row: u32, sheet_id: u32 }
+
+@derive(std.Json)
+pub struct JsonAuditSummary { cells: u64, cycles: Vec<Vec<JsonAddr>>, items: Vec<JsonAuditItem> }
+
+priv fn audit_entries(state: Snapshot) -> u64 {
+    state.cells.len() + state.spills.len() + state.formats.len() + state.names.len() + state.sheets.len()
+}
+
+pub fn audit_summary(state: Snapshot) -> Option<JsonAuditSummary> fails { Refusal } {
+    if audit_entries(state) > AUDIT_SUMMARY_ENTRY_LIMIT { return .None }
+    let evaluator = Linked { tier: TIER }
+    let sources = open_sources(evaluator, state)?
+    let staged = calculate_transition(evaluator, sources, state, std.num.max(1, state.calc_tx), state.ctx)?
+    let bytes = snapshot_size(staged)?
+    if bytes > SNAPSHOT_LIMIT / 2 || audit_entries(staged) > AUDIT_SUMMARY_ENTRY_LIMIT { return .None }
+    let index = dependencies(sources)?
+    let members: Set<Addr> = Set.new()
+    for group in index.cycles {
+        for addr in group { let _ = members.insert(addr) }
+    }
+    let items: Vec<JsonAuditItem> = []
+    for cell in staged.cells {
+        let error = match cell.value {
+            .Error(code) => code.clone()
+            _ => if members.contains(cell_key(cell)) { "#CIRC!" } else { continue }
+        }
+        items.push(JsonAuditItem {
+            col: cell.col, error, input: cell.input.clone(), row: cell.row, sheet_id: cell.sheet_id
+        })
+    }
+    .Some(JsonAuditSummary { cells: staged.cells.len(), cycles: json_integrity(index.cycles).cycles, items })
+}

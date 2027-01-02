@@ -1,4 +1,4 @@
-import { canonical, createWasmBrainPort, EngineError, HostError, isPortableTzVersion, loadEngine, normalizeFindingsReport, resolveBuild, run } from "@mayotray/host";
+import { canonical, createWasmBrainPort, EngineError, HostError, isPortableTzVersion, loadEngine, normalizeFindingsReport, resolveBuild, runReply } from "@mayotray/host";
 import type { BrainPort, Ctx, FindingsReport, Kit, Tx } from "@mayotray/host";
 import { fromRows, toRows } from "./codec.js";
 import type { Addr, CellError, Edit, MutationDiff, Name, Snapshot, Value } from "./codec.js";
@@ -8,10 +8,16 @@ import { timeZone } from "./snapshot.js";
 export type Tier = "tier0_calc" | "tier1_table" | "tier2_finance" | "tier3_full";
 export type WasmSource = (WebAssembly.Module & object) | BufferSource;
 export type Info = { abi: 1; engine: "mayotray.sheet/1"; schema: 1; tier: Tier; tzVersion: "2026e" };
+export type AuditSummary = {
+  cells: number;
+  cycles: Addr[][];
+  items: (Addr & { input: string | null; error: CellError })[];
+};
 
 export interface SheetKit extends Kit<Snapshot, Edit, MutationDiff, Name> {
   info(): Info;
   integrity(input: { state: Snapshot }): { cycles: Addr[][] };
+  auditSummary(input: { state: Snapshot }): AuditSummary | null;
   formulaGraph(input: { state: Snapshot }): FormulaGraph;
   findings(input: { state: Snapshot }): FindingsReport;
   read(input: Addr & { state: Snapshot; height: number; width: number; display?: boolean; formats?: boolean }): {
@@ -30,7 +36,6 @@ export class Refusal extends HostError {
 }
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const errors: ReadonlySet<string> = new Set<CellError>([
   "#REF!", "#NAME?", "#VALUE!", "#DIV/0!", "#N/A", "#NUM!", "#ERROR!", "#N/IMPL!", "#SPILL!", "#CALC!", "#CIRC!", "#NULL!",
 ]);
@@ -205,9 +210,7 @@ function call(module: WebAssembly.Module, op: string, input: object): unknown {
   } catch {
     throw new Refusal("InvalidRequest", {});
   }
-  const reply = JSON.parse(decoder.decode(run(module, bytes))) as
-    | { ok: true; value: unknown }
-    | { ok: false; code: string; details: Record<string, unknown> };
+  const reply = runReply(module, bytes, { operationHint: op });
   if (!reply.ok) {
     check(refusal(reply.code, reply.details));
     throw new Refusal(reply.code, reply.details);
@@ -260,6 +263,16 @@ export function createSheetKit(source: WasmSource | { wasm: WasmSource }): Sheet
       const value = call(module, "integrity", input);
       check(fields(value, "cycles") && cycles(value.cycles));
       return { cycles: value.cycles };
+    },
+    auditSummary(input) {
+      const value = call(module, "auditSummary", input);
+      if (value === null) return null;
+      check(fields(value, "cells", "cycles", "items") && typeof value.cells === "number" &&
+        Number.isSafeInteger(value.cells) && value.cells >= 0 && cycles(value.cycles) &&
+        Array.isArray(value.items) && value.items.length <= value.cells &&
+        value.items.every(item => address(item, "error", "input") && typeof item.error === "string" &&
+          errors.has(item.error) && (item.input === null || typeof item.input === "string" && item.input !== "")));
+      return value as AuditSummary;
     },
     formulaGraph(input) {
       const value = call(module, "formulaGraph", input);

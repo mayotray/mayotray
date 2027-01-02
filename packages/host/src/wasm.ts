@@ -217,6 +217,12 @@ export function run(module: WebAssembly.Module, bytes: Uint8Array, options?: Run
   return invoke(module, bytes, options).bytes;
 }
 
+export function runReply(module: WebAssembly.Module, bytes: Uint8Array,
+  options?: RunOptions & { operationHint?: string }): EngineReply {
+  const hint = options?.operationHint;
+  return invoke(module, bytes, options, false, identifier(hint) && hint.length <= 64 ? hint : undefined).reply;
+}
+
 export type EngineHook = Readonly<{ op: string; phase: string }>;
 export type EngineInfo = Readonly<{
   abi: 1;

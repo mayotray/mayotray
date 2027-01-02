@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { canonical, configureWasmCache, disposeWasm, loadEngine, run } from "../src/index.js";
+import { canonical, configureWasmCache, disposeWasm, loadEngine, run, runReply } from "../src/index.js";
 import * as abi from "../src/wasm-abi.js";
 
 const MiB = 1024 * 1024;
@@ -157,6 +157,42 @@ it("keeps only the newest guest at zero bytes and disables retention at zero ins
   configureWasmCache({ maxIdleInstances: 1 });
   call(b);
   expect(disposeWasm(b)).toBe(true);
+});
+
+it("uses the known operation without parsing the request and still validates the parsed reply", () => {
+  const encode = (value: string) => new TextEncoder().encode(value);
+  const bytes = canonical({ v: 1, op: "apply", state: { data: "x".repeat(10_000) } });
+  const memory = new WebAssembly.Memory({ initial: 4 });
+  const large = { v: 1, ok: true, value: "y".repeat(80_000) };
+  let response = encode(canonical(large));
+  const capacities: number[] = [];
+  let next = 16;
+  vi.spyOn(abi, "instantiateABI").mockReturnValue({
+    entrypoint: "mayotray_run", memory,
+    blood_alloc(size) {
+      const ptr = next;
+      next += Math.ceil(size / 16) * 16;
+      return ptr;
+    },
+    blood_free(ptr) { next = ptr; },
+    run(_input, _length, output, capacity) {
+      capacities.push(capacity);
+      if (capacity >= response.length) new Uint8Array(memory.buffer, output, response.length).set(response);
+      return response.length;
+    },
+  });
+  const parse = vi.spyOn(JSON, "parse");
+  const wasm = module();
+  const invoke = () => runReply(wasm, encode(bytes), { operationHint: "apply" });
+  expect(invoke()).toEqual(large);
+  expect(invoke()).toEqual(large);
+  expect(capacities).toEqual([65536, response.length, response.length]);
+  expect(parse.mock.calls.filter(([text]) => text === bytes)).toEqual([]);
+  expect(parse.mock.calls.filter(([text]) => text === canonical(large))).toHaveLength(2);
+  response = encode('{"code":"InvalidRequest","details":{},"ok":false,"v":1}');
+  expect(invoke()).toEqual({ code: "InvalidRequest", details: {}, ok: false, v: 1 });
+  response = encode('{"v":1,"ok":true,"value":null}');
+  expect(invoke).toThrowError(expect.objectContaining({ code: "EngineProtocol" }));
 });
 
 it("rejects invalid updates without changing policy or evicting cached guests", () => {

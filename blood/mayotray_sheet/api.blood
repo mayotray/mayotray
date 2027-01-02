@@ -53,13 +53,11 @@ impl CellEvaluator<CompiledPlan, EvalFrame> for Linked {
         e: Linked, input: str, addr: Addr, sheets: Vec<Sheet>, names: Vec<Name>
     ) -> CellProgram<CompiledPlan> fails { Refusal } {
         let plan = compile_formula_on_sheet(input, sheets, names, e.tier, addr.sheet_id)?
-        let may_spill = plan.plan.nodes.any({ node =>
-            node is .Array { .. } | .Unary { op: "#", .. } | .Name(_) | .Invoke { .. } |
-                .Call { name: "FILTER" | "UNIQUE" | "SORT" | "SEQUENCE" | "RANDARRAY" | "MUNIT" |
-                    "MAKEARRAY" | "TEXTSPLIT" | "EXPAND" | "HSTACK" | "VSTACK" | "INDIRECT" | "OFFSET" |
-                    "FREQUENCY" | "LINEST" | "LOGEST" | "TRANSPOSE" | "TOCOL" | "TOROW" | "TRIMRANGE", .. }
-        }) || plan.plan.mentions.any({ m => m.first != m.last })
-        let dynamic = dynamic_formula(plan.plan)
+        let may_spill = may_spill_at(plan.plan, plan.plan.root)
+        let dynamic = dynamic_formula(plan.plan) || computed_reference(plan.plan) ||
+            plan.names.keys_view().any({ key =>
+                plan.names.get_view(key) is .Some(definition) && (dynamic_formula(definition) || computed_reference(definition))
+            })
         let reads_formulas = plan.plan.nodes.any({ node =>
             node is .Call { name: "FORMULATEXT" | "ISFORMULA", .. }
         }) || !plan.names.is_empty()

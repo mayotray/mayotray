@@ -142,6 +142,7 @@
         "output": { "$ref": "#/definitions/Addr" }
       }
     },
+    "CellError": { "enum": ["#REF!", "#NAME?", "#VALUE!", "#DIV/0!", "#N/A", "#NUM!", "#ERROR!", "#N/IMPL!", "#SPILL!", "#CALC!", "#CIRC!", "#NULL!"] },
     "Value": {
       "oneOf": [
         {
@@ -163,7 +164,7 @@
           "type": "array", "minItems": 2, "maxItems": 2,
           "items": [
             { "const": "error" },
-            { "enum": ["#REF!", "#NAME?", "#VALUE!", "#DIV/0!", "#N/A", "#NUM!", "#ERROR!", "#N/IMPL!", "#SPILL!", "#CALC!", "#CIRC!", "#NULL!"] }
+            { "$ref": "#/definitions/CellError" }
           ]
         },
         {
@@ -483,7 +484,7 @@
           "required": ["v", "op", "state"],
           "properties": {
             "v": { "const": 1 },
-            "op": { "enum": ["validate", "integrity", "formulaGraph", "findings", "fork"] },
+            "op": { "enum": ["validate", "integrity", "auditSummary", "formulaGraph", "findings", "fork"] },
             "state": { "$ref": "#/definitions/Snapshot" }
           }
         },
@@ -615,6 +616,34 @@
           "additionalProperties": false,
           "required": ["cycles"],
           "properties": { "cycles": { "$ref": "#/definitions/Cycles" } }
+        },
+        {
+          "type": "null",
+          "description": "The snapshot is too large for the compact audit; use transition and integrity instead."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["cells", "cycles", "items"],
+          "properties": {
+            "cells": { "type": "integer", "minimum": 0, "maximum": 20000 },
+            "cycles": { "$ref": "#/definitions/Cycles" },
+            "items": {
+              "type": "array", "maxItems": 20000,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["sheetId", "row", "col", "input", "error"],
+                "properties": {
+                  "sheetId": { "$ref": "#/definitions/SheetId" },
+                  "row": { "$ref": "#/definitions/Row" },
+                  "col": { "$ref": "#/definitions/Col" },
+                  "input": { "anyOf": [{ "$ref": "#/definitions/NonemptyString" }, { "type": "null" }] },
+                  "error": { "$ref": "#/definitions/CellError" }
+                }
+              }
+            }
+          }
         },
         {
           "type": "object",
