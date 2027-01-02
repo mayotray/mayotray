@@ -34,7 +34,7 @@ function checkLens(lens: SavedLens) {
 /** Save definitions independently. Each gesture still belongs to the application that committed it. */
 export function paletteModel(palette: ReturnType<typeof createPalette>): RecordModel<Definition, PaletteEdit> {
   return {
-    engine: "mayotray.palette/1", build: "@mayotray/palette@0.3.0",
+    engine: "mayotray.palette/1", build: "@mayotray/palette@0.4.0",
     retainOnRevert: item => item.kind === "version",
     initial: () => new Map([["background", { kind: "background", value: "#fff" }]]),
     edit(records, edit) {

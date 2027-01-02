@@ -12,7 +12,7 @@ export function createDurableQueue({ wasm, store }: DurableQueueOptions) {
     ...bindStore(store),
     engine: ENGINE,
     tier: "core",
-    build: store.build ?? "@mayotray/queue@0.3.0",
+    build: store.build ?? "@mayotray/queue@0.4.0",
     kit,
   });
   const readAt = (at?: Tx) => host.read(at === undefined ? {} : { at });

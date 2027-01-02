@@ -210,7 +210,7 @@ limits frames to 8 MiB and 500,000 nodes.
 From your Blood 0.0.30 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_allocations --name mayotray.allocations github:mayotray/mayotray@v0.3.0
+blood pkg add --path blood/mayotray_allocations --name mayotray.allocations github:mayotray/mayotray@v0.4.0
 ```
 
 `pnpm --filter @mayotray/allocations bench` measures warm `getSchedule`

@@ -4,7 +4,7 @@ This primitive aligns and compares independent document histories. A named tag p
 
 ```sh
 npm install @mayotray/history
-blood pkg add --path blood/mayotray_history --name mayotray.history github:mayotray/mayotray@v0.3.0
+blood pkg add --path blood/mayotray_history --name mayotray.history github:mayotray/mayotray@v0.4.0
 ```
 
 ## Example

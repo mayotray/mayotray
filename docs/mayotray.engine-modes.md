@@ -1,8 +1,6 @@
 # Engine state and persistence
 
-**28 engines on [main at f49474d](https://github.com/mayotray/mayotray/commit/f49474d7cda62d9cd1f30c3833a14c72e459aacb) passed all three modes.** The working branch at `cc85aa8` adds the Link registry and Palette definitions, bringing the count to 30. Each of those 30 also passed History inspection and an isolated fork. The current branch also opens those 30 engines through a common session and reopens them on SQLite KV. TimeTravel adds a 31st document engine with a separate clock recovery suite.
-
-This audit covers 34 engine packages on the working branch. Main has 31 of those packages. History, Palette and TimeTravel are local additions. Link already exists on main with caller-owned state. The counts describe source revisions, independent of npm release status.
+The mode suite compares caller-owned state, in-memory history, and file-backed SQLite for the 30 document kits below. It also reopens those documents through a shared session backed by SQLite KV and checks History inspection and isolated forks. TimeTravel is a 31st durable document kit with a separate clock recovery suite. Use matching SDKs and Wasm from the same release.
 
 ## What counts as support?
 
@@ -49,12 +47,12 @@ Every row passed all three modes. Each row links to the SDK and names the actual
 | [video](../packages/video) | `createVideo` | `createDurableVideo` | Place a clip and marker |
 | [workflow](../packages/workflow) | `createWorkflow` | `createDurableWorkflow` | Start a workflow |
 
-### Additional document models on the working branch
+### Record-backed document models
 
 | Engine | Stateless | Memory and SQLite | Exercise |
 |---|---|---|---|
-| [link](../packages/link/src/records.ts) | `createLink` | `createDurableLink({ wasm, store })` | Add a relationship |
-| [palette](../packages/palette/src/records.ts) | `createPalette` | `createDurablePalette({ wasm, store })` | Define a swatch |
+| [link](../packages/link) | `createLink` with `linkModel` | `createDurableLink` | Add a relationship |
+| [palette](../packages/palette) | `createPalette` with `paletteModel` | `createDurablePalette` | Define a swatch |
 
 Link owns the relationship and cursor semantics. The host stores the registry once. A historical fork retains endpoint IDs and has no delivery bindings. Reverting a live registry in place raises `ForkRequired`. Palette owns swatches, background and lens definitions. Authored highlights stay in the source application's commits. The [independent state tests](../packages/conformance/test/independent-state.test.ts) cover these distinctions.
 
@@ -69,16 +67,11 @@ Link owns the relationship and cursor semantics. The host stores the registry on
 
 The in-memory clock driver pauses on import and starts with an empty receipt map. Reopening a hosted clock preserves the committed mode and receipts. Time advances only on explicit input. The [session tests](../packages/conformance/test/kv-session.test.ts) exercise recovery in a new process, archive loss and replay after compaction.
 
-## Open work outside the branch
+## Selection and delivery infrastructure
 
-| Work | Current capability | Change for consistency |
-|---|---|---|
-| [Selection #70](https://github.com/mayotray/mayotray/pull/70), built on [#68](https://github.com/mayotray/mayotray/pull/68) | Standalone catalog with Brain planning, memory and SQLite logs. Application callback resolves references. Saved versions still include matches. | Expose independent resolution against supplied input. Version declarations by stable ID, including editable names. Use the common host for declarations. Keep cached membership and historical indexes optional. |
-| [Tray #63](https://github.com/mayotray/mayotray/pull/63) and [health #64](https://github.com/mayotray/mayotray/pull/64) | Live coordination with memory and SQLite. The coordinator stores its own registry and delivery state. | Expose pure planning and health evaluation over supplied inputs. Version policies and observations. Keep leases and pending side effects out of forks. Integrate the Link model with the coordinator's transaction boundary before replacing its registry. |
-| [Enumerable #67](https://github.com/mayotray/mayotray/pull/67) | Query prototype with caller-managed snapshots of selection references | Keep enumeration stateless. Let Selection or the application own saved declarations. |
-| [Color #66](https://github.com/mayotray/mayotray/pull/66) | Prototype over supplied swatches and gradients | Keep color operations stateless. Palette can own saved definitions. |
+Use [Selection](../packages/selection) to save named rules and read their ordered membership at retained versions. Supply a Brain port and an application resolver that reads the pinned input. The default log is in memory; the Node SQLite entry point can retain versions across restarts.
 
-The Selection and Tray checks ran against `fbb18e6`, including the standalone catalog, Tray selections and recovery suites. The health, Enumerable and Color proposals are outside the mode test matrix.
+Use [Tray](../packages/tray) when you want Link delivery managed for you. The memory entry point is portable; the Node SQLite entry point persists the coordinator and domain state. Check settlement after a restart or after direct Host edits. A fork of domain state is not a copy of live delivery bindings or pending commands.
 
 ## Common initialization
 
@@ -88,11 +81,11 @@ The Selection and Tray checks ran against `fbb18e6`, including the standalone ca
 
 ## Evidence and scope
 
-The [mode suite](../packages/conformance/test/engine-modes.test.mjs) uses the [public SDK fixtures](../packages/conformance/test/durable-fixtures.mjs). The separate build of main used the same 28 document cases through `snapshot({ at })`, omitting the branch-only History and record APIs. On the working branch, the tests also read through `revisionAt`, inspect an archived tag, and compare each isolated fork with the kit's own fork result.
+The [mode suite](../packages/conformance/test/engine-modes.test.mjs) uses the [public SDK fixtures](../packages/conformance/test/durable-fixtures.mjs). It reads exact revisions, inspects an archived tag, and compares each isolated fork with the kit's own fork result. The [session tests](../packages/conformance/test/kv-session.test.ts) cover durable clock recovery separately.
 
 The matrix exercises one representative change per engine, with a fixed execution context. Closing and reopening SQLite tests persistence across connections. It does not simulate a power failure or certify every operation, codec, runtime or third-party storage backend. KV, Host, Cloudflare, CLI, test tools and interchange codecs are infrastructure or entry points for the engines above.
 
-### Run the working branch checks
+### Run the checks from a source checkout
 
 1. Install dependencies with `pnpm install --frozen-lockfile`.
 2. Build the packages with `pnpm build`.

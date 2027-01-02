@@ -94,7 +94,7 @@ For strict history, pass `compileBuild(loadFactsWasm())` from `@mayotray/host` a
 From your Blood 0.0.30 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_facts --name mayotray.facts github:mayotray/mayotray@v0.3.0
+blood pkg add --path blood/mayotray_facts --name mayotray.facts github:mayotray/mayotray@v0.4.0
 blood pkg fetch && blood check
 ```
 

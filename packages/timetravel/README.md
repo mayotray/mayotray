@@ -4,7 +4,7 @@ This primitive drives reproducible application clocks and forks modeled timeline
 
 ```sh
 npm install @mayotray/timetravel
-blood pkg add --path blood/mayotray_timetravel --name mayotray.timetravel github:mayotray/mayotray@v0.3.0
+blood pkg add --path blood/mayotray_timetravel --name mayotray.timetravel github:mayotray/mayotray@v0.4.0
 ```
 
 ## Example

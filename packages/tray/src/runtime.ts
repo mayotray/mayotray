@@ -87,7 +87,7 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
     throw new TrayError("InvalidRequest", { field: "authorizeOperation" });
   }
   const requireBuild = options.requireBuild ?? true;
-  const build = options.build ?? "@mayotray/tray@0.3.0";
+  const build = options.build ?? "@mayotray/tray@0.4.0";
   const brain = createBrain({ wasm: options.wasm.brain });
   const link = createLink({ wasm: options.wasm.link });
   const coordinator = options.coordinator ?? createMemoryCoordinator();

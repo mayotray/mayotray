@@ -15,7 +15,7 @@ export function createDurablePlan({ wasm, store, calendar }: DurablePlanOptions)
     ...bindStore(store),
     engine: engineId,
     tier: "core",
-    build: store.build ?? "@mayotray/plan@0.3.0",
+    build: store.build ?? "@mayotray/plan@0.4.0",
     kit: {
       ...kit,
       validateDiff: diff,

@@ -112,7 +112,7 @@ The [worked scenarios](docs/mayotray.scenarios.md) combine History, TimeTravel a
 | [`@mayotray/brain`](packages/brain) | [`mayotray.brain`](blood/mayotray_brain) | Revision history, commit planning and retained history verification. |
 | [`@mayotray/link`](packages/link) | [`mayotray.link`](blood/mayotray_link) | Cross-primitive bindings, propagation planning and Cut settlement. |
 | [`@mayotray/selection`](packages/selection) | — | Saves named rules and ordered reference membership with Brain history. |
-| [`@mayotray/tray`](packages/tray) | — | Delivers linked Sheet, Slides and Doc values through Host and Link. The root runs in memory; `@mayotray/tray/sqlite` adds local persistence on Node. Requires a coordinated Host and Sheet release newer than 0.3.0. |
+| [`@mayotray/tray`](packages/tray) | — | Delivers linked Sheet, Slides and Doc values through Host and Link. The root runs in memory; `@mayotray/tray/sqlite` adds local persistence on Node. Use matching SDKs and guest builds. |
 | [`@mayotray/cloudflare`](packages/cloudflare) | — | Durable Object storage, delivery outbox, search projection and realtime catch-up. |
 
 [`mayotray.abi`](blood/mayotray_abi) defines the canonical JSON framing and shared types beneath every engine.

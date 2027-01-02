@@ -4,7 +4,7 @@ This primitive recalls authored highlights across applications and projects temp
 
 ```sh
 npm install @mayotray/palette
-blood pkg add --path blood/mayotray_palette --name mayotray.palette github:mayotray/mayotray@v0.3.0
+blood pkg add --path blood/mayotray_palette --name mayotray.palette github:mayotray/mayotray@v0.4.0
 ```
 
 ## Session setup

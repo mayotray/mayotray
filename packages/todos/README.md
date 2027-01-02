@@ -236,7 +236,7 @@ limits frames to 8 MiB and 500,000 nodes.
 From your Blood 0.0.30 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_todos --name mayotray.todos github:mayotray/mayotray@v0.3.0
+blood pkg add --path blood/mayotray_todos --name mayotray.todos github:mayotray/mayotray@v0.4.0
 ```
 
 After building, `pnpm --filter @mayotray/todos bench` measures warm raw Wasm

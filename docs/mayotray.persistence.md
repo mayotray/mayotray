@@ -2,21 +2,11 @@
 
 The [shared session](mayotray.composition.md#shared-initialization) opens document engines with one set of services. [KV](../packages/kv) works independently. History can share the database with the documents or use a separate store. All three choices are explicit.
 
-## Should everything merge first?
+## Choose a storage setup
 
-No. Let review finish on each dependency. Work on shared contracts and recovery examples can proceed now. Merge related changes in dependency order. Keep prototypes and release numbering separate from runtime correctness.
-
-| Work | Suggested integration |
-|---|---|
-| [Brain #69](https://github.com/mayotray/mayotray/pull/69) | Land the recording-time contract first. Check old journals, timestamp ties, rollback and deterministic fixtures. Rebase the local History work on the resulting main. |
-| [Tray #63](https://github.com/mayotray/mayotray/pull/63) | Review independently. Test the combined Host changes with Brain before landing the second branch. Exercise delivery recovery, guards and duplicate retries. |
-| [Health #64](https://github.com/mayotray/mayotray/pull/64) | Based on #63. Keep health computation separable from saved policies and live execution. |
-| [Selection in Tray #68](https://github.com/mayotray/mayotray/pull/68) → [standalone Selection #70](https://github.com/mayotray/mayotray/pull/70) | #68 is based on #63. #70 extracts that code. Review the final design together. Prefer integrating the standalone owner once. Reconcile the Tray edits with #64. If merging the stack sequentially, preserve commit ancestry or explicitly rebase each child. |
-| Local History, TimeTravel, Palette and record models | Separate the shared Host changes from engine integrations for review. Bring over the mode tests. Use a fresh-process recovery test before describing a session as persistent. |
-| [Color #66](https://github.com/mayotray/mayotray/pull/66) and [Enumerable #67](https://github.com/mayotray/mayotray/pull/67) | Evaluate reusable behavior independently. Avoid introducing a second owner for saved swatches or selection membership. |
-| [Versioning #71](https://github.com/mayotray/mayotray/pull/71) | Coordinate separately. Regenerate the package inventory, build identifiers and release checks for the final set of packages. Verify packed consumers before publication. |
-
-These are dependencies and recommendations, independent of review approval. The PR numbers describe the stack as inspected. The examples use local builds.
+- Start with a memory session for disposable documents. For a local Node 24 app that must reopen documents, use the direct [Host SQLite adapter](../packages/host) or put [SQLite KV](../packages/kv) behind `createKvStorage`. Reopen with the same adapter, file and namespace; moving between adapters is an explicit data transfer.
+- Use a durable [History](../packages/history) catalog and archive when tags must outlive a process. Keep the original measured Wasm bytes available for exact re-execution. Pair the current SDKs with Wasm from the same release when upgrading.
+- Use [Selection](../packages/selection) for saved membership without managed deliveries. Use [Tray](../packages/tray) when you want the coordinator to store delivery state and recover pending work. Reopen persistent deployments with the current authorization policy and verify settlement.
 
 ## What should persist?
 
@@ -24,8 +14,8 @@ These are dependencies and recommendations, independent of review approval. The 
 |---|---|---|
 | Host + Brain | Per-document commits, checkpoints, current head and request receipts | Rebuildable current-state projections |
 | Link | Definitions, mapping identity, observed source revisions, acknowledgments and retry state | Plans for a particular change |
-| Tray | Versioned policies and external observations needed for historical health | Live leases and pending commands require operational recovery. Keep them separate from forks. |
-| Selection | Stable ID, name, inputs, runtime, parameters and explicit frozen references | Resolved membership, optional historical index or disposable cache |
+| Tray | Registry, delivery policies, cursors, failures and pending commands | Historical health depends on retained observations. Recover pending commands in the live coordinator, not in forks. |
+| Selection | Named rule scoped to actor and document, with ordered references and their input revisions in the versioned log | Optional application indexes or additional caches |
 | Palette | Swatches, lens declarations and selection references | Overlays computed for authorized targets. Source documents retain authored actions. |
 | History | Immutable tag manifests, archived state slices, required proof references | Search indexes and temporary fork staging |
 | TimeTravel | Clock state, command receipts and evidence for externally supplied inputs | Open process handles and timers |
@@ -83,7 +73,7 @@ Keep `bounds` in a trusted index for later lookup. Read the sealed window with `
 
 The clock's transaction number equals its step. A backward seek starts another segment. A fork starts a paused run. An application can use `execution(sample, seed)` to record the modeled position and clock identity on its own edits. Recording time remains independent. Shared time does not make several application commits atomic.
 
-Selection and Tray remain separate review work. Version the declaration and evaluate it against a pinned input. Cache membership only when useful. Preserve pending delivery and acknowledgment records separately from isolated forks.
+Save a Selection rule against a pinned input and keep its log if users need to read earlier membership. Preserve Tray's pending delivery and acknowledgment records separately from isolated forks. If you are opening an older pre-release Tray SQLite file, [back it up before opening](../packages/tray/README.md#persistence-and-crash-recovery).
 
 ## Verification
 

@@ -14,7 +14,7 @@ npm install @mayotray/selection @mayotray/brain
 For a Blood source checkout, install the matching Brain package:
 
 ```sh
-blood pkg add --path blood/mayotray_brain --name mayotray.brain github:mayotray/mayotray@v0.3.0
+blood pkg add --path blood/mayotray_brain --name mayotray.brain github:mayotray/mayotray@v0.4.0
 ```
 
 ## Select overtime shifts

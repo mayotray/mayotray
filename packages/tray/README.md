@@ -8,14 +8,14 @@ does not ship Wasm of its own.
 
 ## Install
 
-Use matching SDKs and guest builds from a coordinated release newer than
-0.3.0. The 0.3.0 packages lack the commit guard, compiled dependency graph,
-guest findings and Link policy operations required by Tray.
+Tray first ships on npm in 0.4.0. Use matching SDKs and guest builds from the
+same release. The 0.3.0 Host and Sheet packages and guest builds lack features
+that Tray requires, including the commit guard and compiled dependency graph.
 
 ```sh
-pnpm add @mayotray/tray @mayotray/host @mayotray/link @mayotray/brain
+pnpm add @mayotray/tray @mayotray/host @mayotray/link @mayotray/brain @mayotray/sheet
 # or
-npm install @mayotray/tray @mayotray/host @mayotray/link @mayotray/brain
+npm install @mayotray/tray @mayotray/host @mayotray/link @mayotray/brain @mayotray/sheet
 ```
 
 Load guest bytes from the kits you actually mount (`@mayotray/sheet`,
@@ -24,20 +24,34 @@ works; Tray does not replace the planner.
 
 ## First checkable answer
 
-```ts
+Save this as `tray.mjs` and run `node tray.mjs` on Node 24.
+
+```js
+import { loadBrainWasm } from "@mayotray/brain/node";
+import { loadLinkWasm } from "@mayotray/link/node";
+import { loadSheetWasm } from "@mayotray/sheet/node";
 import { openTray } from "@mayotray/tray";
 
-const tray = await openTray({ wasm });
-const model = await tray.create("sheet", "model");
-const deck = await tray.create("slides", "q1", { edits: [setDeck] });
-await tray.link(model.cell("B4"), deck.slot("revenue"));
-await model.set("B2", "1200");
-const status = await tray.status();
-console.log(status.settled, status.health, status.publishable);
+const tray = await openTray({
+  wasm: { brain: loadBrainWasm(), link: loadLinkWasm(), sheet: loadSheetWasm("tier0_calc") },
+});
+try {
+  const model = await tray.create("sheet", "model");
+  const mirror = await tray.create("sheet", "mirror");
+  await model.set("B2", "21");
+  await model.set("B4", "=B2*2");
+  await tray.link(model.cell("B4"), mirror.cell("A1"));
+  const status = await tray.status();
+  console.log(status.settled, status.publishable); // true true
+  console.log(await mirror.read("A1")); // { kind: "floatBits", value: "4045000000000000" } (42)
+} finally {
+  tray.close();
+}
 ```
 
 `model.set` applies the sheet edit and drains deliveries. `tray.install({ links })`
-accepts the same graph as plain data so a spec can declare bindings later.
+accepts bindings as plain data. For example, once a Slides deck `q1` and Doc
+`memo` with `revenue` slots have been created, you can install these bindings:
 
 ```ts
 await tray.install({
@@ -337,10 +351,11 @@ bindings against verified domain state in a fresh coordinator instead.
 SQLite keeps each link's cursor and policy decision, and the event baseline,
 in rows of their own, so a delivery writes only the rows it changes. A row
 stores each finding and provenance hop once. Snapshots from `read()` are
-frozen and share unchanged rows. Opening a 0.3.0 file moves its rows into
-these tables in one transaction. This is one-way: 0.3.0 then refuses the file
-with `UnsupportedCoordinatorSchema`, so copy it first if you may need to
-return to that version.
+frozen and share unchanged rows. Back up older pre-release Tray SQLite files
+before opening them. Opening a file with the earlier supported coordinator
+schema moves its rows into these tables in one transaction. The migration is
+one-way: older Tray builds refuse the migrated file with
+`UnsupportedCoordinatorSchema`. Restore the backup to return to an older build.
 
 Tray reserves 24 MiB for policy evidence, including space for each staged
 decision, its final provenance hops and a last-good copy before applying it.
@@ -411,7 +426,7 @@ There is no `mayotray.tray` Blood package. Link is the pure planner; sheet,
 slides and doc remain their own guests. From your Blood 0.0.30 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_link --name mayotray.link github:mayotray/mayotray@v0.3.0
+blood pkg add --path blood/mayotray_link --name mayotray.link github:mayotray/mayotray@v0.4.0
 blood pkg fetch && blood check
 ```
 

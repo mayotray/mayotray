@@ -68,7 +68,7 @@ export function createDurableTimeTravel({ wasm, store }: {
       return true;
     },
   };
-  const host = createDurableHost({ ...bindStore(store), engine: "mayotray.timetravel/1", build: "@mayotray/timetravel@0.3.0",
+  const host = createDurableHost({ ...bindStore(store), engine: "mayotray.timetravel/1", build: "@mayotray/timetravel@0.4.0",
     tier: "full", requireBuild: true, kit });
   return {
     ...host, kit, snapshot: host.read,

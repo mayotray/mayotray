@@ -48,7 +48,7 @@ function openWorkbook(wasm: WasmSource, {
     ...(access !== undefined && { authorize: access }) }, build);
 }
 
-function bindWorkbook(module: WebAssembly.Module, store: SheetStore, build = "@mayotray/sheet@0.3.0") {
+function bindWorkbook(module: WebAssembly.Module, store: SheetStore, build = "@mayotray/sheet@0.4.0") {
   const { brain, storage } = store;
   const kit = createSheetKit({ wasm: module });
   const { engine, tier } = kit.info();

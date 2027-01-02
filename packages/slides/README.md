@@ -323,8 +323,8 @@ Read back sealed history before compaction.
 From your Blood 0.0.30 project, run the following commands. The second package is optional.
 
 ```sh
-blood pkg add --path blood/mayotray_slides --name mayotray.slides github:mayotray/mayotray@v0.3.0
-blood pkg add --path blood/mayotray_slides_pptx --name mayotray.slides.pptx github:mayotray/mayotray@v0.3.0
+blood pkg add --path blood/mayotray_slides --name mayotray.slides github:mayotray/mayotray@v0.4.0
+blood pkg add --path blood/mayotray_slides_pptx --name mayotray.slides.pptx github:mayotray/mayotray@v0.4.0
 blood pkg fetch && blood check
 ```
 

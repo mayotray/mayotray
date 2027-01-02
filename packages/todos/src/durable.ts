@@ -9,7 +9,7 @@ export type DurableTodosOptions = { wasm: WasmSource; store: TodosStoreOptions }
 
 export function createDurableTodos({ wasm, store }: DurableTodosOptions) {
   const client = createTodos({ wasm });
-  const { build = "@mayotray/todos@0.3.0", ...config } = bindStore(store);
+  const { build = "@mayotray/todos@0.4.0", ...config } = bindStore(store);
   const kit: HostOptions["kit"] = {
     ...client,
     init({ ctx, names }) {

@@ -914,6 +914,22 @@ export function stageAssets(manifest, directory) {
     hasRule(f, rule, rule === "pkg-cli-registry" ? manifest : file);
   });
 
+  it.each([
+    ["link", "proof", "createLink"],
+    ["palette", "coordinates", "createPalette"],
+    ["timetravel", "coordinates", "createTimeTravel"],
+  ])("requires a CLI journal adapter for %s even when it has a separate handler", (kit, file, factory) => {
+    const f = fixture();
+    const name = `@mayotray/${kit}`;
+    const path = `packages/${kit}/package.json`;
+    f.write(path, { ...JSON.parse(f.read(manifest)), name });
+    f.update(`${cli}/package.json`, pkg => { pkg.dependencies[name] = "workspace:^"; });
+    f.write(`${cli}/src/${file}.ts`, `import { ${factory} } from "${name}";\nexport const kit = ${factory}();\n`);
+    hasRule(f, "pkg-cli-registry", path);
+    f.write(`${cli}/src/registry.ts`, `const adapter = () => 1;\nexport const engines = { calc: adapter(), ${kit}: adapter() };\n`);
+    expect(f.check().some(hit => hit.rule === "pkg-cli-registry")).toBe(false);
+  });
+
   it("requires the Blood and Wasm pair", () => {
     const f = fixture();
     f.remove(`${core}_wasm/package.blood`);

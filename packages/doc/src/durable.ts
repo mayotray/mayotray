@@ -11,7 +11,7 @@ export type DurableDocOptions = { wasm: WasmSource; store: DurableKitOptions };
 
 export function createDurableDoc({ wasm, store }: DurableDocOptions) {
   const doc = createDoc({ wasm });
-  const { build = "@mayotray/doc@0.3.0", ...config } = bindStore(store);
+  const { build = "@mayotray/doc@0.4.0", ...config } = bindStore(store);
   const kit: HostOptions["kit"] = {
     init({ ctx, names }) {
       if (names.length !== 0) throw new DocError("InvalidRequest");
