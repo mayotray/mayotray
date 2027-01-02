@@ -70,6 +70,12 @@ mayotray replay close.slice.json --pins trusted.json
 mayotray replay close.slice.json --restore --pins trusted.json
 mayotray trace close.slice.json --at 1 --pins trusted.json --target cash
 mayotray lineage publication.json --target deck
+mayotray verify colors.slice.json --pins trusted.json
+mayotray impact colors.slice.json --kind palette --at 1 --pins trusted.json --target swatch/warn
+mayotray inspect clock.slice.json --kind timetravel --at 2 --pins trusted.json
+mayotray preview clock.slice.json --at 2 --pins trusted.json --set '{"command":{"op":"advanceBy","elapsedMs":"86400000"}}'
+mayotray trace links.slice.json --kind link --at 2 --pins trusted.json --target doc/deck
+mayotray inspect color-request.json --kind palette
 ```
 
 With A1 = 2, B1 = `=6/$A$1` and C1 = `=SUM(B1:B1)`, setting A1 to zero previews **three** affected cells and **two** new `#DIV/0!` errors. Exit status is 2. The input stays unchanged.
@@ -119,6 +125,20 @@ Pass a public SDK snapshot (the `.state` object from `host.read()`, not the whol
 | `schedule` | Late assignments and unscheduled jobs | Job ID → job and assignment or unscheduled reason | Job ID → downstream assignment or unscheduled rows |
 | `timesheets` | Period flags, such as invalid or missing punches | Worker ID → related journal events | Worker ID → job costs for the worker's cost codes |
 | `todos` | List, section and task validation | Todo ID → ancestor path including the todo | Todo ID → descendant todos |
+| `palette` | Color, version and lens validation | Record key from `inspect`, such as `lens/ID` or `swatch/ID` → the record and the definitions it uses | Same keys → swatches and lenses that use the record |
+| `timetravel` | Clock validation | Clock or run ID → clock and, for a fork, its parent reference | Not supported, since a clock does not record dependents. Use `preview`. |
+| `link` | Pending retries (warning) and dead letters (error) on enabled links | `link/ID` or `doc/ID` → upstream links with delivery cursors | Same targets → downstream links. Both walks follow enabled links only. |
+
+### Saved documents and coordinate requests
+
+`palette` and `timetravel` each name both a durable kit and a stateless calculation. The input decides which one runs:
+
+- With `--at`, or when given a Palette snapshot, `--kind` asserts the durable kit, as it does for every other kit.
+- Otherwise `inspect --kind palette` and `inspect --kind timetravel` take one request in the shape of that package's `tools.json`, such as `{"value":"#ff0","background":"#fff"}` for Palette. `inspect --kind history` is always stateless. These requests accept no other verb and no `--at`.
+
+A TimeTravel Clock has no `engine` field, so a Clock file alone does not identify itself. Read it from a slice with `--at` and `--pins`: the trusted pins name the engine, and the measured build must match. All other snapshots must carry an `engine` that agrees with their pins. A conflicting label, a missing label or an unknown engine exits 2, including with `--restore`.
+
+TimeTravel `preview --set` takes `command`, plus `events` or `calendarSample` when the command needs them. Omit `requestId` and `expectedStep`. Link `preview` only edits the registry. It never sends a delivery.
 
 `--query` on audit also applies to preview. Plain `commitments` and `rates` audits report validation findings, not inventory rows; use `inspect` for exposure or table summaries. Explicit claim, quote and tax queries return their evidence even when validation succeeds. Structural candidates aren't measured runtime reads. Views do not expose individual aggregate contributions.
 
