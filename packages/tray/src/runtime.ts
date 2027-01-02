@@ -1,3 +1,5 @@
+/// <reference lib="esnext.disposable" preserve="true" />
+
 import { createBrain } from "@mayotray/brain";
 import {
   bindStore, canonical, MemoryStorage, type OperationAuthorization, type CommitPin, type Ctx, type Doc, type Finding, type Revision,
