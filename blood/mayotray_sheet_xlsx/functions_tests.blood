@@ -18,7 +18,8 @@ test "strings, sheet names, defined names and original functions keep their spel
     for formula in [
         "SUM(A1:A3)*stdev(A1:A3)+T.X(1)", "ISO.CEILING(1)+ECMA.CEILING(1,1)+NETWORKDAYS.INTL(1,2)+WORKDAY.INTL(1,2)",
         "LEN(\"TEXTJOIN(1) \"\"IFS(\"\" LET(x,1,x)\")", "SUM('IFS('!A1,'O''SORT('!B2)", "SUM(SORT,TEXTJOIN,IFS!A1)",
-        "SUM(Table1[[SORT(]:[IFS(]])", "_xlfn.UNKNOWN(1)+MYSORT(1)+SORT.X(1)", "IFERROR(#N/A,#REF!A1)", "1+2"
+        "SUM(Table1[[SORT(]:[IFS(]])", "_xlfn.UNKNOWN(1)+MYSORT(1)+SORT.X(1)", "IFERROR(#N/A,#REF!A1)", "1+2",
+        "IFERROR(#N/A,'Quarter 1'!TEXTJOIN(1))", "IFERROR(#N/A,Report!SORT(1))", "IFERROR(#REF!,\"CONCAT(1)\")"
     ] { assert stored_formula(formula) == formula }
 }
 
@@ -26,8 +27,10 @@ test "LET and LAMBDA prefix only names in scope" {
     for (typed, stored) in [
         ("LET(x,2,x*3)+x", "_xlfn.LET(_xlpm.x,2,_xlpm.x*3)+x"),
         ("LET(x,x+1,y,x,X&y&\"x\")", "_xlfn.LET(_xlpm.x,x+1,_xlpm.y,_xlpm.x,_xlpm.x&_xlpm.y&\"x\")"),
+        ("LET(x,#N/A,y,2,IFERROR(#REF!,y))", "_xlfn.LET(_xlpm.x,#N/A,_xlpm.y,2,IFERROR(#REF!,_xlpm.y))"),
         ("LET(x,1,LET(x,x+1,x)+x)", "_xlfn.LET(_xlpm.x,1,_xlfn.LET(_xlpm.x,_xlpm.x+1,_xlpm.x)+_xlpm.x)"),
         ("LAMBDA(x,x*2)(x)", "_xlfn.LAMBDA(_xlpm.x,_xlpm.x*2)(x)"),
+        ("LAMBDA(x,IFERROR(#DIV/0!,x))(2)", "_xlfn.LAMBDA(_xlpm.x,IFERROR(#DIV/0!,_xlpm.x))(2)"),
         ("LET(Sort,LAMBDA(q,q+1),SORT(2))+SORT(A1:A2)", "_xlfn.LET(_xlpm.Sort,_xlfn.LAMBDA(_xlpm.q,_xlpm.q+1),_xlpm.Sort(2))+_xlfn._xlws.SORT(A1:A2)"),
         ("LAMBDA(a,[ b ],IF(ISOMITTED(b),a,b))(1)", "_xlfn.LAMBDA(_xlpm.a,_xlop.b,IF(_xlfn.ISOMITTED(_xlpm.b),_xlpm.a,_xlpm.b))(1)"),
         ("LAMBDA(a,n,SUM(a:a,A1:A2,$$a$$1,a!B1,'a'!B1,T[a])+#N/A+n)", "_xlfn.LAMBDA(_xlpm.a,_xlpm.n,SUM(_xlpm.a:_xlpm.a,A1:A2,$$a$$1,a!B1,'a'!B1,T[a])+#N/A+_xlpm.n)"),

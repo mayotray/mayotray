@@ -113,6 +113,9 @@ it("stores newer functions under their file names and restores the formulas as t
     ['_xlfn.CONCAT("SORT(",SORT)', '_xlfn.CONCAT("SORT(",SORT)', ["text", "SORT(41"]],
     ["x+LET(x,2,x*3)+Double(1)", "x+_xlfn.LET(_xlpm.x,2,_xlpm.x*3)+Double(1)", 108],
     ["SUM(A1:A3)+STDEV(A1:A3)", "SUM(A1:A3)+STDEV(A1:A3)", 7],
+    ['IF(A1>5,#N/A,TEXTJOIN("-",TRUE,A1:A3))', 'IF(A1&gt;5,#N/A,_xlfn.TEXTJOIN("-",TRUE,A1:A3))', ["text", "3-1-2"]],
+    ["LET(y,#N/A,x,2,IFERROR(#REF!, x))", "_xlfn.LET(_xlpm.y,#N/A,_xlpm.x,2,IFERROR(#REF!, _xlpm.x))", 2],
+    ["LAMBDA(x,IFERROR(#DIV/0!,x))(2)", "_xlfn.LAMBDA(_xlpm.x,IFERROR(#DIV/0!,_xlpm.x))(2)", 2],
   ];
   const { state } = sheet.apply({
     ...sheet.init({ ctx, names }), ctx, baseTx: "0",
@@ -136,11 +139,14 @@ it("stores newer functions under their file names and restores the formulas as t
 
   const resaved = externalXlsx({
     rows: `<row>${[3, 1, 2].map((v, i) => `<c r="${"ABC"[i]}1"><v>${v}</v></c>`).join("")}
-      <c r="D1"><f>_xlfn.LET(_xlpm.x,2,_xlfn.TEXTJOIN("-",TRUE,_xlpm.x,_xlfn._xlws.SORT(A1:C1,1,1,TRUE)))</f></c></row>`,
+      <c r="D1"><f>_xlfn.LET(_xlpm.x,2,_xlfn.TEXTJOIN("-",TRUE,_xlpm.x,_xlfn._xlws.SORT(A1:C1,1,1,TRUE)))</f></c>
+      ${formulas.slice(-3).map(([, stored], i) => `<c r="${"EFG"[i]}1"><f>${stored}</f></c>`).join("")}</row>`,
   });
   const { snapshot: target } = codec.import({ bytes: resaved, ctx, partial: true });
   const { state: recalculated } = sheet.transition({ ...sheet.init({ ctx, names: [] }), ctx, baseTx: "0", target });
-  expect(recalculated.cells.at(-1)?.value).toEqual(["text", "2-1-2-3"]);
+  expect(recalculated.cells.slice(-4).map(cell => cell.value)).toEqual([
+    ["text", "2-1-2-3"], ["text", "3"], ["number", "4000000000000000"], ["number", "4000000000000000"],
+  ]);
   expect(codec.import(codec.export(recalculated), ctx).snapshot).toEqual(recalculated);
 });
 

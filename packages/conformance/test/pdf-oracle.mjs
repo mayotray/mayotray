@@ -109,6 +109,11 @@ async function scaledSheet() {
       ["Cost", "-845000", '$#,##0.0,"K"'],
       ["Rounding", "999950", '#,##0.0,"K"'],
       ["Unscaled", "1234567.891", '#,##0.0","'],
+      ["Decimal", "1234.5", ".00"],
+      ["Share", "0.125", ".0%"],
+      ["Amount", "1234.5", "$.00"],
+      ["Signed", "-1234567.891", '.0,,"M";(.0,,"M")'],
+      ["Half", "1.005", "0.00"],
     ].flatMap(([label, input, format], i) => {
       const addr = { sheetId: 1, row: i + 1, col: 2 };
       return [
@@ -170,7 +175,8 @@ try {
       3, Array.from({ length: 60 }, (_, i) => `Batch-${101 + i} ${i + 3} 17 ${(i + 3) * 17}`)],
     ["scaled-sheet", { kind: "sheet", snapshot: await scaledSheet(), header: "FINANCE   /   REVENUE SUMMARY" },
       1, ["Revenue $1.2M $1.2M", "Cost -$845.0K -$845.0K", "Rounding 1,000.0K 1,000.0K",
-        "Unscaled 1,234,567.9, 1,234,567.9,"]],
+        "Unscaled 1,234,567.9, 1,234,567.9,", "Decimal 1234.50 1234.50", "Share 12.5% 12.5%",
+        "Amount $1234.50 $1234.50", "Signed (1.2M) (1.2M)", "Half 1.01 1.01"]],
   ]) {
     const { bytes, pages: count } = pdf.render(document);
     assert.equal(count, pages, name);
