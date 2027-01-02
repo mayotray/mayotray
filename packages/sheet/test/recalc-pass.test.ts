@@ -33,6 +33,34 @@ it("rebuilds masks, lookup positions and result ranges after a spill settles and
   expect(values(apply(before, []))).toEqual(values(before));
 });
 
+it.each([
+  ["=XLOOKUP(1,A1:A2,B1:C2)", 10, 11],
+  ["=XLOOKUP(3,A1:A2,B1:B2,{10,11})", 10, 11],
+  ["=INDEX(A1:C2,1,0)", 1, 10],
+  ["=FILTER(B1:C2,A1:A2=1)", 10, 11],
+  ["=SEQUENCE(1,2,10)", 10, 11],
+  ["={10,11}", 10, 11],
+  ["=B1:C1+{1,2}", 11, 13],
+  ["=LAMBDA(x,x+{1,2})(9)", 10, 11],
+] as const)("retries a blocked spill from %s after an edit outside its references", (formula, left, right) => {
+  const kit = createSheetKit(packaged("tier3_full"));
+  const apply = (state: Snapshot, edits: Edit[]) => kit.apply({ state, baseTx: state.tx, ctx, edits }).state;
+  const initial = apply(kit.init({ ctx, names: [] }).state, [
+    set(1, 1, "1"), set(2, 1, "2"), set(1, 2, "10"), set(1, 3, "11"),
+    set(2, 2, "20"), set(2, 3, "21"), set(1, 4, formula), set(1, 5, "block"),
+  ]);
+  expect(initial.spills).toEqual([]);
+  expect(initial.cells.find(c => c.row === 1 && c.col === 4)?.value).toEqual(["error", "#SPILL!"]);
+  const unblocked = apply(initial, [set(1, 5, "")]);
+  const width = formula.startsWith("=INDEX") ? 3 : 2;
+  expect(unblocked.spills).toEqual([{ sheetId: 1, row: 1, col: 4, height: 1, width }]);
+  expect(kit.read({ state: unblocked, sheetId: 1, row: 1, col: 4, height: 1, width: 2 }).rows[0]
+    ?.map(v => v[0] === "number" ? Buffer.from(v[1], "hex").readDoubleBE() : v)).toEqual([left, right]);
+  const next = apply(unblocked, [set(4, 9, "99")]);
+  expect(next.spills).toEqual(unblocked.spills);
+  expect(next.cells.filter(c => c.row === 1)).toEqual(unblocked.cells.filter(c => c.row === 1));
+});
+
 it("settles a thousand distinct exact lookups in one batch without charging a full scan per key", () => {
   const kit = createSheetKit(packaged("tier3_full"));
   const rows = Array.from({ length: 1000 }, (_, i) => i + 1);

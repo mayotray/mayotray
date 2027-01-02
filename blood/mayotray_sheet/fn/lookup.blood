@@ -117,6 +117,10 @@ priv fn lookup_position(source: Arg, key: Value, plan: Lookup, mut work: u64, mu
     .Ok(best)
 }
 
+priv fn xlookup_columns(keys_height: u64, keys_width: u64, result_height: u64) -> bool {
+    keys_width > 1 || (keys_height == 1 && result_height > 1)
+}
+
 priv fn lookup_function(name: str, args: Vec<Arg>, mut work: u64, mut elements: u64, mut pass: RecalcPass) -> Arg fails { Refusal } {
     let valid = match name {
         "INDEX" | "MATCH" => args.len() >= 2 && args.len() <= 3
@@ -143,7 +147,7 @@ priv fn lookup_function(name: str, args: Vec<Arg>, mut work: u64, mut elements: 
         plan.columns = args[1].width > 1
     }
     if name == "XLOOKUP" {
-        if args[1].height == 1 && args[2].height > 1 { plan.columns = true }
+        plan.columns = xlookup_columns(args[1].height, args[1].width, args[2].height)
         if (plan.columns && args[1].width != args[2].width) ||
             (!plan.columns && args[1].height != args[2].height) { return scalar_arg(.Error("#VALUE!")) }
         let match_arg = table_option(args, 4, .Number(0.0))

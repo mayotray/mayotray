@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { canonical, MemoryStorage, parseCanonical, run } from "@mayotray/host";
+import { canonical, MemoryStorage, parseCanonical, run, type EngineReply } from "@mayotray/host";
 import { Ajv } from "ajv";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -240,20 +240,20 @@ it("rejects canonical envelopes with malformed sheet payloads instead of exposin
   const { state } = kit.init({ names: [], ctx });
   const apply = () => kit.apply({ state, baseTx: "0", ctx, edits: [{ op: "set", ...anchor, input: "1" }] });
   const { state: next, diff } = apply();
-  const transport = vi.spyOn(await import("@mayotray/host"), "run");
+  const transport = vi.spyOn(await import("@mayotray/host"), "runReply");
   try {
-    const reject = (reply: object) => {
-      transport.mockReturnValueOnce(new TextEncoder().encode(canonical({ v: 1, ...reply })));
+    const reject = (reply: EngineReply) => {
+      transport.mockReturnValueOnce(reply);
       expect(apply).toThrowError(expect.objectContaining({ name: "EngineError", code: "EngineProtocol" }));
     };
     for (const value of [
       { tx: "1" }, { state: next, diff, extra: 0 }, { state: next, diff: { ...diff, tx: "0" } },
       { state: { ...next, cells: [{ ...next.cells[0], value: ["number", "00"] }] }, diff },
       { state: next, diff: { ...diff, changedInputs: [{ ...diff.changedInputs[0], formulaHash: "!" }] } },
-    ]) reject({ ok: true, value });
-    reject({ ok: false, code: "Unknown", details: {} });
-    reject({ ok: false, code: "InvalidEdit", details: { editIndex: 4096 } });
-    reject({ ok: false, code: "CapabilityNotInstalled", details: {} });
+    ]) reject({ v: 1, ok: true, value });
+    reject({ v: 1, ok: false, code: "Unknown", details: {} });
+    reject({ v: 1, ok: false, code: "InvalidEdit", details: { editIndex: 4096 } });
+    reject({ v: 1, ok: false, code: "CapabilityNotInstalled", details: {} });
   } finally {
     transport.mockRestore();
   }

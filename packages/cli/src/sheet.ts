@@ -1,5 +1,5 @@
 import { buildDigest, canonical, reexecuteSlice, type ExecutableSlice, type SliceBounds } from "@mayotray/host";
-import { createSheetKit, type Addr, type Snapshot, type Tier } from "@mayotray/sheet";
+import { createSheetKit, type Addr, type AuditSummary, type Snapshot, type Tier } from "@mayotray/sheet";
 import { createXlsxCodec, XlsxRefusal, xlsxWasmUrl } from "@mayotray/sheet/xlsx";
 import { context, digest, preview, requireDomain, requireInput, wasm, type Options, type Report, type Row } from "./contract.js";
 import { address, formatter, walk } from "./references.js";
@@ -63,6 +63,17 @@ function editSheet(state: Snapshot, edit: string, kit: ReturnType<typeof createS
     summary: `sheet · preview ${ref(target)}`, counts: { affected: items.length, newErrors } };
 }
 
+function auditReport(summary: AuditSummary, ref: ReturnType<typeof formatter>, base: { digest: string; losses: Row[] }): Report {
+  const members = new Map(summary.cycles.flatMap((group, i) => group.map(addr => [ref(addr), i + 1] as const)));
+  const items = summary.items.map(item => {
+    const cell = ref(item);
+    return { cell, input: item.input, error: item.error, cycle: members.get(cell) ?? null };
+  });
+  return { ...base, summary: "sheet · recalculated", items,
+    counts: { cells: summary.cells, errors: items.length, cycles: summary.cycles.length },
+    ...(items.length && { severity: "error" }) };
+}
+
 export function sheet(input: Snapshot | Uint8Array, args: Options): Report {
   const kit = createSheetKit({ wasm: sheetModule() });
   let state: Snapshot;
@@ -78,9 +89,11 @@ export function sheet(input: Snapshot | Uint8Array, args: Options): Report {
         examples: staleFormulaCells.slice(0, 5).map(formatter(state)) });
     }
   } else state = input;
-  kit.validate({ state });
+  const summary = args.verb === "audit" ? kit.auditSummary({ state }) : null;
+  if (!summary) kit.validate({ state });
   const base = { digest: digest(state), losses };
   const ref = formatter(state);
+  if (summary) return auditReport(summary, ref, base);
   if (args.verb === "inspect") {
     const items = state.sheets.map(s => ({ ...s, rows: 0, columns: 0, cells: 0 }));
     const dimensions = new Map(items.map(s => [s.sheetId, s]));
@@ -102,12 +115,9 @@ export function sheet(input: Snapshot | Uint8Array, args: Options): Report {
     const result = walk(calculated, args);
     return { ...base, ...result, losses: [...losses, ...result.losses ?? []] };
   }
-  const cycles = kit.integrity({ state: calculated }).cycles;
-  const members = new Map(cycles.flatMap((group, i) => group.map(addr => [ref(addr), i + 1] as const)));
-  const items = calculated.cells.filter(c => c.value[0] === "error" || members.has(ref(c))).map(c => ({
-    cell: ref(c), input: c.input, error: c.value[0] === "error" ? c.value[1] : "#CIRC!", cycle: members.get(ref(c)) ?? null,
-  }));
-  return { ...base, summary: "sheet · recalculated", items,
-    counts: { cells: calculated.cells.length, errors: items.length, cycles: cycles.length },
-    ...(items.length && { severity: "error" }) };
+  const { cycles } = kit.integrity({ state: calculated });
+  const members = new Set(cycles.flatMap(group => group.map(ref)));
+  const items = calculated.cells.flatMap(c => c.value[0] === "error" || members.has(ref(c)) ?
+    [{ ...c, error: c.value[0] === "error" ? c.value[1] : "#CIRC!" as const }] : []);
+  return auditReport({ cells: calculated.cells.length, cycles, items }, ref, base);
 }

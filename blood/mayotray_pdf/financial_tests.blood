@@ -95,6 +95,15 @@ test "sheet bounds sparse expansion before allocation, including combined tab ar
     assert (try sheet_blocks(large)) is .Err(.LimitExceeded)
 }
 
+test "oversized sheet rectangles refuse before literal and value decoding" {
+    let raw = financial_book([.Set { sheet_id: 1, row: 1000, col: 10, input: "Last" }])?
+    let _ = sheet_blocks(raw)?
+    let malformed = raw.replace(r#"["text","Last"]"#, r#"["number","0"]"#)
+    assert (try sheet_blocks(malformed)) is .Err(.InvalidSnapshot)
+    let oversized = malformed.replace(r#""row":1000"#, r#""row":1001"#)
+    assert (try sheet_blocks(oversized)) is .Err(.LimitExceeded)
+}
+
 test "trial balance preserves full minor units, opposite normal sides, and separate currency totals" {
     let book = mayotray.ledger.apply(mayotray.ledger.init(), 0, [
         .CreateAccount { id: "cash", kind: .Asset, currency: "USD" },

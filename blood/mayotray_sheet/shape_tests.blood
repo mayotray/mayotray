@@ -1,0 +1,56 @@
+namespace mayotray.sheet
+
+@derive(Copy)
+priv struct ShapeEvaluator { deny_formulas: bool = false }
+
+impl CellEvaluator<CompiledPlan, EvalFrame> for ShapeEvaluator {
+    fn compile_cell(_e: ShapeEvaluator, input: str, addr: Addr, sheets: Vec<Sheet>, names: Vec<Name>)
+        -> CellProgram<CompiledPlan> fails { Refusal } {
+        Linked { tier: "tier3_full" }.compile_cell(input, addr, sheets, names)?
+    }
+
+    fn start_cell(_e: ShapeEvaluator, move plan: CompiledPlan, addr: Addr, ctx: Ctx, calc_tx: u64) -> EvalFrame {
+        Linked { tier: "tier3_full" }.start_cell(move plan, addr, ctx, calc_tx)
+    }
+
+    fn step_cell(
+        e: ShapeEvaluator, mut frame: EvalFrame, answer: Option<Value>, spills: Vec<Spill>, occupied: Vec<Addr>
+    ) -> Step fails { Refusal } {
+        if e.deny_formulas && frame.compiled.kind == .Formula { fail .InvalidRequest }
+        advance_eval(FullSet {}, mut frame, answer, spills, occupied, true, BookInfo {})?
+    }
+}
+
+test "scalar range consumers skip evaluation on isolated edits" {
+    let ctx = probe_ctx()
+    let evaluator = ShapeEvaluator {}
+    let initial = store_init(evaluator, [], ctx)?
+    let first = store_apply(evaluator, initial, 0, ctx, [
+        probe_set(1, 1, "1"), probe_set(2, 1, "2"), probe_set(1, 2, "10"), probe_set(2, 2, "20"),
+        probe_set(1, 3, "=VLOOKUP(2,A1:B2,2,FALSE)"),
+        probe_set(1, 4, "=XLOOKUP(2,A1:A2,B1:B2)"),
+        probe_set(1, 5, "=SUMIF(A1:A2,2,B1:B2)"),
+        probe_set(1, 6, "=INDEX(A1:B2,2,2)"),
+        probe_set(1, 7, "=SUM(C1:F1)")
+    ])?
+    let edits: Vec<Edit> = [probe_set(2, 8, "30")]
+    let guard = ShapeEvaluator { deny_formulas: true }
+    let isolated = store_apply(guard, first.state, 1, ctx, edits)?
+    assert isolated.diff.changed_inputs.len() == 1 && isolated.diff.recomputed_dependents.is_empty()
+    assert same_mutation(isolated, store_apply_full(evaluator, first.state, 1, ctx, edits)?)
+    assert (try store_apply_full(guard, first.state, 1, ctx, edits)) is .Err(.InvalidRequest)
+    let hot: Vec<Edit> = [probe_set(2, 2, "50")]
+    let changed = store_apply(evaluator, first.state, 1, ctx, hot)?
+    assert changed.diff.recomputed_dependents.len() == 5
+    assert same_mutation(changed, store_apply_full(evaluator, first.state, 1, ctx, hot)?)
+}
+
+test "scalar shape proofs do not erase computed dependencies inside a range consumer" {
+    let ctx = probe_ctx()
+    let evaluator = ShapeEvaluator {}
+    let first = store_apply(evaluator, store_init(evaluator, [], ctx)?, 0, ctx, [
+        probe_set(1, 1, "2"), probe_set(2, 1, "3"), probe_set(1, 3, "=SUM(A1:INDEX(A4:A5,1))")
+    ])?
+    let next = store_apply(evaluator, first.state, 1, ctx, [probe_set(3, 1, "7")])?
+    assert probe_value(next.state, 1, 3, .Number(12.0))
+}

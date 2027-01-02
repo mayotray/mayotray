@@ -70,11 +70,31 @@ priv fn check_sheet_literal(input: str, value: mayotray.sheet.Value) fails { Err
     }
 }
 
-priv fn sheet_snapshot(snapshot: str) -> mayotray.sheet.Snapshot fails { Error } {
+priv fn sheet_dimensions(wire: SheetWire) -> Map<u32, (u64, u64)> fails { Error } {
+    let bounds: Map<u32, (u64, u64)> = Map.new()
+    for tab in wire.sheets { bounds.insert(tab.sheet_id, (0, 0)) }
+    let remaining = mayotray.sheet.READ_LIMIT
+    for cell in wire.cells {
+        if cell.row == 0 || cell.row > 1048576 || cell.col == 0 || cell.col > 16384 { fail .InvalidSnapshot }
+        let .Some((height, width)) = bounds.lookup(cell.sheet_id) else { fail .InvalidSnapshot }
+        let h = std.num.max(height, cell.row.to_u64())
+        let w = std.num.max(width, cell.col.to_u64())
+        let growth = h * w - height * width
+        if w > 10 || growth > remaining { fail .LimitExceeded }
+        if growth > 0 {
+            remaining -= growth
+            bounds.insert(cell.sheet_id, (h, w))
+        }
+    }
+    bounds
+}
+
+priv fn sheet_snapshot(snapshot: str) -> (mayotray.sheet.Snapshot, Map<u32, (u64, u64)>) fails { Error } {
     if snapshot.len() > mayotray.sheet.SNAPSHOT_LIMIT { fail .LimitExceeded }
     let wire = std.json.decode<SheetWire>(snapshot) catch { _ => fail .InvalidSnapshot }
     if wire.sheets.len() > 32 || wire.cells.len() > mayotray.sheet.READ_LIMIT || wire.formats.len() > mayotray.sheet.READ_LIMIT { fail .LimitExceeded }
     let ctx = wire.ctx.decode_stored() catch { _ => fail .InvalidSnapshot }
+    let bounds = sheet_dimensions(wire)?
     let name_bytes: u64 = 0
     for name in wire.names { name_bytes += name.name.len() + name.formula.len() }
     let work = name_bytes * wire.names.len()
@@ -102,7 +122,7 @@ priv fn sheet_snapshot(snapshot: str) -> mayotray.sheet.Snapshot fails { Error }
             fail .LimitExceeded
         _ => fail .InvalidSnapshot
     }
-    book
+    (book, bounds)
 }
 
 priv fn formatted_text(value: mayotray.sheet.Value, raw: str, format: str) -> str fails { Error } {
@@ -111,19 +131,12 @@ priv fn formatted_text(value: mayotray.sheet.Value, raw: str, format: str) -> st
     text
 }
 
-priv fn sheet_table(book: mayotray.sheet.Snapshot, id: u32, mut remaining: u64) -> Block fails { Error } {
-    let height: u64 = 0
-    let width: u64 = 0
+priv fn sheet_table(book: mayotray.sheet.Snapshot, id: u32, height: u64, width: u64) -> Block fails { Error } {
+    if height == 0 { return .Callout { text: "This sheet is empty." } }
     let labels: u64 = 0
     for cell in book.cells {
-        if cell.sheet_id != id { continue }
-        height = std.num.max(height, cell.row.to_u64())
-        width = std.num.max(width, cell.col.to_u64())
-        if cell.row == 1 && cell.value is .Text(s) && !s.trim().is_empty() { labels += 1 }
+        if cell.sheet_id == id && cell.row == 1 && cell.value is .Text(s) && !s.trim().is_empty() { labels += 1 }
     }
-    if height == 0 { return .Callout { text: "This sheet is empty." } }
-    if width > 10 || height * width > remaining { fail .LimitExceeded }
-    remaining -= height * width
     let first: u64 = if labels == width && height > 1 { 2 } else { 1 }
     let headers: Vec<str> = []
     for i in 0..width { headers.push("ABCDEFGHIJ"[i..i + 1].clone()) }
@@ -171,13 +184,13 @@ priv fn sheet_table(book: mayotray.sheet.Snapshot, id: u32, mut remaining: u64) 
 }
 
 priv fn sheet_blocks(snapshot: str) -> Vec<Block> fails { Error } {
-    let book = sheet_snapshot(snapshot)?
+    let (book, bounds) = sheet_snapshot(snapshot)?
     let blocks: Vec<Block> = []
-    let remaining = mayotray.sheet.READ_LIMIT
     for tab in book.sheets {
+        let .Some((height, width)) = bounds.lookup(tab.sheet_id) else { fail .InvalidSnapshot }
         if !blocks.is_empty() { blocks.push(.PageBreak) }
         blocks.push(.Text { text: tab.name.clone(), font: "Helvetica-Bold", size: 22 })
-        blocks.push(sheet_table(book, tab.sheet_id, mut remaining)?)
+        blocks.push(sheet_table(book, tab.sheet_id, height, width)?)
     }
     blocks
 }

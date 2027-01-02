@@ -236,6 +236,7 @@ priv enum Request {
     Init { v: u32, names: Vec<mayotray.sheet.Name>, ctx: mayotray.sheet.JsonContext }
     Validate { v: u32, state: State }
     Integrity { v: u32, state: State }
+    AuditSummary { v: u32, state: State }
     FormulaGraph { v: u32, state: State }
     Findings { v: u32, state: State }
     Read {
@@ -289,6 +290,13 @@ priv fn route(input: [u8]) -> str fails {
             success(Verified { tx: "$tx" })
         }
         .Integrity { state, .. } => success(mayotray.sheet.json_integrity(mayotray.sheet.integrity(snapshot(state)?)?))
+        .AuditSummary { state, .. } => {
+            let book = snapshot(state)?
+            let summary: Option<mayotray.sheet.JsonAuditSummary> = if input.len() > mayotray.sheet.SNAPSHOT_LIMIT / 2 { .None } else {
+                mayotray.sheet.audit_summary(book)?
+            }
+            success(move summary)
+        }
         .FormulaGraph { state, .. } => success(mayotray.sheet.json_formula_graph(mayotray.sheet.formula_graph(snapshot(state)?)?))
         .Findings { state, .. } => success(mayotray.sheet.findings(snapshot(state)?)?)
         .Fork { state, .. } => success(mayotray.sheet.json_state(mayotray.sheet.fork(snapshot(state)?)?))
