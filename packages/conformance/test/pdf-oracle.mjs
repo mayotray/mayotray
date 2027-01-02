@@ -99,6 +99,29 @@ async function sheet() {
   return (await book.snapshot()).state;
 }
 
+async function scaledSheet() {
+  const book = createWorkbook({ module: loadSheetWasm("tier3_full"), sampleContext: () => ctx });
+  await book.create({ requestId: "open" });
+  await book.apply({
+    baseTx: "0", requestId: "amounts",
+    edits: [
+      ["Revenue", "1234567.891", '$#,##0.0,,"M"'],
+      ["Cost", "-845000", '$#,##0.0,"K"'],
+      ["Rounding", "999950", '#,##0.0,"K"'],
+      ["Unscaled", "1234567.891", '#,##0.0","'],
+    ].flatMap(([label, input, format], i) => {
+      const addr = { sheetId: 1, row: i + 1, col: 2 };
+      return [
+        { op: "set", ...addr, col: 1, input: label },
+        { op: "set", ...addr, input },
+        { op: "setFormat", ...addr, height: 1, width: 1, format },
+        { op: "set", ...addr, col: 3, input: `=TEXT(B${addr.row},"${format.replaceAll('"', '""')}")` },
+      ];
+    }),
+  });
+  return (await book.snapshot()).state;
+}
+
 function raster(file, page) {
   const data = execFileSync("pdftoppm", ["-gray", "-singlefile", "-r", "72", "-f", String(page), file]);
   const [head, w, h] = /^P5\n(\d+) (\d+)\n255\n/.exec(data.subarray(0, 40).toString("ascii"));
@@ -145,6 +168,9 @@ try {
       1, ["Trial balance", "receivables", "210000", "305000", "1180000"]],
     ["shipments", { kind: "sheet", snapshot: await sheet(), header: "DISTRIBUTION   /   SHIPMENT REGISTER" },
       3, Array.from({ length: 60 }, (_, i) => `Batch-${101 + i} ${i + 3} 17 ${(i + 3) * 17}`)],
+    ["scaled-sheet", { kind: "sheet", snapshot: await scaledSheet(), header: "FINANCE   /   REVENUE SUMMARY" },
+      1, ["Revenue $1.2M $1.2M", "Cost -$845.0K -$845.0K", "Rounding 1,000.0K 1,000.0K",
+        "Unscaled 1,234,567.9, 1,234,567.9,"]],
   ]) {
     const { bytes, pages: count } = pdf.render(document);
     assert.equal(count, pages, name);
