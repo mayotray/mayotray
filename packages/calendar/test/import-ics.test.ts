@@ -72,6 +72,74 @@ it("refuses a skipped RDATE unless partial import can report and remove just tha
   expect(load(kit.exportIcs({ state: snapshot }))).toEqual({ snapshot, losses: [] });
 });
 
+it("reports and omits each skipped RDATE on partial rule export, independently of the TZif registry", () => {
+  const zone = "Team/Office";
+  const { snapshot: base } = load(doc(event("gap", "DTSTART;TZID=America/Chicago:20270313T023000", "DURATION:PT1H",
+    "RRULE:FREQ=DAILY;COUNT=2", "EXDATE;TZID=America/Chicago:20270314T023000")));
+  const local = (day: number, minute = 30) => localDateTime({ year: 2027, month: 3, day }, 2, minute);
+  const rdates = [local(12), local(14, 15), local(14), local(17)];
+  const { state } = kit.apply({ state: base, ctx, baseTx: base.tx, edits: [
+    { op: "registerZone", zone: { ...base.zones[0]!, id: zone } },
+    { op: "upsertEvent", event: { ...base.events[0]!, zone, rdates } },
+  ] });
+  expect(() => kit.exportIcs({ state })).toThrow("NonexistentLocalTime");
+  expect(() => exportIcs(kit, { state })).toThrow(new IcsRefusal("LossyExport"));
+  expect(() => exportIcs(kit, { state, partial: false })).toThrow(new IcsRefusal("LossyExport"));
+
+  const artifact = exportIcs(kit, { state, partial: true });
+  expect(artifact).toEqual(exportIcs(kit, { state, partial: true }));
+  expect(artifact.losses).toEqual([
+    { code: "NamedZoneRequiresRegistry", location: "/zones/1", detail: expect.any(String) },
+    { code: "NonexistentRdate", location: "/events/0/rdates/1", detail: "Dropped RDATE 20270314T021500 in a local time gap" },
+    { code: "NonexistentRdate", location: "/events/0/rdates/2", detail: "Dropped RDATE 20270314T023000 in a local time gap" },
+  ]);
+  const bytes = artifact.bytes;
+  expect(() => importIcs(kit, { bytes, ctx })).toThrow(expect.objectContaining({
+    code: "InvalidIcs", details: { loss: expect.objectContaining({ code: "InvalidZone" }) },
+  }));
+  const { snapshot, losses } = importIcs(kit, { bytes, ctx, zones: state.zones });
+  expect(losses).toEqual([]);
+  expect(snapshot.events).toEqual([{ ...state.events[0], rdates: [rdates[0], rdates[3]] }]);
+  expect(state.events[0]?.rdates).toEqual(rdates);
+  const occurrences = kit.expand({ state, ...range });
+  expect(occurrences.map(row => row.startMs)).toEqual([utc(12, 8, 30), utc(13, 8, 30), utc(15, 7, 30), utc(17, 7, 30)]);
+  expect(kit.expand({ state: snapshot, ...range })).toEqual(occurrences);
+  const window = exportIcs(kit, { state, window: range, partial: true });
+  expect(window.losses.map(loss => loss.code)).toEqual(["RecurrenceMaterialized", "LocalTimeMaterialized"]);
+  expect(importIcs(kit, { bytes: window.bytes, ctx }).snapshot.events).toHaveLength(occurrences.length);
+
+  const subsecond = { ...state, events: [{ ...state.events[0]!, rdates: [{ ...local(14), millisecond: 1 }] }] };
+  expect(() => exportIcs(kit, { state: subsecond, partial: true })).toThrow("InvalidDate");
+});
+
+it("exports valid RDATEs using the snapshot zone and retains shifted, solar and repeated local times", () => {
+  const start = "DTSTART;TZID=America/Chicago:20270313T023000";
+  const skipped = "RDATE;TZID=America/Chicago:20270314T023000";
+  const repeated = "RDATE;TZID=America/Chicago:20271107T013000";
+  const fixed = doc("BEGIN:VTIMEZONE", "TZID:America/Chicago", "BEGIN:STANDARD", "DTSTART:00010101T000000",
+    "TZOFFSETFROM:-0600", "TZOFFSETTO:-0600", "END:STANDARD", "END:VTIMEZONE",
+    event("fixed", start, "DURATION:PT1H", skipped));
+  const { snapshot: baseline } = load(doc(event("fold", start, "DURATION:PT1H")));
+  const pinned = [{ id: "America/Chicago", source: { mode: "fixed", offset: "-06:00" } }] as const;
+  const { snapshot: fixedState } = kit.importIcs({ text: fixed, ctx, zones: [...pinned] });
+  const artifact = exportIcs(kit, { state: fixedState });
+  expect(artifact.losses).toEqual([]);
+  expect(importIcs(kit, { bytes: artifact.bytes, ctx, zones: [...pinned] }).snapshot.events).toEqual(fixedState.events);
+
+  for (const [rdate, extension] of [
+    [skipped, "X-MAYOTRAY-GAP:SHIFT"],
+    [skipped, 'X-MAYOTRAY-SOLAR:{"at":"sunset"\\,"lat":"41.8781"\\,"lon":"-87.6298"}'],
+    [repeated, "X-MAYOTRAY-POLICY:REJECT"],
+  ] as const) {
+    const { snapshot: state } = kit.importIcs({ text: doc(event("valid", start, "DURATION:PT1H", rdate, extension)),
+      ctx, zones: baseline.zones });
+    const result = exportIcs(kit, { state, partial: true });
+    expect(result.losses.map(loss => loss.code)).toEqual(["NamedZoneRequiresRegistry"]);
+    expect(new TextDecoder().decode(result.bytes)).toBe(kit.exportIcs({ state }));
+    expect(importIcs(kit, { bytes: result.bytes, ctx, zones: state.zones }).snapshot.events).toEqual(state.events);
+  }
+});
+
 it("keeps nominal RDATEs in a skipped hour when shift or solar timing supplies the instant", () => {
   const rdate = localDateTime({ year: 2027, month: 3, day: 14 }, 2, 30);
   const fields = ["DTSTART;TZID=America/Chicago:20270313T023000", "DURATION:PT1H", "RDATE;TZID=America/Chicago:20270314T023000"];

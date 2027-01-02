@@ -26,6 +26,7 @@ export type InstanceTrace = { solar: SolarTime | null } & (
 );
 export type CompletionQuery = { completedMs: string; days: number; zone: string; policy?: LocalPolicy; gap?: GapPolicy };
 export type ExportIcsQuery = { window?: Interval };
+export type IcsSkippedRdate = { code: "NonexistentRdate"; location: string; detail: string };
 export type ImportIcsQuery = { text: string; ctx: Ctx; calendarId?: string; zones?: Zone[]; partial?: boolean };
 export type IcsImportLoss = {
   code: "InvalidComponent" | "InvalidDate" | "InvalidDuration" | "InvalidEvent" | "InvalidLine" |

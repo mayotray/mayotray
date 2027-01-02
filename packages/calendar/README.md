@@ -267,8 +267,12 @@ Rule export (no window) preserves CRLF folding and emits
 `X-MAYOTRAY-STATE;VALUE=TEXT` and `X-MAYOTRAY-SOLAR;VALUE=TEXT` with escaped
 JSON. Unfold and unescape TEXT before parsing. Fixed offsets include
 `VTIMEZONE`; a referenced named TZif zone relies on a client registry
-(`NamedZoneRequiresRegistry`). A client ignoring extensions sees the nominal
-schedule.
+(`NamedZoneRequiresRegistry`). Independently, for wall-time events using
+`gap: "skip"`, partial rule export drops each explicit `RDATE` in a local
+time gap and reports `NonexistentRdate` at `/events/<i>/rdates/<j>`. A matching
+zone registry alone cannot make those values importable. `RRULE`, `EXDATE`,
+and nominal `RDATE` values for shift and solar timing are unchanged.
+A client ignoring extensions sees the nominal schedule.
 
 A window emits one concrete UTC `VEVENT` per overlapping occurrence, with
 full intervals and stable `id#nominal` UIDs. It reports loss of recurrence
@@ -281,8 +285,10 @@ subsecond dates or durations that the export cannot represent, and limits
 (including a 366-day window) still refuse. This exports events, not a backup
 of calendar or holiday catalogs.
 
-`calendar.exportIcs({ state, window? })` retains its string output and legacy
-policy for compatibility. `@mayotray/calendar/ics/tools.json` describes both
+`calendar.exportIcs({ state, window? })` retains its string output and
+legacy zone and window policies, but refuses a skipped-gap `RDATE` with
+`NonexistentLocalTime` rather than silently emitting it. Use the optional
+boundary for partial bytes and losses. `@mayotray/calendar/ics/tools.json` describes both
 directions for hosts: store bytes and snapshots separately and page only
 the reported losses.
 

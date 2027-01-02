@@ -129,7 +129,7 @@ priv enum WireRequest {
     FindConflicts { v: u32, state: WireSnapshot, proposed_event: WireEvent, window_end_ms: str }
     AddBusinessDays { v: u32, state: WireSnapshot, schedule: WireSchedule, start_date: CivilDate, delta: i32 }
     SolarTimes { v: u32, state: WireSnapshot, query: SolarQuery }
-    ExportIcs { v: u32, state: WireSnapshot, window: Option<WireInterval> }
+    ExportIcs { v: u32, state: WireSnapshot, window: Option<WireInterval>, report_skipped_rdates: bool = false }
     ImportIcs { v: u32, ctx: WireContext, text: str, partial: bool = false, calendar_id: str = "import", zones: Vec<WireZone> = [] }
     Trace { v: u32, state: WireSnapshot, event_id: str, recurrence_id: LocalDateTime }
     ScheduleNextAfterCompletion { v: u32, state: WireSnapshot, query: CompletionQuery }
@@ -474,9 +474,11 @@ priv fn wire_route(input: [u8]) -> str fails { CalendarError, std.json.Bad } {
         .ProposalDelta { state, target, query, .. } => {
             wire_success(proposal_delta(from_wire_snapshot(state)?, from_wire_snapshot(target)?, query)?)
         }
-        .ExportIcs { state, window, .. } => {
+        .ExportIcs { state, window, report_skipped_rdates, .. } => {
             let range = window.map { move item => query_window(wire_signed(item.start_ms)?, wire_signed(item.end_ms)?)? }
-            wire_success(export_ics(from_wire_snapshot(state)?, range)?)
+            let prior = from_wire_snapshot(state)?
+            if report_skipped_rdates { wire_success(export_ics_report(prior, range, true)?) }
+            else { wire_success(export_ics(prior, range)?) }
         }
         .ImportIcs { ctx, text, partial, calendar_id, zones, .. } => {
             let pinned: Vec<ZoneRecord> = []

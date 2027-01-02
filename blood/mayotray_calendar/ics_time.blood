@@ -3,6 +3,18 @@ namespace mayotray.calendar
 priv struct IcsTime { local: LocalDateTime, zone: str, all_day: bool }
 priv struct IcsParams { zone: str = "", all_day: bool = false }
 
+priv fn ics_checks_rdate_gap(event: Event) -> bool {
+    event.zone != "UTC" && event.gap == .Skip && event.solar.is_none()
+}
+
+priv fn ics_rdate_in_gap(zone: TimeZone, local: LocalDateTime) -> bool fails { CalendarError } {
+    let _ = resolve_local(zone, local, .First) catch {
+        CalendarError.NonexistentLocalTime => return true
+        other => fail other
+    }
+    false
+}
+
 priv fn ics_params(line: IcsLine) -> IcsParams fails { CalendarError } {
     let result = IcsParams {}
     let value_type = false

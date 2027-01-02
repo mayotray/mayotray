@@ -11,7 +11,7 @@ import { proposalDelta, proposeSlotsResult } from "./proposals.js";
 import type { ProposalDelta, ProposalDeltaQuery, ProposeSlotsQuery, ProposeSlotsResult } from "./proposals.js";
 import type {
   Availability, BusinessDaysQuery, CivilDate, CompletionQuery, ConflictQuery, Edit, EventConflict,
-  ExportIcsQuery, FreeBusyQuery, IcsImportResult, ImportIcsQuery, InstanceTrace, Interval, MutationDiff, Occurrence, Snapshot,
+  ExportIcsQuery, FreeBusyQuery, IcsImportResult, IcsSkippedRdate, ImportIcsQuery, InstanceTrace, Interval, MutationDiff, Occurrence, Snapshot,
   SolarTime, SolarTimesQuery, TraceQuery, Tx, WasmSource,
 } from "./types.js";
 
@@ -21,6 +21,7 @@ export const calendarWasmUrl = (() => {
 
 export type CalendarInfo = EngineInfo & { kit: "mayotray.calendar"; schema: 1 };
 type ReadInput<Q> = Q & { state: Snapshot };
+type IcsTextReport = { text: string; losses: IcsSkippedRdate[] };
 export type DryRunQuery = ProposalDeltaQuery & { edits: Edit[]; ctx?: Ctx };
 
 export interface CalendarKit extends Kit<Snapshot, Edit, MutationDiff, never> {
@@ -33,6 +34,7 @@ export interface CalendarKit extends Kit<Snapshot, Edit, MutationDiff, never> {
   solarTimes(input: ReadInput<SolarTimesQuery>): SolarTime[];
   trace(input: ReadInput<TraceQuery>): InstanceTrace;
   scheduleNextAfterCompletion(input: ReadInput<CompletionQuery>): string;
+  exportIcs(input: ReadInput<ExportIcsQuery> & { reportSkippedRdates: true }): IcsTextReport;
   exportIcs(input: ReadInput<ExportIcsQuery>): string;
   importIcs(input: ImportIcsQuery): IcsImportResult;
   activeAt(input: ReadInput<ActiveAtQuery>): ActiveAtResult;
@@ -62,6 +64,16 @@ export class CalendarError extends HostError {
 
 function check(value: unknown): asserts value {
   if (!value) throw new EngineError("EngineProtocol");
+}
+
+function icsText(value: unknown): value is string {
+  return typeof value === "string" && value.startsWith("BEGIN:VCALENDAR\r\n") && value.endsWith("END:VCALENDAR\r\n");
+}
+
+function icsSkippedRdate(value: unknown): value is IcsSkippedRdate {
+  return fields(value, "code", "detail", "location") && value.code === "NonexistentRdate" &&
+    typeof value.detail === "string" && value.detail.length > 0 &&
+    typeof value.location === "string" && /^\/events\/(0|[1-9][0-9]*)\/rdates\/(0|[1-9][0-9]*)$/.test(value.location);
 }
 
 function refusal(code: string, details: Record<string, unknown>): CalendarError {
@@ -123,6 +135,19 @@ export function createCalendar(source: WasmSource | { wasm: WasmSource }): Calen
     return value;
   }
 
+  function exportIcs(input: ReadInput<ExportIcsQuery> & { reportSkippedRdates: true }): IcsTextReport;
+  function exportIcs(input: ReadInput<ExportIcsQuery>): string;
+  function exportIcs(input: ReadInput<ExportIcsQuery> & { reportSkippedRdates?: true }): string | IcsTextReport {
+    const value = call("exportIcs", { window: null, ...input });
+    if (input.reportSkippedRdates === true) {
+      check(fields(value, "text", "losses") && icsText(value.text) &&
+        Array.isArray(value.losses) && value.losses.length <= 8192 && value.losses.every(icsSkippedRdate));
+      return { text: value.text, losses: value.losses };
+    }
+    check(icsText(value));
+    return value;
+  }
+
   return {
     info: () => info as CalendarInfo,
     init({ ctx, names }) {
@@ -172,11 +197,7 @@ export function createCalendar(source: WasmSource | { wasm: WasmSource }): Calen
       check(milliseconds(value));
       return value;
     },
-    exportIcs(input) {
-      const value = call("exportIcs", { window: null, ...input });
-      check(typeof value === "string" && value.startsWith("BEGIN:VCALENDAR\r\n") && value.endsWith("END:VCALENDAR\r\n"));
-      return value;
-    },
+    exportIcs,
     importIcs(input) {
       const value = call("importIcs", input);
       check(fields(value, "snapshot", "losses") && snapshot(value.snapshot) && value.snapshot.tx === "0" &&

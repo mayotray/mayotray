@@ -1,12 +1,12 @@
 import { HostError } from "@mayotray/host";
 import type { CalendarKit } from "./kit.js";
-import type { ExportIcsQuery, IcsImportResult, ImportIcsQuery, Snapshot } from "./types.js";
+import type { ExportIcsQuery, IcsImportResult, IcsSkippedRdate, ImportIcsQuery, Snapshot } from "./types.js";
 
 export type { IcsImportLoss, IcsImportResult } from "./types.js";
 export type IcsImportInput = Omit<ImportIcsQuery, "text"> & { bytes: Uint8Array | ArrayBuffer };
 
 export type IcsExportInput = ExportIcsQuery & { state: Snapshot; partial?: boolean };
-export type IcsLoss = {
+export type IcsLoss = IcsSkippedRdate | {
   code: "RecurrenceMaterialized" | "SolarMaterialized" | "LocalTimeMaterialized" | "NamedZoneRequiresRegistry";
   location: string;
   detail: string;
@@ -48,7 +48,7 @@ export function importIcs(kit: Pick<CalendarKit, "importIcs">, input: IcsImportI
 
 export function exportIcs(kit: Pick<CalendarKit, "exportIcs">, { partial, ...query }: IcsExportInput): IcsExportResult {
   if (partial !== undefined && typeof partial !== "boolean") throw new IcsRefusal("InvalidOptions");
-  const text = kit.exportIcs(query);
+  const { text, losses: skippedRdates } = kit.exportIcs({ ...query, reportSkippedRdates: true });
   const { state, window } = query;
   const losses: IcsLoss[] = [];
   if (window != null) {
@@ -76,6 +76,7 @@ export function exportIcs(kit: Pick<CalendarKit, "exportIcs">, { partial, ...que
           detail: "The referenced TZif zone has no embedded VTIMEZONE; the client needs the named zone registry." });
       }
     });
+    losses.push(...skippedRdates);
   }
   if (losses.length && partial !== true) throw new IcsRefusal("LossyExport");
   return { bytes: encoder.encode(text), losses };
