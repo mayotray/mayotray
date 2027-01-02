@@ -1,5 +1,8 @@
 namespace mayotray.calendar
 
+@derive(std.Json)
+priv struct IcsExport { losses: Vec<IcsLoss>, text: str }
+
 priv fn ics_line(mut out: str, line: str) fails { CalendarError } {
     if out.len() + line.len() + 2 > mayotray.abi.FRAME_LIMIT { fail .LimitExceeded }
     for i in 0..line.len() {
@@ -113,7 +116,29 @@ priv fn ics_finish(mut out: str, event: Event, assertion: Option<StateAssertion>
     ics_line(mut out, "END:VEVENT")?
 }
 
-priv fn ics_rule(mut out: str, event: Event, zone: TimeZone, stamp: str, mut work: u64)
+priv fn ics_rdates(mut out: str, event: Event, zone: TimeZone, index: u64, mut work: u64, mut report: IcsReport)
+    fails { CalendarError } {
+    let check_gaps = ics_checks_rdate_gap(event)
+    for i in 0..event.rdates.len() {
+        let date = event.rdates[i]
+        if check_gaps {
+            spend(mut work, local_query_cost(zone))?
+            if ics_rdate_in_gap(zone, date)? {
+                let value = ics_time(date)?
+                if !report.partial { fail .NonexistentLocalTime }
+                if report.losses.len() >= ICS_LOSS_LIMIT { fail .LimitExceeded }
+                report.losses.push(IcsLoss {
+                    code: "NonexistentRdate", location: "/events/$index/rdates/$i",
+                    detail: "Dropped RDATE $value in a local time gap"
+                })
+                continue
+            }
+        }
+        ics_date(mut out, "RDATE", event.zone, date, event.all_day)?
+    }
+}
+
+priv fn ics_rule(mut out: str, event: Event, zone: TimeZone, stamp: str, index: u64, mut work: u64, mut report: IcsReport)
     fails { CalendarError } {
     ics_begin(mut out, event.id, stamp)?
     ics_start(mut out, event, event.start, event.duration_ms)?
@@ -131,7 +156,7 @@ priv fn ics_rule(mut out: str, event: Event, zone: TimeZone, stamp: str, mut wor
         ics_line(mut out, "RRULE:$upper")?
         if !event.overrides.is_empty() { rule = .Some(parse_rrule(text)?) }
     }
-    for date in event.rdates { ics_date(mut out, "RDATE", event.zone, date, event.all_day)? }
+    ics_rdates(mut out, event, zone, index, mut work, mut report)?
     for date in event.exdates { ics_date(mut out, "EXDATE", event.zone, date, event.all_day)? }
     for instance in event.overrides {
         if instance.replacement.is_none() && !has_local_date(event.exdates, instance.recurrence_id) {
@@ -170,8 +195,14 @@ priv fn ics_instance(mut out: str, event: Event, item: Occurrence, stamp: str) f
 }
 
 pub fn export_ics(state: Snapshot, window: Option<Interval>) -> str fails { CalendarError } {
+    export_ics_report(state, window, false)?.text
+}
+
+priv fn export_ics_report(state: Snapshot, window: Option<Interval>, report_skipped_rdates: bool)
+    -> IcsExport fails { CalendarError } {
     let out = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//mayotray//mayotray.calendar//EN\r\n"
     let stamp = ics_time(local_from_seconds(millis_to_seconds(state.ctx.clock_ms))?)?
+    let report = IcsReport { partial: report_skipped_rdates }
     if window is .Some(range) {
         if range.end_ms > std.i64.saturating_add(range.start_ms, 366 * DAY_MS) { fail .LimitExceeded }
         for item in expand(state, range.start_ms, range.end_ms)? {
@@ -182,14 +213,15 @@ pub fn export_ics(state: Snapshot, window: Option<Interval>) -> str fails { Cale
         let catalog = open_calendar(state)?
         ics_zones(mut out, state)?
         let work = MAX_QUERY_WORK
-        for event in state.events {
+        for i in 0..state.events.len() {
+            let event = state.events[i]
             if builtin_zone(event.zone) is .Some(zone) {
-                ics_rule(mut out, event, zone, stamp, mut work)?
+                ics_rule(mut out, event, zone, stamp, i, mut work, mut report)?
             } else {
-                ics_rule(mut out, event, parsed_zone(state, catalog.parsed, event.zone)?, stamp, mut work)?
+                ics_rule(mut out, event, parsed_zone(state, catalog.parsed, event.zone)?, stamp, i, mut work, mut report)?
             }
         }
     }
     ics_line(mut out, "END:VCALENDAR")?
-    out
+    IcsExport { losses: move report.losses, text: move out }
 }
