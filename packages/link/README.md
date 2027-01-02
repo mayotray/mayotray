@@ -168,7 +168,7 @@ settled Cut, empty plan or successful observation.
 From your Blood 0.0.30 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_link --name mayotray.link github:mayotray/mayotray@v0.3.0
+blood pkg add --path blood/mayotray_link --name mayotray.link github:mayotray/mayotray@v0.4.0
 blood pkg fetch && blood check
 ```
 

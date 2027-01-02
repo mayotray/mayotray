@@ -34,7 +34,7 @@ export type LinkEdit =
 /** A pure model for the shared host. Rewinding live delivery cursors could repeat external effects. */
 export function linkModel(client: LinkClient): RecordModel<LinkRecord, LinkEdit> {
   return {
-    engine: "mayotray.link/1", build: "@mayotray/link@0.3.0", allowRevert: false,
+    engine: "mayotray.link/1", build: "@mayotray/link@0.4.0", allowRevert: false,
     initial: () => new Map(),
     edit(records, edit) {
       const state = assemble(records);

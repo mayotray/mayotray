@@ -1,4 +1,4 @@
-# Composing Mayotray applications
+# Composing mayotray applications
 
 A Brain becomes part of a Sheet when you open the workbook. The host receives a Brain port, a storage adapter and a document ID. The port can serve many documents. Each document has its own head, receipts and history. A Link is optional. A tag can include any set of authorized documents.
 
@@ -8,24 +8,26 @@ A Brain becomes part of a Sheet when you open the workbook. The host receives a 
 |---|---|---|
 | Calculate a quote without saving it | Sheet kit + input snapshot | Explicit clock and seed for repeatable calculations |
 | Keep editing a workbook | Workbook with memory storage | File-backed SQLite for reopening |
-| Give an arbitrary part of an app a name | Selection declaration + application evaluator | Brain-backed declaration storage, optional result cache |
+| Give an arbitrary part of an app a name | Selection rule + application evaluator + Brain port | SQLite to retain membership across restarts |
 | Preview what a change would affect | Link registry + source revision + changed elements | A caller-owned delivery loop or Tray for automatic delivery |
 | Review a subset visually | Palette lens + resolved, permitted targets | Saved lens definition for reuse |
 | Find earlier yellow highlights | Authored actions in source commits | History pins and retained action coverage |
 | Compare unrelated applications | History + authorized document handles | A named tag and durable archive for repeatability |
 | Revisit a simulation as understood yesterday | TimeTravel sample on commits | History selectors for modeled time and recording time |
 
-**Status.** The examples use the local History branch, including the Brain timestamp changes. The Selection and Tray examples use the separate [PR #70 stack](https://github.com/mayotray/mayotray/pull/70). [Shared initialization](#shared-initialization) works on this branch. See the [engine audit](mayotray.engine-modes.md) for availability on main.
+Use matching SDKs and Wasm from the same release. See the [engine mode audit](mayotray.engine-modes.md) to choose between stateless kits, in-memory documents and persistent storage.
 
 ## Run the complete investigation
 
 > Of the customers I highlighted in yellow across spreadsheets last week, which still owe us money, have no recorded call since I flagged them, and appear in next month's renewal forecast? Show the outstanding balance once per customer.
 
-The [finance example](../packages/conformance/examples/finance-review.mjs) creates eight documents. Sales and Support contain the highlighted cases. Accounts, Calls and Forecast supply the business records. Link stores ownership. Palette stores a swatch and lens. A Table holds the selection declaration until Selection exposes the same History interface.
+The [finance example](../packages/conformance/examples/finance-review.mjs) creates eight documents. Sales and Support contain the highlighted cases. Accounts, Calls and Forecast supply the business records. Link stores ownership. Palette stores a swatch and lens. The example stores the rule in a Table so History can reapply the same declaration to different invoice revisions.
 
-Use Node 24 in the built workspace. Run these commands from the repository root.
+Use Node 24 and the pinned [build tools](../README.md#quick-verification). Run these commands from the repository root.
 
 ```sh
+pnpm install --frozen-lockfile
+pnpm build
 demo=packages/conformance/examples/finance-review.mjs
 db=$(node "$demo" seed)
 node "$demo" review "$db"
@@ -54,9 +56,15 @@ The saved lens pins the original declaration. The second row deliberately overri
 
 The demo uses fixed rows, USD minor units, a single writer and synthetic coverage evidence. It refuses incomplete call or highlight evidence and unresolved ownership. A live app must supply stable identities, permissions, coverage watermarks and complete record sets. A captured tag preserves exact states. It does not guarantee that related deliveries have settled, or preserve a compacted action log.
 
-## Working branch examples
+## Compose in a Node module
 
-The JavaScript blocks in this section form one Node ES module in order. The early examples use isolated stores. The later ones share `sales`, `report`, `registry` and `colors`. The simple authorization rule is for local examples only.
+In a Node 24 project, install the SDKs used by the examples:
+
+```sh
+npm install @mayotray/sheet @mayotray/brain @mayotray/host @mayotray/link @mayotray/palette @mayotray/history @mayotray/timetravel @mayotray/tray @mayotray/selection
+```
+
+Copy the JavaScript blocks in this section into one `.mjs` file in order and run it with Node. The early examples use isolated stores. The later ones share `sales`, `report`, `registry` and `colors`. The simple authorization rule is for local examples only.
 
 ### 1. Calculate without a session
 
@@ -194,7 +202,7 @@ const oldGraph = registryAt((await registry.revisionAt("1")).state)
 console.log(oldGraph.links.length, (await registry.head()).tx) // 1 2
 ```
 
-Here the two commands reconstruct the small example. In a running app, start with this document and submit each edit once. Derive plans from `registryAt` and record outcomes through the same host. Leave the outbox in the coordinator. When Tray already owns delivery, use its coordinator directly until it supports this registry as its authoritative backend.
+Here the two commands reconstruct the small example. In a running app, start with this document and submit each edit once. Derive plans from `registryAt` and record outcomes through the same host. Leave the outbox in the coordinator. If you use Tray, let its coordinator own the registry and delivery state rather than writing a second registry for the same links.
 
 ### 8. Show a Palette lens without changing Sheet
 
@@ -276,9 +284,7 @@ console.log(result.status, result.point.state.cells[0].input) // Found 42
 
 For “changes we made in the last ten minutes,” use `history.between` with a recording interval. For “what was the balance on the simulated close date, as we knew it yesterday,” hold the modeled instant fixed and move the recording cutoff. A revision pin resolves ties and identifies one precise state. The injected clock and recording samples come from the host.
 
-## Open PR examples
-
-These snippets ran on the separate Selection stack at `7d483cc`. They require the matching builds of the packages in that stack.
+## Use Tray or standalone Selection
 
 ### 12. Let Tray deliver between workbooks
 
@@ -317,11 +323,11 @@ const current = await tray.selections.read({ doc: "sales", name: "Large balances
 console.log(saved.result.refs.length, current.result.refs.length) // 1 2
 ```
 
-Tray supplies the Sheet adapter and runs the scalar predicate. The current PR persists the resolved references and can retain an artifact. A source edit can advance the selection log even when the rule is unchanged.
+Tray supplies the Sheet adapter and runs the scalar predicate. Its selection log records the ordered references and their input revision. A source edit can advance the log even when the rule is unchanged. Close the Tray with `tray.close()` when finished.
 
 ### 14. Use Selection without Tray
 
-Use examples 1 and 3 from the working sequence with the PR's packages. Append this block. It reads the exact input revision handed to the resolver.
+In a separate module, copy examples 1 and 3, then append this block. The resolver reads the exact input revision it is given.
 
 ```javascript
 import { createSelections } from "@mayotray/selection"
@@ -343,7 +349,7 @@ const first = await selections.define({ doc: "sales", name: "Answer",
 console.log(first.result.refs.length) // 1
 ```
 
-The application handles reference interpretation. The catalog owns the name and rule. The remaining Selection and Tray design choices follow the session example.
+The application handles reference interpretation. The catalog owns the name, rule and versioned results. Use the [Selection SQLite adapter](../packages/selection/README.md#select-overtime-shifts) to retain them across restarts without Tray.
 
 ## Shared initialization
 
@@ -394,12 +400,12 @@ Each document has its own transactions and request IDs. A tag can include any su
 
 Keep the database open while handles use it. A direct SQLite Host store and a KV-backed store use different tables. Switching adapters requires an explicit data transfer. Use the original adapter to reopen existing documents.
 
-| Separate choices | Proposed semantics |
+| Separate choices | Guidance |
 |---|---|
-| Use a selection once | `resolve(declaration, input)` accepts caller-owned data without saving it. |
-| Save a dynamic selection | Version its ID, label, runtime version and parameters. Resolving it makes zero declaration writes. |
-| Freeze a particular set | Explicitly save those stable references as the declaration. An authored image mask can also be source data. |
-| Speed up repeat resolution | Cache by declaration pin, input pins, evaluator build, context and permission scope. Recheck access on every read. |
+| Use a selection once | Evaluate the predicate over authorized caller-owned input without saving a rule. |
+| Save a dynamic selection | Define a rule for the actor, document and name. Use `refresh` to evaluate it again and record the result. |
+| Freeze a particular set | Read a pinned selection version or persist the exact references as application data. |
+| Cache additional projections | Key them by declaration pin, input pins, evaluator build, context and permission scope. Recheck access on every read. |
 | Analyze membership over time | Build an optional Table of entered/exited IDs. Include the rule pin and input revision for each transition. |
 | Observe health | Version Tray policies and irreducible observations. Evaluate with an explicit time. Keep pending deliveries out of restoration. |
 
@@ -416,4 +422,4 @@ Keep the database open while handles use it. A direct SQLite Host store and a KV
 
 The engines operate on authorized inputs. A query tool must discover the permitted sources, choose time semantics, check coverage, and return evidence. Where a record was never captured or was discarded, report the missing interval.
 
-The [persistence and integration plan](mayotray.persistence.md) covers KV, adapters and merge order.
+The [persistence guide](mayotray.persistence.md) covers KV, adapters, recovery and retention.

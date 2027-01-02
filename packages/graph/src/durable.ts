@@ -13,7 +13,7 @@ export function createDurableGraph({ wasm, store }: { wasm: WasmSource; store: D
   const kit = createGraph({ wasm });
   const host = createDurableHost({
     ...bindStore(store),
-    build: store.build ?? "@mayotray/graph@0.3.0",
+    build: store.build ?? "@mayotray/graph@0.4.0",
     engine: engineId,
     tier: "core",
     kit,

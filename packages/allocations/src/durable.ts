@@ -9,7 +9,7 @@ export type DurableAllocationsOptions = { wasm: WasmSource; store: DurableKitOpt
 
 export function createDurableAllocations({ wasm, store }: DurableAllocationsOptions) {
   const client = createAllocations({ wasm });
-  const { build = "@mayotray/allocations@0.3.0", ...config } = bindStore(store);
+  const { build = "@mayotray/allocations@0.4.0", ...config } = bindStore(store);
   const kit: HostOptions["kit"] = {
     init({ ctx, names }) {
       if (names.length) throw new HostError("InvalidRequest");

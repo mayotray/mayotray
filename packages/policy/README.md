@@ -188,7 +188,7 @@ Batch at most 129 edits or 128 requests at a time.
 From your Blood 0.0.30 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_policy --name mayotray.policy github:mayotray/mayotray@v0.3.0
+blood pkg add --path blood/mayotray_policy --name mayotray.policy github:mayotray/mayotray@v0.4.0
 blood pkg fetch && blood check
 ```
 

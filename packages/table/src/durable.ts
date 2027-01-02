@@ -94,7 +94,7 @@ function journalKit(kit: ReturnType<ResolveKit<Snapshot, Edit, MutationDiff | Du
 
 function openDurableTable(wasm: WasmSource, options: DurableKitOptions) {
   const table = createTable({ wasm });
-  const { build = "@mayotray/table@0.3.0", resolveKit, ...config } = bindStore(options);
+  const { build = "@mayotray/table@0.4.0", resolveKit, ...config } = bindStore(options);
   const kit: HostOptions["kit"] = {
     ...journalKit(table),
     init({ names, ctx }) {

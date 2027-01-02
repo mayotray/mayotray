@@ -31,7 +31,7 @@ export function createDurableConfig(options: DurableConfigOptions): DurableConfi
 
 function openDurableConfig({ wasm, store }: DurableConfigOptions) {
   const kit = createConfigKit({ wasm });
-  const { build = "@mayotray/config@0.3.0", ...config } = bindStore(store);
+  const { build = "@mayotray/config@0.4.0", ...config } = bindStore(store);
   const host = createDurableHost<Snapshot, Edit, MutationDiff, never>({ ...config, engine: engineId, tier: "full", build, kit });
   const stateAt = async (input: Read) => (await host.read(input)).state;
   return {

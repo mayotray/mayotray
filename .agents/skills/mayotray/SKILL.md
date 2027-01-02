@@ -340,8 +340,9 @@ editing; don't treat a Markdown checkbox index as a stable `todos` ID.
 ## 4. Brain + Link: coordinate verified revisions
 
 For declarative delivery, use `openTray` from `@mayotray/tray` in memory or
-`openSqliteTray` from `@mayotray/tray/sqlite` on Node. Use matching releases:
-Host and Sheet 0.3.0 lack the commit guard and formula graph Tray needs.
+`openSqliteTray` from `@mayotray/tray/sqlite` on Node. Tray first ships in
+0.4.0; use matching SDKs and guest builds. Back up SQLite files from older
+pre-release Tray builds before opening them: supported files migrate one way.
 Pass Wasm bytes for Brain, Link and each mounted engine. Call `settle()`
 after direct Host edits or a restart. Check `settled`, `pending` and `failed`
 before publication; a settled cut alone does not prove target values match.

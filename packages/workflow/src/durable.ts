@@ -15,7 +15,7 @@ export function createDurableWorkflow({ wasm, store, blueprint }: DurableWorkflo
     ...bindStore(store),
     engine: engineId,
     tier: "core",
-    build: store.build ?? "@mayotray/workflow@0.3.0",
+    build: store.build ?? "@mayotray/workflow@0.4.0",
     kit: {
       ...kit,
       validateDiff: diff,

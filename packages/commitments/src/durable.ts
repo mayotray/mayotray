@@ -10,7 +10,7 @@ type At = { at?: Tx };
 
 export function createDurableCommitments({ wasm, store }: DurableCommitmentsOptions) {
   const kit = createCommitments({ wasm });
-  const { build = "@mayotray/commitments@0.3.0", ...config } = bindStore(store);
+  const { build = "@mayotray/commitments@0.4.0", ...config } = bindStore(store);
   const adapter: HostOptions["kit"] = {
     init({ ctx, names }) {
       if (names.length) throw new HostError("InvalidRequest");

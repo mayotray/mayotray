@@ -48,7 +48,7 @@ console.log(selectEmulate(paid.state, amount)); // { kind: "i64Decimal", value: 
 Browser hosts pass their own bytes or `WebAssembly.Module` to `createEmulate`; `emulateWasmUrl` locates the packaged binary. The root does not read files. Install the Blood source with:
 
 ```sh
-blood pkg add --path blood/mayotray_emulate --name mayotray.emulate github:mayotray/mayotray@v0.3.0
+blood pkg add --path blood/mayotray_emulate --name mayotray.emulate github:mayotray/mayotray@v0.4.0
 ```
 
 ## Author a provider with JSON, not handlers

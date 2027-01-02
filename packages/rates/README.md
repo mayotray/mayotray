@@ -200,7 +200,7 @@ JavaScript serialization.
 From your Blood 0.0.30 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_rates --name mayotray.rates github:mayotray/mayotray@v0.3.0
+blood pkg add --path blood/mayotray_rates --name mayotray.rates github:mayotray/mayotray@v0.4.0
 ```
 
 ## Trust Boundary

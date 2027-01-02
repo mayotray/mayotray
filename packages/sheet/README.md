@@ -289,8 +289,8 @@ library when calling its codec. These source packages do not install the npm
 Wasm assets.
 
 ```sh
-blood pkg add --path blood/mayotray_sheet --name mayotray.sheet github:mayotray/mayotray@v0.3.0
-blood pkg add --path blood/mayotray_sheet_xlsx --name mayotray.sheet.xlsx github:mayotray/mayotray@v0.3.0
+blood pkg add --path blood/mayotray_sheet --name mayotray.sheet github:mayotray/mayotray@v0.4.0
+blood pkg add --path blood/mayotray_sheet_xlsx --name mayotray.sheet.xlsx github:mayotray/mayotray@v0.4.0
 blood pkg fetch && blood check
 ```
 
@@ -398,5 +398,5 @@ catalog at `@mayotray/sheet/csv/tools.json`.
 To add the Blood codec:
 
 ```sh
-blood pkg add --path blood/mayotray_csv --name mayotray.csv github:mayotray/mayotray@v0.3.0
+blood pkg add --path blood/mayotray_csv --name mayotray.csv github:mayotray/mayotray@v0.4.0
 ```

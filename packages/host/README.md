@@ -619,8 +619,8 @@ guest framing; `mayotray.brain` supplies pure history and revision kernels.
 `@mayotray/brain/wasm/mayotray_brain.wasm`. From your Blood 0.0.30 project, run:
 
 ```sh
-blood pkg add --path blood/mayotray_abi --name mayotray.abi github:mayotray/mayotray@v0.3.0
-blood pkg add --path blood/mayotray_brain --name mayotray.brain github:mayotray/mayotray@v0.3.0
+blood pkg add --path blood/mayotray_abi --name mayotray.abi github:mayotray/mayotray@v0.4.0
+blood pkg add --path blood/mayotray_brain --name mayotray.brain github:mayotray/mayotray@v0.4.0
 blood pkg fetch && blood check
 ```
 

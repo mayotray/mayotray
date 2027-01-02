@@ -11,7 +11,7 @@ type ReadInput = { sql: string; at?: Tx; params?: readonly Cell[] };
 
 export function createDurableSql({ wasm, store }: DurableSqlOptions) {
   const client = createSql({ wasm });
-  const { build = "@mayotray/sql@0.3.0", ...config } = bindStore(store);
+  const { build = "@mayotray/sql@0.4.0", ...config } = bindStore(store);
   const kit: HostOptions["kit"] = {
     ...client,
     init({ ctx, names }) {
