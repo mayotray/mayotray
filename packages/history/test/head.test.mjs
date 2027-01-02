@@ -32,29 +32,32 @@ const brain = {
   verifyRetained: ({ end }) => end,
 };
 
-async function counter(doc) {
+async function counter(doc, authorize = () => true) {
   const entries = new Map();
   let tx = 0;
   const durable = createDurableHost({
     doc, kit, brain, storage: new MemoryStorage(), engine: "counter/1", build: "test", tier: "full", actor: "test",
-    requireBuild: true, authorize: () => true, sampleRecordedAtMs: () => String(tx),
+    requireBuild: true, authorize, sampleRecordedAtMs: () => String(tx),
     sampleContext: () => ({ clockMs: String(tx), seed: "1", timeZone: "UTC", tzVersion: "2026e" }),
     archive: { async put(key, value) { entries.set(key, value); }, async get(key) { return entries.get(key) ?? null; } },
   });
   const host = { ...durable, kit };
   await host.create({ requestId: "create" });
+  async function advance(compact = true) {
+    await host.apply({ requestId: `edit-${tx}`, baseTx: String(tx++), edits: [] });
+    if (compact) await host.sealAndCompactThrough(String(tx));
+  }
   function overtakenAt(method) {
     let once = true;
-    return { ...host, async [method](...args) {
+    return { ...host, ...(method !== "captureSlice" && { captureSlice: undefined }), async [method](...args) {
       if (once) {
         once = false;
-        await host.apply({ requestId: `edit-${tx}`, baseTx: String(tx++), edits: [] });
-        await host.sealAndCompactThrough(String(tx));
+        await advance();
       }
       return host[method](...args);
     } };
   }
-  return { host, overtakenAt };
+  return { host, advance, overtakenAt };
 }
 
 it("resamples an overtaken head for at, align, and reapply", async () => {
@@ -74,7 +77,25 @@ it("resamples an overtaken head for at, align, and reapply", async () => {
   expect(await history.at(live.host, { recordedAtMs: "2" })).toMatchObject({ status: "BelowFloor" });
 });
 
-it.each(["revisionAt", "pin", "slice"])("recaptures a head overtaken during tag %s", async method => {
+it("restarts a recording-time search when compaction overtakes its probe without advancing the head", async () => {
+  const history = createHistory({ wasm });
+  const { host, advance } = await counter("live");
+  for (let i = 0; i < 5; i++) await advance(false);
+  let compact = true;
+  const source = { ...host, async recording(tx) {
+    if (compact) {
+      compact = false;
+      await host.sealAndCompactThrough("4");
+    }
+    return host.recording(tx);
+  } };
+  expect(await history.at(source, { recordedAtMs: "4" })).toMatchObject({
+    status: "Found", head: { tx: "5" }, floor: "4", point: { revision: { tx: "4" } },
+  });
+  expect(await history.at(source, { recordedAtMs: "2" })).toMatchObject({ status: "BelowFloor", floor: "4" });
+});
+
+it.each(["revisionAt", "pin", "slice", "captureSlice"])("recaptures a head overtaken during tag %s", async method => {
   const history = createHistory({ wasm });
   const live = await counter("live");
   const stable = await counter("stable");
@@ -86,4 +107,82 @@ it.each(["revisionAt", "pin", "slice"])("recaptures a head overtaken during tag 
 
   await expect(history.tag("ws", "exact", [live.overtakenAt(method)], { tx: "1" }))
     .rejects.toMatchObject({ code: "BelowFloor" });
+});
+
+it("uses one verified slice capture without following a concurrent append", async () => {
+  const history = createHistory({ wasm });
+  const { host, advance } = await counter("live");
+  const captures = [];
+  const unexpected = () => { throw new Error("Redundant source read"); };
+  const source = { ...host, revisionAt: unexpected, pin: unexpected, slice: unexpected,
+    async captureSlice(tx) {
+      captures.push(tx);
+      if (captures.length === 1) await advance(false);
+      return host.captureSlice(tx);
+    },
+  };
+  await history.tag("ws", "head", [source]);
+  await history.tag("ws", "exact", [source], { tx: "0" });
+  await history.tag("ws", "timed", [source], { recordedAtMs: "0" });
+  expect(captures).toEqual(["0", "0", "0"]);
+  expect(await host.historyBounds()).toMatchObject({ head: { tx: "1" } });
+  await host.sealAndCompactThrough("1");
+  for (const name of ["head", "exact", "timed"]) {
+    expect(await history.inspect("ws", name, [source])).toMatchObject([{ pin: { tx: "0" }, state: { tx: "0" } }]);
+  }
+  await expect(history.tag("ws", "pruned", [source], { tx: "0" })).rejects.toMatchObject({ code: "BelowFloor" });
+  await expect(history.tag("ws", "pruned", [source], { recordedAtMs: "0" })).rejects.toMatchObject({ code: "BelowFloor" });
+  await expect(history.tag("ws", "future", [source], { tx: "2" })).rejects.toMatchObject({ code: "NoMatch" });
+  expect(captures).toEqual(["0", "0", "0"]);
+});
+
+it("refuses a recording cutoff if the captured timestamp disagrees with the winning probe", async () => {
+  const history = createHistory({ wasm });
+  const { host, advance } = await counter("live");
+  await advance(false);
+  const source = { ...host, async recording() { return { recordedAtMs: "0" }; } };
+  await expect(history.tag("ws", "after-cutoff", [source], { recordedAtMs: "0" }))
+    .rejects.toMatchObject({ code: "Conflict" });
+  await expect(history.inspect("ws", "after-cutoff", [host])).rejects.toMatchObject({ code: "UnknownTag" });
+});
+
+it("reports an undated predecessor without requiring an executable pin", async () => {
+  const history = createHistory({ wasm });
+  const { host } = await counter("live");
+  const source = { ...host,
+    async recording() { return { recordedAtMs: null }; },
+    async revisionAt(tx) { return { ...await host.revisionAt(tx), recordedAtMs: null }; },
+    async captureSlice() { throw new HostError("BuildUnavailable"); },
+  };
+  await expect(history.tag("ws", "undated", [source], { recordedAtMs: "0" }))
+    .rejects.toMatchObject({ code: "TimeUnavailable" });
+});
+
+it("refuses a captured pin that differs from the sampled head", async () => {
+  const history = createHistory({ wasm });
+  const { host, advance } = await counter("live");
+  const source = { ...host, async captureSlice() {
+    await advance(false);
+    return host.captureSlice("1");
+  } };
+  await expect(history.tag("ws", "raced", [source])).rejects.toMatchObject({ code: "Conflict" });
+  await expect(history.inspect("ws", "raced", [host])).rejects.toMatchObject({ code: "UnknownTag" });
+});
+
+it.each(["CorruptHistory", "Forbidden"])("rejects %s before binding an archived cut", async code => {
+  let allowed = true;
+  let stored;
+  const { host } = await counter("live", () => allowed);
+  const history = createHistory({ wasm, archive: {
+    async put(_scope, _key, slice) { stored = structuredClone(slice); },
+    async get() {
+      const copy = structuredClone(stored);
+      if (code === "CorruptHistory") copy.anchor.state.tx = "7";
+      else allowed = false;
+      return copy;
+    },
+  } });
+  await expect(history.tag("ws", "unpublished", [host])).rejects.toMatchObject({ code });
+  allowed = true;
+  await expect(history.inspect("ws", "unpublished", [host])).rejects.toMatchObject({ code: "UnknownTag" });
 });

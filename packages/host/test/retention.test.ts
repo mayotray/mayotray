@@ -136,6 +136,141 @@ it("keeps recording time through SQLite recovery, replay and compaction", async 
   expect((await cold.readAtTime("20"))?.revision.tx).toBe("3");
 });
 
+it("adds the recording-time index to an existing SQLite journal and uses it for retained lookups", async () => {
+  using dir = mkdtempDisposableSync(join(tmpdir(), "host-"));
+  const path = join(dir.path, "journal.sqlite");
+  {
+    using storage = createSqliteStore({ path });
+    const times = ["9", "10", "12", "10"];
+    const host = open(storage, () => times.shift()!);
+    await host.create({ requestId: "create" });
+    for (let i = 1; i <= 3; i++) await host.append(i);
+    storage.database.exec("DROP INDEX mayotray_journal_time; ALTER TABLE mayotray_journal DROP COLUMN recorded_at");
+  }
+  using storage = createSqliteStore({ path });
+  const plan = storage.database.prepare(`EXPLAIN QUERY PLAN SELECT tx_key FROM mayotray_journal WHERE doc = ? AND recorded_at <= ?
+    AND tx_key BETWEEN ? AND ? ORDER BY recorded_at DESC, tx_key DESC LIMIT 1`).get(doc, "12", "0", "3");
+  expect(plan?.detail).toMatch(/USING (?:COVERING )?INDEX mayotray_journal_time/);
+  const host = open(storage);
+  expect((await host.readAtTime("11"))?.revision.tx).toBe("1");
+  expect((await host.readAtTime("12"))?.revision.tx).toBe("3");
+});
+
+it("checks both sides of a time lookup even when the chosen revision is a checkpoint", async () => {
+  const storage = new MemoryStorage();
+  let now = "9";
+  const host = open(storage, () => now);
+  await host.create({ requestId: "create" });
+  for (let tx = 1; tx <= 65; tx++) {
+    now = String(9 + tx);
+    await host.append(tx);
+  }
+  const bytes = storage.exportBytes();
+  expect((await open(storage).readAtTime("73"))?.revision.tx).toBe("64");
+  for (const tx of [63, 65]) {
+    const data = JSON.parse(new TextDecoder().decode(bytes));
+    const { commit } = data.documents[0].entries[tx];
+    commit.header.txMeta.reason = "different commit";
+    if (tx === 63) commit.commitDigest = await sha256(canonical(commit.header));
+    storage.importBytes(new TextEncoder().encode(canonical(data)));
+    await expect(open(storage).readAtTime("73")).rejects.toMatchObject({ code: "CorruptHistory" });
+  }
+});
+
+it("holds the sampled head when an equal-time commit arrives during an indexed lookup", async () => {
+  using storage = createSqliteStore({ path: ":memory:" });
+  const writer = open(storage, () => "10");
+  await writer.create({ requestId: "create" });
+  await writer.append(1);
+  const reader = open({ ...storage,
+    async timeWindow(...args) {
+      await writer.append(2);
+      return storage.timeWindow!(...args);
+    },
+  });
+  expect((await reader.readAtTime("10"))?.revision.tx).toBe("1");
+  expect((await writer.readAtTime("10"))?.revision.tx).toBe("2");
+});
+
+it.each(["index", "legacy"])("restarts a %s time lookup when compaction raises the floor but not the head", async mode => {
+  using storage = createSqliteStore({ path: ":memory:" });
+  let now = 10;
+  const writer = open(storage, () => String(now));
+  await writer.create({ requestId: "create" });
+  for (let tx = 1; tx <= 5; tx++) {
+    now++;
+    await writer.append(tx);
+  }
+  const compact = () => writer.sealAndCompactThrough("4");
+  const adapter: StorageAdapter = {
+    ...storage,
+    ...(mode === "index" ? {
+      timeWindow: vi.fn(storage.timeWindow!).mockImplementationOnce(async (...args) => {
+        await compact();
+        return storage.timeWindow!(...args);
+      }),
+    } : {
+      load: vi.fn(storage.load).mockImplementationOnce(async (...args) => {
+        await compact();
+        return storage.load(...args);
+      }),
+    }),
+  };
+  if (mode === "legacy") delete adapter.timeWindow;
+  const reader = open(adapter);
+  expect(await reader.readAtTime("14")).toMatchObject({ revision: { tx: "4" }, recordedAtMs: "14" });
+  expect(await storage.floor(doc)).toBe("4");
+  await expect(reader.readAtTime("12")).rejects.toMatchObject({ code: "BelowFloor", details: { floor: "4" } });
+});
+
+it("returns a detached zero-tail cut from one verified read", async () => {
+  using storage = createSqliteStore({ path: ":memory:" });
+  const writer = open(storage);
+  await writer.create({ requestId: "create" });
+  await writer.append(1);
+  const load = vi.fn(storage.load);
+  const reader = open({ ...storage, load });
+  const captured = await reader.captureSlice("1");
+  expect(load).toHaveBeenCalledExactlyOnceWith(doc, "1");
+  expect(captured).toEqual(await writer.slice("1", "1"));
+  captured.anchor.commit.header.txMeta.actor = "other";
+  captured.anchor.state.tx = "9";
+  expect(await reader.captureSlice("1")).toEqual(await writer.slice("1", "1"));
+});
+
+it("executes a seal once and refuses changed slice or build bytes on readback before pruning", async () => {
+  const apply = vi.spyOn(kit, "apply");
+  try {
+    const storage = new MemoryStorage();
+    const host = open(storage);
+    await host.create({ requestId: "create" });
+    await host.append(1);
+    await host.append(2);
+    const { archive } = host;
+    const end = await host.pin();
+    for (const code of ["CorruptHistory", "BuildMismatch"]) {
+      apply.mockClear();
+      await expect(host.sealAndCompactThrough("2", {
+        put: archive.put,
+        async get(key) {
+          const sealed = structuredClone((await archive.get(key))!);
+          if (code === "CorruptHistory") sealed.slice.tail[0]!.operation = "{}";
+          else sealed.builds[end.buildDigest]![0] = 255;
+          return sealed;
+        },
+      })).rejects.toMatchObject({ code });
+      expect(apply).toHaveBeenCalledTimes(2);
+      expect(await storage.floor(doc)).toBe("0");
+    }
+    apply.mockClear();
+    expect(await host.sealAndCompactThrough("2")).toEqual(end);
+    expect(apply).toHaveBeenCalledTimes(2);
+    expect(await storage.floor(doc)).toBe("2");
+  } finally {
+    apply.mockRestore();
+  }
+});
+
 it("resyncs a subscription opened before creation when another connection prunes genesis", async () => {
   using dir = mkdtempDisposableSync(join(tmpdir(), "host-"));
   const path = join(dir.path, "counter.sqlite");

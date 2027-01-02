@@ -473,6 +473,55 @@ async function readsAndTransitions(scenario: Scenario) {
   equal(await source.head(), beforeFork);
 }
 
+async function recordedTime(scenario: Scenario) {
+  const { storage } = scenario.adapter;
+  const { a } = scenario.domain;
+  const times = ["9", "10", "12", "11", "18446744073709551614"];
+  const writer = open(scenario, storage, { sampleRecordedAtMs: () => requireValue(times.shift()) }).host;
+  await writer.create({ requestId: "create" });
+  for (let tx = 1; tx <= 4; tx++) {
+    await writer.apply({ requestId: `change-${tx}`, baseTx: String(tx - 1), edits: [a(String(tx))] });
+  }
+  const reopened = await scenario.adapter.reopen();
+  const { kit, brain, tier, build } = scenario.domain.createPorts(false);
+  let loads = 0;
+  const reader = () => createDurableHost({
+    doc, actor: "alice", kit, brain, engine, tier, build, authorize: () => true, sampleContext: testContext,
+    storage: {
+      head: key => reopened.head(key),
+      receipt: (key, id) => reopened.receipt(key, id),
+      commit: (key, proposal) => reopened.commit(key, proposal),
+      range: (key, after, through, include) => reopened.range(key, after, through, include),
+      load: (key, at) => { loads++; return reopened.load(key, at); },
+      ...(reopened.floor && { floor: reopened.floor.bind(reopened) }),
+      ...(reopened.timeWindow && { timeWindow: reopened.timeWindow.bind(reopened) }),
+    },
+  });
+  equal(await reader().readAtTime("8"), null);
+  if (reopened.timeWindow) equal(loads, 0);
+  const cases = [
+    ["9", "0", "9"], ["10", "1", "10"], ["11", "1", "10"], ["12", "3", "12"],
+    ["18446744073709551613", "3", "12"], ["18446744073709551614", "4", "18446744073709551614"],
+    ["18446744073709551615", "4", "18446744073709551614"],
+  ] as const;
+  for (const [cutoff, tx, time] of cases) {
+    loads = 0;
+    const actual = await reader().readAtTime(cutoff);
+    if (reopened.timeWindow) equal(loads, 1);
+    equal(actual, { ...await writer.read({ at: tx }), recordedAtMs: time });
+  }
+  if (reopened.compact && reopened.timeWindow) {
+    const { revision, state } = await writer.read({ at: "3" });
+    const view = requireValue(await reopened.load(doc, "3"));
+    const entry = requireValue(view.tail.at(-1) ?? view.anchorEntry);
+    await reopened.compact(doc, "0", { revision, rows: kit.toRows(state), header: { revision, base: entry.base } },
+      requireValue(entry.commit).commitDigest);
+    await rejects(reader().readAtTime("11"), "BelowFloor", { floor: "3" });
+    equal(await reader().readAtTime("12"), { revision, state, recordedAtMs: "12" });
+    equal(await reader().readAtTime("19"), { revision, state, recordedAtMs: "12" });
+  }
+}
+
 export function runStorageAdapterSuite<S extends TestState, E, D extends JournalDiff, N>(
   createAdapterFactory: () => TestAdapter | Promise<TestAdapter>,
   domain: StorageAdapterKitFixture<S, E, D, N>,
@@ -488,6 +537,7 @@ export async function runStorageAdapterSuite(
     ["same-revision replacement refuses stale commit ancestry", staleParent],
     ["cold replay and verified checkpoint fallback", coldHistory],
     ["changes, historical reads, transitions and forks", readsAndTransitions],
+    ["recording time lookup and retained bounds", recordedTime],
   ] as const) {
     try {
       const adapter = await createAdapterFactory();

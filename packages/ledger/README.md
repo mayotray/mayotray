@@ -81,6 +81,12 @@ For downstream reports, record the chosen source revision and build with the out
 
 For strict history, set `store.requireBuild: true` and pass `wasm: compileBuild(bytes)` from `@mayotray/host` to `createDurableLedger`. The wrapper forwards `store.archive` and `store.resolveKit`. Use `ledger.reexecute(slice, { start, end })` with trusted commit pins for replay without live writes.
 
+### Native journal limits
+
+A single Ledger document holds at most 1,024 accounts (including archived accounts), 4,096 entries (including reversals), and 1,024 period closes. Each entry carries at most 64 lines, each `apply` accepts at most 256 edits, and the encoded native snapshot must fit in 2 MiB. The byte limit can bind before the row limits. These are snapshot limits, not a cap on the number of durable commits. Closing a period or compacting history does not remove entries from the live journal or free capacity in it. Plan document boundaries before reaching a limit, and retain the original journal and pins for cross-document reporting and audit.
+
+Ordinary durable commits project only changed account rows, newly appended entries and closes, and the transaction header. The Host still verifies that the patched rows reconstruct the exact canonical successor. The engine still opens and validates the journal, the revision still hashes the full snapshot, and checkpoints and cold recovery still check the full projection. Sparse writes do not make growing journals constant-time.
+
 ## Exchange a chart and journal
 
 `@mayotray/ledger/beancount` and `@mayotray/ledger/iif` are opt-in, synchronous text adapters. Both work in browsers and Workers without Node, Wasm or other runtime imports outside the package. Import produces **proposed edits**, not a committed ledger. Inspect the annotations and reconcile the journal before replaying it.

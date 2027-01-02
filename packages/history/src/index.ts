@@ -1,4 +1,6 @@
-import { canonical, CutCatalog, HostError, kvHistoryIdentity, loadEngine, MemoryStorage, parseCanonical, restoreSlice } from "@mayotray/host";
+import {
+  canonical, CutCatalog, HostError, isCommitPin, kvHistoryIdentity, loadEngine, MemoryStorage, parseCanonical, restoreSlice,
+} from "@mayotray/host";
 import type { CommitPin, Cut, ExecutableSlice, ImmutableStore, Revision, Row, SliceBounds, TxMeta } from "@mayotray/host";
 
 export const historyWasmUrl = (() => {
@@ -11,7 +13,7 @@ export type Point<S> = {
 };
 export interface Source<S> {
   historyBounds(): Promise<Bounds>;
-  recording(tx: string): Promise<{ recordedAtMs: string | null }>;
+  recording(tx: string): Promise<{ recordedAtMs: string | null; revision?: Revision }>;
   revisionAt(tx: string): Promise<Point<S>>;
 }
 type Access = { doc: string; engine: string; identity: string };
@@ -21,6 +23,8 @@ interface Member {
 export interface Recoverable<S> extends Source<S>, Member {
   pin(tx: string): Promise<CommitPin>;
   slice(from: string, to: string, end: CommitPin): Promise<ExecutableSlice<S>>;
+  /** Capture an authorized, verified zero-tail slice at the exact retained transaction. */
+  captureSlice?(tx: string): Promise<ExecutableSlice<S>>;
   kit: {
     toRows(state: S): Row[];
     fromRows(rows: Row[]): S;
@@ -123,13 +127,17 @@ function selector(input: Selector): Selector {
 // The head is fixed before each search. Later commits at the same millisecond cannot enter.
 async function upper<S>(source: Source<S>, bounds: Bounds, cutoff: bigint) {
   let low = BigInt(bounds.floor), high = BigInt(bounds.head.tx) + 1n;
+  let match: Awaited<ReturnType<Source<S>["recording"]>> | undefined;
   while (low < high) {
     const mid = (low + high) / 2n;
-    const { recordedAtMs } = await source.recording(String(mid));
-    if (recordedAtMs === null || BigInt(recordedAtMs) <= cutoff) low = mid + 1n;
-    else high = mid;
+    const candidate = await source.recording(String(mid));
+    const { recordedAtMs: time } = candidate;
+    if (time === null || BigInt(time) <= cutoff) {
+      low = mid + 1n;
+      match = candidate;
+    } else high = mid;
   }
-  return low;
+  return { end: low, match };
 }
 
 export function diff<T>(before: ReadonlyMap<string, T>, after: ReadonlyMap<string, T>) {
@@ -150,9 +158,9 @@ async function followHead<S, T>(source: Source<S>, bounds: Bounds, query: Select
     try {
       return await read(bounds);
     } catch (error) {
-      if (!("head" in query) || !(error instanceof HostError) || error.code !== "BelowFloor") throw error;
+      if ("tx" in query || !(error instanceof HostError) || error.code !== "BelowFloor") throw error;
       const latest = await source.historyBounds();
-      if (BigInt(latest.head.tx) <= BigInt(bounds.head.tx)) throw error;
+      if (BigInt(latest.floor) <= BigInt(bounds.floor)) throw error;
       bounds = latest;
     }
   }
@@ -190,7 +198,7 @@ export function createHistory({ wasm, catalog = new CutCatalog(), archive = memo
       if (natural(query.tx) > BigInt(bounds.head.tx)) return miss({ status: "NoMatch" });
       return found(await source.revisionAt(query.tx));
     }
-    const end = await upper(source, bounds, natural(query.recordedAtMs));
+    const { end } = await upper(source, bounds, natural(query.recordedAtMs));
     if (end === floor) return miss({ status: floor ? "BelowFloor" : "NotYetCreated" });
     const last = await source.revisionAt(String(end - 1n));
     if (last.recordedAtMs === null) return miss({ status: "TimeUnavailable" });
@@ -295,7 +303,7 @@ export function createHistory({ wasm, catalog = new CutCatalog(), archive = memo
     const start = natural(window.startMs), end = natural(window.endMs);
     if (start >= end) throw new HostError("InvalidRequest");
     const bounds = await source.historyBounds();
-    const first = await upper(source, bounds, start - 1n);
+    const { end: first } = await upper(source, bounds, start - 1n);
     const floor = BigInt(bounds.floor);
     if (floor && first === floor) throw new HostError("BelowFloor");
     let before = first === floor ? null : await source.revisionAt(String(first - 1n));
@@ -360,6 +368,62 @@ export function createHistory({ wasm, catalog = new CutCatalog(), archive = memo
     });
   }
 
+  async function captureMember(source: Recoverable<unknown>, bounds: Bounds, query: Selector, access: Access) {
+    let tx: string;
+    let revision: Revision | undefined;
+    let recordedAtMs: string | undefined;
+    const capture = source.captureSlice?.bind(source);
+    const direct = "head" in query ? bounds.head.tx : "tx" in query ? query.tx : undefined;
+    if (capture && direct !== undefined) {
+      if (BigInt(direct) < BigInt(bounds.floor)) throw new HostError("BelowFloor");
+      if (BigInt(direct) > BigInt(bounds.head.tx)) throw new HostError("NoMatch");
+      tx = direct;
+      revision = tx === bounds.head.tx ? bounds.head : undefined;
+    } else if (capture && "recordedAtMs" in query && !("clockMs" in query)) {
+      const floor = BigInt(bounds.floor);
+      const { end, match } = await upper(source, bounds, natural(query.recordedAtMs));
+      if (!match) throw new HostError(floor ? "BelowFloor" : "NotYetCreated");
+      tx = String(end - 1n);
+      const { recordedAtMs: selectedTime } = match;
+      if (selectedTime === null) {
+        const last = await source.revisionAt(tx);
+        throw new HostError(last.recordedAtMs === null ? "TimeUnavailable" : "Conflict");
+      }
+      recordedAtMs = selectedTime;
+      if (tx === bounds.head.tx) {
+        if (match.revision && match.revision.digest !== bounds.head.digest) throw new HostError("Conflict");
+        revision = bounds.head;
+      } else {
+        revision = match.revision;
+      }
+    } else {
+      const result = await resolveAt(source, bounds, query);
+      if (result.status !== "Found") throw new HostError(result.status);
+      revision = result.point.revision;
+      tx = revision.tx;
+    }
+    function checkPin(pin: CommitPin) {
+      if (!isCommitPin(pin) || pin.doc !== bounds.doc || pin.doc !== access.doc || pin.engine !== access.engine ||
+          pin.tx !== tx || (revision && (pin.tx !== revision.tx || pin.engine !== revision.engine ||
+            pin.stateDigest !== revision.digest))) throw new HostError("Conflict");
+    }
+    if (capture) {
+      const slice = await capture(tx);
+      const pin = slice.end;
+      checkPin(pin);
+      if (!Array.isArray(slice.tail) || slice.tail.length !== 0) throw new HostError("CorruptHistory");
+      if (recordedAtMs !== undefined) {
+        const time = slice.anchor.commit.header.recordedAtMs;
+        if (time === undefined) throw new HostError("TimeUnavailable");
+        if (time !== recordedAtMs) throw new HostError("Conflict");
+      }
+      return { pin, slice };
+    }
+    const pin = await source.pin(tx);
+    checkPin(pin);
+    return { pin, slice: await source.slice(tx, tx, pin) };
+  }
+
   async function tag(scope: string, name: string, sources: readonly Recoverable<unknown>[], query: Selector = { head: true },
     assurance: { assurance: "captured" } | { assurance: "settled"; proofDigest: string } = { assurance: "captured" }) {
     const handles = [...sources], requested = selector(query), claim = structuredClone(assurance);
@@ -367,15 +431,8 @@ export function createHistory({ wasm, catalog = new CutCatalog(), archive = memo
     const readers = await Promise.all(handles.map(identify));
     const bounds = await Promise.all(handles.map(source => source.historyBounds()));
     const staged = await Promise.all(readers.map(async ({ source, access }, index) => {
-      const { pin, slice } = await followHead(source, bounds[index]!, requested, async latest => {
-        const result = await resolveAt(source, latest, requested);
-        if (result.status !== "Found") throw new HostError(result.status);
-        const tx = result.point.revision.tx;
-        const pin = await source.pin(tx);
-        if (pin.doc !== result.doc || pin.tx !== tx || pin.doc !== access.doc || pin.engine !== access.engine ||
-            pin.stateDigest !== result.point.revision.digest) throw new HostError("Conflict");
-        return { pin, slice: await source.slice(tx, tx, pin) };
-      });
+      const { pin, slice } = await followHead(source, bounds[index]!, requested,
+        latest => captureMember(source, latest, requested, access));
       const key = sliceKey(pin.commitDigest, access.identity);
       await archive.put(scope, key, { ...slice, sourceId: access.identity });
       const copy = await archive.get(scope, key);

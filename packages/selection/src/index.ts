@@ -1,4 +1,4 @@
-import { bindStore, HostError, type AuthorizationContext, type Doc } from "@mayotray/host";
+import { bindStore, canonical, HostError, type AuthorizationContext, type Doc } from "@mayotray/host";
 import { attribution, selectionAccess } from "./access.js";
 import { digest, equal, inputOf, keyOf, pinOf, ruleOf, selectionHistory } from "./history.js";
 import { catalogLimit, compareKeys, corrupt, createMemorySelectionLog, engine, isTx } from "./log.js";
@@ -9,6 +9,11 @@ import type {
 
 export type * from "./types.js";
 export { createMemorySelectionLog } from "./log.js";
+
+function sampleInput(doc: Doc, raw: SelectionPin) {
+  const pin = pinOf(doc, raw);
+  return { pin, key: canonical(pin) };
+}
 
 export function createSelections<Ref>(options: SelectionOptions<Ref>): SelectionHandle<Ref> {
   const bound = bindStore(options);
@@ -36,14 +41,17 @@ export function createSelections<Ref>(options: SelectionOptions<Ref>): Selection
   }
 
   async function evaluate(rule: SelectionRule<Ref>, previous: SelectionVersion<Ref> | undefined,
-    pin: SelectionPin, op: "define" | "refresh", call: AuthorizationContext, retry: boolean) {
+    sample: ReturnType<typeof sampleInput>, mode: "define" | "refresh" | "reconcile", call: AuthorizationContext) {
     validateInputs?.(structuredClone(rule));
+    const op = mode === "define" ? mode : "refresh";
+    const { pin } = sample;
     const captured = inputOf(pin);
-    const changed = !previous || !equal(previous.rule, rule);
+    const changed = !previous || (previous.rule !== rule && !equal(previous.rule, rule));
     const id = history.idOf(rule);
-    if (!changed && equal(capturedInput(previous), pin) && !(retry && previous.failure)) {
+    if (mode !== "reconcile" && previous && !changed && canonical(capturedInput(previous)) === sample.key &&
+        !(mode === "refresh" && previous.failure)) {
       await access(rule, op, "commit", call);
-      if (!equal(pinOf(rule.doc, await head(rule.doc)), pin) ||
+      if (sampleInput(rule.doc, await head(rule.doc)).key !== sample.key ||
           !equal(log.get(id)?.revision ?? null, previous.revision)) throw new HostError("SelectionConflict");
       return { entry: previous, appended: false };
     }
@@ -84,7 +92,7 @@ export function createSelections<Ref>(options: SelectionOptions<Ref>): Selection
     };
     await access(rule, undefined, "request", call);
     await access(rule, op, "commit", call);
-    if (!equal(pinOf(rule.doc, await head(rule.doc)), pin)) throw new HostError("SelectionConflict");
+    if (sampleInput(rule.doc, await head(rule.doc)).key !== sample.key) throw new HostError("SelectionConflict");
     log.append(id, base?.tx ?? null, entry, guard && (() => guard(rule.doc, structuredClone(pin))));
     try {
       void Promise.resolve(onChange?.(event)).catch(() => {});
@@ -99,7 +107,7 @@ export function createSelections<Ref>(options: SelectionOptions<Ref>): Selection
     const reviewed: { key: SelectionKey; stale: boolean }[] = [];
     let withheld = 0;
     let appended = 0n;
-    const samples = new Map<Doc, SelectionPin | undefined>();
+    const samples = new Map<Doc, ReturnType<typeof sampleInput> | undefined>();
     for (const { key, tx } of catalog.heads) {
       if ((pins && !pins.has(key.doc)) || !await allowed(key, call)) {
         withheld++;
@@ -107,23 +115,23 @@ export function createSelections<Ref>(options: SelectionOptions<Ref>): Selection
       }
       if (!samples.has(key.doc)) {
         try {
-          samples.set(key.doc, pinOf(key.doc, pins ? pins.get(key.doc)! : await head(key.doc)));
+          samples.set(key.doc, sampleInput(key.doc, pins ? pins.get(key.doc)! : await head(key.doc)));
         } catch {
           samples.set(key.doc, undefined);
         }
       }
-      const pin = samples.get(key.doc);
-      if (!pin) {
+      const sample = samples.get(key.doc);
+      if (!sample) {
         withheld++;
         continue;
       }
       const prior = await history.at(key, tx, tx);
-      const moved = !equal(capturedInput(prior), pin);
+      const moved = canonical(capturedInput(prior)) !== sample.key;
       let stale = moved || prior.failure !== null;
       if (apply && moved) {
         try {
           await access(key, "refresh", "request", call);
-          const outcome = await evaluate(prior.rule, prior, pin, "refresh", call, false);
+          const outcome = await evaluate(prior.rule, prior, sample, "reconcile", call);
           stale = outcome.entry.failure !== null;
           if (outcome.appended) appended++;
         } catch (error) {
@@ -160,7 +168,7 @@ export function createSelections<Ref>(options: SelectionOptions<Ref>): Selection
         await access(rule, "define", "request", context);
         const prior = await history.lookup(rule);
         if ((prior?.revision.tx ?? null) !== expected) throw new HostError("SelectionConflict");
-        return (await evaluate(rule, prior, pinOf(rule.doc, await head(rule.doc)), "define", context, false)).entry;
+        return (await evaluate(rule, prior, sampleInput(rule.doc, await head(rule.doc)), "define", context)).entry;
       });
     },
     async read(input, at) {
@@ -180,7 +188,7 @@ export function createSelections<Ref>(options: SelectionOptions<Ref>): Selection
         await access(key, "refresh", "request", context);
         const prior = await history.lookup(key);
         if (!prior) throw new HostError("UnknownSelection");
-        return (await evaluate(prior.rule, prior, pinOf(key.doc, await head(key.doc)), "refresh", context, true)).entry;
+        return (await evaluate(prior.rule, prior, sampleInput(key.doc, await head(key.doc)), "refresh", context)).entry;
       });
     },
     epoch: () => log.epoch(),

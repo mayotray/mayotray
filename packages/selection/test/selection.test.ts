@@ -3,7 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createBrain } from "@mayotray/brain";
 import { loadBrainWasm } from "@mayotray/brain/node";
-import { canonical, type OperationAuthorization, type CommitPin, type Revision } from "@mayotray/host";
+import {
+  canonical, compileBuild, createRecordHost, HostError, MemoryStorage,
+  type CommitPin, type OperationAuthorization, type RecordState, type Revision, type SealedSlice,
+} from "@mayotray/host";
 import { createSqliteStore, type SqliteStore } from "@mayotray/host/sqlite";
 import { describe, expect, it } from "vitest";
 import { digest } from "../src/history.js";
@@ -200,6 +203,125 @@ describe.each(["memory", "sqlite"])("%s selection log", backend => {
     await expect(guarded.define(rule("guarded"), null)).rejects.toMatchObject({ code: "SelectionConflict" });
     expect(second.epoch()).toBe("2");
     await expect(guarded.read(key(rule("guarded")))).rejects.toMatchObject({ code: "UnknownSelection" });
+  });
+
+  it("keeps log CAS and the source guard when reconciling multiple rules from one pin", async () => {
+    using storage = setup();
+    const baseLog = storage.log().log;
+    const before = pinned();
+    const next = pinned("source", "d");
+    const later = { ...pinned("source", "e"), tx: "1" };
+    let current = before;
+    const peer = make({ log: storage.log().log, head: () => current });
+    for (const name of ["A", "B", "C"]) await peer.define(rule(name), null);
+
+    let advance = true;
+    const log: SelectionLog<string> = {
+      ...baseLog,
+      append(id, expected, entry, guard) {
+        if (advance && entry.rule.name === "C") {
+          advance = false;
+          current = later;
+        }
+        baseLog.append(id, expected, entry, guard);
+      },
+    };
+    let contest = true;
+    const worker = make({
+      log, head: () => current, guardInput: (_doc, pin) => canonical(pin) === canonical(current),
+      async resolve(selection) {
+        if (contest && selection.name === "B") {
+          contest = false;
+          await peer.refresh(key(selection));
+        }
+        return [true, false, false];
+      },
+    });
+    current = next;
+    expect(await worker.reconcile(true)).toEqual({
+      staleSelections: [key(rule("B")), key(rule("C"))], withheld: 0, consistent: false, epoch: "4",
+    });
+    expect(worker.epoch()).toBe("5");
+    expect((await worker.read(key(rule("A")))).inputPin).toEqual(next);
+    expect((await worker.read(key(rule("B")))).inputPin).toEqual(next);
+    expect((await worker.read(key(rule("C")))).inputPin).toEqual(before);
+    expect(await worker.reconcile(true)).toEqual({ staleSelections: [], withheld: 0, consistent: true, epoch: "8" });
+    expect((await worker.read(key(rule("C")))).inputPin).toEqual(later);
+  });
+
+  it("rechecks both selection policy and independent source access after evaluating a shared pin", async () => {
+    using storage = setup();
+    const log = storage.log().log;
+    const writer = make({ log, head: () => pinned() });
+    for (const name of ["A", "B", "C"]) await writer.define(rule(name), null);
+    const next = pinned("source", "d");
+    const checked: string[] = [];
+    const guarded: CommitPin[] = [];
+    let evaluated = "";
+    const worker = make({
+      log,
+      head() {
+        checked.push(evaluated);
+        if (evaluated === "B") throw new HostError("Forbidden");
+        return next;
+      },
+      authorizeOperation: ({ phase, resources }) => phase !== "commit" || resources[0]?.key !== canonical("C"),
+      guardInput(_doc, pin) {
+        if ("commitDigest" in pin) guarded.push(pin);
+        return true;
+      },
+      resolve(selection) {
+        evaluated = selection.name;
+        return [true, false, false];
+      },
+    });
+    expect(await worker.reconcile(true)).toEqual({ staleSelections: [], withheld: 2, consistent: true, epoch: "4" });
+    expect(checked).toEqual(["", "A", "B"]);
+    expect(guarded).toEqual([next]);
+    expect((await writer.read(key(rule("A")))).inputPin).toEqual(next);
+    expect((await writer.read(key(rule("B")))).inputPin).toEqual(pinned());
+    expect((await writer.read(key(rule("C")))).inputPin).toEqual(pinned());
+  });
+
+  it("does not reuse a sampled pin after the real source advances and compacts during reconcile", async () => {
+    using selections = setup();
+    const storage = new MemoryStorage();
+    const measured = createBrain({ wasm: compileBuild(wasm) });
+    const seals = new Map<string, SealedSlice<RecordState<string>>>();
+    const host = createRecordHost<string, string>({
+      doc: "source", storage, brain: measured, actor: "analyst", authorize: () => true,
+      sampleContext: () => ({ clockMs: "0", seed: "1", timeZone: "UTC", tzVersion: "2026e" }),
+      archive: { async put(id, value) { seals.set(id, value); }, async get(id) { return seals.get(id) ?? null; } },
+    }, {
+      engine: "source/1", build: "test", initial: () => new Map(), edit: (records, edit) => { records.set("value", edit); },
+      validate() { measured.window({ after: "0", through: "0" }); },
+    });
+    await host.create({ requestId: "genesis" });
+    const initial = await host.pin();
+    let compact = false;
+    const selection = make({
+      log: selections.log().log, head: () => host.pin(),
+      async resolve() {
+        if (compact) {
+          compact = false;
+          await host.apply({ requestId: "two", baseTx: "1", edits: ["two"] });
+          await host.sealAndCompactThrough("2");
+        }
+        return [false, true, true];
+      },
+    });
+    for (const name of ["A", "B"]) await selection.define(rule(name), null);
+    await host.apply({ requestId: "one", baseTx: "0", edits: ["one"] });
+    compact = true;
+    expect(await selection.reconcile(true)).toEqual({
+      staleSelections: [key(rule("A")), key(rule("B"))], withheld: 0, consistent: true, epoch: "2",
+    });
+    await expect(host.pin("1")).rejects.toMatchObject({ code: "BelowFloor" });
+    expect(await selection.reconcile(true)).toEqual({ staleSelections: [], withheld: 0, consistent: true, epoch: "4" });
+    for (const name of ["A", "B"]) {
+      expect((await selection.read(key(rule(name)))).inputPin).toEqual(await host.pin());
+      expect((await selection.read(key(rule(name)), "0")).inputPin).toEqual(initial);
+    }
   });
 
   it("keeps post-commit synchronous and asynchronous observers from rejecting writes or refresh", async () => {

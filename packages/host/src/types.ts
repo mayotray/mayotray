@@ -86,6 +86,7 @@ export type Entry = {
   commit?: Commit;
   targetState?: JsonText;
 };
+export type TimeWindow = { previous: Entry | null; match: Entry | null; next: Entry | null };
 export type Receipt = { requestId: string; fingerprint: string; tx: Tx; result: JsonText; commit?: Commit };
 export type CompactOptions = { pruneReceiptsBeforeTx?: Tx };
 export type Proposal = { entry: Entry; receipt: Receipt; checkpoint?: Checkpoint };
@@ -105,6 +106,10 @@ export interface StorageAdapter {
   receipt(doc: Doc, requestId: string): Promise<Receipt | null>;
   load(doc: Doc, at?: Tx): Promise<{ checkpoint: Checkpoint; anchorEntry?: Entry; tail: Entry[]; at: Revision } | null>;
   range(doc: Doc, after: Tx, through: Tx, includeCommit?: boolean): Promise<Entry[]>;
+  /** From one retained view: last entry at or before cutoff (undated entries sort first), plus its neighbors.
+   * With no match, return the floor entry as `next`. Never include entries outside [floor, through].
+   */
+  timeWindow?(doc: Doc, floor: Tx, through: Tx, cutoffMs: string): Promise<TimeWindow>;
   readonly supportsReceiptPruning?: boolean;
   compact?(doc: Doc, floor: Tx, checkpoint: Checkpoint, commitDigest: string, options?: CompactOptions): Promise<void>;
   readonly supportsCommitGuard?: boolean;

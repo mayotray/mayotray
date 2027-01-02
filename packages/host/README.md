@@ -456,15 +456,14 @@ means `TimeUnavailable`; a later dated, nonzero floor means `BelowFloor`.
 See [recording time](PROVENANCE.md#recording-time) for clock rollback and
 the distinction from `ctx.clockMs`.
 
-**Checkpoint trust boundary.** Time lookup assumes the adapter serves one
-contiguous history in nondecreasing recording order. Each binary-search probe
-verifies its checkpoint and the tail it reads, not the link from the preceding
-commit into that checkpoint. Two histories can have identical state digests
-but different commit digests and times. Splicing them at a checkpoint can
-therefore give a wrong answer, including `null`. For an audit, verify contiguous
-slices from a trusted floor pin through a trusted head pin, matching each end
-pin to the next start pin, and select from the verified headers. A point read
-alone does not prove continuity.
+**Checkpoint trust boundary.** The built-in Memory, SQLite and KV adapters
+locate the cutoff using journal metadata, verify the adjacent commit evidence,
+and recover only the selected snapshot. Custom adapters without `timeWindow`
+still use verified binary-search probes. Either path assumes the adapter serves
+one contiguous history in nondecreasing recording order. A point read does
+not prove continuity across every retained checkpoint. To audit the entire
+retained interval, verify contiguous slices between trusted floor and head
+pins, matching each end pin to the next start pin, and select from those headers.
 
 Upgrade the Host and its standalone Brain or embedded Sheet guest together.
 Before creating a document or fork, the Host verifies the stamped tx 0 with
@@ -519,6 +518,10 @@ const slice = await host.slice(start.tx, end.tx, end);
 const replay = await host.reexecute(slice, { start, end });
 ```
 
+Use `captureSlice(tx)` when taking a new point-in-time cut without an existing
+trusted pin. It returns a detached, zero-tail slice and commit pin from one
+authorized recovery of the exact transaction.
+
 Configure `archive` for `seal()` and `compact()`. Pass `resolveKit` to
 re-execute history made by other measured builds. The detached check returns
 verified state, not an external release or a delivery.
@@ -531,8 +534,9 @@ const endPin = await host.sealAndCompactThrough("5000", archive);
 ```
 
 From floor 0 this seals five contiguous slices. For each slice the host
-re-executes it, writes the archive, verifies readback and only then advances
-the floor. The helper returns the final commit pin and keeps retry receipts.
+re-executes it once, writes the archive, checks the readback against the
+verified slice and measured build digests, and only then advances the floor.
+The helper returns the final commit pin and keeps retry receipts.
 It requires `seal`, `compact` and `read` access. Each window commits separately:
 on failure, completed windows stay compacted. Check `storage.floor(doc)` and
 retry toward the same target if it is still ahead of the floor.
