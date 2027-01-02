@@ -669,6 +669,22 @@ describe("packed public packages", () => {
         }
       }, 30_000);
     } else {
+      it("emits strict browser root declarations without Node or other SDK roots", () => {
+        const consumer = `browser-${dir}.mts`;
+        const source = [`import * as sdk from ${JSON.stringify(name)};`, "export { sdk };"];
+        if (dir === "tray") source.push(`
+          export async function useTray(options: sdk.TrayOptions) {
+            using tray = await sdk.openTray(options);
+            return tray.documents();
+          }
+        `);
+        writeFileSync(join(staging, consumer), source.join("\n"));
+        execFileSync("tsc", ["--ignoreConfig", "--module", "Preserve", "--moduleResolution", "Bundler",
+          "--customConditions", "browser", "--target", "ES2024", "--lib", "ES2024,DOM", "--types", "",
+          "--strict", "--exactOptionalPropertyTypes", "--skipLibCheck", "false", "--declaration",
+          "--emitDeclarationOnly", consumer], { cwd: staging, stdio: "inherit" });
+      });
+
       it("bundles browser entrypoints and codecs without Node", async () => {
         const { exports } = json(join(packedPath(), "package.json"));
         const entries = exportedEntries(exports, packedFiles()).filter(key =>

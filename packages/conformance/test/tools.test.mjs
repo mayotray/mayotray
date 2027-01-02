@@ -39,7 +39,7 @@ const domains = {
 };
 const modes = (mode, verbs) => Object.fromEntries(verbs.map(verb => [verb, mode]));
 const core = modes("inspect", ["inspect", "audit", "trace", "impact", "preview"]);
-const catalog = {
+const fixtureCatalog = {
   ...Object.fromEntries(Object.entries(domains).map(([kit, extensions]) => [kit, { ...core, ...extensions }])),
   history: { select: "inspect" },
   timetravel: { advance: "inspect" },
@@ -65,6 +65,16 @@ const directory = new URL(".", import.meta.url);
 const packages = new URL("../../", directory);
 const parse = file => JSON.parse(readFileSync(file, "utf8"));
 const schemas = new Ajv2020({ allErrors: true, strictSchema: true, strictRequired: true, strictTypes: false, strictTuples: false });
+const published = readdirSync(packages, { withFileTypes: true }).filter(entry => entry.isDirectory())
+  .map(entry => new URL(`${entry.name}/package.json`, packages)).filter(existsSync).map(parse)
+  .filter(pkg => !pkg.private);
+const catalogs = published.flatMap(pkg => Object.entries(pkg.exports ?? {})
+  .filter(([key]) => key.startsWith("./") && (key === "./tools.json" || key.endsWith("/tools.json")))
+  .map(([key, target]) => {
+    const pkgDir = pkg.name.split("/")[1];
+    const kit = pkgDir + key.slice(1, -"/tools.json".length);
+    return { kit, key, target, file: new URL(`${pkgDir}/${key.slice(2)}`, packages) };
+  }));
 
 const fixtures = new Map();
 for (const file of readdirSync(directory).filter(name => /^tool-fixtures-.+\.mjs$/.test(name)).sort()) {
@@ -75,15 +85,13 @@ for (const file of readdirSync(directory).filter(name => /^tool-fixtures-.+\.mjs
   }
 }
 
-const names = Object.entries(catalog).flatMap(([kit, verbs]) =>
-  Object.keys(verbs).map(verb => `mayotray.${kit.replace("/", ".")}.${verb}`));
+const names = Object.entries(fixtureCatalog).flatMap(([kit, verbs]) =>
+  Object.keys(verbs).map(verb => `mayotray.${kit.replaceAll("/", ".")}.${verb}`));
 
-it("declares every public SDK tool catalog and exercises exactly the published verbs", () => {
-  const published = readdirSync(packages, { withFileTypes: true }).filter(entry => entry.isDirectory())
-    .map(entry => new URL(`${entry.name}/package.json`, packages)).filter(existsSync).map(parse)
-    .filter(pkg => !pkg.private && requiresToolCatalog(pkg))
-    .map(pkg => pkg.name.split("/")[1]);
-  expect(Object.keys(catalog).filter(kit => !kit.includes("/")).sort()).toEqual(published.sort());
+it("discovers required SDK catalogs and matches every registered verb to a fixture", () => {
+  const required = published.filter(requiresToolCatalog).map(pkg => pkg.name.split("/")[1]);
+  expect(Object.keys(fixtureCatalog).filter(kit => !kit.includes("/")).sort()).toEqual(required.sort());
+  expect(catalogs.map(({ kit }) => kit)).toEqual(expect.arrayContaining(Object.keys(fixtureCatalog)));
   expect([...fixtures.keys()].sort()).toEqual(names.sort());
 });
 
@@ -231,24 +239,61 @@ it("restricts config assignments to tagged values, exact integers and opaque sec
   }
 });
 
-for (const [kit, verbs] of Object.entries(catalog)) {
-  describe(kit, () => {
-    const manifest = () => parse(new URL(`${kit}/tools.json`, packages));
-    const prefix = `mayotray.${kit.replace("/", ".")}.`;
+it("restricts JSONL scale to decimal columns and requires columns for bare rows", () => {
+  const tools = parse(new URL("table/jsonl/tools.json", packages));
+  const validator = verb => compile(tools.find(tool => tool.name === `mayotray.table.jsonl.${verb}`).inputSchema, verb);
+  const importInput = validator("importJsonl");
+  const exportInput = validator("exportJsonl");
+  const page = { limit: 1, skip: 0 };
+  const bytes = { ...page, bytesRef: "raw" };
+  const rows = { ...page, source: { kind: "rows", ref: "raw" } };
+  expect(importInput(bytes)).toBe(true);
+  expect(exportInput(rows)).toBe(false);
+  for (const kind of ["table", "snapshot"]) {
+    expect(exportInput({ ...rows, source: { ...rows.source, kind } })).toBe(true);
+  }
+  for (const [validate, request] of [[importInput, bytes], [exportInput, rows]]) {
+    for (const column of [{ kind: "text" }, { kind: "decimal" }, { kind: "decimal", scale: 0 }, { kind: "decimal", scale: 28 }]) {
+      expect(validate({ ...request, columns: [{ name: "value", ...column }] })).toBe(true);
+    }
+    for (const column of [{ kind: "text", scale: 0 }, { kind: "decimal", scale: -1 }, { kind: "decimal", scale: 29 },
+      { kind: "decimal", scale: 1.5 }, { kind: "decimal", scale: "2" }]) {
+      expect(validate({ ...request, columns: [{ name: "value", ...column }] })).toBe(false);
+    }
+  }
+});
 
-    it("publishes exact descriptor keys and expected namespace and mode parity", () => {
+for (const { kit, key, target, file } of catalogs) {
+  describe(kit, () => {
+    const verbs = fixtureCatalog[kit];
+    let entries;
+    const manifest = () => entries ??= parse(file);
+    const prefix = `mayotray.${kit.replaceAll("/", ".")}.`;
+
+    it("publishes strict schemas with exact descriptor keys, namespace and modes", () => {
+      expect(target).toBe(key);
       const entries = manifest();
       expect(Array.isArray(entries)).toBe(true);
-      expect(entries.map(tool => tool.name).sort()).toEqual(Object.keys(verbs).map(verb => `${prefix}${verb}`).sort());
+      expect(entries.length).toBeGreaterThan(0);
+      expect(new Set(entries.map(tool => tool.name)).size).toBe(entries.length);
+      if (verbs) {
+        expect(entries.map(tool => tool.name).sort()).toEqual(Object.keys(verbs).map(verb => `${prefix}${verb}`).sort());
+      }
       for (const tool of entries) {
         expect(Object.keys(tool).sort()).toEqual(["description", "inputSchema", "mode", "name", "outputSchema"]);
+        expect(tool.name.startsWith(prefix)).toBe(true);
+        const verb = tool.name.slice(prefix.length);
+        expect(verb).toMatch(/^[a-z][A-Za-z0-9]*$/);
         expect(tool.description).toBeTypeOf("string");
         expect(tool.description.trim()).not.toBe("");
-        expect(tool.mode).toBe(verbs[tool.name.slice(prefix.length)]);
+        if (verbs) expect(tool.mode).toBe(verbs[verb]);
+        else expect(["read", "inspect", "mutate", "export"]).toContain(tool.mode);
+        compile(tool.inputSchema, `${tool.name} inputSchema`);
+        compile(tool.outputSchema, `${tool.name} outputSchema`);
       }
     });
 
-    for (const verb of Object.keys(verbs)) {
+    for (const verb of Object.keys(verbs ?? {})) {
       const name = `${prefix}${verb}`;
       it(`${verb} accepts real SDK results and rejects out-of-contract requests`, async () => {
         const descriptor = manifest().find(tool => tool.name === name);
