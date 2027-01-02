@@ -1,12 +1,13 @@
 import {
-  canonical, healthOf, isCommitPin, isFinding, isFindingsReport, sortFindings,
+  canonical, healthOf, isCommitPin, isFindingsReport, sortFindings,
   type CommitPin, type Coverage, type Doc, type Finding, type FindingsReport, type Revision, type Subject,
 } from "@mayotray/host";
 import type { ElementRef, LinkClient, LinkCursor, LinkSpec, Scalar } from "@mayotray/link";
 import { TrayError } from "./error.js";
+import { validFinding, wireBytes } from "./evidence.js";
 import { codeOf } from "./failures.js";
 import { bindingOf, decisionOf, mappingVersion, type DeliveryDecision, type LastGood } from "./overlay.js";
-import { findingBytes, wireBytes, type CoordinatorSnapshot, type TrayCoordinator } from "./store.js";
+import { findingBytes, type CoordinatorSnapshot, type TrayCoordinator } from "./store.js";
 import type { OpenedEngine, PublicationProfile } from "./types.js";
 import { floatFromBits, type TargetHints } from "./values.js";
 
@@ -99,7 +100,7 @@ async function verified(state: CoordinatorSnapshot, spec: LinkSpec, decision: De
       decision.policyVersion !== binding.policyVersion || decision.generation !== state.incarnations.get(spec.id) ||
       !samePin(checked.sourcePin, source) || !samePin(checked.targetPin, target) ||
       !decision.source || !decision.sourceHints || !decision.targetHints || !Array.isArray(decision.findings) ||
-      !decision.findings.every(item => isFinding(item) && item.origin.doc === target.doc &&
+      !decision.findings.every(item => validFinding(item) && item.origin.doc === target.doc &&
         item.via?.at(-1)?.linkId === spec.id && item.via.every(hop => state.incarnations.get(hop.linkId) === hop.generation))) {
     return false;
   }

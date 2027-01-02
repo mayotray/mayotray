@@ -1,6 +1,7 @@
-import { canonical, isFinding, type CommitPin, type Doc, type Finding, type FindingsReport, type Revision, type Tx } from "@mayotray/host";
+import type { CommitPin, Doc, Finding, FindingsReport, Revision, Tx } from "@mayotray/host";
 import type { LinkClient, LinkSpec, Scalar } from "@mayotray/link";
 import { TrayError } from "./error.js";
+import { validFinding } from "./evidence.js";
 import { codeOf } from "./failures.js";
 import { bindingOf, decisionOf, mappingVersion, type Mapped, type PolicyResult } from "./overlay.js";
 import type { Schedule } from "./schedule.js";
@@ -32,7 +33,7 @@ async function inbound(source: OpenedEngine, pin: CommitPin, snapshot: Coordinat
     if (!decision || decision.schema !== 1 || decision.mappingVersion !== mappingVersion ||
         decision.generation !== snapshot.incarnations.get(upstream.id) ||
         decision.policyVersion !== bindingOf(snapshot.overlay, upstream).policyVersion ||
-        !Array.isArray(decision.findings) || !decision.findings.every(isFinding)) {
+        !Array.isArray(decision.findings) || !decision.findings.every(validFinding)) {
       list.push(diagnostic(upstream, "ExpectationUnchecked", pin));
       continue;
     }
@@ -41,9 +42,13 @@ async function inbound(source: OpenedEngine, pin: CommitPin, snapshot: Coordinat
   return list;
 }
 
-/** Identifies what the stored decision of a settled link rests on, so an unchanged link is not evaluated again. */
-export function inputsOf(snapshot: CoordinatorSnapshot, spec: LinkSpec, sourceRev: Revision, graph: Schedule): string {
-  return canonical({
+/**
+ * Identifies what the stored decision of a settled link rests on, so an unchanged link is not evaluated again. Another link's
+ * delivery to the same target moves only `targetRev`, which identifies the target's build and edits made outside Tray.
+ */
+export function inputsOf(snapshot: CoordinatorSnapshot, spec: LinkSpec, sourceRev: Revision,
+  graph: Pick<Schedule, "heads" | "dependencies">) {
+  return {
     generation: snapshot.incarnations.get(spec.id) ?? null, sourceRev,
     targetRev: graph.heads.get(spec.target.doc),
     decision: decisionOf(snapshot.overlay, spec.id) ?? null,
@@ -54,7 +59,7 @@ export function inputsOf(snapshot: CoordinatorSnapshot, spec: LinkSpec, sourceRe
       findings: decisionOf(snapshot.overlay, item.id)?.findings ?? null,
       applied: !!snapshot.registry.cursors.find(cursor => cursor.linkId === item.id)?.lastApplied,
     })),
-  });
+  };
 }
 
 /** Evaluates the link's policy at the scheduled source head. */

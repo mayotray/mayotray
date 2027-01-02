@@ -1,6 +1,7 @@
 import { canonical, type CommitPin, type Finding, type Revision } from "@mayotray/host";
 import type { DeliveryAction, LinkPolicy, LinkSpec, Scalar } from "@mayotray/link";
 import { TrayError } from "./error.js";
+import { own, same } from "./evidence.js";
 import { mergePolicy, type DeliveryPolicy } from "./policies.js";
 import type { TargetHints } from "./values.js";
 
@@ -115,10 +116,12 @@ export function unavailable(decision: DeliveryDecision | undefined): boolean {
 
 /** Compares stored findings, which end in this link's own hop, with a new evaluation that has not recorded it yet. */
 export function sameDecision(stored: DeliveryDecision, result: PolicyResult): boolean {
-  const shape = ({ action, good, failure, findings }: PolicyResult, hops: (via: NonNullable<Finding["via"]>) => Finding["via"]) =>
-    canonical({ action, good, failure: failure ?? null,
-      findings: findings.map(({ origin: _, via = [], ...local }) => ({ ...local, via: hops(via) })) });
-  return shape(stored, via => via.slice(0, -1)) === shape(result, via => via);
+  return stored.action === result.action && stored.good === result.good && stored.failure === result.failure &&
+    stored.findings.length === result.findings.length && stored.findings.every((item, index) => {
+      const { origin: _, via = [], ...local } = item;
+      const { origin: _origin, via: inherited = [], ...next } = result.findings[index]!;
+      return same(via.slice(0, -1), inherited) && same(local, next);
+    });
 }
 
 /** `sourcePin` names the delivered source revision when a passing decision is renewed later without another write. */
@@ -126,9 +129,9 @@ export function finalize(overlay: TrayOverlay, linkId: string, result: PolicyRes
   sourceRev: Revision, sourcePin: CommitPin = result.sourcePin, checkedAt?: DeliveryDecision["checkedAt"]): TrayOverlay {
   const { generation, action } = result;
   const hop = { linkId, generation, sourcePin: result.sourcePin, targetPin };
-  const findings = result.findings.map(item => ({
+  const findings = own(result.findings.map(item => ({
     ...item, origin: { ...item.origin, tx: targetPin.tx }, via: [...item.via ?? [], hop],
-  }));
+  })));
   const previous = decisionOf(overlay, linkId);
   const prior = previous?.lastGood;
   const unwritten = !!prior && canonical([prior.sourcePin, prior.targetPin]) === canonical([sourcePin, targetPin]);

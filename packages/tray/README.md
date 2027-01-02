@@ -319,7 +319,10 @@ up to three retries. Apply errors are classified and **isolated per link**:
 
 A successful target `apply` is never turned into a delivery failure because
 registry persistence threw; the outbox row stays pending and the same
-`requestId` is retried. `unlink` drops that link’s pending rows. `Forbidden`
+`requestId` is retried. If the target was compacted past that commit before it
+was acknowledged, Tray delivers again under a new `requestId`. A link that
+holds on errors keeps the committed value if the target still shows it.
+`unlink` drops that link’s pending rows. `Forbidden`
 on a source `set` still throws; `Forbidden` on a **delivery** does not wedge
 the tray.
 
@@ -330,6 +333,15 @@ failure and outbox changes commit together, including unlink. A custom
 (`TrayOverlay`, schema 2). Do not open legacy coordinator files or reuse
 unversioned outboxes: these are refused, not implicitly migrated. Recreate
 bindings against verified domain state in a fresh coordinator instead.
+
+SQLite keeps each link's cursor and policy decision, and the event baseline,
+in rows of their own, so a delivery writes only the rows it changes. A row
+stores each finding and provenance hop once. Snapshots from `read()` are
+frozen and share unchanged rows. Opening a 0.3.0 file moves its rows into
+these tables in one transaction. This is one-way: 0.3.0 then refuses the file
+with `UnsupportedCoordinatorSchema`, so copy it first if you may need to
+return to that version.
+
 Tray reserves 24 MiB for policy evidence, including space for each staged
 decision, its final provenance hops and a last-good copy before applying it.
 The event baseline has an independent 8 MiB budget. Exceeding the report
