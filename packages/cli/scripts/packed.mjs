@@ -18,7 +18,7 @@ try {
   writeFileSync(join(cwd, "package.json"), '{"private":true,"type":"module"}');
   execFileSync("npm", ["install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund", ...tarballs],
     { cwd, env: { ...process.env, npm_config_cache: join(cwd, "cache") } });
-  for (const file of ["captures.mjs", "history.mjs", "records.mjs", "planning.mjs", "rates.mjs", "inventory.mjs", "measured.mjs",
+  for (const file of ["captures.mjs", "history.mjs", "durable.mjs", "records.mjs", "planning.mjs", "rates.mjs", "inventory.mjs", "measured.mjs",
     "emulate.mjs", "pipeline.mjs", "policy.mjs", "slides.mjs", "sql.mjs", "video.mjs", "config.mjs", "csv.mjs",
     "transition.pptx", "uncached.xlsx", "uncached-offset.xlsx"]) {
     copyFileSync(join(root, "test", file), join(cwd, file));

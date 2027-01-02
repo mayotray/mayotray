@@ -2,7 +2,7 @@ import { canonical, compareRows, CutCatalog, type Commit, type CommitPin, type E
   type Patch, type SliceBounds } from "@mayotray/host";
 import { linkWasmUrl, type LinkRegistry } from "@mayotray/link";
 import { digest, requireDomain, requireInput, wasm, type Options, type Report, type Row } from "./contract.js";
-import { historyPort, replay, replayRows } from "./registry.js";
+import { historyPort, pinnedKind, replay, replayRows, type Kind } from "./registry.js";
 
 export type Slice = ExecutableSlice<Row>;
 export type Source = { commits: Commit[]; slice?: Slice };
@@ -176,8 +176,10 @@ function prefixAt(index: History, selector: string, doc?: string): [Slice, Slice
   return [{ ...slice, tail: slice.tail.slice(0, offset), end: pin }, { start, end: pin }];
 }
 
-export async function snapshot(index: History, selector: string, doc?: string): Promise<Row> {
-  return (await replay(...prefixAt(index, selector, doc))).state;
+export async function snapshot(index: History, selector: string, doc?: string): Promise<{ state: Row; kind: Kind }> {
+  const [slice, pins] = prefixAt(index, selector, doc);
+  const { state } = await replay(slice, pins);
+  return { state, kind: pinnedKind(state, pins) };
 }
 
 async function rowsAt(prefix: [Slice, SliceBounds]) {

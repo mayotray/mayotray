@@ -24,6 +24,7 @@ import { createPdf, pdfWasmUrl } from "@mayotray/pdf";
 import { createDurableTodos, createTodos, todosWasmUrl } from "@mayotray/todos";
 import { exportVtodo } from "@mayotray/todos/vtodo";
 import { createWorkflow, workflowWasmUrl } from "@mayotray/workflow";
+import { link, palette, timetravel } from "./durable.mjs";
 import { history } from "./history.mjs";
 import { records } from "./records.mjs";
 import { planning } from "./planning.mjs";
@@ -132,7 +133,7 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
     captures++;
   }
   try {
-    const suite = { history, records, planning, rates, inventory, measured, emulate, pipeline, policy, slides, sql, video, config, csv }[group];
+    const suite = { history, link, palette, timetravel, records, planning, rates, inventory, measured, emulate, pipeline, policy, slides, sql, video, config, csv }[group];
     if (suite) await suite(run, save, check);
     if (group === "markdown") {
       const host = createDurableMarkdown({ wasm: load(markdownWasmUrl), store: {
@@ -334,13 +335,19 @@ export async function capture(group, bin, runtimes = [process.execPath]) {
       assert.deepEqual(clean.items, []);
     }
     if (group === "inputs") {
-      for (const [kind, input] of [
-        ["history", { times: ["0", "1"], cutoff: "0" }],
-        ["timetravel", { positionMs: "0", elapsedMs: "1", numerator: "1", denominator: "3", remainder: "0" }],
-        ["palette", { value: "#ff0", background: "#fff" }],
+      const pins = save("unused.json", {});
+      for (const [kind, input, value, refusal] of [
+        ["history", { times: ["0", "1"], cutoff: "0" }, { count: 1 }, "Expected inspect"],
+        ["timetravel", { positionMs: "0", elapsedMs: "1", numerator: "1", denominator: "3", remainder: "0" },
+          { positionMs: "0", remainder: "1" }, "--at selects history; use --time for UTC"],
+        ["palette", { value: "#ff0", background: "#fff" }, { contrastMilli: 1073, family: "yellow", rgba: 4294902015 },
+          "--at selects history; use --time for UTC"],
       ]) {
         const args = ["inspect", "-", "--kind", kind];
-        run(args, input);
+        const report = run(args, input);
+        assert.deepEqual(report.items, [value]);
+        assert.equal(report.digest, hash(value));
+        check([...args, "--at", "0", "--pins", pins], input, 1, { summary: refusal });
         check([...args, "--partial"], input, 1, { summary: "--partial requires CSV, XLSX, PPTX, DOCX, ICS or n8n" });
       }
       const missing = join(dir, "absent");
@@ -761,4 +768,4 @@ export const groups = ["inputs", "sheet", "walk", "ledger", "calendar", "workflo
   "rates",
   "todos",
   "commitments",
-  "allocations", "records", "planning", "inventory", "history", "measured", "emulate", "pipeline", "policy", "slides", "sql", "video", "config", "csv", "pdf"];
+  "allocations", "records", "planning", "inventory", "history", "link", "palette", "timetravel", "measured", "emulate", "pipeline", "policy", "slides", "sql", "video", "config", "csv", "pdf"];

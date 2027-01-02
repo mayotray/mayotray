@@ -86,7 +86,7 @@ async function open(bundle: Bundle, sources: Source[], args: Options) {
   return { index, pins, bounds, trusted, checks, unsettled };
 }
 
-export async function select(input: Row, args: Options): Promise<Row> {
+export async function select(input: Row, args: Options) {
   const { bundle, sources } = parse(input);
   requireDomain(sources.length, "Snapshot history unavailable");
   const { index } = await open(bundle, sources, args);

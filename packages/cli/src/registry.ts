@@ -13,7 +13,9 @@ import { createDurableFacts, factsWasmUrl } from "@mayotray/facts";
 import { createDurableGraph, graphWasmUrl } from "@mayotray/graph";
 import { createDurableInventory, inventoryWasmUrl } from "@mayotray/inventory";
 import { createDurableLedger, ledgerWasmUrl } from "@mayotray/ledger";
+import { createDurableLink, linkWasmUrl } from "@mayotray/link";
 import { createDurableMarkdown, markdownWasmUrl } from "@mayotray/markdown";
+import { createDurablePalette, paletteWasmUrl } from "@mayotray/palette";
 import { createDurablePipeline, pipelineWasmUrl } from "@mayotray/pipeline";
 import { createDurablePlan, planWasmUrl } from "@mayotray/plan";
 import { createDurablePolicy, policyWasmUrl } from "@mayotray/policy";
@@ -26,6 +28,7 @@ import { createDurableSlides, slidesWasmUrl } from "@mayotray/slides";
 import { createDurableSql, sqlWasmUrl } from "@mayotray/sql";
 import { createDurableTable, tableWasmUrl } from "@mayotray/table";
 import { createDurableTimesheets, timesheetsWasmUrl } from "@mayotray/timesheets";
+import { createDurableTimeTravel, timetravelWasmUrl } from "@mayotray/timetravel";
 import { createDurableTodos, todosWasmUrl } from "@mayotray/todos";
 import { createDurableVideo, videoWasmUrl } from "@mayotray/video";
 import { createDurableWorkflow, workflowWasmUrl } from "@mayotray/workflow";
@@ -37,7 +40,9 @@ import { context, requireDomain, requireInput, wasm, type Options, type Report, 
 import { diagram } from "./diagram.js";
 import { doc, graph, ledger, workflow } from "./domains.js";
 import { emulate } from "./emulate.js";
+import { link } from "./link.js";
 import { markdown } from "./markdown.js";
+import { palette } from "./palette.js";
 import { pipeline } from "./pipeline.js";
 import { inventory, plan } from "./planning.js";
 import { policy } from "./policy.js";
@@ -49,6 +54,7 @@ import { schedule } from "./schedule.js";
 import { slides } from "./slides.js";
 import { sql } from "./sql.js";
 import { timesheets } from "./timesheets.js";
+import { timetravel } from "./timetravel.js";
 import { todos } from "./todos.js";
 import { video } from "./video.js";
 
@@ -68,7 +74,7 @@ type Runtime<S> = {
   reexecute(slice: ExecutableSlice<S>, pins: SliceBounds): Promise<Result<S>>;
 };
 
-function adapter<S extends { engine: string }>(diagnose: (state: S, args: Options) => Report | Promise<Report>,
+function adapter<S extends object>(diagnose: (state: S, args: Options) => Report | Promise<Report>,
   open: (options: ReturnType<typeof store>, state: S) => Runtime<S> | Promise<Runtime<S>>) {
   const runtime = (slice: ExecutableSlice<Row>, pins: SliceBounds) => open(store(pins.start.doc), slice.anchor.state as S);
   return {
@@ -88,6 +94,11 @@ function adapter<S extends { engine: string }>(diagnose: (state: S, args: Option
   };
 }
 
+type Store = ReturnType<typeof store>;
+const openLink = (store: Store) => createDurableLink({ store, wasm: wasm(linkWasmUrl) });
+const openPalette = (store: Store) => createDurablePalette({ store, wasm: wasm(paletteWasmUrl) });
+const openTimeTravel = (store: Store) => createDurableTimeTravel({ store, wasm: wasm(timetravelWasmUrl) });
+
 const engines = {
   sheet: adapter<Sheet>(async (state, args) => (await import("./sheet.js")).sheet(state, args),
     async () => (await import("./sheet.js")).workbook()),
@@ -102,7 +113,9 @@ const engines = {
   graph: adapter(graph, store => createDurableGraph({ store, wasm: wasm(graphWasmUrl) })),
   inventory: adapter(inventory, store => createDurableInventory({ store, wasm: wasm(inventoryWasmUrl) })),
   ledger: adapter(ledger, store => createDurableLedger({ store, wasm: wasm(ledgerWasmUrl) })),
+  link: adapter((state, args) => link(state, args, openLink(store("link")).kit), openLink),
   markdown: adapter(markdown, store => createDurableMarkdown({ store, wasm: wasm(markdownWasmUrl) })),
+  palette: adapter((state, args) => palette(state, args, openPalette(store("palette")).kit), openPalette),
   pipeline: adapter(pipeline, store => createDurablePipeline({ store, wasm: wasm(pipelineWasmUrl) })),
   plan: adapter(plan, (store, { calendar }) => createDurablePlan({ store, calendar, wasm: wasm(planWasmUrl) })),
   policy: adapter(policy, store => createDurablePolicy({ store, wasm: wasm(policyWasmUrl) })),
@@ -115,6 +128,7 @@ const engines = {
   sql: adapter(sql, store => createDurableSql({ store, wasm: wasm(sqlWasmUrl) })),
   table: adapter(table, store => createDurableTable({ store, wasm: wasm(tableWasmUrl) })),
   timesheets: adapter(timesheets, store => createDurableTimesheets({ store, wasm: wasm(timesheetsWasmUrl) })),
+  timetravel: adapter((state, args) => timetravel(state, args, openTimeTravel(store("timetravel")).kit), openTimeTravel),
   todos: adapter(todos, store => createDurableTodos({ store, wasm: wasm(todosWasmUrl) })),
   video: adapter(video, store => createDurableVideo({ store, wasm: wasm(videoWasmUrl) })),
   workflow: adapter(workflow, (store, { blueprint }) => createDurableWorkflow({ store, blueprint, wasm: wasm(workflowWasmUrl) })),
@@ -123,13 +137,22 @@ const engines = {
 export const primitiveKinds = Object.keys(engines);
 const clockKinds = ["allocations", "calendar", "commitments", "markdown", "queue", "rates", "reconcile", "timesheets", "todos", "workflow"];
 
-export function kindOf(state: Row) {
-  const kind = typeof state.engine === "string" && /^mayotray\.([a-z]+)\/1$/.exec(state.engine)?.[1];
-  return kind && Object.hasOwn(engines, kind) ? kind as keyof typeof engines : undefined;
+export type Kind = keyof typeof engines;
+
+export function kindOf({ engine }: Row) {
+  const kind = typeof engine === "string" && /^mayotray\.([a-z]+)\/1$/.exec(engine)?.[1];
+  return kind && Object.hasOwn(engines, kind) ? kind as Kind : undefined;
 }
 
-export function primitive(state: Row, args: Options) {
-  const kind = kindOf(state);
+/** The pins name the engine. Every snapshot except a Clock also carries its own label, which must agree. */
+export function pinnedKind(state: Row, { start: { engine }, end }: SliceBounds) {
+  const kind = kindOf({ engine });
+  const label = kind === "timetravel" && !("engine" in state) ? engine : state.engine;
+  requireDomain(kind && end.engine === engine && label === engine, "Expected matching engine and pins");
+  return kind;
+}
+
+export function primitive(state: Row, args: Options, kind = kindOf(state)) {
   requireInput(kind && (!args.kind || args.kind === kind), "Unrecognized input or --kind mismatch");
   requireInput(args.time === undefined || clockKinds.includes(kind) && ["audit", "preview", "impact"].includes(args.verb),
     `Use --time with audit, impact or preview for: ${clockKinds.join(", ")}`);
@@ -146,11 +169,7 @@ export function primitive(state: Row, args: Options) {
 }
 
 function engine(slice: ExecutableSlice<Row>, pins: SliceBounds) {
-  const { state } = slice.anchor;
-  const kind = kindOf(state);
-  requireDomain(kind && pins.start.engine === state.engine && pins.end.engine === state.engine,
-    "Expected matching engine and pins");
-  return engines[kind];
+  return engines[pinnedKind(slice.anchor.state, pins)];
 }
 
 export function replay(slice: ExecutableSlice<Row>, pins: SliceBounds) {

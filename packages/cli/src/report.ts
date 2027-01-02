@@ -13,7 +13,7 @@ import { vtodo } from "./todos.js";
 import { coordinates, coordinateKinds } from "./coordinates.js";
 
 const codecKinds = [...coordinateKinds, "brain", "csv", "docx", "ics", "n8n", "pdf", "pptx", "sheet.csv", "slice", "table.csv", "xlsx"];
-const kinds = [...primitiveKinds, ...codecKinds].sort().join(", ");
+const kinds = [...new Set([...primitiveKinds, ...codecKinds])].sort().join(", ");
 
 function archiveKind(bytes: Buffer, hint?: string) {
   if (hint === "xlsx" || hint === "pptx" || hint === "docx") return hint;
@@ -58,22 +58,24 @@ async function run(args: Options): Promise<Report> {
   const workflow = (value: Record<string, unknown>) => !("engine" in value) && !("schema" in value) &&
     "nodes" in value && "connections" in value;
   const data = zip || isIcs ? {} : json(decoded, workflow);
-  if (args.kind && coordinateKinds.includes(args.kind)) {
+  const kind = zip ? archiveKind(bytes, args.kind) : isIcs ? "ics" : workflow(data) ? "n8n" : data.schema === "mayotray.slice/1" ? "slice" :
+    ["slice", "slices", "commits", "cut", "uses", "outcomes", "catalog"].some(key => key in data) ? "brain" : kindOf(data);
+  const history = kind === "brain" || kind === "slice";
+  const durable = args.at || history || kind && kind === args.kind;
+  if (args.kind && coordinateKinds.includes(args.kind) && !(durable && primitiveKinds.includes(args.kind))) {
     requireInput(!args.partial, "--partial requires CSV, XLSX, PPTX, DOCX, ICS or n8n");
     requireInput(!zip && !isIcs, "Expected JSON");
     return coordinates(data, args);
   }
-  const kind = zip ? archiveKind(bytes, args.kind) : isIcs ? "ics" : workflow(data) ? "n8n" : data.schema === "mayotray.slice/1" ? "slice" :
-    ["slice", "slices", "commits", "cut", "uses", "outcomes", "catalog"].some(key => key in data) ? "brain" : kindOf(data);
   if (!kind && ("head" in data || "revision" in data) && data.state && typeof data.state === "object") {
     throw new Invalid("Expected a snapshot, not a host.read() envelope; pass the .state object");
   }
   requireInput(!args.partial || zip || isIcs || kind === "n8n", "--partial requires CSV, XLSX, PPTX, DOCX, ICS or n8n");
-  const history = kind === "brain" || kind === "slice";
   if (args.at) {
     requireInput(history, "--at selects history; use --time for UTC");
-    const state = await select(data, args);
-    return args.verb === "render" || args.kind === "pdf" ? pdf(state, args) : primitive(state, args);
+    const selected = await select(data, args);
+    return args.verb === "render" || args.kind === "pdf" ? pdf(selected.state, args) :
+      primitive(selected.state, args, selected.kind);
   }
   if (args.verb === "render" || args.kind === "pdf" || isPdfDocument(data)) return pdf(data, args);
   requireInput(kind && (args.kind === undefined || args.kind === kind), "Unrecognized input or --kind mismatch");
