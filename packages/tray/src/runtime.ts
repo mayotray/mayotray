@@ -11,6 +11,7 @@ import { causedBy, currentCause, independent, looping, rootCause, runCaused, tak
 import { deliver } from "./delivery.js";
 import { addrOf, checkEndpoint, linkId, resolveDecl, sanitizeId, sheetCell, slotElement } from "./endpoints.js";
 import { TrayError } from "./error.js";
+import { wireBytes } from "./evidence.js";
 import { classifyFailure, codeOf, failureCode } from "./failures.js";
 import {
   copyFilter, diffFindings, dispatchHandlers, handlerError, immutable, type HandlerErrorSink,
@@ -22,7 +23,7 @@ import { guardEdits, linkPolicy, mergePolicy, type DeliveryPolicy, type PolicyOp
 import { scheduler } from "./schedule.js";
 import { memorySelections, namedSelections, type NamedSelections, type SelectionLog, type SelectionRunner } from "./selections.js";
 import { inspect } from "./status.js";
-import { createMemoryCoordinator, findingBytes, wireBytes, type PendingSetup, type TrayCoordinator } from "./store.js";
+import { createMemoryCoordinator, findingBytes, type PendingSetup, type TrayCoordinator } from "./store.js";
 import { assertMapping, parseTransform } from "./transforms.js";
 import type {
   AdapterStore, Authorization, CreateInit, DurableEngine, EngineAdapter, EngineHandle, EngineKind, LinkDecl,
@@ -110,7 +111,7 @@ export async function openTray(options: TrayOptions): Promise<Tray> {
   const listeners = new Map<TraySubscription, (event: TrayEvent) => void | Promise<void>>();
   const handlers = new Set<HandlerEntry>();
   const batches: { cause: Cause; events: HandlerEvent[] }[] = [];
-  const reviewed = new Map<string, string>();
+  const reviewed: Parameters<typeof deliver>[0]["reviewed"] = new Map();
   let pendingHandlerEvents: HandlerEvent[] = [];
   let dispatching = false;
   let mutationCause = independent;
