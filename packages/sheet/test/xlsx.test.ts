@@ -1,9 +1,15 @@
+import { inflateRawSync } from "node:zlib";
 import { createSheetKit, type Value } from "@mayotray/sheet";
 import { loadSheetWasm } from "@mayotray/sheet/node";
 import { createXlsxCodec, XlsxRefusal } from "@mayotray/sheet/xlsx";
 import { loadXlsxWasm } from "@mayotray/sheet/xlsx/node";
 import { expect, expectTypeOf, it } from "vitest";
 import { externalXlsx } from "../../../scripts/ooxml-fixture.js";
+
+function part(bytes: ArrayBuffer, path: string): string {
+  const zip = Buffer.from(bytes), at = zip.indexOf(path) - 30;
+  return inflateRawSync(zip.subarray(at + 30 + zip.readUInt16LE(at + 26) + zip.readUInt16LE(at + 28))).toString();
+}
 
 it("preserves the typed XLSX byte overload and exposes reports on explicit boundary calls", () => {
   const ctx = { clockMs: "0", seed: "0", timeZone: "UTC", tzVersion: "2026e" };
@@ -91,6 +97,51 @@ it("recalculates uncached totals and errors on an unrelated edit in every tier",
       expect(codec.import({ bytes: codec.export(state), ctx }).snapshot).toEqual(state);
     }
   }
+});
+
+it("stores newer functions under their file names and restores the formulas as typed", () => {
+  const ctx = { clockMs: "0", seed: "0", timeZone: "UTC", tzVersion: "2026e" };
+  const sheet = createSheetKit(loadSheetWasm("tier3_full"));
+  const codec = createXlsxCodec({ wasm: loadXlsxWasm() });
+  const names = [
+    { name: "SORT", formula: "=41" }, { name: "x", formula: "=100" }, { name: "Double", formula: "=LAMBDA(x,x*2)" },
+  ];
+  const formulas: [typed: string, stored: string, value: Value | number][] = [
+    ['TEXTJOIN(",",TRUE,A1:A3)', '_xlfn.TEXTJOIN(",",TRUE,A1:A3)', ["text", "3,1,2"]],
+    ['ifs(A1>9,"IFS(1)",TRUE,CONCAT(A1,A2))', '_xlfn.IFS(A1&gt;9,"IFS(1)",TRUE,_xlfn.CONCAT(A1,A2))', ["text", "31"]],
+    ["SORT(A1:A3)", "_xlfn._xlws.SORT(A1:A3)", 1],
+    ['_xlfn.CONCAT("SORT(",SORT)', '_xlfn.CONCAT("SORT(",SORT)', ["text", "SORT(41"]],
+    ["x+LET(x,2,x*3)+Double(1)", "x+_xlfn.LET(_xlpm.x,2,_xlpm.x*3)+Double(1)", 108],
+    ["SUM(A1:A3)+STDEV(A1:A3)", "SUM(A1:A3)+STDEV(A1:A3)", 7],
+  ];
+  const { state } = sheet.apply({
+    ...sheet.init({ ctx, names }), ctx, baseTx: "0",
+    edits: [
+      ...["3", "1", "2"].map((input, i) => ({ op: "set" as const, sheetId: 1, row: i + 1, col: 1, input })),
+      ...formulas.map(([typed], i) => ({ op: "set" as const, sheetId: 1, row: 1, col: i * 2 + 2, input: `=${typed}` })),
+    ],
+  });
+  const results = (cells: typeof state.cells) => formulas.map((_, i) => {
+    const value = cells.find(cell => cell.row === 1 && cell.col === i * 2 + 2)?.value;
+    return value?.[0] === "number" ? Buffer.from(value[1], "hex").readDoubleBE() : value;
+  });
+  expect(results(state.cells)).toEqual(formulas.map(([, , value]) => value));
+
+  const bytes = codec.export(state);
+  const xml = part(bytes, "xl/worksheets/sheet1.xml");
+  expect([...xml.matchAll(/<f[^>]*>(.*?)<\/f>/g)].map(match => match[1])).toEqual(formulas.map(([, stored]) => stored));
+  expect(xml).toContain('<f t="array" ref="F1:F3"');
+  expect(part(bytes, "xl/workbook.xml")).toContain(">_xlfn.LAMBDA(_xlpm.x,_xlpm.x*2)</definedName>");
+  expect(codec.import({ bytes, ctx })).toEqual({ snapshot: state, staleFormulaCells: [], losses: [] });
+
+  const resaved = externalXlsx({
+    rows: `<row>${[3, 1, 2].map((v, i) => `<c r="${"ABC"[i]}1"><v>${v}</v></c>`).join("")}
+      <c r="D1"><f>_xlfn.LET(_xlpm.x,2,_xlfn.TEXTJOIN("-",TRUE,_xlpm.x,_xlfn._xlws.SORT(A1:C1,1,1,TRUE)))</f></c></row>`,
+  });
+  const { snapshot: target } = codec.import({ bytes: resaved, ctx, partial: true });
+  const { state: recalculated } = sheet.transition({ ...sheet.init({ ctx, names: [] }), ctx, baseTx: "0", target });
+  expect(recalculated.cells.at(-1)?.value).toEqual(["text", "2-1-2-3"]);
+  expect(codec.import(codec.export(recalculated), ctx).snapshot).toEqual(recalculated);
 });
 
 it("expands two shared groups and recalculates every follower from its own location", () => {

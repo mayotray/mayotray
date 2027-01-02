@@ -1,0 +1,84 @@
+namespace mayotray.sheet.xlsx
+
+test "newer functions take their stored prefix exactly once" {
+    for (typed, stored) in [
+        ("TEXTJOIN(\",\",TRUE,B1:B3)", "_xlfn.TEXTJOIN(\",\",TRUE,B1:B3)"),
+        ("IFS(A1>1,CONCAT(A1,A2),TRUE,STDEV.S(A1:A3))", "_xlfn.IFS(A1>1,_xlfn.CONCAT(A1,A2),TRUE,_xlfn.STDEV.S(A1:A3))"),
+        ("SORT(FILTER(A1:A3,B1:B3))", "_xlfn._xlws.SORT(_xlfn._xlws.FILTER(A1:A3,B1:B3))"),
+        ("SORTBY(A1:A3,B1:B3)+textjoin (1,2,3)", "_xlfn.SORTBY(A1:A3,B1:B3)+_xlfn.TEXTJOIN (1,2,3)"),
+        ("_xlfn.SORT(A1:A3)+_XLFN.Ifs(1,2)", "_xlfn._xlws.SORT(A1:A3)+_xlfn.IFS(1,2)"),
+        ("XMATCH(1,A1:A3)+FORECAST.LINEAR(1,A1:A3,B1:B3)", "_xlfn.XMATCH(1,A1:A3)+_xlfn.FORECAST.LINEAR(1,A1:A3,B1:B3)")
+    ] {
+        assert stored_formula(typed) == stored
+        assert stored_formula(stored) == stored
+    }
+}
+
+test "strings, sheet names, defined names and original functions keep their spelling" {
+    for formula in [
+        "SUM(A1:A3)*stdev(A1:A3)+T.X(1)", "ISO.CEILING(1)+ECMA.CEILING(1,1)+NETWORKDAYS.INTL(1,2)+WORKDAY.INTL(1,2)",
+        "LEN(\"TEXTJOIN(1) \"\"IFS(\"\" LET(x,1,x)\")", "SUM('IFS('!A1,'O''SORT('!B2)", "SUM(SORT,TEXTJOIN,IFS!A1)",
+        "SUM(Table1[[SORT(]:[IFS(]])", "_xlfn.UNKNOWN(1)+MYSORT(1)+SORT.X(1)", "IFERROR(#N/A,#REF!A1)", "1+2"
+    ] { assert stored_formula(formula) == formula }
+}
+
+test "LET and LAMBDA prefix only names in scope" {
+    for (typed, stored) in [
+        ("LET(x,2,x*3)+x", "_xlfn.LET(_xlpm.x,2,_xlpm.x*3)+x"),
+        ("LET(x,x+1,y,x,X&y&\"x\")", "_xlfn.LET(_xlpm.x,x+1,_xlpm.y,_xlpm.x,_xlpm.x&_xlpm.y&\"x\")"),
+        ("LET(x,1,LET(x,x+1,x)+x)", "_xlfn.LET(_xlpm.x,1,_xlfn.LET(_xlpm.x,_xlpm.x+1,_xlpm.x)+_xlpm.x)"),
+        ("LAMBDA(x,x*2)(x)", "_xlfn.LAMBDA(_xlpm.x,_xlpm.x*2)(x)"),
+        ("LET(Sort,LAMBDA(q,q+1),SORT(2))+SORT(A1:A2)", "_xlfn.LET(_xlpm.Sort,_xlfn.LAMBDA(_xlpm.q,_xlpm.q+1),_xlpm.Sort(2))+_xlfn._xlws.SORT(A1:A2)"),
+        ("LAMBDA(a,[ b ],IF(ISOMITTED(b),a,b))(1)", "_xlfn.LAMBDA(_xlpm.a,_xlop.b,IF(_xlfn.ISOMITTED(_xlpm.b),_xlpm.a,_xlpm.b))(1)"),
+        ("LAMBDA(a,n,SUM(a:a,A1:A2,$$a$$1,a!B1,'a'!B1,T[a])+#N/A+n)", "_xlfn.LAMBDA(_xlpm.a,_xlpm.n,SUM(_xlpm.a:_xlpm.a,A1:A2,$$a$$1,a!B1,'a'!B1,T[a])+#N/A+_xlpm.n)"),
+        ("LET(A1,2,A1+TRUE)", "_xlfn.LET(A1,2,A1+TRUE)"),
+        ("LAMBDA(_xlpm.x,x)", "_xlfn.LAMBDA(_xlpm.x,_xlpm.x)"),
+        ("LET(é,1,{1,2}*É)", "_xlfn.LET(_xlpm.é,1,{1,2}*_xlpm.é)")
+    ] {
+        assert stored_formula(typed) == stored
+        assert stored_formula(stored) == stored
+    }
+}
+
+test "authored formulas survive cells, arrays and names while the file carries stored text" {
+    let book = sample()
+    book.names.push(mayotray.sheet.Name { name: "Double", formula: "=LAMBDA(x,x*2)" })
+    book.names.push(mayotray.sheet.Name { name: "SORT", formula: "IFS(TRUE,1)" })
+    book.cells.push(authored(1, "= textjoin(\"<\n\t&\",TRUE, \"IFS(\") ", .Text("IFS(")))
+    book.cells.push(authored(2, "=_xlfn.TEXTJOIN(\",\",TRUE,1)+SORT", .Number(2.0)))
+    let signed = authored(3, "+IFS(TRUE,1)", .Number(1.0))
+    signed.kind = .Formula
+    book.cells.push(move signed)
+    book.cells.push(authored(4, "=SORT({2,1})", .Number(1.0)))
+    book.spills.push(mayotray.sheet.Spill { sheet_id: 19, row: 1, col: 4, height: 1, width: 2 })
+    book.cells.push(mayotray.sheet.Cell {
+        sheet_id: 19, row: 1, col: 5, input: .None, kind: .Spill, anchor: .Some(address(19, 1, 4)?), value: .Number(2.0)
+    })
+    let bytes = export_xlsx(book)?
+    let copy = import_xlsx(bytes, book.ctx)?
+    assert copy.names == book.names && copy.spills == book.spills && copy.cells.len() == book.cells.len()
+    for i in 0..book.cells.len() { assert copy.cells[i].input == book.cells[i].input }
+    assert export_xlsx(copy)? == bytes
+    let parts = read_package(bytes)?
+    let sheet = std.text.from_utf8(parts.data.get("xl/worksheets/sheet1.xml")?)?
+    assert sheet.contains("<f>_xlfn.TEXTJOIN(\",\",TRUE,1)+SORT</f>")
+    assert sheet.contains("<f m:bare=\"1\" m:input=\"+IFS(TRUE,1)\">+_xlfn.IFS(TRUE,1)</f>")
+    assert sheet.contains("<f t=\"array\" ref=\"D1:E1\" m:input=\"SORT({2,1})\">_xlfn._xlws.SORT({2,1})</f>")
+    let workbook = std.text.from_utf8(parts.data.get("xl/workbook.xml")?)?
+    assert workbook.contains(">_xlfn.LAMBDA(_xlpm.x,_xlpm.x*2)</definedName>")
+    assert workbook.contains("<definedName name=\"SORT\" m:bare=\"1\" m:input=\"IFS(TRUE,1)\">_xlfn.IFS(TRUE,1)</definedName>")
+}
+
+test "prefixes count toward the formula limit" {
+    let book = sample()
+    let long = "=IFS(TRUE,\"${syntax_padding(MAX_FORMULA - 13)}\")"
+    assert long.len() == MAX_FORMULA
+    book.cells.push(authored(1, long, .Text("x")))
+    assert (try export_xlsx(book)) is .Err(.LimitExceeded)
+}
+
+priv fn syntax_padding(n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push("x") }
+    out
+}

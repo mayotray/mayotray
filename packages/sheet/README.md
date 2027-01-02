@@ -146,6 +146,25 @@ are filled, even if the XML lists them first. For example, copying `=$A2*B$1`
 from B2 to C3 gives `=$A3*C$1`. A reference or range shifted past the grid
 becomes `#REF!`. Export writes the expanded formulas individually.
 
+Export stores functions newer than the original file format under the names
+Excel uses: `TEXTJOIN(` becomes `_xlfn.TEXTJOIN(`, `SORT(` becomes
+`_xlfn._xlws.SORT(`, and names bound by `LET` or `LAMBDA` gain `_xlpm.`.
+Import restores the formula as typed. If another application saves the file
+first, formulas return under the stored names. Sheet calculates those the same
+way, except a `LAMBDA` with an optional `[name]` parameter, which gives `#NAME?`.
+Prefixes count toward the 131,072-byte formula limit.
+
+Functions in Microsoft's [XLSX function table](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-xlsx/5d1b6d44-6fc1-4ecd-8fef-0b27406cc2bf)
+use the names listed there. LibreOffice 24.2 and 26.2 calculate `IMCOSH`, `IMCOT`,
+`IMCSC`, `IMCSCH`, `IMSEC`, `IMSECH`, `IMSINH` and `IMTAN` only without the listed
+prefix, so exported formulas that use them show `#NAME?` there after
+recalculation. Functions LibreOffice does not have show an error too.
+Exports have not been tested in Excel.
+
+Two forms are still written as typed: a single-cell formula that needs array
+evaluation, such as `=SUM(A1:A3*B1:B3)`, has no array marker, and `A1#` keeps its
+`#`. LibreOffice shows an error for both when it recalculates.
+
 By default import refuses a missing or stale formula or array result cache
 (`XlsxRefusal` with code `StaleFormulaCache`). With `{ partial: true }`, it
 retains the formula or spill cell with a blank cache, reports its address in
