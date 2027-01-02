@@ -559,7 +559,13 @@ describe("packed public packages", () => {
       const packed = json(join(path, "package.json"));
       const shipped = packedFiles();
       if (shipped.some(file => file.endsWith(".wasm"))) {
-        expect(packed.files).toContain("NOTICE");
+        if (dir === "sheet") {
+          expect(packed.files).toEqual(expect.arrayContaining(["dist", "NOTICE-blood"]));
+          expect(packed.files).not.toContain("NOTICE");
+          expect(shipped).not.toContain("./NOTICE");
+        } else {
+          expect(packed.files).toContain("NOTICE");
+        }
         const notice = dir === "sheet" ? "dist/wasm/NOTICE" : "NOTICE";
         expect(read(join(path, notice))).toEqual(read(join(root, dir === "sheet" ? "blood/mayotray_sheet/NOTICE" : `packages/${dir}/NOTICE`)));
         expect(read(join(path, "dist/wasm/NOTICE-runtime"))).toEqual(read(join(blood, "NOTICE-runtime")));

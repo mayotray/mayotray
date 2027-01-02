@@ -11,7 +11,7 @@ describe("installed package exports", () => {
 
   beforeAll(() => {
     cwd = mkdtempSync(join(tmpdir(), "mayotray-packed-exports-"));
-    for (const pkg of ["host", "brain", "cloudflare", "diagram", "link", "sheet", "sql", "table", "video"]) {
+    for (const pkg of ["host", "brain", "calendar", "cloudflare", "diagram", "link", "pdf", "sheet", "sql", "table", "video"]) {
       execFileSync("pnpm", ["-C", join(root, "packages", pkg), "pack", "--pack-destination", cwd]);
     }
     const tarballs = readdirSync(cwd).filter(file => file.endsWith(".tgz")).map(file => `./${file}`);
@@ -71,5 +71,18 @@ describe("installed package exports", () => {
     const relative = "packages/table/NOTICE";
     expect(readFileSync(join(cwd, "node_modules/@mayotray/table/NOTICE"), "utf8"))
       .toBe(readFileSync(join(root, relative), "utf8"));
+  });
+
+  it("packs the original Sheet and Calendar notices alongside the zone-data Wasm consumers", () => {
+    const packed = (pkg, file) => readFileSync(join(cwd, "node_modules/@mayotray", pkg, file));
+    const source = file => readFileSync(join(root, file));
+    for (const file of ["LICENSE", "NOTICE-blood"]) {
+      expect(packed("sheet", file)).toEqual(source(`packages/sheet/${file}`));
+    }
+    expect(packed("sheet", "dist/wasm/NOTICE")).toEqual(source("blood/mayotray_sheet/NOTICE"));
+    for (const pkg of ["sheet", "cloudflare", "pdf", "table", "calendar"]) {
+      const basename = pkg === "calendar" ? "calendar" : "sheet";
+      expect(packed(pkg, "dist/wasm/NOTICE-tzdata")).toEqual(source(`blood/mayotray_${basename}/zone-data/NOTICE`));
+    }
   });
 });

@@ -701,6 +701,38 @@ describe("package and interface completeness", () => {
     expect(f.check().some(hit => hit.rule === "wasm-notice-complete")).toBe(false);
   });
 
+  it("follows production build inputs and lock dependencies, not test-only deps or ghost notices", () => {
+    const f = fixture();
+    f.update(manifest, data => {
+      data.exports["./wasm/*.wasm"] = { types: "./dist/index.d.ts", default: "./dist/wasm/*.wasm" };
+      data.files = ["dist", "NOTICE", "NOTICE-missing"];
+      data.scripts = { build: "pnpm run build:wasm", "build:wasm": "node scripts/wasm.mjs" };
+    });
+    f.write(`${calc}/scripts/wasm.mjs`, 'await buildWasm({ artifacts: { "calc.wasm": "mayotray.calc_wasm" } });');
+    f.write(`${core}_wasm/package.blood`, blood("mayotray.calc_wasm").replace("    caps:", `
+    deps: [Dep { name: "mayotray.calc" }]
+    caps:`));
+    f.write(bloodManifest, blood("mayotray.calc").replace("    caps:", `
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    deps: [Dep { source: .Blood, name: "md" }]
+    caps:`));
+    f.write("package.lock", `Lock { deps: [
+      LockedDep { name: "md", path: "pkg/md", deps: ["ansi"] }
+      LockedDep { name: "ansi", path: "pkg/ansi" }
+      LockedDep { name: "verify", path: "pkg/verify", test_only: true }
+    ] }\n`);
+    f.write("blood/NOTICE-runtime", "Runtime terms\n");
+    const source = `${calc}/NOTICE`;
+    f.write(source, "pkg/md\n");
+    expect(hasRule(f, "wasm-notice-deps", source).message).toBe("Missing Blood credits: pkg/ansi");
+    expect(hasRule(f, "wasm-notice-complete", manifest).message).toContain("NOTICE-missing");
+    f.write(source, "pkg/md, pkg/ansi\n");
+    f.update(manifest, data => { data.files = ["dist/*.js", "NOTICE"]; });
+    expect(hasRule(f, "wasm-notice-complete", manifest).message).toContain("dist/wasm/NOTICE-runtime");
+    f.update(manifest, data => { data.files = ["dist", "NOTICE"]; });
+    expect(f.check().filter(hit => hit.rule.startsWith("wasm-notice-"))).toEqual([]);
+  });
+
   it("finds a new interchange export without a catalog or files entry", () => {
     const f = fixture();
     f.write(`${calc}/src/example.ts`, "export const importExample = value => value;");
@@ -827,8 +859,12 @@ export function other(n) {
     const f = fixture();
     const script = "scripts/wasm-manifest.mjs";
     const source = `${calc}/NOTICE`;
+    const canonical = ["blood/mayotray_sheet/NOTICE", "blood/mayotray_sheet/zone-data/NOTICE",
+      "blood/mayotray_calendar/zone-data/NOTICE", "blood/NOTICE-runtime"];
     f.write("package.json", readFileSync(join(workspaceRoot, "package.json"), "utf8"));
-    f.write("blood/NOTICE-runtime", "Runtime terms\n");
+    for (const file of canonical) f.write(file, "Original terms\n");
+    for (const kit of ["calendar", "sheet"]) f.write(`blood/mayotray_${kit}/package.blood`, blood(`mayotray.${kit}`));
+    f.write("scripts/wasm-notices.mjs", readFileSync(join(workspaceRoot, "scripts/wasm-notices.mjs"), "utf8"));
     f.write(source, "Original terms\n");
     f.write(`${calc}/NOTICE-data`, "Data terms\n");
     f.write("packages/extra/NOTICE", "Other terms\n");
@@ -839,7 +875,7 @@ export function stageAssets(manifest, directory) {
   writeFileSync(directory + "/NOTICE-calc", "Wrong terms");
 }`);
     expect(f.check().filter(hit => hit.rule === "wasm-release-notice").map(hit => hit.path))
-      .toEqual([source, `${calc}/NOTICE-data`, "packages/extra/NOTICE"]);
+      .toEqual(["LICENSE", ...canonical.sort(), source, `${calc}/NOTICE-data`, "packages/extra/NOTICE"]);
   });
 
   it.each([

@@ -67,7 +67,7 @@ async function claimCache() {
   }
 }
 
-await withWasmWorkspace(["mayotray.csv_wasm"], async ({ cwd, blood, compile }) => {
+await withWasmWorkspace(["mayotray.csv_wasm"], async ({ cwd, blood, compile, copyNotices }) => {
   let lockOwner;
   let staged;
   try {
@@ -84,6 +84,7 @@ await withWasmWorkspace(["mayotray.csv_wasm"], async ({ cwd, blood, compile }) =
       renameSync(staged, cache);
     }
     mkdirSync(output, { recursive: true });
+    copyNotices(output);
     writeFileSync(join(output, "csv.wasm"), bytes);
     console.log(`csv.wasm: ${bytes.length} bytes; zero imports, six exports${hit ? "; cache hit" : ""}`);
   } finally {

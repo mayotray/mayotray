@@ -162,6 +162,7 @@ describe("mayotray Wasm artifact manifest", () => {
       LICENSE: "LICENSE",
       "NOTICE-runtime": "blood/NOTICE-runtime",
       "NOTICE-calendar": "packages/calendar/NOTICE",
+      "NOTICE-calendar-zone-data": "blood/mayotray_calendar/zone-data/NOTICE",
       "NOTICE-sheet-blood": "packages/sheet/NOTICE-blood",
       "NOTICE-pdf": "packages/pdf/NOTICE",
       "NOTICE-sheet": "blood/mayotray_sheet/NOTICE",
@@ -181,6 +182,7 @@ describe("mayotray Wasm artifact manifest", () => {
     mkdirSync(join(fixture, "scripts"), { recursive: true });
     mkdirSync(join(fixture, "packages/brain/dist/wasm"), { recursive: true });
     cpSync(script, fixtureScript);
+    cpSync(join(root, "scripts/wasm-notices.mjs"), join(fixture, "scripts/wasm-notices.mjs"));
     cpSync(join(root, "package.json"), join(fixture, "package.json"));
     writeFileSync(join(fixture, "packages/brain/package.json"), JSON.stringify({
       ...packageOf("packages/brain"), version: "0.3.0+build.001",
