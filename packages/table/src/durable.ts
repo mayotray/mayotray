@@ -1,10 +1,10 @@
 import { HostError, bindStore, createDurableHost } from "@mayotray/host";
-import type { DurableHostOptions, Tx } from "@mayotray/host";
+import type { DurableHostOptions, ResolveKit, Tx } from "@mayotray/host";
 import { createTable } from "./table.js";
 import type { QueryInput, QueryViewInput } from "./table.js";
 import { fields, tx } from "./snapshot.js";
 import type {
-  Edit, Mutation, MutationDiff, RowChange, SchemaChange, Snapshot, ViewChange, WasmSource,
+  Edit, MutationDiff, RowChange, SchemaChange, Snapshot, ViewChange, WasmSource,
 } from "./types.js";
 
 export type TableChange =
@@ -19,7 +19,8 @@ export type DurableDiff = Pick<MutationDiff, "v" | "baseTx" | "tx"> & {
 type HostOptions = DurableHostOptions<Snapshot, Edit, DurableDiff, never>;
 export type DurableKitOptions = Omit<HostOptions, "kit" | "engine" | "tier" | "build"> & { build?: string };
 
-function journal({ state, diff }: Mutation): { state: Snapshot; diff: DurableDiff } {
+function journal({ state, diff }: { state: Snapshot; diff: MutationDiff | DurableDiff }): { state: Snapshot; diff: DurableDiff } {
+  if ("changedInputs" in diff) return { state, diff };
   const { rows, schemas, views, ...stamp } = diff;
   return {
     state,
@@ -80,23 +81,33 @@ export function createDurableTable(...args: [DurableTableOptions] | [WasmSource,
   return args.length === 1 ? openDurableTable(args[0].wasm, args[0].store) : openDurableTable(...args);
 }
 
+function journalKit(kit: ReturnType<ResolveKit<Snapshot, Edit, MutationDiff | DurableDiff>>):
+  ReturnType<ResolveKit<Snapshot, Edit, DurableDiff>> {
+  return {
+    validate: input => kit.validate(input),
+    apply: input => journal(kit.apply(input)),
+    transition: input => journal(kit.transition(input)),
+    toRows: state => kit.toRows(state),
+    fromRows: rows => kit.fromRows(rows),
+  };
+}
+
 function openDurableTable(wasm: WasmSource, options: DurableKitOptions) {
   const table = createTable({ wasm });
-  const { build = "@mayotray/table@0.3.0", ...config } = bindStore(options);
+  const { build = "@mayotray/table@0.3.0", resolveKit, ...config } = bindStore(options);
   const kit: HostOptions["kit"] = {
+    ...journalKit(table),
     init({ names, ctx }) {
       if (names.length !== 0) throw new HostError("InvalidRequest");
       return table.init({ ctx });
     },
-    validate: table.validate,
-    apply: input => journal(table.apply(input)),
-    transition: input => journal(table.transition(input)),
     fork: table.fork,
-    toRows: table.toRows,
-    fromRows: table.fromRows,
     validateDiff,
   };
-  const host = createDurableHost({ ...config, build, engine: "mayotray.table/1", tier: "full", kit });
+  const host = createDurableHost({
+    ...config, build, engine: "mayotray.table/1", tier: "full", kit,
+    ...(resolveKit && { resolveKit: digest => journalKit(resolveKit(digest)) }),
+  });
   return {
     ...host,
     snapshot: host.read,

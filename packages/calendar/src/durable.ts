@@ -1,5 +1,5 @@
 import { bindStore, createDurableHost } from "@mayotray/host";
-import type { DurableHostOptions } from "@mayotray/host";
+import type { DurableHostOptions, ResolveKit } from "@mayotray/host";
 import { createCalendar } from "./kit.js";
 import type { DryRunQuery } from "./kit.js";
 import { calendar, event, fields, holidaySet, tx, zone } from "./protocol.js";
@@ -35,7 +35,8 @@ function sameZone(a: Zone, b: Zone): boolean {
     : b.source.mode === "tzif" && a.source.bytes === b.source.bytes;
 }
 
-function journal(before: Snapshot, state: Snapshot, diff: MutationDiff): CalendarJournalDiff {
+function journal(before: Snapshot, state: Snapshot, diff: MutationDiff | CalendarJournalDiff): CalendarJournalDiff {
+  if ("changedInputs" in diff) return diff;
   const previous = new Map(before.zones.map(zone => [zone.id, zone]));
   const next = new Map(state.zones.map(zone => [zone.id, zone]));
   const changedInputs: CalendarJournalChange[] = [
@@ -71,28 +72,37 @@ export function createDurableCalendar(...args: [DurableCalendarOptions] | [WasmS
   return args.length === 1 ? openDurableCalendar(args[0].wasm, args[0].store) : openDurableCalendar(...args);
 }
 
+function journalKit(kit: ReturnType<ResolveKit<Snapshot, Edit, MutationDiff | CalendarJournalDiff>>):
+  ReturnType<ResolveKit<Snapshot, Edit, CalendarJournalDiff>> {
+  return {
+    validate: input => kit.validate(input),
+    toRows: state => kit.toRows(state),
+    fromRows: rows => kit.fromRows(rows),
+    apply(input) {
+      const { state, diff } = kit.apply(input);
+      return { state, diff: journal(input.state, state, diff) };
+    },
+    transition(input) {
+      const { state, diff } = kit.transition(input);
+      return { state, diff: journal(input.state, state, diff) };
+    },
+  };
+}
+
 function openDurableCalendar(wasm: WasmSource, options: DurableKitOptions) {
   const kit = createCalendar({ wasm });
+  const { resolveKit, ...store } = bindStore(options);
   const host = createDurableHost<Snapshot, Edit, CalendarJournalDiff, never>({
-    ...bindStore(options),
+    ...store,
+    ...(resolveKit && { resolveKit: digest => journalKit(resolveKit(digest)) }),
     build: options.build ?? "@mayotray/calendar@0.3.0",
     engine: "mayotray.calendar/1",
     tier: "core",
     kit: {
+      ...journalKit(kit),
       init: kit.init,
-      validate: kit.validate,
       fork: kit.fork,
-      toRows: kit.toRows,
-      fromRows: kit.fromRows,
       validateDiff,
-      apply(input) {
-        const { state, diff } = kit.apply(input);
-        return { state, diff: journal(input.state, state, diff) };
-      },
-      transition(input) {
-        const { state, diff } = kit.transition(input);
-        return { state, diff: journal(input.state, state, diff) };
-      },
     },
   });
 
