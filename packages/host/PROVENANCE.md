@@ -27,6 +27,8 @@ has its own ordering. Changing `ctx.clockMs` never sets recording time.
   It returns `{ revision, state, recordedAtMs }` for the last qualifying
   transaction. The cutoff is inclusive. A known later genesis returns null.
   Undated or pruned history can raise `TimeUnavailable` or `BelowFloor`.
+  If compaction races the lookup, only the floor can advance. If the floor
+  overtakes the sampled head, the lookup reports `BelowFloor`.
 - `host.read({ at: tx })` still selects an exact transaction within a tie.
 
 The built-in SQLite adapter has a recording-time index, while the Memory and

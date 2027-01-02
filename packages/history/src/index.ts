@@ -152,18 +152,30 @@ export function diff<T>(before: ReadonlyMap<string, T>, after: ReadonlyMap<strin
   return changes;
 }
 
-async function followHead<S, T>(source: Source<S>, bounds: Bounds, query: Selector,
+async function retryRetained<S, T>(source: Source<S>, bounds: Bounds, followLiveHead: boolean,
   read: (bounds: Bounds) => Promise<T>): Promise<T> {
   for (;;) {
     try {
       return await read(bounds);
     } catch (error) {
-      if ("tx" in query || !(error instanceof HostError) || error.code !== "BelowFloor") throw error;
+      if (!(error instanceof HostError) || error.code !== "BelowFloor" ||
+          BigInt(bounds.floor) > BigInt(bounds.head.tx)) throw error;
       const latest = await source.historyBounds();
       if (BigInt(latest.floor) <= BigInt(bounds.floor)) throw error;
-      bounds = latest;
+      if (latest.doc !== bounds.doc || latest.head.engine !== bounds.head.engine ||
+          BigInt(latest.head.tx) < BigInt(bounds.head.tx) ||
+          (latest.head.tx === bounds.head.tx && latest.head.digest !== bounds.head.digest)) throw new HostError("Conflict");
+      bounds = followLiveHead && BigInt(latest.floor) > BigInt(bounds.head.tx)
+        ? latest : { ...bounds, floor: latest.floor };
     }
   }
+}
+
+async function readPoint<S>(source: Source<S>, bounds: Bounds, tx: string) {
+  const point = await source.revisionAt(tx);
+  if (point.doc !== bounds.doc || point.revision.tx !== tx || point.revision.engine !== bounds.head.engine ||
+      (tx === bounds.head.tx && point.revision.digest !== bounds.head.digest)) throw new HostError("Conflict");
+  return point;
 }
 
 export function createHistory({ wasm, catalog = new CutCatalog(), archive = memoryArchive(), workspace }: {
@@ -177,30 +189,27 @@ export function createHistory({ wasm, catalog = new CutCatalog(), archive = memo
     return reply.value as { count: number };
   }
 
-  function resolve<S>(source: Source<S>, bounds: Bounds, query: Selector): Promise<Selection<S>> {
-    return followHead(source, bounds, query, latest => resolveAt(source, latest, query));
+  function resolve<S>(source: Source<S>, bounds: Bounds, query: Selector, followLiveHead = "head" in query): Promise<Selection<S>> {
+    return retryRetained(source, bounds, followLiveHead, latest => resolveAt(source, latest, query));
   }
 
   async function resolveAt<S>(source: Source<S>, bounds: Bounds, query: Selector): Promise<Selection<S>> {
     const miss = (result: Miss) => ({ ...bounds, ...result });
     const found = (point: Point<S>) => ({ ...bounds, status: "Found" as const, point });
-    const floor = BigInt(bounds.floor);
-    if ("head" in query) {
-      const point = await source.revisionAt(bounds.head.tx);
-      if (point.doc !== bounds.doc || point.revision.tx !== bounds.head.tx ||
-          point.revision.engine !== bounds.head.engine || point.revision.digest !== bounds.head.digest) {
-        throw new HostError("Conflict");
-      }
-      return found(point);
-    }
+    const floor = BigInt(bounds.floor), head = BigInt(bounds.head.tx);
     if ("tx" in query) {
-      if (natural(query.tx) < floor) return miss({ status: "BelowFloor" });
-      if (natural(query.tx) > BigInt(bounds.head.tx)) return miss({ status: "NoMatch" });
-      return found(await source.revisionAt(query.tx));
+      const tx = natural(query.tx);
+      if (tx > head) return miss({ status: "NoMatch" });
+      if (tx < floor) return miss({ status: "BelowFloor" });
+      return found(await readPoint(source, bounds, query.tx));
+    }
+    if (floor > head) return miss({ status: "BelowFloor" });
+    if ("head" in query) {
+      return found(await readPoint(source, bounds, bounds.head.tx));
     }
     const { end } = await upper(source, bounds, natural(query.recordedAtMs));
     if (end === floor) return miss({ status: floor ? "BelowFloor" : "NotYetCreated" });
-    const last = await source.revisionAt(String(end - 1n));
+    const last = await readPoint(source, bounds, String(end - 1n));
     if (last.recordedAtMs === null) return miss({ status: "TimeUnavailable" });
     if (!("clockMs" in query)) return found(last);
 
@@ -214,12 +223,12 @@ export function createHistory({ wasm, catalog = new CutCatalog(), archive = memo
       segment.txs = [];
     }
     for (let i = floor; i < end; i++) {
-      const point = await source.revisionAt(String(i));
+      const point = await readPoint(source, bounds, String(i));
       const tags = point.txMeta?.inputTags;
       if (tags?.clockId !== query.clockId || tags.runId !== query.runId) continue;
       const id = tags.segmentId;
+      if (id && query.segmentId !== undefined && id !== query.segmentId) continue;
       if (!id || point.clockMs === null || !point.recordedAtMs) return miss({ status: "TimeUnavailable" });
-      if (query.segmentId !== undefined && id !== query.segmentId) continue;
       if (!segments.has(id)) segments.set(id, { times: [], txs: [] });
       const segment = segments.get(id)!;
       const time = BigInt(point.clockMs);
@@ -234,7 +243,7 @@ export function createHistory({ wasm, catalog = new CutCatalog(), archive = memo
     if (choices.length > 1) return miss({ status: "Ambiguous", segments: choices.map(([id]) => id) });
     if (floor && (!choices.length || query.segmentId === undefined)) return miss({ status: "BelowFloor" });
     if (!choices.length) return miss({ status: segments.size ? "NoMatch" : "TimeUnavailable" });
-    return found(await source.revisionAt(choices[0]![1].match!));
+    return found(await readPoint(source, bounds, choices[0]![1].match!));
   }
 
   async function at<S>(source: Source<S>, query: Selector = { head: true }) {
@@ -260,7 +269,7 @@ export function createHistory({ wasm, catalog = new CutCatalog(), archive = memo
     }
     const results: (Miss | { status: "Found"; revision: Revision; value: Awaited<R> })[] = [];
     for (const query of requested) {
-      const input = await resolve(target, inputs, query);
+      const input = await resolve(target, inputs, query, requested.length === 1 && "head" in query);
       if (input.status !== "Found") {
         results.push(input);
         continue;
@@ -374,8 +383,9 @@ export function createHistory({ wasm, catalog = new CutCatalog(), archive = memo
     let recordedAtMs: string | undefined;
     const capture = source.captureSlice?.bind(source);
     const direct = "head" in query ? bounds.head.tx : "tx" in query ? query.tx : undefined;
+    if (BigInt(bounds.floor) > BigInt(bounds.head.tx)) throw new HostError("BelowFloor", { floor: bounds.floor });
     if (capture && direct !== undefined) {
-      if (BigInt(direct) < BigInt(bounds.floor)) throw new HostError("BelowFloor");
+      if (BigInt(direct) < BigInt(bounds.floor)) throw new HostError("BelowFloor", { floor: bounds.floor });
       if (BigInt(direct) > BigInt(bounds.head.tx)) throw new HostError("NoMatch");
       tx = direct;
       revision = tx === bounds.head.tx ? bounds.head : undefined;
@@ -386,7 +396,7 @@ export function createHistory({ wasm, catalog = new CutCatalog(), archive = memo
       tx = String(end - 1n);
       const { recordedAtMs: selectedTime } = match;
       if (selectedTime === null) {
-        const last = await source.revisionAt(tx);
+        const last = await readPoint(source, bounds, tx);
         throw new HostError(last.recordedAtMs === null ? "TimeUnavailable" : "Conflict");
       }
       recordedAtMs = selectedTime;
@@ -431,7 +441,7 @@ export function createHistory({ wasm, catalog = new CutCatalog(), archive = memo
     const readers = await Promise.all(handles.map(identify));
     const bounds = await Promise.all(handles.map(source => source.historyBounds()));
     const staged = await Promise.all(readers.map(async ({ source, access }, index) => {
-      const { pin, slice } = await followHead(source, bounds[index]!, requested,
+      const { pin, slice } = await retryRetained(source, bounds[index]!, "head" in requested,
         latest => captureMember(source, latest, requested, access));
       const key = sliceKey(pin.commitDigest, access.identity);
       await archive.put(scope, key, { ...slice, sourceId: access.identity });

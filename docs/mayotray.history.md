@@ -80,6 +80,7 @@ An instant is inclusive. A range uses an inclusive start and exclusive end. Reso
 ### Resolving a document
 
 For recording cutoff T, choose the greatest retained transaction with `recordedAtMs <= T` within the pinned head. An exact transaction selector can retrieve intermediate states that share a timestamp. Use the same rule in the native Brain history and durable host.
+When compaction overtakes a probe, retry from the new floor without advancing the pinned head. If the floor overtakes the pinned head, report that the selection expired. An explicit live-head read can instead follow the new head when the sampled head expires.
 
 | Result | Evidence |
 |---|---|

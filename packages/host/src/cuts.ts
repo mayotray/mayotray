@@ -39,6 +39,44 @@ function text(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.isWellFormed();
 }
 
+const nonAscii = /[^\x00-\x7f]/;
+
+function encodeCut(cut: Cut) {
+  const slot = cut && Object.getOwnPropertyDescriptor(cut, "sourceIdentities");
+  const identities: unknown = slot?.value;
+  if (Array.isArray(identities)) throw new HostError("InvalidRequest");
+  if (!identities || typeof identities !== "object") return canonical(cut);
+  const docs = Object.getOwnPropertyNames(identities);
+  if (!docs.some(doc => nonAscii.test(doc))) return canonical(cut);
+  const prototype = Object.getPrototypeOf(identities);
+  if ((prototype !== null && prototype !== Object.prototype) || Object.getOwnPropertySymbols(identities).length) {
+    throw new TypeError("Expected canonical JSON");
+  }
+  const pairs = docs.sort(compareText).map(doc => {
+    const property = Object.getOwnPropertyDescriptor(identities, doc)!;
+    if (!property.enumerable || !Object.hasOwn(property, "value")) throw new TypeError("Expected canonical JSON");
+    return [doc, property.value];
+  });
+  const descriptors: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(cut);
+  descriptors["sourceIdentities"] = { ...slot, value: pairs };
+  return canonical(Object.create(Object.getPrototypeOf(cut), descriptors));
+}
+
+function decodeCut(value: unknown): Cut {
+  const cut = value as Cut;
+  const pairs: unknown = cut?.sourceIdentities;
+  if (!Array.isArray(pairs)) return cut;
+  const entries: [string, string][] = [];
+  for (const pair of pairs) {
+    const previous = entries.at(-1);
+    if (!Array.isArray(pair) || pair.length !== 2 || !text(pair[0]) || !text(pair[1]) ||
+        (previous && compareText(previous[0], pair[0]) >= 0)) throw new HostError("InvalidRequest");
+    entries.push([pair[0], pair[1]]);
+  }
+  if (!entries.some(([doc]) => nonAscii.test(doc))) throw new HostError("InvalidRequest");
+  return { ...cut, sourceIdentities: Object.fromEntries(entries) };
+}
+
 export function isCommitPin(pin: unknown): pin is CommitPin {
   return fields(pin, "doc", "tx", "engine", "stateDigest", "commitDigest", "buildDigest") &&
     text(pin.doc) && isTx(pin.tx) && text(pin.engine) &&
@@ -131,7 +169,7 @@ export class CutCatalog {
 
   async bind(scope: string, name: string, cut: Cut, beforePublish?: () => Promise<void>): Promise<string> {
     if (!text(scope) || !text(name)) throw new HostError("InvalidRequest");
-    const manifest = canonical(await this.#verify(scope, JSON.parse(canonical(cut)) as Cut));
+    const manifest = encodeCut(await this.#verify(scope, decodeCut(JSON.parse(encodeCut(cut)))));
     const digest = await sha256(manifest);
     if (beforePublish) await beforePublish();
     const stored = await this.#storage.createOrGet(scope, name, manifest);
@@ -143,6 +181,6 @@ export class CutCatalog {
     if (!text(scope) || !text(name)) throw new HostError("InvalidRequest");
     const manifest = await this.#storage.get(scope, name);
     if (manifest === null) throw new HostError("UnknownTag");
-    return this.#verify(scope, parseCanonical(manifest) as Cut);
+    return this.#verify(scope, decodeCut(parseCanonical(manifest)));
   }
 }

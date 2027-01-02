@@ -695,23 +695,17 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
     async readAtTime(cutoffMs: string) {
       await authorize("read");
       if (!isTx(cutoffMs)) invalid();
-      for (let head = await current(); ;) {
-        let floor: Tx | undefined;
+      const head = await current();
+      let floor = await history.checkRead(doc, head.tx, head.tx);
+      for (;;) {
         let match: Recovered<S> | undefined;
         try {
-          floor = await history.checkRead(doc, head.tx, head.tx);
           match = await recoverAtTime(cutoffMs, head, floor);
         } catch (error) {
-          if (codeOf(error) !== "BelowFloor" || !storage.floor) throw error;
-          const latest = await current();
-          if (floor === undefined) {
-            if (BigInt(latest.tx) <= BigInt(head.tx)) throw error;
-          } else {
-            const advanced = await storage.floor(doc);
-            if (!isTx(advanced)) corrupt();
-            if (BigInt(advanced) <= BigInt(floor)) throw error;
-          }
-          head = latest;
+          if (codeOf(error) !== "BelowFloor") throw error;
+          const advanced = await history.checkRead(doc, head.tx, head.tx);
+          if (BigInt(advanced) <= BigInt(floor)) throw error;
+          floor = advanced;
           continue;
         }
         if (!match) {
