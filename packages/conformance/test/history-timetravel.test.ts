@@ -282,6 +282,31 @@ it("answers a ten-minute recording question in a 2024 simulation and refuses an 
   });
 });
 
+it("ignores undated evidence in a different segment only when the segment is specified", async () => {
+  const { book, create, set } = workbook("legacy-segment");
+  await create();
+  const forward = time.transition(model, { op: "advanceTo", positionMs: ms("2024-03-31") }).clock;
+  await set("old", "10", forward);
+  const rewind = time.transition(forward, { op: "seek", positionMs: origin.positionMs }).clock;
+  await set("current", "20", rewind);
+  const source = { ...book, async revisionAt(tx: string) {
+    const point = await book.revisionAt(tx);
+    return tx === "1" ? { ...point, recordedAtMs: null, observedAtMs: null } : point;
+  }, async recording(tx: string) {
+    const point = await book.recording(tx);
+    return tx === "1" ? { ...point, recordedAtMs: null, observedAtMs: null } : point;
+  } };
+  const query = { clockId: origin.clockId, runId: origin.runId, clockMs: forward.positionMs, recordedAtMs: "20" };
+  expect(await history.at(source, query)).toMatchObject({ status: "TimeUnavailable" });
+  expect(await history.at(source, { ...query, segmentId: "0" })).toMatchObject({ status: "TimeUnavailable" });
+  const exact = { ...query, segmentId: "1" };
+  const selection = { status: "Found", point: { revision: { tx: "2" }, state: { cells: [{ input: "current" }] } } };
+  expect(await history.at(source, exact)).toMatchObject(selection);
+  expect(await history.align([source], exact)).toMatchObject([selection]);
+  await history.tag("segments", "dated", [source], exact);
+  expect(await history.inspect("segments", "dated", [book])).toMatchObject([{ pin: await book.pin("2") }]);
+});
+
 it("keeps exact fractions, isolates forks and rejects stale drivers and duplicate mutations", () => {
   const driver = time.driver(model);
   const play = { requestId: "start", expectedStep: "0",

@@ -52,6 +52,8 @@ const comparison = await history.reapply(
 
 Use `{ source: selections, at: { tx: "1" } }` to select by revision instead.
 History fixes both heads before evaluating the rule. It checks a supplied pin against the selected commit.
+With a single `{ head: true }` target, History can follow the live head if the sampled head expires before it is read.
+With multiple selectors, they use the same target upper bound, even if compaction advances the floor between evaluations.
 The application supplies the evaluator and any required context. Results stay in memory.
 A missing declaration stops evaluation. An unavailable target revision has its own status, distinct from an empty result.
 
@@ -71,6 +73,9 @@ Use sources opened with `createKvStorage(kv, "team")`. Reopen the same namespace
 For separate document storage, pass a trusted `workspace` resolver, for example
 `workspace: doc => storage.historyIdentity(doc)` for a direct SQLite store.
 History checks each document's incarnation, not just its ID or state. The name and its source identities are stored together after all slices verify.
+Tags with only ASCII document IDs keep the existing manifest and digest. If a document ID is Unicode,
+the catalog stores the identities as sorted `[documentId, identity]` pairs instead of JSON object keys.
+`CutCatalog.resolve()` returns the same identity map for either encoding.
 Recreating a document cannot transfer an existing tag, even if the new document reproduces the same commit.
 A tag preserves the selected states. To retain intermediate actions through compaction, seal the source logs with Host's `createKvSliceArchive`.
 

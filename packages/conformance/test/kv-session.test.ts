@@ -207,6 +207,31 @@ it.each(["memory", "sqlite"])("binds legacy and new tags to the original incarna
   }
 });
 
+it("reopens a mixed Unicode cut with the same pins and source identities on SQLite KV", async () => {
+  const path = join(dir, "unicode.sqlite");
+  const docs = ["café", "plain", "東京"];
+  const open = (kv: TransactionalKV) => docs.map(doc => createDurableTimeTravel({
+    ...time, store: { ...session(kv).store(doc), sampleRecordedAtMs: () => "42" },
+  }));
+  let pins, digest;
+  {
+    using kv = createSqliteKV({ path });
+    const sources = open(kv);
+    for (const source of sources) await source.create({ requestId: "init", origin });
+    pins = await Promise.all(sources.map(source => source.pin()));
+    digest = await history(kv).tag("scope", "unicode", sources.toReversed());
+  }
+  using kv = createSqliteKV({ path });
+  const sources = open(kv), review = history(kv);
+  expect(await review.tag("scope", "unicode", sources)).toBe(digest);
+  expect((await review.inspect("scope", "unicode", sources)).map(({ pin }) => pin)).toEqual(pins);
+  for (const [key] of await kv.scan(["mayotray.host/1", "app", "東京"])) await kv.delete(key);
+  const recreated = open(kv);
+  await recreated[2]!.create({ requestId: "init", origin });
+  expect(await recreated[2]!.pin()).toEqual(pins[2]);
+  await expect(review.inspect("scope", "unicode", recreated)).rejects.toThrow("Forbidden");
+});
+
 it("binds separate tag storage to the trusted SQLite source across reopen", async () => {
   const kv = createMemoryKV(), path = join(dir, "sources.sqlite");
   function open(storage: ReturnType<typeof createSqliteStore>) {

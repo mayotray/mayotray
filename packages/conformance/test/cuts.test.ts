@@ -78,6 +78,37 @@ it("persists the complete source identity map with the cut and refuses a same-pi
   expect(await catalog.resolve("team", "close")).toEqual(bound);
 });
 
+it("stores Unicode identity keys as values without changing legacy ASCII manifests", async () => {
+  const ascii = { assurance: "captured", members: pins, sourceIdentities: { books: "a", model: "b" } } as const;
+  const previous = canonical(ascii);
+  const names = new Map([["ascii", previous]]);
+  const catalog = new CutCatalog({ storage: {
+    async get(_scope, name) { return names.get(name) ?? null; },
+    async createOrGet(_scope, name, manifest) {
+      if (!names.has(name)) names.set(name, manifest);
+      return names.get(name)!;
+    },
+  } });
+  expect(await catalog.resolve("team", "ascii")).toEqual(ascii);
+  expect(await catalog.bind("team", "ascii", ascii)).toBe(sha256(previous));
+  expect(names.get("ascii")).toBe(previous);
+
+  const members = [{ ...source, doc: "東京" }, { ...target, doc: "café" }, { ...source, doc: "__proto__" }];
+  const cut = { assurance: "captured", members, sourceIdentities: { 東京: "a", café: "b", ["__proto__"]: "c" } } as const;
+  const digest = await catalog.bind("team", "unicode", cut);
+  const stored = names.get("unicode")!;
+  expect(JSON.parse(stored).sourceIdentities).toEqual([["__proto__", "c"], ["café", "b"], ["東京", "a"]]);
+  const saved = await catalog.resolve("team", "unicode");
+  expect(saved.sourceIdentities).toEqual(cut.sourceIdentities);
+  expect(await catalog.bind("team", "unicode", saved)).toBe(digest);
+  await expect(catalog.bind("team", "unicode", { ...cut, sourceIdentities: { ...cut.sourceIdentities, café: "new" } }))
+    .rejects.toMatchObject({ code: "NameConflict" });
+  names.set("duplicate", canonical({ assurance: "captured", members, sourceIdentities: [
+    ["__proto__", "c"], ["café", "b"], ["café", "a"], ["東京", "a"],
+  ] }));
+  await expect(catalog.resolve("team", "duplicate")).rejects.toMatchObject({ code: "InvalidRequest" });
+});
+
 it("uses a single atomic manifest write for every member and survives a lost reply", async () => {
   const { cut, loadProof } = await fixture();
   let saved: string | null = null;

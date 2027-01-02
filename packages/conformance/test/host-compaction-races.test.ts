@@ -5,6 +5,8 @@ import { DatabaseSync } from "node:sqlite";
 import { createBrain } from "@mayotray/brain";
 import { loadBrainWasm } from "@mayotray/brain/node";
 import { SqliteStorage } from "@mayotray/cloudflare";
+import { createHistory, type Selector } from "@mayotray/history";
+import { loadHistoryWasm } from "@mayotray/history/node";
 import { compileBuild, createKvSliceArchive, createKvStorage, MemoryStorage, type StorageAdapter } from "@mayotray/host";
 import { createSqliteStore } from "@mayotray/host/sqlite";
 import { createMemoryKV } from "@mayotray/kv";
@@ -15,6 +17,7 @@ import { expect, it, vi } from "vitest";
 import { cloudflareBackend } from "./cloudflare-backend.js";
 
 const wasm = compileBuild(loadTimetravelWasm());
+const historyWasm = loadHistoryWasm();
 const brain = createBrain({ wasm: loadBrainWasm() });
 const ctx = { clockMs: "0", seed: "1", timeZone: "UTC", tzVersion: "2026e" };
 const doc = "clock";
@@ -47,6 +50,103 @@ function fixture(kind: string) {
     worker?.close();
     dir.remove();
   } };
+}
+
+function tieAndCompactOnProbe({ storage, live }: ReturnType<typeof fixture>, operation: string, floor: string) {
+  async function race() {
+    await live.send(seek(3));
+    await live.sealAndCompactThrough(floor);
+  }
+  if (operation === "index") {
+    const window = storage.timeWindow!.bind(storage);
+    vi.spyOn(storage, "timeWindow").mockImplementationOnce(async (...args) => {
+      await race();
+      return window(...args);
+    });
+  } else {
+    if (operation === "fallback") Object.defineProperty(storage, "timeWindow", { value: undefined });
+    const load = storage.load.bind(storage);
+    vi.spyOn(storage, "load").mockImplementationOnce(async (...args) => {
+      await race();
+      return load(...args);
+    });
+  }
+}
+
+for (const kind of ["memory", "sqlite", "kv-memory", "kv-sqlite"]) {
+  it.each(["index", "fallback", "at", "align", "tag", "tag without capture"] as const)(
+    `${kind} keeps the retained upper bound after a tied append and compaction (%s)`, async operation => {
+      using f = fixture(kind);
+      await f.seed(1, 2);
+      const pin = await f.live.pin();
+      tieAndCompactOnProbe(f, operation, "2");
+      const reader = f.open(), history = createHistory({ wasm: historyWasm });
+      const cutoff = { recordedAtMs: "0" };
+      const selected = { status: "Found", head: { tx: "2" }, floor: "2",
+        point: { revision: { tx: "2", digest: pin.stateDigest }, state: { step: "2" } } };
+      if (operation === "index" || operation === "fallback") {
+        expect(await reader.readAtTime("0")).toMatchObject({
+          revision: { tx: "2", digest: pin.stateDigest }, state: { step: "2" }, recordedAtMs: "0",
+        });
+      } else if (operation === "at") {
+        expect(await history.at(reader, cutoff)).toMatchObject(selected);
+      } else if (operation === "align") {
+        expect(await history.align([reader], cutoff)).toMatchObject([selected]);
+      } else {
+        const { captureSlice: _, ...withoutCapture } = reader;
+        const source = operation === "tag" ? reader : withoutCapture;
+        await history.tag("scope", "tied", [source], cutoff);
+        await f.live.sealAndCompactThrough("3");
+        expect(await history.inspect("scope", "tied", [f.live])).toMatchObject([{ pin, state: { step: "2" } }]);
+      }
+      expect(await f.live.historyBounds()).toMatchObject({ head: { tx: "3" }, floor: operation.startsWith("tag") ? "3" : "2" });
+    },
+  );
+}
+
+for (const kind of ["memory", "sqlite"]) {
+  it.each(["index", "fallback", "at", "align", "tag"] as const)(
+    `${kind} reports expiry when the floor overtakes the fixed upper bound (%s)`, async operation => {
+      using f = fixture(kind);
+      await f.seed(1, 2);
+      const reader = f.open(), history = createHistory({ wasm: historyWasm });
+      tieAndCompactOnProbe(f, operation, "3");
+      const cutoff = { recordedAtMs: "0" };
+      const expired = { status: "BelowFloor", head: { tx: "2" }, floor: "3" };
+      if (operation === "index" || operation === "fallback") {
+        await expect(reader.readAtTime("0")).rejects.toMatchObject({ code: "BelowFloor", details: { floor: "3" } });
+      } else if (operation === "at") {
+        expect(await history.at(reader, cutoff)).toMatchObject(expired);
+      } else if (operation === "align") {
+        expect(await history.align([reader], cutoff)).toMatchObject([expired]);
+      } else {
+        await expect(history.tag("scope", "expired", [reader], cutoff)).rejects.toMatchObject({ code: "BelowFloor" });
+        await expect(history.inspect("scope", "expired", [reader])).rejects.toMatchObject({ code: "UnknownTag" });
+      }
+      expect(await history.at(reader)).toMatchObject({ status: "Found", point: { revision: { tx: "3" } } });
+    },
+  );
+
+  it.each(["2", "3"])(`${kind} reapplies against one pinned head after the first evaluation (floor %s)`, async floor => {
+    using f = fixture(kind);
+    await f.seed(1, 2);
+    const history = createHistory({ wasm: historyWasm });
+    const rule = f.open({ doc: "rule" });
+    await rule.create({ requestId: "init", origin });
+    const evaluate = vi.fn(async (definition: Clock, input: Clock) => {
+      if (evaluate.mock.calls.length === 1) {
+        await f.live.send(seek(3));
+        await f.live.sealAndCompactThrough(floor);
+      }
+      return `${definition.step}/${input.step}`;
+    });
+    const queries: Selector[] = [{ head: true }, { recordedAtMs: "0" }, { head: true }, { tx: "2" }, { tx: "3" }];
+    const comparison = await history.reapply({ source: rule, at: { head: true } }, f.open(), queries, evaluate);
+    const found = { status: "Found", revision: { tx: "2" }, value: "0/2" };
+    const later = floor === "3" ? { status: "BelowFloor", head: { tx: "2" }, floor: "3" } : found;
+    expect(comparison).toMatchObject({ status: "Found", results: [found, later, later, later, { status: "NoMatch" }] });
+    expect(evaluate).toHaveBeenCalledTimes(floor === "3" ? 1 : 4);
+  });
 }
 
 for (const kind of ["memory", "sqlite", "kv-memory", "kv-sqlite", "cloudflare"]) {
