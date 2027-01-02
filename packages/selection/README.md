@@ -114,7 +114,8 @@ The epoch is global to the log, including when it holds multiple actors.
   requested revision, the actual predecessor, and their canonical digests.
   The log is trusted append-only storage, not a Host commit archive, a
   `CommitPin` for the selection itself, or a complete historical proof.
-- Source heads are sampled again before append. For strict write freshness,
+- Reconcile shares one captured pin per document for evaluation, but source
+  heads are still checked again before each append. For strict write freshness,
   use `guardInput` with a synchronous source check sharing the selection log's
   consistency boundary (for example, a comparison against a full Host pin's
   `commitDigest` with the same SQLite store's `headCommitDigest`). Otherwise

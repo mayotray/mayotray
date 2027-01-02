@@ -4,7 +4,7 @@ import { receiptPruneCutoff, receiptPruneLimit } from "./compaction.js";
 import { legacyCommitDigest, pinOf } from "./evidence.js";
 import { corrupt, orderedRows, patchRows, sameRevision, sha256 } from "./history.js";
 import type { ExecutableSlice, SealedSlice, SliceArchive } from "./slice.js";
-import { checkProposal, validReceipt } from "./storage.js";
+import { checkProposal, searchTime, timeWindow, validReceipt } from "./storage.js";
 import type { Checkpoint, Decision, Entry, Receipt, Revision, Row, StorageAdapter } from "./types.js";
 
 // Structural ports keep Host independent of any particular KV implementation.
@@ -163,6 +163,18 @@ export function createKvStorage(kv: TransactionalStore, namespace: string): Stor
     range: (doc, after, through) => kv.read(r => {
       bounds(metaAt(r, doc) ?? corrupt(), after, through);
       return entries(r, doc, after, through);
+    }),
+    timeWindow: (doc, floor, through, cutoff) => kv.read(r => {
+      const meta = metaAt(r, doc) ?? corrupt();
+      bounds(meta, floor, through);
+      if (!isTx(cutoff)) throw new HostError("InvalidRequest");
+      const at = (tx: string) => {
+        const entry = entryAt(r, doc, tx);
+        if (tx === meta.head.tx && (!sameRevision(entry.revision, meta.head) ||
+            (entry.commit?.commitDigest ?? null) !== meta.digest)) corrupt();
+        return entry;
+      };
+      return timeWindow(floor, through, at, () => searchTime(floor, through, cutoff, at));
     }),
     load: (doc, at) => kv.read(r => {
       const meta = metaAt(r, doc);

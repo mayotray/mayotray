@@ -158,18 +158,42 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
     return revision;
   }
 
-  async function recoverAt(at?: Tx) {
+  async function recoverAt<T>(at: Tx | undefined, recover: (doc: Doc, tx: Tx, head: Revision) => Promise<T>) {
     await authorize("read");
     const head = await current();
     if (at !== undefined && (!isTx(at) || BigInt(at) > BigInt(head.tx))) invalid();
     try {
-      return await history.recover(doc, at ?? head.tx, head);
+      return await recover(doc, at ?? head.tx, head);
     } catch (error) {
       if (at !== undefined || codeOf(error) !== "BelowFloor") throw error;
       const latest = await current();
       if (BigInt(latest.tx) <= BigInt(head.tx)) throw error;
-      return history.recover(doc, latest.tx, latest);
+      return recover(doc, latest.tx, latest);
     }
+  }
+
+  async function recoverAtTime(cutoff: string, head: Revision, floor: Tx) {
+    if (storage.timeWindow) {
+      const entry = await history.timeMatch(doc, floor, head, cutoff);
+      if (!entry) return;
+      const match = await history.recover(doc, entry.revision.tx, head, floor);
+      if (!sameRevision(match.revision, entry.revision) || match.commit?.commitDigest !== entry.commit?.commitDigest) corrupt();
+      return match;
+    }
+    let low = BigInt(floor);
+    let high = BigInt(head.tx) + 1n;
+    let match: Recovered<S> | undefined;
+    const limit = BigInt(cutoff);
+    while (low < high) {
+      const mid = (low + high) / 2n;
+      const candidate = await history.recover(doc, String(mid), head, floor);
+      const time = candidate.commit?.header.recordedAtMs;
+      if (time === undefined || BigInt(time) <= limit) {
+        match = candidate;
+        low = mid + 1n;
+      } else high = mid;
+    }
+    return match;
   }
 
   async function resolvedCommit(target: Doc, proposal: Proposal, error: unknown): Promise<Receipt> {
@@ -468,8 +492,7 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
     };
   }
 
-  async function slice(fromTx: Tx, toTx?: Tx, trustedEnd?: CommitPin): Promise<ExecutableSlice<S>> {
-    const pin = trustedEnd && userCopy(trustedEnd);
+  async function gatherSlice(fromTx: Tx, toTx?: Tx): Promise<ExecutableSlice<S>> {
     await authorize("read");
     const head = await current();
     const through = toTx ?? head.tx;
@@ -489,10 +512,15 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
     const final = last?.revision ?? start.revision;
     if (final.tx !== through || (through === head.tx && !sameRevision(final, head))) corrupt();
     verifyEntries(brain, start.revision, tail, final, undefined, start.commit);
-    const result: ExecutableSlice<S> = {
+    return {
       schema: "mayotray.slice/1", anchor: { state: start.state, commit: start.commit }, tail, end,
     };
-    await restoreSlice(result, pin ?? end, kit);
+  }
+
+  async function slice(fromTx: Tx, toTx?: Tx, trustedEnd?: CommitPin): Promise<ExecutableSlice<S>> {
+    const pin = trustedEnd && userCopy(trustedEnd);
+    const result = await gatherSlice(fromTx, toTx);
+    await restoreSlice(result, pin ?? result.end, kit);
     return structuredClone(result);
   }
 
@@ -570,13 +598,13 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
     for (;;) {
       const limit = BigInt(floor) + BigInt(windowLimit);
       const through = mode === "sealWindows" && limit < BigInt(target) ? String(limit) : target;
-      const prefix = await slice(floor, through);
+      const prefix = mode === "sealWindows" ? await gatherSlice(floor, through) : await slice(floor, through);
       const last = prefix.tail.at(-1)!;
       const header = { base: last.base, revision: last.revision };
       if (brain.checkRead({ floor: through, at: through, head: through }).tx !== through) corrupt();
       verifyEntries(brain, last.revision, [], last.revision, header, last.commit);
       const { state, revision } = mode === "sealWindows"
-        ? await sealSlice(archive, prefix, resolveKit)
+        ? await sealSlice(archive, prefix, resolveKit, kit)
         : await readSeal(archive, pinOf(prefix.anchor.commit), prefix.end, kit);
       const checkpoint = { revision, rows: kit.toRows(state), header };
       if (options.authorizeOperation) await authorize("compact", doc, { phase: "commit", base: pinOf(prefix.anchor.commit) });
@@ -597,6 +625,12 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
       recover: (tx, head) => history.recover(doc, tx, head),
     }),
     slice,
+    async captureSlice(at: Tx): Promise<ExecutableSlice<S>> {
+      if (at === undefined) invalid();
+      const { state, commit } = await recoverAt(at, history.recover);
+      if (!commit) throw new HostError("BuildUnavailable");
+      return { schema: "mayotray.slice/1", anchor: { state, commit: structuredClone(commit) }, tail: [], end: pinOf(commit) };
+    },
     reexecute(slice: ExecutableSlice<S>, bounds: SliceBounds) {
       return reexecuteSlice(slice, bounds, resolveKit);
     },
@@ -604,8 +638,8 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
       await authorize("seal");
       if (!archive) throw new HostError("ArchiveRequired");
       const floor = await storage.floor?.(doc) ?? "0";
-      const prefix = await slice(floor, toTx);
-      const { key } = await sealSlice(archive, prefix, resolveKit);
+      const prefix = await gatherSlice(floor, toTx);
+      const { key } = await sealSlice(archive, prefix, resolveKit, kit);
       return { key, start: pinOf(prefix.anchor.commit), end: prefix.end };
     },
     compact(newFloor: Tx, archive = options.archive, retention?: CompactOptions) {
@@ -615,7 +649,7 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
       return compactTo(newFloor, archive, "sealWindows");
     },
     async pin(at?: Tx) {
-      return pinOf((await recoverAt(at)).commit);
+      return pinOf((await recoverAt(at, history.recoverSnapshot)).commit);
     },
     async historyAccess(target?: Doc) {
       await authorize("read");
@@ -641,7 +675,7 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
       }
     },
     async revisionAt(at?: Tx) {
-      const { state, revision, context, commit } = await recoverAt(at);
+      const { state, revision, context, commit } = await recoverAt(at, history.recover);
       // An unannotated fork has no execution time, even if its copied state contains an older context.
       const ctx = commit && context ? parseCanonical(context) as Ctx | null : null;
       const header = commit?.header;
@@ -654,35 +688,40 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
       };
     },
     async recording(at?: Tx) {
-      const { revision, commit } = await recoverAt(at);
+      const { revision, commit } = await recoverAt(at, history.recoverSnapshot);
       const { recordedAtMs, observedAtMs } = commit?.header ?? {};
       return { revision, recordedAtMs: recordedAtMs ?? null, observedAtMs: observedAtMs ?? recordedAtMs ?? null };
     },
     async readAtTime(cutoffMs: string) {
       await authorize("read");
       if (!isTx(cutoffMs)) invalid();
-      const head = await current();
-      const floor = await history.checkRead(doc, head.tx, head.tx);
-      let low = BigInt(floor);
-      let high = BigInt(head.tx) + 1n;
-      let match: Recovered<S> | undefined;
-      // Search the retained, ordered suffix. Legacy commits precede every dated commit.
-      while (low < high) {
-        const mid = (low + high) / 2n;
-        const candidate = await history.recover(doc, String(mid), head, floor);
-        const time = candidate.commit?.header.recordedAtMs;
-        if (time === undefined || BigInt(time) <= BigInt(cutoffMs)) {
-          match = candidate;
-          low = mid + 1n;
-        } else high = mid;
+      for (let head = await current(); ;) {
+        let floor: Tx | undefined;
+        let match: Recovered<S> | undefined;
+        try {
+          floor = await history.checkRead(doc, head.tx, head.tx);
+          match = await recoverAtTime(cutoffMs, head, floor);
+        } catch (error) {
+          if (codeOf(error) !== "BelowFloor" || !storage.floor) throw error;
+          const latest = await current();
+          if (floor === undefined) {
+            if (BigInt(latest.tx) <= BigInt(head.tx)) throw error;
+          } else {
+            const advanced = await storage.floor(doc);
+            if (!isTx(advanced)) corrupt();
+            if (BigInt(advanced) <= BigInt(floor)) throw error;
+          }
+          head = latest;
+          continue;
+        }
+        if (!match) {
+          if (floor !== "0") throw new HostError("BelowFloor", { floor });
+          return null;
+        }
+        const recordedAtMs = match.commit?.header.recordedAtMs;
+        if (recordedAtMs === undefined) throw new HostError("TimeUnavailable");
+        return { revision: match.revision, state: match.state, recordedAtMs };
       }
-      if (!match) {
-        if (floor !== "0") throw new HostError("BelowFloor", { floor });
-        return null;
-      }
-      const recordedAtMs = match.commit?.header.recordedAtMs;
-      if (recordedAtMs === undefined) throw new HostError("TimeUnavailable");
-      return { revision: match.revision, state: match.state, recordedAtMs };
     },
     async branchAt(revision: Revision) {
       const anchor = userCopy(revision);
@@ -698,7 +737,7 @@ function openHost<S, E, D extends BaseDiff, N>(options: DurableHostOptions<S, E,
       return current();
     },
     async read(input: { at?: Tx } = {}): Promise<{ revision: Revision; state: S }> {
-      const recovered = await recoverAt(input.at);
+      const recovered = await recoverAt(input.at, history.recover);
       return { revision: recovered.revision, state: recovered.state };
     },
     async changesSince({ tx }: { tx: Tx }) {

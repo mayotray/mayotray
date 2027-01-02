@@ -2,7 +2,7 @@ import { HostError, isRevision, windowLimit } from "./brain.js";
 import { archiveBuildBytes, capture } from "./build.js";
 import { canonical, parseCanonical } from "./canonical.js";
 import { pinOf, verifyEntry, verifyHeader } from "./evidence.js";
-import { byteLength, corrupt, orderedRows, patchRows, sameRevision, sha256, snapshotLimit } from "./history.js";
+import { applyVerifiedPatch, byteLength, corrupt, orderedRows, sameRevision, sha256, snapshotLimit } from "./history.js";
 import type { Commit, CommitPin, Ctx, Entry, Kit, Revision, Row, Tx } from "./types.js";
 
 export type ExecutableSlice<S> = {
@@ -39,7 +39,7 @@ async function checkState<S>(codec: Codec<S>, state: S, commit: Commit, rows?: R
   const projected = orderedRows(codec.toRows(structuredClone(state)));
   if (rows) matches(projected, rows);
   else matches(codec.fromRows(structuredClone(projected)), state);
-  return projected;
+  return { projected, text };
 }
 
 async function checkedCall<T>(digest: string, call: () => T, builds?: SealedSlice<unknown>["builds"]) {
@@ -62,7 +62,7 @@ async function replay<S, E, D>(source: ExecutableSlice<S>, trusted: CommitPin | 
   await verifyHeader(commit, pin.doc, current);
   const start = pinOf(commit);
   if ("start" in bounds) matches(start, bounds.start);
-  let rows = await checkState(codec, state, commit);
+  let { projected: rows } = await checkState(codec, state, commit);
   if (resolve) {
     const kit = resolve(start.buildDigest);
     const result = await checkedCall(start.buildDigest, () => kit.validate({ state: structuredClone(state) }), builds);
@@ -73,9 +73,9 @@ async function replay<S, E, D>(source: ExecutableSlice<S>, trusted: CommitPin | 
         entry.revision.engine !== current.engine || BigInt(entry.revision.tx) !== BigInt(current.tx) + 1n) corrupt();
     await verifyEntry(pin.doc, entry, commit);
     const { buildDigest } = pinOf(entry.commit);
-    rows = patchRows(rows, entry.patch);
+    rows = applyVerifiedPatch(rows, entry.patch);
     const next = codec.fromRows(structuredClone(rows));
-    await checkState(codec, next, entry.commit, rows);
+    const { text } = await checkState(codec, next, entry.commit, rows);
     if (resolve) {
       const kit = resolve(buildDigest);
       const input = { state, ctx: parseCanonical(entry.context) as Ctx, baseTx: current.tx };
@@ -87,7 +87,7 @@ async function replay<S, E, D>(source: ExecutableSlice<S>, trusted: CommitPin | 
         }
         return corrupt();
       }, builds);
-      if (canonical(result.state) !== canonical(next) || canonical(result.diff) !== entry.diff) {
+      if (canonical(result.state) !== text || canonical(result.diff) !== entry.diff) {
         throw new HostError("ReplayMismatch", { tx: entry.revision.tx });
       }
     }
@@ -108,18 +108,34 @@ export async function reexecuteSlice<S, E, D>(slice: ExecutableSlice<S>, trusted
   return { grade: "re-execute" as const, ...await replay(slice, trusted, codec, resolve) };
 }
 
-export async function sealSlice<S, E, D>(archive: SliceArchive<S>, slice: ExecutableSlice<S>, resolve: ResolveKit<S, E, D>) {
+export async function sealSlice<S, E, D>(
+  archive: SliceArchive<S>, slice: ExecutableSlice<S>, resolve: ResolveKit<S, E, D>, liveCodec: Codec<S>,
+) {
   const builds: SealedSlice<S>["builds"] = {};
   const start = pinOf(slice.anchor.commit);
-  await replay(slice, slice.end, resolve(start.buildDigest), resolve, builds);
+  const bounds = { start, end: slice.end };
+  const codec = resolve(start.buildDigest);
+  if (codec.toRows !== liveCodec.toRows || codec.fromRows !== liveCodec.fromRows) await restoreSlice(slice, bounds, liveCodec);
+  const verified = await replay(slice, bounds, codec, resolve, builds);
   const key = sealKey(start, slice.end);
   await archive.put(key, structuredClone({ slice, builds }));
-  const restored = await readSeal(archive, start, slice.end, resolve(start.buildDigest));
-  return { key, ...restored };
+  const saved = await archive.get(key);
+  if (!saved) throw new HostError("NotSealed");
+  const { slice: stored, builds: storedBuilds } = structuredClone(saved);
+  matches(stored, slice);
+  await verifyBuilds(storedBuilds, Object.keys(builds));
+  return { key, ...verified };
 }
 
 function sealKey(start: CommitPin, end: CommitPin) {
   return `mayotray.slice/1/${start.commitDigest}/${end.commitDigest}`;
+}
+
+async function verifyBuilds(builds: SealedSlice<unknown>["builds"], digests: Iterable<string>) {
+  for (const digest of digests) {
+    const bytes = builds?.[digest];
+    if (!(bytes instanceof Uint8Array) || await sha256(bytes) !== digest) throw new HostError("BuildMismatch");
+  }
 }
 
 export async function readSeal<S>(archive: SliceArchive<S>, start: CommitPin, end: CommitPin, codec: Codec<S>) {
@@ -127,10 +143,7 @@ export async function readSeal<S>(archive: SliceArchive<S>, start: CommitPin, en
   if (!sealed) throw new HostError("NotSealed");
   const { slice, builds } = structuredClone(sealed);
   const digests = new Set([start.buildDigest, ...slice.tail.map(entry => pinOf(entry.commit).buildDigest)]);
-  for (const digest of digests) {
-    const bytes = builds[digest];
-    if (!(bytes instanceof Uint8Array) || await sha256(bytes) !== digest) throw new HostError("BuildMismatch");
-  }
+  await verifyBuilds(builds, digests);
   return restoreSlice(slice, { start, end }, codec);
 }
 

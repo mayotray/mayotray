@@ -3,7 +3,7 @@ import { canonical, parseCanonical } from "./canonical.js";
 import { receiptPruneCutoff, receiptPruneLimit } from "./compaction.js";
 import { legacyCommitDigest } from "./evidence.js";
 import { compareText, corrupt, orderedRows, patchRows, sameRevision } from "./history.js";
-import { checkProposal, validReceipt, validRequestId } from "./storage.js";
+import { checkProposal, searchTime, timeWindow, validReceipt, validRequestId } from "./storage.js";
 import type {
   Checkpoint, CommitGuard, CompactOptions, Decision, Doc, Entry, Proposal, Receipt, Revision, Row, StorageAdapter, Tx,
 } from "./types.js";
@@ -112,6 +112,16 @@ export class MemoryStorage implements StorageAdapter {
     }
     if (compareTx(after, document.floor) < 0) throw new HostError("BelowFloor", { floor: document.floor });
     return structuredClone(entriesBetween(document, after, through));
+  }
+
+  async timeWindow(doc: Doc, floor: Tx, through: Tx, cutoff: string) {
+    const document = this.#documents.get(doc);
+    if (!document) corrupt();
+    if (!isTx(floor) || !isTx(through) || !isTx(cutoff) || compareTx(floor, through) > 0 ||
+        compareTx(through, document.head.tx) > 0) throw new HostError("InvalidRequest");
+    if (compareTx(floor, document.floor) < 0) throw new HostError("BelowFloor", { floor: document.floor });
+    const entryAt = (tx: Tx) => document.entries.get(tx) ?? corrupt();
+    return structuredClone(timeWindow(floor, through, entryAt, () => searchTime(floor, through, cutoff, entryAt)));
   }
 
   async compact(doc: Doc, floor: Tx, checkpoint: Checkpoint, commitDigest: string, options?: CompactOptions) {

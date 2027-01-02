@@ -132,7 +132,7 @@ export function stagePatch(verifiedBefore: readonly Readonly<Row>[], proposed: P
   return { rows: applyVerifiedPatch(verifiedBefore, patch), patch };
 }
 
-function applyVerifiedPatch(rows: readonly Readonly<Row>[], patch: Patch[]): Row[] {
+export function applyVerifiedPatch(rows: readonly Readonly<Row>[], patch: Patch[]): Row[] {
   if (!Array.isArray(patch)) corrupt();
   const next: Row[] = [];
   let cursor = 0;
@@ -284,14 +284,14 @@ export function createHistory<S>(storage: StorageAdapter, brain: BrainPort, kit:
     return entries;
   }
 
-  async function recover(doc: Doc, tx: Tx, head: Revision, checkedFloor?: Tx): Promise<Recovered<S>> {
+  async function recoverSnapshot(doc: Doc, tx: Tx, head: Revision, checkedFloor?: Tx): Promise<Snapshot> {
     const generation = storage.generation;
     const floor = checkedFloor ?? await checkRead(doc, tx, head.tx);
     const restart = async (error: unknown) => {
       if (codeOf(error) !== "BelowFloor") throw error;
       const latest = await checkRead(doc, tx, head.tx);
       if (BigInt(latest) <= BigInt(floor)) throw error;
-      return recover(doc, tx, head, latest);
+      return recoverSnapshot(doc, tx, head, latest);
     };
     const expected = tx === head.tx ? head : undefined;
     const cached = cache.get(doc);
@@ -308,7 +308,7 @@ export function createHistory<S>(storage: StorageAdapter, brain: BrainPort, kit:
         view = await load(doc, tx);
         if (sameRevision(view.at, expected)) digest = view.anchorEntry?.commit?.commitDigest;
       }
-      if (digest === cached.commit.commitDigest && storage.generation === generation) return materialize(cached);
+      if (digest === cached.commit.commitDigest && storage.generation === generation) return cached;
     }
     view ??= await load(doc, tx);
     const { at } = view;
@@ -365,8 +365,38 @@ export function createHistory<S>(storage: StorageAdapter, brain: BrainPort, kit:
     });
     const context = (tail.at(-1) ?? anchorEntry)?.context;
     if (expected) remember(doc, at, rows, text, commit, generation, context);
-    return materialize({ revision: at, rows, text, ...(commit && { commit }), ...(context && { context }) });
+    return { revision: at, rows, text, ...(commit && { commit }), ...(context && { context }) };
   }
 
-  return { recover, range, remember, checkRead, checkEngine, forget: (doc: Doc) => cache.delete(doc) };
+  async function recover(doc: Doc, tx: Tx, head: Revision, checkedFloor?: Tx): Promise<Recovered<S>> {
+    return materialize(await recoverSnapshot(doc, tx, head, checkedFloor));
+  }
+
+  async function timeMatch(doc: Doc, floor: Tx, head: Revision, cutoff: string) {
+    const { previous, match, next } = await storage.timeWindow!(doc, floor, head.tx, cutoff);
+    const tx = match === null ? floor : match.revision?.tx;
+    if (!isTx(tx) || BigInt(tx) < BigInt(floor) || BigInt(tx) > BigInt(head.tx)) corrupt();
+    const before = match === null || tx === floor ? null : String(BigInt(tx) - 1n);
+    const after = match === null ? floor : tx === head.tx ? null : String(BigInt(tx) + 1n);
+    async function verify(entry: Entry | null, expected: Tx | null, parent: Entry | null) {
+      if (expected === null) {
+        if (entry !== null) corrupt();
+        return;
+      }
+      if (!isRevision(entry?.revision) || entry.revision.tx !== expected || entry.revision.engine !== head.engine ||
+          (expected === head.tx && !sameRevision(entry.revision, head)) ||
+          (parent && (!isRevision(entry.base) || !sameRevision(entry.base, parent.revision)))) corrupt();
+      await verifyEntry(doc, entry, parent?.commit);
+      return entry.commit?.header.recordedAtMs;
+    }
+    await verify(previous, before, null);
+    const time = await verify(match, match === null ? null : tx, previous);
+    const following = await verify(next, after, match);
+    const limit = BigInt(cutoff);
+    if ((time !== undefined && BigInt(time) > limit) ||
+        (after !== null && (following === undefined || BigInt(following) <= limit))) corrupt();
+    return match;
+  }
+
+  return { recover, recoverSnapshot, timeMatch, range, remember, checkRead, checkEngine, forget: (doc: Doc) => cache.delete(doc) };
 }

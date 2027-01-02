@@ -6,7 +6,7 @@ import * as durable from "./commit.js";
 import { receiptPruneCutoff, receiptPruneLimit } from "./compaction.js";
 import { legacyCommitDigest } from "./evidence.js";
 import { corrupt, orderedRows, patchRows, sameRevision } from "./history.js";
-import { checkProposal, validReceipt } from "./storage.js";
+import { checkProposal, timeWindow, validReceipt } from "./storage.js";
 import type {
   BaseDiff, Checkpoint, CompactOptions, Decision, Doc, Entry, Proposal, Receipt, Revision, Row, StorageAdapter, Tx,
 } from "./types.js";
@@ -44,6 +44,12 @@ const schema = `
   ) STRICT, WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS mayotray_receipt_age ON mayotray_receipts(doc, tx_key) WHERE receipt IS NOT NULL;
 `;
+
+const timeColumn = `ALTER TABLE mayotray_journal ADD COLUMN recorded_at TEXT GENERATED ALWAYS AS (
+  CASE WHEN json_valid(entry) THEN CASE WHEN json_type(entry, '$.commit.header.recordedAtMs') = 'text' THEN
+    substr('00000000000000000000' || json_extract(entry, '$.commit.header.recordedAtMs'), -20)
+  END END
+) VIRTUAL`;
 
 function txKey(tx: Tx) {
   if (!isTx(tx)) throw new HostError("InvalidRequest");
@@ -127,7 +133,13 @@ function initializeStore(database: DatabaseSync, path: string, busyTimeoutMs: nu
     const mode = enableWal(database, busyTimeoutMs);
     if (mode !== "wal" && !(path === ":memory:" && mode === "memory")) throw new HostError("WalUnavailable");
     database.exec("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON");
-    transaction("BEGIN IMMEDIATE", () => database.exec(schema));
+    transaction("BEGIN IMMEDIATE", () => {
+      database.exec(schema);
+      if (!sql("PRAGMA table_xinfo(mayotray_journal)").all().some(column => column.name === "recorded_at")) {
+        database.exec(timeColumn);
+      }
+      database.exec("CREATE INDEX IF NOT EXISTS mayotray_journal_time ON mayotray_journal(doc, recorded_at, tx_key)");
+    });
   } catch (error) {
     close();
     throw error;
@@ -231,6 +243,30 @@ function initializeStore(database: DatabaseSync, path: string, busyTimeoutMs: nu
         const { head, floor } = document(doc) ?? corrupt();
         checkBounds(after, through, head, floor);
         return entries(doc, after, through);
+      });
+    },
+    async timeWindow(doc, floor, through, cutoff) {
+      return transaction("BEGIN", () => {
+        const current = document(doc) ?? corrupt();
+        checkBounds(floor, through, current.head, current.floor);
+        const low = txKey(floor), high = txKey(through);
+        const at = (tx: Tx) => {
+          const row = sql("SELECT entry FROM mayotray_journal WHERE doc = ? AND tx_key = ?").get(doc, txKey(tx));
+          const entry = decodeEntry(row?.entry, tx);
+          if (tx === current.head.tx && (!sameRevision(entry.revision, current.head) ||
+              (entry.commit?.commitDigest ?? null) !== current.commitDigest)) corrupt();
+          return entry;
+        };
+        return timeWindow(floor, through, at, () => {
+          const row = sql(`SELECT tx_key FROM mayotray_journal WHERE doc = ? AND recorded_at <= ?
+            AND tx_key BETWEEN ? AND ? ORDER BY recorded_at DESC, tx_key DESC LIMIT 1`)
+            .get(doc, txKey(cutoff), low, high)
+            ?? sql(`SELECT tx_key FROM mayotray_journal WHERE doc = ? AND recorded_at IS NULL
+              AND tx_key BETWEEN ? AND ? ORDER BY tx_key DESC LIMIT 1`).get(doc, low, high);
+          if (!row) return null;
+          if (typeof row.tx_key !== "string" || !/^[0-9]{20}$/.test(row.tx_key)) corrupt();
+          return String(BigInt(row.tx_key));
+        });
       });
     },
     async load(doc, at) {

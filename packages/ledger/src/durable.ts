@@ -2,6 +2,7 @@ import { bindStore, createDurableHost, HostError } from "@mayotray/host";
 import type { DurableHostOptions, Tx } from "@mayotray/host";
 import { createLedger } from "./ledger.js";
 import { diff, engineId } from "./protocol.js";
+import { projectPatch } from "./rows.js";
 import type { AccountQuery, AsOfQuery, Edit, IncomeQuery, MutationDiff, Snapshot, WasmSource } from "./types.js";
 
 type HostOptions = DurableHostOptions<Snapshot, Edit, MutationDiff, never>;
@@ -22,6 +23,7 @@ export function createDurableLedger({ wasm, store }: DurableLedgerOptions) {
     fork: ledger.fork,
     toRows: ledger.toRows,
     fromRows: ledger.fromRows,
+    projectPatch,
     validateDiff: diff,
   };
   const host = createDurableHost({ ...config, build, engine: engineId, tier: "full", kit });

@@ -29,7 +29,9 @@ has its own ordering. Changing `ctx.clockMs` never sets recording time.
   Undated or pruned history can raise `TimeUnavailable` or `BelowFloor`.
 - `host.read({ at: tx })` still selects an exact transaction within a tie.
 
-The lookup uses binary search with verified recovery at each probe.
+The built-in SQLite adapter has a recording-time index, while the Memory and
+KV adapters search entries by transaction without loading snapshots. The host
+checks the neighboring commit evidence and verifies the selected snapshot.
 It does not search archived slices. Commit digests change when recording
 evidence differs, even when application state is identical. The standalone
 Brain and embedded Sheet guests must support dated revision evidence before

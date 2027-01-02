@@ -30,6 +30,9 @@ An ambiguous result lists the matching segments.
 Use only one selector shape per call. `align` omits denied sources and reports an
 authorized but uncreated document as `SourceUnavailable` with null head and floor.
 `tag` requires every requested source to resolve before it creates the name.
+Sources that expose `captureSlice(tx)` can provide an authorized, verified
+snapshot and pin together. Other sources continue to use `revisionAt`, `pin`
+and `slice`. Both paths verify the archived slice before naming the cut.
 
 `between` streams successive states in a half-open recording interval.
 `transitions` compares maps of stable IDs to canonical values at every step.
